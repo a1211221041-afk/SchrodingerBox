@@ -911,6 +911,11 @@ impl WorkbenchShell {
                 self.reclaim_reports_seen = self.reclaim_reports_seen.saturating_add(1);
                 true
             }
+            CoreEvent::AgyBackgroundStatusUpdated { thread_id, status } => {
+                self.store
+                    .apply_agy_background_status_updated(thread_id, status);
+                true
+            }
             CoreEvent::DisconnectCheckPending {
                 thread_id,
                 native_session_id,

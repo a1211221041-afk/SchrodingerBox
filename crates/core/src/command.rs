@@ -19,8 +19,17 @@ use flume::{Receiver, Selector, Sender, TrySendError};
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
     AgyLaunchConfig, AgyModesState, AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate,
-    build_agy_tool_call_record, project_agy_config_options, resolve_agy_model_config_target,
-    resolve_agy_thought_level_target,
+    build_agy_tool_call_record, extract_tool_output_text, project_agy_config_options,
+    resolve_agy_model_config_target, resolve_agy_thought_level_target,
+};
+use crate::harness::agy_background::{
+    AgyBackgroundTracker, AgyNativeStateReader, AgyNativeStatus, AgyWakeObserver,
+    BackgroundTaskSettlementKind, DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
+    DEFAULT_AGY_WAKE_POLL_INTERVAL, FsAgyNativeStateReader, TrackedBackgroundTask,
+    TrackedSubagent, background_settlement_item_id, detect_agy_background_task,
+    detect_agy_subagent_spawn, evaluate_agy_background_gate, extract_killed_background_task_id,
+    extract_killed_subagents, format_agy_background_summary, wake_reply_item_id,
+    wake_thought_item_id,
 };
 use crate::harness::codex::{
     CodexClient, CodexEvent, CodexLaunchConfig, CodexServerRequest, CodexThreadItem,
@@ -34,18 +43,19 @@ use crate::harness::{
     HarnessError, codex_reasoning_effort, pi_thinking_level_str, thinking_level_from_pi,
 };
 use crate::lifecycle::{
-    BackgroundTasksState, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, DisconnectReconcileOutcome,
-    PendingDisconnectCheck, ProcessLifecycleQueue, ProcessReclaimReport, PromptEnqueueAction,
-    ReclaimBlockerKind, ReclaimDecision, ReclaimPhase, ReclaimTransition, SessionReclaimSnapshot,
-    evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
-    parse_codex_thread_read_turns, reconcile_disconnect_against_native_turns,
+    BackgroundTasksState, DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT,
+    DisconnectReconcileOutcome, PendingDisconnectCheck, ProcessLifecycleQueue,
+    ProcessReclaimReport, PromptEnqueueAction, ReclaimBlockerKind, ReclaimDecision, ReclaimPhase,
+    ReclaimTransition, SessionReclaimSnapshot, evaluate_shared_process_reclaim,
+    format_reclaim_blockers_summary, parse_codex_thread_read_turns,
+    reconcile_disconnect_against_native_turns,
 };
 use crate::model::{
-    HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind,
-    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem, StopTurnOutcome,
-    ThinkingLevel, ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload,
-    ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
-    merge_confirmed_diff_files,
+    AgyBackgroundStatus, HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption,
+    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem,
+    StopTurnOutcome, ThinkingLevel, ThreadRunState, ThreadSearchPage, ThreadSummary,
+    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    UnifiedDiffFile, WorkspaceProject, merge_confirmed_diff_files,
 };
 use crate::theme::ToolCategory;
 use crate::process::{ProcessTreeSampler, ProcessTreeTelemetry};
@@ -135,6 +145,17 @@ pub struct CoreRuntimeConfig {
     /// Defaults to 5 minutes (`DEFAULT_PI_IDLE_RECLAIM_TIMEOUT`); set `None` to disable auto reclaim
     /// or a short duration (e.g. 100–200ms) in deterministic tests.
     pub pi_idle_reclaim_timeout: Option<Duration>,
+    /// Optional automatic idle-reclaim threshold for per-session agy ACP processes (`M3-04`).
+    /// Defaults to 5 minutes (`DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT`); set `None` to disable auto reclaim
+    /// or a short duration in deterministic tests.
+    pub agy_idle_reclaim_timeout: Option<Duration>,
+    /// Optional override for agy's native home directory containing `.gemini/antigravity-cli`
+    /// (`conversation_summaries.db`, `brain/<sid>/.system_generated/logs/transcript.jsonl`).
+    pub agy_native_home: Option<PathBuf>,
+    /// Poll interval for agy detached background task logs and native wake transcript fingerprints.
+    pub agy_wake_poll_interval: Duration,
+    /// Maximum wait window holding an agy session alive between background settlement and autonomous wake.
+    pub agy_wake_expect_timeout: Duration,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -146,6 +167,10 @@ impl Default for CoreRuntimeConfig {
             pi_mode: CorePiMode::Disabled,
             agy_mode: CoreAgyMode::Disabled,
             pi_idle_reclaim_timeout: Some(DEFAULT_PI_IDLE_RECLAIM_TIMEOUT),
+            agy_idle_reclaim_timeout: Some(DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT),
+            agy_native_home: None,
+            agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
+            agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
         }
     }
 }
@@ -183,6 +208,26 @@ impl CoreRuntimeConfig {
 
     pub fn with_pi_idle_reclaim_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.pi_idle_reclaim_timeout = timeout;
+        self
+    }
+
+    pub fn with_agy_idle_reclaim_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.agy_idle_reclaim_timeout = timeout;
+        self
+    }
+
+    pub fn with_agy_native_home(mut self, home: Option<PathBuf>) -> Self {
+        self.agy_native_home = home;
+        self
+    }
+
+    pub fn with_agy_wake_poll_interval(mut self, interval: Duration) -> Self {
+        self.agy_wake_poll_interval = interval;
+        self
+    }
+
+    pub fn with_agy_wake_expect_timeout(mut self, timeout: Duration) -> Self {
+        self.agy_wake_expect_timeout = timeout;
         self
     }
 }
@@ -442,8 +487,13 @@ pub enum CoreEvent {
     },
     /// Real Windows private working set breakdown for `app.exe` + managed Job Object process tree.
     MemoryTelemetryUpdated(ProcessTreeTelemetry),
-    /// Manual idle-reclaim gate evaluation, teardown progress, and cold-resume latency (`M1-08`).
+    /// Manual/auto idle-reclaim gate evaluation, teardown progress, and cold-resume latency (`M1-08`/`M2-04`/`M3-04`).
     ProcessReclaimUpdated(ProcessReclaimReport),
+    /// Live agy detached background tasks, running subagents, wake-observer & native-status keepalive telemetry (`M3-03`/`M3-04`).
+    AgyBackgroundStatusUpdated {
+        thread_id: String,
+        status: AgyBackgroundStatus,
+    },
     /// Emitted when an in-flight turn suffers an abnormal disconnect; awaits `thread/read` check (`M1-09`).
     DisconnectCheckPending {
         thread_id: String,
@@ -855,6 +905,7 @@ impl CoreRuntime {
             codex_factory,
             pi_factory,
             agy_factory,
+            None,
         )
     }
 
@@ -869,6 +920,7 @@ impl CoreRuntime {
             codex_factory,
             pi_factory,
             agy_factory,
+            None,
         )
     }
 
@@ -887,6 +939,7 @@ impl CoreRuntime {
             Some(factory),
             pi_factory,
             agy_factory,
+            None,
         )
     }
 
@@ -904,6 +957,7 @@ impl CoreRuntime {
             codex_factory,
             pi_factory,
             agy_factory,
+            None,
         )
     }
 
@@ -920,6 +974,7 @@ impl CoreRuntime {
             codex_factory,
             pi_factory,
             agy_factory,
+            None,
         )
     }
 
@@ -937,6 +992,27 @@ impl CoreRuntime {
             codex_factory,
             pi_factory,
             agy_factory,
+            None,
+        )
+    }
+
+    /// Spawns a file-backed core runtime with explicit Harness factories and a custom
+    /// [`AgyNativeStateReader`] (`M3-03`/`M3-04` deterministic native-status & wake tests).
+    pub fn spawn_file_with_all_factories_and_agy_reader(
+        db_path: PathBuf,
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
+        agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
+    ) -> CoreHandle {
+        Self::spawn_inner(
+            DbSource::File(db_path),
+            config,
+            codex_factory,
+            pi_factory,
+            agy_factory,
+            agy_native_reader,
         )
     }
 
@@ -953,6 +1029,7 @@ impl CoreRuntime {
             codex_factory,
             pi_factory,
             agy_factory,
+            None,
         )
     }
 
@@ -962,10 +1039,16 @@ impl CoreRuntime {
         codex_factory: Option<CodexClientFactory>,
         pi_factory: Option<PiClientFactory>,
         agy_factory: Option<AgyClientFactory>,
+        agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
     ) -> CoreHandle {
         let cmd_cap = config.command_channel_capacity.max(1);
         let ev_cap = config.event_channel_capacity.max(1);
         let pi_idle_reclaim_timeout = config.pi_idle_reclaim_timeout;
+        let agy_idle_reclaim_timeout = config.agy_idle_reclaim_timeout;
+        let agy_wake_poll_interval = config.agy_wake_poll_interval;
+        let agy_wake_expect_timeout = config.agy_wake_expect_timeout;
+        let agy_native_reader = agy_native_reader
+            .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
         let (ev_tx, ev_rx) = flume::bounded::<SequencedEvent>(ev_cap);
         let shared = Arc::new(SharedChannelState::default());
@@ -983,6 +1066,10 @@ impl CoreRuntime {
                     pi_factory,
                     agy_factory,
                     pi_idle_reclaim_timeout,
+                    agy_idle_reclaim_timeout,
+                    agy_native_reader,
+                    agy_wake_poll_interval,
+                    agy_wake_expect_timeout,
                 );
             })
             .expect("failed to spawn workbench-core-runtime thread");
@@ -1257,6 +1344,29 @@ struct PendingAgyInteraction {
     kind: PendingAgyInteractionKind,
 }
 
+struct QueuedAgyPrompt {
+    thread: ThreadSummary,
+    content: String,
+    model_id: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
+    submitted_at: Instant,
+}
+
+struct AgyReclaimTeardownOutcome {
+    thread_id: String,
+    ok: bool,
+    remaining_pids: Vec<u32>,
+    error: Option<String>,
+    elapsed_ms: u64,
+    auto_triggered: bool,
+}
+
+struct AgyEnsureOutcome {
+    session_id: String,
+    cold_resumed: bool,
+    resume_latency_ms: Option<u64>,
+}
+
 enum WorkerInput {
     Command(Result<UiCommand, flume::RecvError>),
     Codex(Result<CodexEvent, flume::RecvError>),
@@ -1273,6 +1383,10 @@ enum WorkerInput {
         thread_id: String,
         outcome: Result<PiReclaimTeardownOutcome, flume::RecvError>,
     },
+    AgyReclaimDone {
+        thread_id: String,
+        outcome: Result<AgyReclaimTeardownOutcome, flume::RecvError>,
+    },
 }
 
 struct CoreWorker {
@@ -1284,6 +1398,10 @@ struct CoreWorker {
     codex_client: Option<CodexClient>,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
+    agy_native_reader: Arc<dyn AgyNativeStateReader>,
+    agy_idle_reclaim_timeout: Option<Duration>,
+    agy_wake_poll_interval: Duration,
+    agy_wake_expect_timeout: Duration,
     agy_clients: HashMap<String, AgyClient>,
     agy_session_ids: HashMap<String, String>,
     agy_config_options: HashMap<String, Vec<AgyConfigOption>>,
@@ -1292,6 +1410,16 @@ struct CoreWorker {
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
     agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,
     pending_agy_interactions: HashMap<String, PendingAgyInteraction>,
+    agy_lifecycles: HashMap<String, ProcessLifecycleQueue<QueuedAgyPrompt>>,
+    agy_last_activity_at: HashMap<String, Instant>,
+    agy_auto_reclaim_blocked_kinds: HashMap<String, Vec<ReclaimBlockerKind>>,
+    agy_reclaim_done_rxs: HashMap<String, Receiver<AgyReclaimTeardownOutcome>>,
+    agy_reclaim_workers: HashMap<String, JoinHandle<()>>,
+    last_agy_resume_latency_ms: Option<u64>,
+    last_agy_resumed_session_id: Option<String>,
+    agy_background_trackers: HashMap<String, AgyBackgroundTracker>,
+    agy_wake_observers: HashMap<String, AgyWakeObserver>,
+    agy_last_emitted_bg_status: HashMap<String, AgyBackgroundStatus>,
     pi_idle_reclaim_timeout: Option<Duration>,
     pi_clients: HashMap<String, PiClient>,
     pi_catalog: Vec<PiNativeModel>,
@@ -1446,6 +1574,21 @@ impl CoreWorker {
             .sum()
     }
 
+    fn total_agy_queued_prompts(&self) -> usize {
+        self.agy_lifecycles
+            .values()
+            .map(ProcessLifecycleQueue::queued_prompt_count)
+            .sum()
+    }
+
+    fn touch_agy_activity(&mut self, local_tid: &str) {
+        if self.agy_clients.contains_key(local_tid) {
+            self.agy_last_activity_at
+                .insert(local_tid.to_string(), Instant::now());
+        }
+        self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
+    }
+
     fn next_pi_turn_token(&mut self) -> u64 {
         self.next_pi_turn_token = self.next_pi_turn_token.saturating_add(1);
         self.next_pi_turn_token
@@ -1581,6 +1724,114 @@ impl CoreWorker {
         }));
     }
 
+    fn emit_agy_reclaim_report(
+        &self,
+        thread_id: Option<&str>,
+        phase: ReclaimPhase,
+        blockers: Vec<crate::lifecycle::ReclaimBlocker>,
+        message: String,
+        auto_triggered: bool,
+    ) {
+        let (alive_child_processes, final_message) = match self.current_agy_alive_child_count() {
+            Ok(count) => (count, message),
+            Err(err) => {
+                let fallback = self
+                    .agy_clients
+                    .values()
+                    .filter(|c| c.root_pid().is_some())
+                    .count();
+                (
+                    fallback,
+                    format!("{message}（查询 agy Job Object 失败：{}）", err.message),
+                )
+            }
+        };
+        let any_reclaiming = self
+            .agy_lifecycles
+            .values()
+            .any(ProcessLifecycleQueue::is_reclaiming);
+        self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+            harness: HarnessKind::Agy,
+            thread_id: thread_id.map(str::to_string),
+            phase,
+            process_running: !self.agy_clients.is_empty() || any_reclaiming,
+            alive_child_processes,
+            blockers,
+            message: final_message,
+            last_resume_latency_ms: self.last_agy_resume_latency_ms,
+            last_resumed_session_id: self.last_agy_resumed_session_id.clone(),
+            queued_prompts: self.total_agy_queued_prompts(),
+            auto_triggered,
+        }));
+    }
+
+    fn compute_agy_background_status(
+        &self,
+        local_tid: &str,
+        native_status_override: Option<AgyNativeStatus>,
+    ) -> AgyBackgroundStatus {
+        let detached_task_count = self
+            .agy_background_trackers
+            .get(local_tid)
+            .map_or(0, AgyBackgroundTracker::active_task_count);
+        let running_subagent_count = self
+            .agy_background_trackers
+            .get(local_tid)
+            .map_or(0, AgyBackgroundTracker::running_subagent_count);
+        let wake_observing = self
+            .agy_wake_observers
+            .get(local_tid)
+            .is_some_and(AgyWakeObserver::is_observing);
+        let native_status = native_status_override.unwrap_or_else(|| {
+            self.agy_wake_observers
+                .get(local_tid)
+                .map_or(AgyNativeStatus::Unknown, AgyWakeObserver::last_native_status)
+        });
+        let (gate_state, _) = evaluate_agy_background_gate(
+            detached_task_count,
+            running_subagent_count,
+            wake_observing,
+            native_status,
+        );
+        let keepalive_active = !gate_state.is_explicitly_zero();
+        let summary = format_agy_background_summary(
+            detached_task_count,
+            running_subagent_count,
+            wake_observing,
+            native_status,
+        );
+        AgyBackgroundStatus {
+            detached_task_count,
+            running_subagent_count,
+            wake_observing,
+            native_status: native_status.code().to_string(),
+            keepalive_active,
+            summary,
+        }
+    }
+
+    fn emit_agy_background_status(
+        &mut self,
+        local_tid: &str,
+        native_status_override: Option<AgyNativeStatus>,
+    ) -> AgyBackgroundStatus {
+        if let Some(status) = native_status_override
+            && let Some(obs) = self.agy_wake_observers.get_mut(local_tid)
+        {
+            obs.set_last_native_status(status);
+        }
+        let status = self.compute_agy_background_status(local_tid, native_status_override);
+        if self.agy_last_emitted_bg_status.get(local_tid) != Some(&status) {
+            self.agy_last_emitted_bg_status
+                .insert(local_tid.to_string(), status.clone());
+            self.emit(CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: local_tid.to_string(),
+                status: status.clone(),
+            });
+        }
+        status
+    }
+
     fn update_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {
         let trimmed = summary.trim();
         if trimmed.is_empty() {
@@ -1690,10 +1941,25 @@ impl CoreWorker {
     }
 
     fn shutdown_all_agy(&mut self) {
+        let rxs = std::mem::take(&mut self.agy_reclaim_done_rxs);
+        for (_, rx) in rxs {
+            let _ = rx.recv_timeout(Duration::from_secs(4));
+        }
+        let workers = std::mem::take(&mut self.agy_reclaim_workers);
+        for (_, handle) in workers {
+            let _ = handle.join();
+        }
         let clients = std::mem::take(&mut self.agy_clients);
         for (_, mut client) in clients {
             let _ = client.shutdown(Duration::from_secs(3));
         }
+        for queue in self.agy_lifecycles.values_mut() {
+            queue.finish_reclaim();
+            queue.mark_stopped();
+        }
+        self.agy_lifecycles.clear();
+        self.agy_last_activity_at.clear();
+        self.agy_auto_reclaim_blocked_kinds.clear();
         self.agy_session_ids.clear();
         self.agy_config_options.clear();
         self.agy_available_models.clear();
@@ -1701,6 +1967,9 @@ impl CoreWorker {
         self.active_agy_turns.clear();
         self.agy_aborted_prompt_ids.clear();
         self.pending_agy_interactions.clear();
+        self.agy_background_trackers.clear();
+        self.agy_wake_observers.clear();
+        self.agy_last_emitted_bg_status.clear();
     }
 
     fn emit_agy_catalog(
@@ -1756,12 +2025,27 @@ impl CoreWorker {
         &mut self,
         local_tid: &str,
         workspace_id: &str,
+        submitted_at: Option<Instant>,
         now: i64,
-    ) -> Result<String, HarnessError> {
+    ) -> Result<AgyEnsureOutcome, HarnessError> {
+        if self
+            .agy_lifecycles
+            .get(local_tid)
+            .is_some_and(ProcessLifecycleQueue::is_reclaiming)
+        {
+            return Err(HarnessError::new(
+                "agy 空闲回收正在进行中，等待旧进程完全退出后再操作",
+            ));
+        }
         if self.agy_clients.contains_key(local_tid)
             && let Some(sid) = self.agy_session_ids.get(local_tid).cloned()
         {
-            return Ok(sid);
+            self.touch_agy_activity(local_tid);
+            return Ok(AgyEnsureOutcome {
+                session_id: sid,
+                cold_resumed: false,
+                resume_latency_ms: None,
+            });
         }
         let Some(ref factory) = self.agy_factory else {
             return Err(HarnessError::new("agy ACP 适配器未启用"));
@@ -1798,7 +2082,16 @@ impl CoreWorker {
         let is_cold_resume = saved_native_session_id.is_some();
         let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
             match client.session_load(saved_sid, &cwd_str, &[]) {
-                Ok(res) => res,
+                Ok(res) => {
+                    if res.session_id.trim() != saved_sid {
+                        let got = res.session_id.clone();
+                        let _ = client.shutdown(Duration::from_secs(2));
+                        return Err(HarnessError::new(format!(
+                            "agy session/load 冷续返回的 sessionId 不匹配（期望 '{saved_sid}'，实际 '{got}'）"
+                        )));
+                    }
+                    res
+                }
                 Err(err) => {
                     let _ = client.shutdown(Duration::from_secs(2));
                     return Err(err);
@@ -1857,6 +2150,12 @@ impl CoreWorker {
             return Err(HarnessError::new("agy ACP 返回了空的 sessionId"));
         }
 
+        let resume_latency_ms = if is_cold_resume {
+            Some(submitted_at.map_or(0, |t| t.elapsed().as_millis() as u64))
+        } else {
+            None
+        };
+
         let _ = self
             .db
             .update_thread_native_session(local_tid, Some(&sid), now);
@@ -1866,6 +2165,7 @@ impl CoreWorker {
             &serde_json::json!({
                 "native_session_id": sid,
                 "cold_resumed": is_cold_resume,
+                "resume_latency_ms": resume_latency_ms,
             })
             .to_string(),
             now,
@@ -1940,8 +2240,44 @@ impl CoreWorker {
         self.agy_session_ids
             .insert(local_tid.to_string(), sid.clone());
         self.agy_clients.insert(local_tid.to_string(), client);
+        self.agy_lifecycles
+            .entry(local_tid.to_string())
+            .or_default()
+            .mark_active();
+        self.touch_agy_activity(local_tid);
+
+        self.agy_background_trackers
+            .entry(local_tid.to_string())
+            .or_default();
+        let mut observer = AgyWakeObserver::new();
+        let initial_native_status = self.agy_native_reader.read_conversation_status(&sid);
+        if is_cold_resume {
+            observer.seed_baseline(self.agy_native_reader.as_ref(), &sid);
+        } else {
+            observer.set_last_native_status(initial_native_status);
+        }
+        self.agy_wake_observers
+            .insert(local_tid.to_string(), observer);
+        self.emit_agy_background_status(local_tid, Some(initial_native_status));
+
+        if let Some(latency_ms) = resume_latency_ms {
+            self.last_agy_resume_latency_ms = Some(latency_ms);
+            self.last_agy_resumed_session_id = Some(sid.clone());
+            self.emit_agy_reclaim_report(
+                Some(local_tid),
+                ReclaimPhase::Idle,
+                Vec::new(),
+                format!("已通过 session/load 冷续 agy 原会话 {sid}（耗时 {latency_ms} ms）"),
+                false,
+            );
+        }
+
         self.sample_and_emit_memory();
-        Ok(sid)
+        Ok(AgyEnsureOutcome {
+            session_id: sid,
+            cold_resumed: is_cold_resume,
+            resume_latency_ms,
+        })
     }
 
     fn apply_agy_config_overrides(
@@ -2019,11 +2355,16 @@ impl CoreWorker {
         content: &str,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        submitted_at: Instant,
     ) {
         if self.agy_factory.is_none() {
             return;
         }
         let now = unix_epoch_ms();
+        self.touch_agy_activity(&thread.id);
+        if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
+            observer.cancel_expected_wake();
+        }
 
         // Mid-turn concurrent steering (`M3-01`): ACP supports issuing another `session/prompt`
         // while an earlier prompt is still active on the same session.
@@ -2065,7 +2406,14 @@ impl CoreWorker {
         }
 
         let setup_res: Result<i64, HarnessError> = (|| {
-            let sid = self.ensure_agy_client_for_thread(&thread.id, &thread.workspace_id, now)?;
+            let ensure = self.ensure_agy_client_for_thread(
+                &thread.id,
+                &thread.workspace_id,
+                Some(submitted_at),
+                now,
+            )?;
+            let sid = ensure.session_id;
+            let _ = (ensure.cold_resumed, ensure.resume_latency_ms);
             let refreshed_meta = self
                 .db
                 .get_thread_metadata(&thread.id, now)
@@ -2270,6 +2618,13 @@ impl CoreWorker {
         self.agy_available_models.remove(&local_tid);
         self.agy_current_modes.remove(&local_tid);
         self.agy_aborted_prompt_ids.remove(&local_tid);
+        self.agy_last_activity_at.remove(&local_tid);
+        self.agy_auto_reclaim_blocked_kinds.remove(&local_tid);
+        self.agy_background_trackers.remove(&local_tid);
+        self.agy_wake_observers.remove(&local_tid);
+        if let Some(lifecycle) = self.agy_lifecycles.get_mut(&local_tid) {
+            lifecycle.mark_stopped();
+        }
         self.flush_agy_thought_block(&local_tid, now);
         self.flush_agy_text_block(&local_tid, now);
         let turn_opt = self.active_agy_turns.remove(&local_tid);
@@ -2328,7 +2683,109 @@ impl CoreWorker {
             format!("agy ACP 进程已退出：{reason}{suffix}{settled_note}"),
             now,
         );
+        self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
         self.sample_and_emit_memory();
+        self.emit_agy_reclaim_report(
+            Some(&local_tid),
+            ReclaimPhase::Idle,
+            Vec::new(),
+            "agy ACP 进程已退出".to_string(),
+            false,
+        );
+    }
+
+    fn settle_agy_detached_task_card(
+        &mut self,
+        local_tid: &str,
+        tracked: &TrackedBackgroundTask,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        final_output: String,
+        now: i64,
+    ) {
+        let duration_ms = Some(tracked.started_at.elapsed().as_millis() as u64);
+        let line_count = (!final_output.is_empty()).then(|| final_output.lines().count());
+        let record = if tracked.is_command {
+            ToolCallRecord {
+                id: tracked.tool_item_id.clone(),
+                category: ToolCategory::Exec,
+                tool_name: tracked.tool_name.clone(),
+                summary: tracked.summary.clone(),
+                status,
+                line_count,
+                duration_ms,
+                payload: ToolPayload::Command {
+                    command: tracked
+                        .command
+                        .clone()
+                        .unwrap_or_else(|| tracked.summary.clone()),
+                    output: final_output,
+                    exit_code,
+                    cwd: tracked.cwd.clone(),
+                },
+                expanded: false,
+            }
+        } else {
+            ToolCallRecord {
+                id: tracked.tool_item_id.clone(),
+                category: ToolCategory::Agent,
+                tool_name: tracked.tool_name.clone(),
+                summary: tracked.summary.clone(),
+                status,
+                line_count,
+                duration_ms,
+                payload: ToolPayload::Text {
+                    detail: final_output,
+                },
+                expanded: false,
+            }
+        };
+        let item = TranscriptItem::tool_call(record);
+        if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+            if let Some(meta) = blob_meta {
+                self.emit(CoreEvent::PayloadBlobStored { meta });
+            }
+            self.emit(CoreEvent::TranscriptItemUpserted {
+                thread_id: local_tid.to_string(),
+                item: seq_item,
+            });
+        }
+    }
+
+    fn settle_agy_subagent_card(
+        &mut self,
+        local_tid: &str,
+        sub: &TrackedSubagent,
+        succeeded: bool,
+        detail: String,
+        now: i64,
+    ) {
+        let duration_ms = Some(sub.started_at.elapsed().as_millis() as u64);
+        let record = ToolCallRecord {
+            id: sub.tool_item_id.clone(),
+            category: ToolCategory::Agent,
+            tool_name: "invoke_subagent".to_string(),
+            summary: sub.description.clone(),
+            status: if succeeded {
+                ToolStatus::Succeeded
+            } else {
+                ToolStatus::Failed
+            },
+            line_count: (!detail.is_empty()).then(|| detail.lines().count()),
+            duration_ms,
+            payload: ToolPayload::Text { detail },
+            expanded: false,
+        };
+        let item = TranscriptItem::tool_call(record);
+        if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+            if let Some(meta) = blob_meta {
+                self.emit(CoreEvent::PayloadBlobStored { meta });
+            }
+            self.emit(CoreEvent::TranscriptItemUpserted {
+                thread_id: local_tid.to_string(),
+                item: seq_item,
+            });
+        }
     }
 
     fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
@@ -2338,6 +2795,19 @@ impl CoreWorker {
                 AgySessionUpdate::UserText { .. } => {}
                 AgySessionUpdate::AgentThought { text } => {
                     if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    self.touch_agy_activity(&local_tid);
+                    // Idle ACP output after foreground turn ended -> arm wake observer to sync
+                    // committed autonomous wake turn from native storage without duplicating chunks.
+                    if !self.active_agy_turns.contains_key(&local_tid) {
+                        if !text.trim().is_empty() {
+                            self.agy_wake_observers
+                                .entry(local_tid.clone())
+                                .or_default()
+                                .observe_activity(self.agy_wake_expect_timeout, Instant::now());
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
                         return;
                     }
                     let fallback_id = if self
@@ -2388,6 +2858,17 @@ impl CoreWorker {
                     if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
                         return;
                     }
+                    self.touch_agy_activity(&local_tid);
+                    if !self.active_agy_turns.contains_key(&local_tid) {
+                        if !text.trim().is_empty() {
+                            self.agy_wake_observers
+                                .entry(local_tid.clone())
+                                .or_default()
+                                .observe_activity(self.agy_wake_expect_timeout, Instant::now());
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                        return;
+                    }
                     self.flush_agy_thought_block(&local_tid, now);
                     let fallback_id = if self
                         .active_agy_turns
@@ -2422,6 +2903,13 @@ impl CoreWorker {
                 AgySessionUpdate::ToolCall(incoming) | AgySessionUpdate::ToolUpdate(incoming) => {
                     if self.is_stale_agy_stream_event(&local_tid) {
                         return;
+                    }
+                    self.touch_agy_activity(&local_tid);
+                    if !self.active_agy_turns.contains_key(&local_tid) {
+                        self.agy_wake_observers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .observe_activity(self.agy_wake_expect_timeout, Instant::now());
                     }
                     self.flush_agy_thought_block(&local_tid, now);
                     self.flush_agy_text_block(&local_tid, now);
@@ -2465,12 +2953,171 @@ impl CoreWorker {
                             (new_item_id, incoming, dur)
                         };
 
-                    let (record, confirmed_changes) = build_agy_tool_call_record(
+                    let (mut record, confirmed_changes) = build_agy_tool_call_record(
                         &item_id,
                         &merged_update,
                         fallback_cwd.as_deref(),
                         duration_ms,
                     );
+
+                    // M3-03: Detect finite detached background tasks, `manage_task(kill)`,
+                    // `invoke_subagent`, and `manage_subagents(kill)` on completed tools.
+                    let output_text = extract_tool_output_text(
+                        merged_update.raw_output.as_ref(),
+                        &merged_update.content,
+                    );
+                    let native_sid = self.agy_session_ids.get(&local_tid).cloned();
+                    let tool_succeeded = merged_update.tool_status().is_succeeded();
+                    let tool_failed = merged_update.tool_status() == ToolStatus::Failed;
+
+                    if tool_succeeded
+                        && let Some(detected) = detect_agy_background_task(
+                            merged_update.display_name(),
+                            merged_update.kind.as_deref(),
+                            merged_update.args.as_ref(),
+                            &output_text,
+                            native_sid.as_deref(),
+                        )
+                    {
+                        // Foreground tool returned task ID -> detached background task is still running!
+                        record.status = ToolStatus::Running;
+                        record.duration_ms = None;
+                        let (is_command, command, cwd) = match &mut record.payload {
+                            ToolPayload::Command {
+                                command,
+                                exit_code,
+                                cwd,
+                                ..
+                            } => {
+                                *exit_code = None;
+                                (true, Some(command.clone()), cwd.clone())
+                            }
+                            _ => (false, None, fallback_cwd.clone()),
+                        };
+                        let tracked = TrackedBackgroundTask {
+                            task_id: detected.task_id.clone(),
+                            task_number: detected.task_number.clone(),
+                            tool_item_id: record.id.clone(),
+                            tool_name: record.tool_name.clone(),
+                            summary: record.summary.clone(),
+                            command,
+                            cwd,
+                            is_command,
+                            log_offset: 0,
+                            accumulated_output: output_text.clone(),
+                            started_at: Instant::now(),
+                        };
+                        if self
+                            .agy_background_trackers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .track_task(tracked)
+                        {
+                            let _ = self.db.append_journal_event(
+                                Some(&local_tid),
+                                "agy.background_task.tracked",
+                                &serde_json::json!({
+                                    "task_id": detected.task_id,
+                                    "task_number": detected.task_number,
+                                    "tool_item_id": record.id,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                    } else if tool_succeeded
+                        && let Some(killed_task_id) = extract_killed_background_task_id(
+                            merged_update.display_name(),
+                            merged_update.args.as_ref(),
+                        )
+                    {
+                        let removed = self
+                            .agy_background_trackers
+                            .get_mut(&local_tid)
+                            .and_then(|tracker| tracker.kill_task(&killed_task_id));
+                        if let Some(tracked) = removed {
+                            let mut out = tracked.accumulated_output.clone();
+                            if !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str("[已通过 manage_task(kill) 终止后台任务]");
+                            self.settle_agy_detached_task_card(
+                                &local_tid,
+                                &tracked,
+                                ToolStatus::Failed,
+                                Some(1),
+                                out,
+                                now,
+                            );
+                            let _ = self.db.append_journal_event(
+                                Some(&local_tid),
+                                "agy.background_task.killed",
+                                &serde_json::json!({ "task_id": killed_task_id }).to_string(),
+                                now,
+                            );
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                    } else if !tool_failed
+                        && let Some(sub) = detect_agy_subagent_spawn(
+                            merged_update.display_name(),
+                            merged_update.title.as_deref(),
+                            merged_update.args.as_ref(),
+                            merged_update.raw_output.as_ref(),
+                            &output_text,
+                        )
+                    {
+                        record.status = ToolStatus::Running;
+                        record.duration_ms = None;
+                        let tracked_sub = TrackedSubagent {
+                            subagent_id: sub.subagent_id.clone(),
+                            tool_item_id: record.id.clone(),
+                            description: sub.description.clone(),
+                            role: sub.role.clone(),
+                            started_at: Instant::now(),
+                        };
+                        if self
+                            .agy_background_trackers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .track_subagent(tracked_sub)
+                        {
+                            let _ = self.db.append_journal_event(
+                                Some(&local_tid),
+                                "agy.subagent.tracked",
+                                &serde_json::json!({
+                                    "subagent_id": sub.subagent_id,
+                                    "description": sub.description,
+                                    "tool_item_id": record.id,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                    } else if tool_succeeded
+                        && let Some(killed_subs) = extract_killed_subagents(
+                            merged_update.display_name(),
+                            merged_update.args.as_ref(),
+                        )
+                    {
+                        let removed = self
+                            .agy_background_trackers
+                            .get_mut(&local_tid)
+                            .map(|tracker| tracker.kill_subagents(&killed_subs))
+                            .unwrap_or_default();
+                        for sub in removed {
+                            self.settle_agy_subagent_card(
+                                &local_tid,
+                                &sub,
+                                false,
+                                format!("子代理 {} 已通过 manage_subagents 终止", sub.subagent_id),
+                                now,
+                            );
+                        }
+                        self.emit_agy_background_status(&local_tid, None);
+                    }
+
                     if record.status.is_running() {
                         self.update_agy_running_action_summary(
                             &local_tid,
@@ -2788,6 +3435,7 @@ impl CoreWorker {
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
                 let finished_turn = self.active_agy_turns.remove(&local_tid);
+                self.touch_agy_activity(&local_tid);
 
                 let mut metrics = finished_turn
                     .as_ref()
@@ -2810,6 +3458,21 @@ impl CoreWorker {
                     self.settle_running_tools_for_thread(&local_tid, now);
                 }
 
+                let native_status = self
+                    .agy_session_ids
+                    .get(&local_tid)
+                    .map(|sid| self.agy_native_reader.read_conversation_status(sid))
+                    .unwrap_or(AgyNativeStatus::Unknown);
+                let bg_status = self.emit_agy_background_status(&local_tid, Some(native_status));
+                let has_active_bg_work = self
+                    .agy_background_trackers
+                    .get(&local_tid)
+                    .is_some_and(AgyBackgroundTracker::has_active_work)
+                    || self
+                        .agy_wake_observers
+                        .get(&local_tid)
+                        .is_some_and(AgyWakeObserver::is_observing);
+
                 let has_pending_interactions = self
                     .db
                     .get_thread_metadata(&local_tid, now)
@@ -2820,6 +3483,10 @@ impl CoreWorker {
                     ThreadRunState::NeedsAttention
                 } else if is_cancelled || had_error {
                     ThreadRunState::Idle
+                } else if has_active_bg_work {
+                    ThreadRunState::Running {
+                        action_summary: bg_status.summary,
+                    }
                 } else {
                     ThreadRunState::Completed
                 };
@@ -2837,6 +3504,7 @@ impl CoreWorker {
                         "request_id": request_id,
                         "stop_reason": stop_reason,
                         "had_error": had_error,
+                        "background_listening": has_active_bg_work,
                     })
                     .to_string(),
                     now,
@@ -2866,6 +3534,283 @@ impl CoreWorker {
                 recent_stderr,
             } => {
                 self.handle_agy_disconnect(local_tid, reason, recent_stderr, now);
+            }
+        }
+    }
+
+    fn tick_agy_background_and_wake_observers(&mut self, now: i64) {
+        if self.agy_clients.is_empty() {
+            return;
+        }
+        let poll_now = Instant::now();
+        let mut active_tids: Vec<String> = self.agy_clients.keys().cloned().collect();
+        active_tids.sort();
+
+        for local_tid in active_tids {
+            let Some(native_sid) = self.agy_session_ids.get(&local_tid).cloned() else {
+                continue;
+            };
+            let has_local_bg = self
+                .agy_background_trackers
+                .get(&local_tid)
+                .is_some_and(AgyBackgroundTracker::has_active_work);
+            let is_observing = self
+                .agy_wake_observers
+                .get(&local_tid)
+                .is_some_and(AgyWakeObserver::is_observing);
+            let last_native_running = self
+                .agy_wake_observers
+                .get(&local_tid)
+                .is_some_and(|obs| obs.last_native_status() == AgyNativeStatus::Running);
+            if !has_local_bg && !is_observing && !last_native_running {
+                continue;
+            }
+            let due = self
+                .agy_wake_observers
+                .get(&local_tid)
+                .is_none_or(|obs| obs.should_poll(self.agy_wake_poll_interval, poll_now));
+            if !due {
+                continue;
+            }
+
+            let has_active_fg = self.active_agy_turns.contains_key(&local_tid);
+            let reader = Arc::clone(&self.agy_native_reader);
+            let wake_window = self.agy_wake_expect_timeout;
+
+            let mut tracker = self
+                .agy_background_trackers
+                .remove(&local_tid)
+                .unwrap_or_default();
+            let mut observer = self
+                .agy_wake_observers
+                .remove(&local_tid)
+                .unwrap_or_default();
+            let outcome = observer.poll(
+                &native_sid,
+                reader.as_ref(),
+                &mut tracker,
+                has_active_fg,
+                wake_window,
+                poll_now,
+            );
+            let remaining_bg_work = tracker.has_active_work() || observer.is_observing();
+            self.agy_background_trackers
+                .insert(local_tid.clone(), tracker);
+            self.agy_wake_observers.insert(local_tid.clone(), observer);
+
+            let mut had_meaningful_activity = false;
+
+            // 1. Stream incremental task log deltas to UI.
+            for log_delta in outcome.task_log_deltas {
+                had_meaningful_activity = true;
+                self.emit(CoreEvent::ToolOutputDelta {
+                    thread_id: local_tid.clone(),
+                    item_id: log_delta.tool_item_id,
+                    delta: log_delta.delta,
+                });
+            }
+
+            // 2. Persist & emit settled subagents.
+            for settled_sub in outcome.settled_subagents {
+                had_meaningful_activity = true;
+                let detail = if settled_sub.succeeded {
+                    format!("子代理 {} 已执行完成（CASCADE_RUN_STATUS_IDLE）", settled_sub.subagent.subagent_id)
+                } else {
+                    format!("子代理 {} 归属核验异常已结清", settled_sub.subagent.subagent_id)
+                };
+                self.settle_agy_subagent_card(
+                    &local_tid,
+                    &settled_sub.subagent,
+                    settled_sub.succeeded,
+                    detail,
+                    now,
+                );
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.subagent.settled",
+                    &serde_json::json!({
+                        "subagent_id": settled_sub.subagent.subagent_id,
+                        "succeeded": settled_sub.succeeded,
+                    })
+                    .to_string(),
+                    now,
+                );
+            }
+
+            // 3. Persist & emit settled detached background tasks (tool card + idempotent notice).
+            for settled_task in outcome.settled_tasks {
+                had_meaningful_activity = true;
+                let settlement = settled_task.settlement;
+                let tool_status = match settlement.kind {
+                    BackgroundTaskSettlementKind::Cancelled => ToolStatus::Failed,
+                    BackgroundTaskSettlementKind::Finished => {
+                        if settlement.exit_code.is_some_and(|code| code != 0) {
+                            ToolStatus::Failed
+                        } else {
+                            ToolStatus::Succeeded
+                        }
+                    }
+                };
+                if let Some(tracked) = settled_task.tracked {
+                    let final_output = if tracked.accumulated_output.trim().is_empty() {
+                        settlement.result_text.clone()
+                    } else if !settlement.result_text.trim().is_empty()
+                        && !tracked.accumulated_output.contains(settlement.result_text.trim())
+                    {
+                        format!("{}\n{}", tracked.accumulated_output, settlement.result_text)
+                    } else {
+                        tracked.accumulated_output.clone()
+                    };
+                    self.settle_agy_detached_task_card(
+                        &local_tid,
+                        &tracked,
+                        tool_status,
+                        settlement.exit_code.or(Some(if tool_status.is_succeeded() { 0 } else { 1 })),
+                        final_output,
+                        now,
+                    );
+                }
+
+                let notice_id = background_settlement_item_id(
+                    &native_sid,
+                    &settlement.task_number,
+                    settlement.step_index,
+                );
+                let summary_text = match settlement.kind {
+                    BackgroundTaskSettlementKind::Finished => {
+                        if let Some(code) = settlement.exit_code {
+                            format!(
+                                "后台任务 {} 已结清（finished，exit_code={}）",
+                                settlement.task_id, code
+                            )
+                        } else {
+                            format!("后台任务 {} 已结清（finished）", settlement.task_id)
+                        }
+                    }
+                    BackgroundTaskSettlementKind::Cancelled => {
+                        format!("后台任务 {} 已取消（cancelled）", settlement.task_id)
+                    }
+                };
+                let notice = TranscriptItem::system_notice(notice_id, summary_text, "刚刚");
+                if let Ok((seq_item, _)) = self.db.upsert_transcript_item(&local_tid, &notice, now)
+                {
+                    self.emit(CoreEvent::TranscriptItemUpserted {
+                        thread_id: local_tid.clone(),
+                        item: seq_item,
+                    });
+                }
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.background_task.settled",
+                    &serde_json::json!({
+                        "task_id": settlement.task_id,
+                        "step_index": settlement.step_index,
+                        "kind": settlement.kind.as_str(),
+                        "exit_code": settlement.exit_code,
+                    })
+                    .to_string(),
+                    now,
+                );
+            }
+
+            // 4. Persist & emit autonomous wake replies idempotently via deterministic item IDs.
+            for reply in outcome.wake_replies {
+                had_meaningful_activity = true;
+                if let Some(ref thought) = reply.thinking {
+                    let thought_id = wake_thought_item_id(&native_sid, reply.step_index);
+                    let rec = ToolCallRecord {
+                        id: thought_id,
+                        category: ToolCategory::Agent,
+                        tool_name: "reasoning".to_string(),
+                        summary: "agy 自主唤醒思考".to_string(),
+                        status: ToolStatus::Succeeded,
+                        line_count: Some(thought.lines().count()),
+                        duration_ms: None,
+                        payload: ToolPayload::Text {
+                            detail: thought.clone(),
+                        },
+                        expanded: false,
+                    };
+                    let item = TranscriptItem::tool_call(rec);
+                    if let Ok((seq_item, blob_meta)) =
+                        self.db.upsert_transcript_item(&local_tid, &item, now)
+                    {
+                        if let Some(meta) = blob_meta {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item: seq_item,
+                        });
+                    }
+                }
+                let reply_id = wake_reply_item_id(&native_sid, reply.step_index);
+                let msg = TranscriptItem::assistant(reply_id, reply.content.clone(), "刚刚", false);
+                if let Ok((seq_item, _)) = self.db.upsert_transcript_item(&local_tid, &msg, now) {
+                    self.emit(CoreEvent::TranscriptItemUpserted {
+                        thread_id: local_tid.clone(),
+                        item: seq_item,
+                    });
+                }
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.wake.reply_synced",
+                    &serde_json::json!({
+                        "step_index": reply.step_index,
+                        "native_session_id": native_sid,
+                    })
+                    .to_string(),
+                    now,
+                );
+            }
+
+            if had_meaningful_activity {
+                self.touch_agy_activity(&local_tid);
+            }
+
+            let bg_status = self.emit_agy_background_status(&local_tid, Some(outcome.native_status));
+
+            // 5. Reconcile thread run state between "后台监听中" and Completed once settled.
+            if !has_active_fg
+                && let Ok(Some(meta)) = self.db.get_thread_metadata(&local_tid, now)
+                && !meta.has_pending_interactions()
+            {
+                if remaining_bg_work {
+                    let listening_state = ThreadRunState::Running {
+                        action_summary: bg_status.summary,
+                    };
+                    if meta.state != listening_state {
+                        let _ = self.db.update_thread_state_and_metrics(
+                            &local_tid,
+                            &listening_state,
+                            &meta.turn_metrics,
+                            now,
+                        );
+                        self.emit(CoreEvent::ThreadStateUpdated {
+                            thread_id: local_tid.clone(),
+                            state: listening_state,
+                            turn_metrics: meta.turn_metrics,
+                        });
+                    }
+                } else if meta
+                    .state
+                    .running_summary()
+                    .is_some_and(|s| s.starts_with("后台监听中"))
+                {
+                    let completed = ThreadRunState::Completed;
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &local_tid,
+                        &completed,
+                        &meta.turn_metrics,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: local_tid.clone(),
+                        state: completed,
+                        turn_metrics: meta.turn_metrics,
+                    });
+                    self.touch_agy_activity(&local_tid);
+                }
             }
         }
     }
@@ -4280,6 +5225,7 @@ impl CoreWorker {
                 pending_interactions,
                 pending_server_requests: pending_srv,
                 background_tasks: BackgroundTasksState::Known(bg_count),
+                background_detail: None,
                 queued_messages,
                 pending_steers: 0,
             });
@@ -4301,6 +5247,7 @@ impl CoreWorker {
                     pending_interactions: 0,
                     pending_server_requests: transport_pending - mapped_server_reqs,
                     background_tasks: BackgroundTasksState::Known(0),
+                    background_detail: None,
                     queued_messages: 0,
                     pending_steers: 0,
                 });
@@ -4361,6 +5308,7 @@ impl CoreWorker {
             pending_interactions: db_pending_interactions.max(pending_pi_local),
             pending_server_requests: transport_pending.max(pending_pi_local),
             background_tasks: BackgroundTasksState::Known(0),
+            background_detail: None,
             queued_messages,
             pending_steers: 0,
         }
@@ -4694,39 +5642,430 @@ impl CoreWorker {
         }
     }
 
+    fn collect_agy_reclaim_snapshot(
+        &self,
+        local_tid: &str,
+        now: i64,
+    ) -> (SessionReclaimSnapshot, AgyNativeStatus) {
+        let meta = self.db.get_thread_metadata(local_tid, now).ok().flatten();
+        let (title, native_session_id, db_pending_interactions) = match meta {
+            Some(m) => (m.title, m.native_session_id, m.pending_interactions.len()),
+            None => (local_tid.to_string(), None, 0),
+        };
+        let effective_sid = native_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.agy_session_ids.get(local_tid).cloned());
+        let resume_credential_persisted = native_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+
+        let pending_agy_local = self
+            .pending_agy_interactions
+            .values()
+            .filter(|p| p.local_thread_id == local_tid)
+            .count();
+        let transport_pending = self
+            .agy_clients
+            .get(local_tid)
+            .map_or(0, AgyClient::pending_server_request_count);
+        let queued_messages = self
+            .agy_lifecycles
+            .get(local_tid)
+            .map_or(0, ProcessLifecycleQueue::queued_prompt_count);
+        let is_interrupting = self
+            .agy_aborted_prompt_ids
+            .get(local_tid)
+            .is_some_and(|ids| !ids.is_empty());
+
+        let detached_tasks = self
+            .agy_background_trackers
+            .get(local_tid)
+            .map_or(0, AgyBackgroundTracker::active_task_count);
+        let running_subagents = self
+            .agy_background_trackers
+            .get(local_tid)
+            .map_or(0, AgyBackgroundTracker::running_subagent_count);
+        let wake_observing = self
+            .agy_wake_observers
+            .get(local_tid)
+            .is_some_and(AgyWakeObserver::is_observing);
+        let native_status = effective_sid
+            .as_deref()
+            .map_or(AgyNativeStatus::Unknown, |sid| {
+                self.agy_native_reader.read_conversation_status(sid)
+            });
+        let (background_tasks, background_detail) = evaluate_agy_background_gate(
+            detached_tasks,
+            running_subagents,
+            wake_observing,
+            native_status,
+        );
+
+        let snapshot = SessionReclaimSnapshot {
+            thread_id: local_tid.to_string(),
+            thread_title: title,
+            native_session_id,
+            resume_credential_persisted,
+            has_active_turn: self.active_agy_turns.contains_key(local_tid),
+            is_compacting: false,
+            is_interrupting,
+            pending_interactions: db_pending_interactions.max(pending_agy_local),
+            pending_server_requests: transport_pending.max(pending_agy_local),
+            background_tasks,
+            background_detail,
+            queued_messages,
+            pending_steers: 0,
+        };
+        (snapshot, native_status)
+    }
+
+    fn try_reclaim_agy_thread(
+        &mut self,
+        local_tid: &str,
+        auto_triggered: bool,
+        now: i64,
+    ) -> Result<bool, Vec<crate::lifecycle::ReclaimBlocker>> {
+        if self
+            .agy_lifecycles
+            .get(local_tid)
+            .is_some_and(ProcessLifecycleQueue::is_reclaiming)
+        {
+            if !auto_triggered {
+                self.emit_agy_reclaim_report(
+                    Some(local_tid),
+                    ReclaimPhase::Reclaiming,
+                    Vec::new(),
+                    "agy 空闲回收正在进行中，等待旧进程树归零…".to_string(),
+                    false,
+                );
+            }
+            return Ok(false);
+        }
+
+        if !self.agy_clients.contains_key(local_tid) {
+            if let Some(lifecycle) = self.agy_lifecycles.get_mut(local_tid) {
+                lifecycle.mark_stopped();
+            }
+            return Ok(false);
+        }
+
+        let (snapshot, native_status) = self.collect_agy_reclaim_snapshot(local_tid, now);
+        self.emit_agy_background_status(local_tid, Some(native_status));
+
+        match evaluate_shared_process_reclaim(&[snapshot]) {
+            ReclaimDecision::Blocked(blockers) => {
+                let summary = format_reclaim_blockers_summary(&blockers);
+                let _ = self.db.append_journal_event(
+                    Some(local_tid),
+                    "agy.reclaim.blocked",
+                    &serde_json::json!({
+                        "auto_triggered": auto_triggered,
+                        "native_status": native_status.code(),
+                        "blocker_count": blockers.len(),
+                        "summary": summary,
+                    })
+                    .to_string(),
+                    now,
+                );
+                if auto_triggered {
+                    let kinds: Vec<ReclaimBlockerKind> =
+                        blockers.iter().map(|b| b.kind).collect();
+                    self.agy_auto_reclaim_blocked_kinds
+                        .insert(local_tid.to_string(), kinds);
+                }
+                self.emit_agy_reclaim_report(
+                    Some(local_tid),
+                    ReclaimPhase::Blocked,
+                    blockers.clone(),
+                    if auto_triggered {
+                        format!("自动空闲回收被{summary}")
+                    } else {
+                        summary
+                    },
+                    auto_triggered,
+                );
+                Err(blockers)
+            }
+            ReclaimDecision::Allowed => {
+                let lifecycle = self.agy_lifecycles.entry(local_tid.to_string()).or_default();
+                lifecycle.mark_active();
+                if lifecycle.begin_reclaim() != ReclaimTransition::BeginReclaim {
+                    return Ok(false);
+                }
+                let Some(mut client) = self.agy_clients.remove(local_tid) else {
+                    if let Some(q) = self.agy_lifecycles.get_mut(local_tid) {
+                        q.finish_reclaim();
+                    }
+                    return Ok(false);
+                };
+                let job = client.job();
+                self.agy_session_ids.remove(local_tid);
+                self.agy_config_options.remove(local_tid);
+                self.agy_available_models.remove(local_tid);
+                self.agy_current_modes.remove(local_tid);
+                self.agy_last_activity_at.remove(local_tid);
+                self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
+                self.agy_aborted_prompt_ids.remove(local_tid);
+                self.agy_background_trackers.remove(local_tid);
+                self.agy_wake_observers.remove(local_tid);
+                self.emit_agy_background_status(local_tid, Some(AgyNativeStatus::Idle));
+
+                self.emit_agy_reclaim_report(
+                    Some(local_tid),
+                    ReclaimPhase::Reclaiming,
+                    Vec::new(),
+                    if auto_triggered {
+                        "空闲达阈值且原生状态确认 IDLE，正在自动停止 agy 并核对 Job 子进程归零…"
+                            .to_string()
+                    } else {
+                        "全部后台与原生 IDLE 门禁通过，正在停止 agy 会话并核对 Job 子进程归零…"
+                            .to_string()
+                    },
+                    auto_triggered,
+                );
+
+                let (tx, rx) = flume::bounded(1);
+                let tid_owned = local_tid.to_string();
+                let worker = thread::Builder::new()
+                    .name("agy-reclaim-teardown".to_string())
+                    .spawn(move || {
+                        let started = Instant::now();
+                        let shutdown_res = client.shutdown(Duration::from_secs(3));
+                        let alive_pids_res = job.as_ref().map(|j| j.alive_pids());
+                        let (ok, remaining_pids, error) =
+                            evaluate_reclaim_teardown_result(shutdown_res, alive_pids_res);
+                        let _ = tx.send(AgyReclaimTeardownOutcome {
+                            thread_id: tid_owned,
+                            ok,
+                            remaining_pids,
+                            error,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            auto_triggered,
+                        });
+                    })
+                    .expect("failed to spawn agy-reclaim-teardown thread");
+                self.agy_reclaim_done_rxs
+                    .insert(local_tid.to_string(), rx);
+                self.agy_reclaim_workers
+                    .insert(local_tid.to_string(), worker);
+                Ok(true)
+            }
+        }
+    }
+
+    fn handle_agy_reclaim_idle_process(&mut self, now: i64) {
+        let mut active_tids: Vec<String> = self.agy_clients.keys().cloned().collect();
+        active_tids.sort();
+        let any_reclaiming = self
+            .agy_lifecycles
+            .values()
+            .any(ProcessLifecycleQueue::is_reclaiming);
+
+        if active_tids.is_empty() {
+            if any_reclaiming {
+                self.emit_agy_reclaim_report(
+                    None,
+                    ReclaimPhase::Reclaiming,
+                    Vec::new(),
+                    "agy 空闲回收正在进行中，等待旧进程树归零…".to_string(),
+                    false,
+                );
+            } else {
+                self.sample_and_emit_memory();
+                self.emit_agy_reclaim_report(
+                    None,
+                    ReclaimPhase::Idle,
+                    Vec::new(),
+                    "当前无活跃 agy ACP 进程，无需回收".to_string(),
+                    false,
+                );
+            }
+            return;
+        }
+
+        for tid in active_tids {
+            let _ = self.try_reclaim_agy_thread(&tid, false, now);
+        }
+    }
+
+    fn handle_agy_reclaim_completed(&mut self, outcome: AgyReclaimTeardownOutcome, now: i64) {
+        let tid = outcome.thread_id.clone();
+        self.agy_reclaim_done_rxs.remove(&tid);
+        if let Some(handle) = self.agy_reclaim_workers.remove(&tid) {
+            let _ = handle.join();
+        }
+        let queued = self
+            .agy_lifecycles
+            .entry(tid.clone())
+            .or_default()
+            .finish_reclaim();
+        self.sample_and_emit_memory();
+
+        let _ = self.db.append_journal_event(
+            Some(&tid),
+            "agy.reclaim.completed",
+            &serde_json::json!({
+                "ok": outcome.ok,
+                "remaining_pids": outcome.remaining_pids,
+                "elapsed_ms": outcome.elapsed_ms,
+                "queued_prompts": queued.len(),
+                "auto_triggered": outcome.auto_triggered,
+            })
+            .to_string(),
+            now,
+        );
+
+        let alive_now = self.current_agy_alive_child_count().unwrap_or(0);
+        let any_reclaiming = self
+            .agy_lifecycles
+            .values()
+            .any(ProcessLifecycleQueue::is_reclaiming);
+
+        if outcome.ok {
+            let msg = if queued.is_empty() {
+                if outcome.auto_triggered {
+                    format!(
+                        "已自动回收 agy 空闲进程，Job 存活子进程 0（耗时 {} ms）",
+                        outcome.elapsed_ms
+                    )
+                } else {
+                    format!(
+                        "已回收 agy 空闲进程，Job 存活子进程 0（耗时 {} ms）",
+                        outcome.elapsed_ms
+                    )
+                }
+            } else {
+                format!(
+                    "旧 agy 进程已归零，正在经 session/load 冷续原会话并发送 {} 条暂存消息…",
+                    queued.len()
+                )
+            };
+            self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+                harness: HarnessKind::Agy,
+                thread_id: Some(tid.clone()),
+                phase: ReclaimPhase::Reclaimed,
+                process_running: !self.agy_clients.is_empty() || any_reclaiming,
+                alive_child_processes: alive_now,
+                blockers: Vec::new(),
+                message: msg,
+                last_resume_latency_ms: self.last_agy_resume_latency_ms,
+                last_resumed_session_id: self.last_agy_resumed_session_id.clone(),
+                queued_prompts: queued.len(),
+                auto_triggered: outcome.auto_triggered,
+            }));
+
+            for pending in queued {
+                let fresh_thread = self
+                    .db
+                    .get_thread_metadata(&pending.thread.id, now)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(pending.thread);
+                self.dispatch_agy_prompt(
+                    &fresh_thread,
+                    &pending.content,
+                    pending.model_id,
+                    pending.thinking_level,
+                    pending.submitted_at,
+                );
+            }
+        } else {
+            let err_msg = outcome
+                .error
+                .unwrap_or_else(|| "回收 agy 进程树失败".to_string());
+            self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+                harness: HarnessKind::Agy,
+                thread_id: Some(tid.clone()),
+                phase: ReclaimPhase::Failed,
+                process_running: !outcome.remaining_pids.is_empty()
+                    || !self.agy_clients.is_empty()
+                    || any_reclaiming,
+                alive_child_processes: outcome.remaining_pids.len().max(alive_now),
+                blockers: Vec::new(),
+                message: err_msg.clone(),
+                last_resume_latency_ms: self.last_agy_resume_latency_ms,
+                last_resumed_session_id: self.last_agy_resumed_session_id.clone(),
+                queued_prompts: queued.len(),
+                auto_triggered: outcome.auto_triggered,
+            }));
+            self.emit(CoreEvent::Error {
+                operation: "ReclaimIdleProcess".into(),
+                message: err_msg.clone(),
+            });
+            for pending in queued {
+                let idle = ThreadRunState::Idle;
+                let _ = self.db.update_thread_state_and_metrics(
+                    &pending.thread.id,
+                    &idle,
+                    &pending.thread.turn_metrics,
+                    now,
+                );
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: pending.thread.id.clone(),
+                    state: idle,
+                    turn_metrics: pending.thread.turn_metrics.clone(),
+                });
+                self.persist_and_emit_notice(
+                    &pending.thread.id,
+                    "agy-reclaim-err",
+                    format!("旧 agy 进程回收失败，暂存消息未发出：{err_msg}"),
+                    now,
+                );
+            }
+        }
+    }
+
+    fn check_agy_auto_idle_reclaim(&mut self, now: i64) {
+        let Some(timeout) = self.agy_idle_reclaim_timeout else {
+            return;
+        };
+        if self.agy_clients.is_empty() {
+            return;
+        }
+        let mut candidates: Vec<String> = self
+            .agy_clients
+            .keys()
+            .filter(|tid| {
+                self.agy_last_activity_at
+                    .get(*tid)
+                    .is_some_and(|last| last.elapsed() >= timeout)
+            })
+            .cloned()
+            .collect();
+        candidates.sort();
+
+        for tid in candidates {
+            let (snapshot, native_status) = self.collect_agy_reclaim_snapshot(&tid, now);
+            self.emit_agy_background_status(&tid, Some(native_status));
+            match evaluate_shared_process_reclaim(&[snapshot]) {
+                ReclaimDecision::Allowed => {
+                    let _ = self.try_reclaim_agy_thread(&tid, true, now);
+                }
+                ReclaimDecision::Blocked(blockers) => {
+                    let kinds: Vec<ReclaimBlockerKind> =
+                        blockers.iter().map(|b| b.kind).collect();
+                    let already_notified = self
+                        .agy_auto_reclaim_blocked_kinds
+                        .get(&tid)
+                        .is_some_and(|prev| prev == &kinds);
+                    if !already_notified {
+                        let _ = self.try_reclaim_agy_thread(&tid, true, now);
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_reclaim_idle_process(&mut self, harness: HarnessKind, now: i64) {
         if harness == HarnessKind::Pi {
             self.handle_pi_reclaim_idle_process(now);
             return;
         }
         if harness == HarnessKind::Agy {
-            let alive = self.current_agy_alive_child_count().unwrap_or_else(|_| {
-                self.agy_clients
-                    .values()
-                    .filter(|c| c.root_pid().is_some())
-                    .count()
-            });
-            let running = !self.agy_clients.is_empty();
-            let message = if running {
-                format!(
-                    "agy ACP 进程运行中（存活子进程 {alive}；后台保活与空闲回收门禁将在 M3-04 启用）"
-                )
-            } else {
-                "当前无活跃 agy ACP 进程（后台保活与空闲回收门禁将在 M3-04 启用）".to_string()
-            };
-            self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
-                harness,
-                thread_id: None,
-                phase: ReclaimPhase::Idle,
-                process_running: running,
-                alive_child_processes: alive,
-                blockers: Vec::new(),
-                message,
-                last_resume_latency_ms: None,
-                last_resumed_session_id: None,
-                queued_prompts: 0,
-                auto_triggered: false,
-            }));
+            self.handle_agy_reclaim_idle_process(now);
             return;
         }
         if harness != HarnessKind::Codex {
@@ -4949,7 +6288,9 @@ impl CoreWorker {
             });
         }
 
+        self.tick_agy_background_and_wake_observers(now);
         self.check_pi_auto_idle_reclaim(now);
+        self.check_agy_auto_idle_reclaim(now);
 
         if (self.codex_client.is_some()
             || !self.pi_clients.is_empty()
@@ -5648,23 +6989,24 @@ impl CoreWorker {
                     }
                     self.touch_pi_activity(&pending.local_thread_id);
                 }
-                if let Some(pending) = self.pending_agy_interactions.remove(&interaction_id)
-                    && let Some(client) = self.agy_clients.get(&pending.local_thread_id)
-                {
-                    let reply = match &pending.kind {
-                        PendingAgyInteractionKind::Permission(req) => {
-                            req.build_response(&resolution)
+                if let Some(pending) = self.pending_agy_interactions.remove(&interaction_id) {
+                    if let Some(client) = self.agy_clients.get(&pending.local_thread_id) {
+                        let reply = match &pending.kind {
+                            PendingAgyInteractionKind::Permission(req) => {
+                                req.build_response(&resolution)
+                            }
+                            PendingAgyInteractionKind::Elicitation(req) => {
+                                req.build_response(&resolution)
+                            }
+                        };
+                        if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
+                            self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: format!("写回 agy ACP 双向请求响应失败：{}", err.message),
+                            });
                         }
-                        PendingAgyInteractionKind::Elicitation(req) => {
-                            req.build_response(&resolution)
-                        }
-                    };
-                    if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
-                        self.emit(CoreEvent::Error {
-                            operation: op.to_string(),
-                            message: format!("写回 agy ACP 双向请求响应失败：{}", err.message),
-                        });
                     }
+                    self.touch_agy_activity(&pending.local_thread_id);
                 }
                 self.emit(CoreEvent::InteractionResolved {
                     updated_thread,
@@ -6692,12 +8034,57 @@ impl CoreWorker {
                         } else if effective_harness == HarnessKind::Agy
                             && self.agy_factory.is_some()
                         {
-                            self.dispatch_agy_prompt(
-                                &submitted_thread,
-                                &content,
+                            let queued_prompt = QueuedAgyPrompt {
+                                thread: submitted_thread.clone(),
+                                content,
                                 model_id,
                                 thinking_level,
-                            );
+                                submitted_at: Instant::now(),
+                            };
+                            let enqueue_action = self
+                                .agy_lifecycles
+                                .entry(submitted_thread.id.clone())
+                                .or_default()
+                                .enqueue_prompt(queued_prompt);
+                            match enqueue_action {
+                                PromptEnqueueAction::DispatchNow(prompt) => {
+                                    self.dispatch_agy_prompt(
+                                        &prompt.thread,
+                                        &prompt.content,
+                                        prompt.model_id,
+                                        prompt.thinking_level,
+                                        prompt.submitted_at,
+                                    );
+                                }
+                                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                                    let waiting_state = ThreadRunState::Running {
+                                        action_summary:
+                                            "等待 agy 空闲进程回收完成，即将经 session/load 恢复原会话…"
+                                                .to_string(),
+                                    };
+                                    let metrics = submitted_thread.turn_metrics.clone();
+                                    let _ = self.db.update_thread_state_and_metrics(
+                                        &submitted_thread.id,
+                                        &waiting_state,
+                                        &metrics,
+                                        now,
+                                    );
+                                    self.emit(CoreEvent::ThreadStateUpdated {
+                                        thread_id: submitted_thread.id.clone(),
+                                        state: waiting_state,
+                                        turn_metrics: metrics,
+                                    });
+                                    self.emit_agy_reclaim_report(
+                                        Some(&submitted_thread.id),
+                                        ReclaimPhase::Reclaiming,
+                                        Vec::new(),
+                                        format!(
+                                            "agy 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(err) => self.emit(CoreEvent::Error {
@@ -6710,6 +8097,10 @@ impl CoreWorker {
             UiCommand::StopTurn { thread_id } => {
                 let active_turn = self.active_turns.remove(&thread_id);
                 let active_pi_turn = self.active_pi_turns.remove(&thread_id);
+                // R-014 Note 1: flush in-flight agy streamed thought/text to SQLite BEFORE
+                // removing `active_agy_turns` so partial output before StopTurn is never lost.
+                self.flush_agy_thought_block(&thread_id, now);
+                self.flush_agy_text_block(&thread_id, now);
                 let active_agy_turn = self.active_agy_turns.remove(&thread_id);
                 // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
                 let removed_codex_queued = self
@@ -6749,7 +8140,27 @@ impl CoreWorker {
                         false,
                     );
                 }
-                let removed_queued = removed_codex_queued + removed_pi_queued;
+                let removed_agy_queued = self
+                    .agy_lifecycles
+                    .get_mut(&thread_id)
+                    .map_or(0, |q| q.remove_queued_prompts(|p| p.thread.id == thread_id));
+                if removed_agy_queued > 0 {
+                    let remaining = self.total_agy_queued_prompts();
+                    self.emit_agy_reclaim_report(
+                        Some(&thread_id),
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        if remaining == 0 {
+                            "已取消 agy 回收暂存消息，继续等待旧进程归零…".to_string()
+                        } else {
+                            format!(
+                                "已取消当前 agy 会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                            )
+                        },
+                        false,
+                    );
+                }
+                let removed_queued = removed_codex_queued + removed_pi_queued + removed_agy_queued;
                 let pending_ids: Vec<String> = self
                     .pending_server_requests
                     .iter()
@@ -6839,6 +8250,7 @@ impl CoreWorker {
                             let _ = client.session_cancel(sid);
                         }
                     }
+                    self.touch_agy_activity(&thread_id);
                 }
                 if active_agy_turn.is_some() {
                     self.settle_running_tools_for_thread(&thread_id, now);
@@ -6976,6 +8388,27 @@ impl CoreWorker {
                         }
                     }
                 } else if harness == HarnessKind::Agy {
+                    if self
+                        .agy_lifecycles
+                        .values()
+                        .any(ProcessLifecycleQueue::is_reclaiming)
+                    {
+                        let msg =
+                            "agy 空闲回收正在进行中，暂不可刷新模型列表，请待旧进程退出后再试"
+                                .to_string();
+                        self.emit_agy_reclaim_report(
+                            None,
+                            ReclaimPhase::Reclaiming,
+                            Vec::new(),
+                            msg.clone(),
+                            false,
+                        );
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: msg,
+                        });
+                        return;
+                    }
                     if let Some(live_tid) = self.agy_config_options.keys().next().cloned() {
                         let opts = self
                             .agy_config_options
@@ -7044,13 +8477,13 @@ impl CoreWorker {
                     return;
                 }
                 let res = self
-                    .ensure_agy_client_for_thread(&thread.id, &thread.workspace_id, now)
-                    .and_then(|sid| {
+                    .ensure_agy_client_for_thread(&thread.id, &thread.workspace_id, None, now)
+                    .and_then(|ensure| {
                         let client = self
                             .agy_clients
                             .get(&thread.id)
                             .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
-                        client.session_set_mode(&sid, &mode_id)
+                        client.session_set_mode(&ensure.session_id, &mode_id)
                     });
                 match res {
                     Ok(()) => {
@@ -7251,6 +8684,7 @@ impl CoreWorker {
                                 model_id.as_deref(),
                                 thinking_level,
                             );
+                            self.touch_agy_activity(&thread_id);
                         }
                         Some(CoreEvent::ThreadConfigUpdated {
                             thread_id,
@@ -7387,6 +8821,10 @@ fn run_worker_loop(
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
     pi_idle_reclaim_timeout: Option<Duration>,
+    agy_idle_reclaim_timeout: Option<Duration>,
+    agy_native_reader: Arc<dyn AgyNativeStateReader>,
+    agy_wake_poll_interval: Duration,
+    agy_wake_expect_timeout: Duration,
 ) {
     let seq_gen = SeqGenerator::new();
     let db_res = match source {
@@ -7418,6 +8856,10 @@ fn run_worker_loop(
         codex_client: None,
         pi_factory,
         agy_factory,
+        agy_native_reader,
+        agy_idle_reclaim_timeout,
+        agy_wake_poll_interval,
+        agy_wake_expect_timeout,
         agy_clients: HashMap::new(),
         agy_session_ids: HashMap::new(),
         agy_config_options: HashMap::new(),
@@ -7426,6 +8868,16 @@ fn run_worker_loop(
         active_agy_turns: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),
+        agy_lifecycles: HashMap::new(),
+        agy_last_activity_at: HashMap::new(),
+        agy_auto_reclaim_blocked_kinds: HashMap::new(),
+        agy_reclaim_done_rxs: HashMap::new(),
+        agy_reclaim_workers: HashMap::new(),
+        last_agy_resume_latency_ms: None,
+        last_agy_resumed_session_id: None,
+        agy_background_trackers: HashMap::new(),
+        agy_wake_observers: HashMap::new(),
+        agy_last_emitted_bg_status: HashMap::new(),
         pi_idle_reclaim_timeout,
         pi_clients: HashMap::new(),
         pi_catalog: Vec::new(),
@@ -7468,6 +8920,7 @@ fn run_worker_loop(
             && worker.pi_clients.is_empty()
             && worker.agy_clients.is_empty()
             && worker.pi_reclaim_done_rxs.is_empty()
+            && worker.agy_reclaim_done_rxs.is_empty()
         {
             // Zero-polling idle wait when no Harness process has been lazily started.
             match cmd_rx.recv() {
@@ -7494,8 +8947,14 @@ fn run_worker_loop(
                 .iter()
                 .map(|(tid, rx)| (tid.clone(), rx.clone()))
                 .collect();
+            let agy_reclaim_rxs: Vec<(String, Receiver<AgyReclaimTeardownOutcome>)> = worker
+                .agy_reclaim_done_rxs
+                .iter()
+                .map(|(tid, rx)| (tid.clone(), rx.clone()))
+                .collect();
             let mut timeout = if worker.reclaim_done_rx.is_some()
                 || !worker.pi_reclaim_done_rxs.is_empty()
+                || !worker.agy_reclaim_done_rxs.is_empty()
             {
                 Duration::from_millis(50)
             } else {
@@ -7507,6 +8966,28 @@ fn run_worker_loop(
                 let half = idle_limit / 2;
                 let adaptive = half.clamp(Duration::from_millis(20), Duration::from_millis(200));
                 timeout = timeout.min(adaptive);
+            }
+            if !worker.agy_clients.is_empty() {
+                if let Some(idle_limit) = worker.agy_idle_reclaim_timeout {
+                    let half = idle_limit / 2;
+                    let adaptive =
+                        half.clamp(Duration::from_millis(20), Duration::from_millis(200));
+                    timeout = timeout.min(adaptive);
+                }
+                let has_agy_watch = worker
+                    .agy_background_trackers
+                    .values()
+                    .any(AgyBackgroundTracker::has_active_work)
+                    || worker
+                        .agy_wake_observers
+                        .values()
+                        .any(|obs| obs.is_observing() || obs.last_native_status() == AgyNativeStatus::Running);
+                if has_agy_watch {
+                    let adaptive = worker
+                        .agy_wake_poll_interval
+                        .clamp(Duration::from_millis(20), Duration::from_millis(200));
+                    timeout = timeout.min(adaptive);
+                }
             }
 
             let mut selector = Selector::new().recv(&cmd_rx, WorkerInput::Command);
@@ -7533,6 +9014,13 @@ fn run_worker_loop(
             for (tid, rx) in &pi_reclaim_rxs {
                 let tid_owned = tid.clone();
                 selector = selector.recv(rx, move |res| WorkerInput::PiReclaimDone {
+                    thread_id: tid_owned.clone(),
+                    outcome: res,
+                });
+            }
+            for (tid, rx) in &agy_reclaim_rxs {
+                let tid_owned = tid.clone();
+                selector = selector.recv(rx, move |res| WorkerInput::AgyReclaimDone {
                     thread_id: tid_owned.clone(),
                     outcome: res,
                 });
@@ -7628,6 +9116,28 @@ fn run_worker_loop(
                         ok: false,
                         remaining_pids: Vec::new(),
                         error: Some("Pi 回收后台线程异常退出".to_string()),
+                        elapsed_ms: 0,
+                        auto_triggered: false,
+                    },
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::AgyReclaimDone {
+                outcome: Ok(outcome),
+                ..
+            }) => {
+                worker.handle_agy_reclaim_completed(outcome, unix_epoch_ms());
+            }
+            Some(WorkerInput::AgyReclaimDone {
+                thread_id,
+                outcome: Err(_),
+            }) => {
+                worker.handle_agy_reclaim_completed(
+                    AgyReclaimTeardownOutcome {
+                        thread_id,
+                        ok: false,
+                        remaining_pids: Vec::new(),
+                        error: Some("agy 回收后台线程异常退出".to_string()),
                         elapsed_ms: 0,
                         auto_triggered: false,
                     },
@@ -15783,6 +17293,1191 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(codex_meta.state, ThreadRunState::Completed);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_native_agy_summary_status(
+        native_home: &std::path::Path,
+        conversation_id: &str,
+        status: &str,
+        parent_conversation_id: &str,
+    ) {
+        let reader = FsAgyNativeStateReader::with_home(native_home);
+        let db_path = reader.conversation_summaries_db_path();
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT ''
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, status, parent_conversation_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                status = excluded.status,
+                parent_conversation_id = excluded.parent_conversation_id",
+            rusqlite::params![conversation_id, status, parent_conversation_id],
+        )
+        .unwrap();
+    }
+
+    fn append_native_agy_transcript_line(
+        native_home: &std::path::Path,
+        native_sid: &str,
+        entry: &serde_json::Value,
+    ) {
+        use std::io::Write as _;
+        let reader = FsAgyNativeStateReader::with_home(native_home);
+        let path = reader.transcript_jsonl_path(native_sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{}", serde_json::to_string(entry).unwrap()).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    #[test]
+    fn m3_03_agy_detached_tasks_daemon_cron_exclusion_kill_subagents_and_idempotent_wake_sync() {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+        use crate::process::ProcessJob;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m3-03-bg-wake-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-m3-03");
+        let native_home = dir.join("agy-home");
+        let agy_dir = dir.join("agy-state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&native_home).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let captured_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+        let captured_job_f = Arc::clone(&captured_job);
+        let agy_dir_c = agy_dir.clone();
+        let ws_c = workspace.clone();
+
+        let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_c),
+                false,
+            );
+            let client = AgyClient::spawn(&cfg)?;
+            *captured_job_f.lock().unwrap() = client.job();
+            Ok(client)
+        });
+
+        let handle = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default()
+                .with_agy_native_home(Some(native_home.clone()))
+                .with_agy_idle_reclaim_timeout(None)
+                .with_agy_wake_poll_interval(Duration::from_millis(40))
+                .with_agy_wake_expect_timeout(Duration::from_secs(10)),
+            None,
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        let mut store = WorkbenchStore::empty_for_persistence();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, projects } => {
+                let id = project.id.clone();
+                store.apply_workspace_opened(project, projects);
+                id
+            }
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        // 1. Spawn finite run_command (task-1), daemon run_command (task-2, excluded),
+        //    one-shot schedule (task-3), and recurring cron (task-4, excluded).
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut thread_id = String::new();
+        let mut native_sid = String::new();
+        let mut saw_listening_state = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !saw_listening_state {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted {
+                    thread,
+                    user_item,
+                    created_new_thread,
+                } => {
+                    thread_id = thread.id.clone();
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                }
+                CoreEvent::NativeSessionUpdated {
+                    thread_id: t,
+                    native_session_id: Some(sid),
+                } if t == thread_id => {
+                    native_sid = sid.clone();
+                    store.apply_native_session_updated(&t, Some(sid));
+                }
+                CoreEvent::AgyBackgroundStatusUpdated {
+                    thread_id: t,
+                    status,
+                } if t == thread_id => {
+                    store.apply_agy_background_status_updated(t, status);
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state,
+                    turn_metrics,
+                } if t == thread_id => {
+                    if let ThreadRunState::Running { ref action_summary } = state
+                        && action_summary.starts_with("后台监听中")
+                    {
+                        saw_listening_state = true;
+                    }
+                    store.apply_thread_state_updated(&t, state, turn_metrics);
+                }
+                _ => {}
+            }
+        }
+        assert!(!native_sid.is_empty());
+        assert!(
+            saw_listening_state,
+            "foreground PromptCompleted must keep thread in '后台监听中' while finite detached tasks run"
+        );
+        let bg = store
+            .agy_background_status_for(&thread_id)
+            .expect("agy background status emitted");
+        assert_eq!(
+            bg.detached_task_count, 2,
+            "must track ONLY finite run_command (task-1) + one-shot schedule (task-3), excluding IsDaemon (task-2) and CronExpression (task-4)"
+        );
+        assert!(bg.keepalive_active);
+        let job = captured_job.lock().unwrap().clone().expect("job captured");
+        assert!(
+            !job.alive_pids().unwrap().is_empty(),
+            "agy ACP process must remain alive after foreground prompt finishes with active background tasks"
+        );
+
+        // 2. Write incremental output into `.system_generated/tasks/task-1.log` -> verify ToolOutputDelta streams.
+        let reader = FsAgyNativeStateReader::with_home(&native_home);
+        let log_file = reader.task_log_path(&native_sid, "1");
+        std::fs::create_dir_all(log_file.parent().unwrap()).unwrap();
+        std::fs::write(&log_file, "running integration suite...\n").unwrap();
+
+        let mut saw_log_delta = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_log_delta {
+            if let CoreEvent::ToolOutputDelta {
+                thread_id: t,
+                delta,
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+                && delta.contains("running integration suite")
+            {
+                saw_log_delta = true;
+            }
+        }
+        assert!(saw_log_delta, "task-1.log delta must stream via ToolOutputDelta");
+
+        // 3. Cancel task-3 via `manage_task(Action=kill)` -> detached count drops 2 -> 1.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(thread_id.clone()),
+                content: format!("KILL_BG_TASK:{native_sid}/task-3"),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_killed_count_1 = false;
+        while Instant::now() < deadline && !saw_killed_count_1 {
+            if let CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+            {
+                if status.detached_task_count == 1 {
+                    saw_killed_count_1 = true;
+                }
+                store.apply_agy_background_status_updated(t, status);
+            }
+        }
+        assert!(
+            saw_killed_count_1,
+            "manage_task(kill) must immediately drop detached_task_count from 2 to 1"
+        );
+
+        // 4. Spawn subagent `sub-audit-1` -> running_subagent_count becomes 1.
+        write_native_agy_summary_status(&native_home, &native_sid, "CASCADE_RUN_STATUS_RUNNING", "");
+        write_native_agy_summary_status(
+            &native_home,
+            "sub-audit-1",
+            "CASCADE_RUN_STATUS_RUNNING",
+            &native_sid,
+        );
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "SPAWN_SUBAGENT:sub-audit-1".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_subagent_tracked = false;
+        while Instant::now() < deadline && !saw_subagent_tracked {
+            if let CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+            {
+                if status.detached_task_count == 1 && status.running_subagent_count == 1 {
+                    saw_subagent_tracked = true;
+                }
+                store.apply_agy_background_status_updated(t, status);
+            }
+        }
+        assert!(
+            saw_subagent_tracked,
+            "invoke_subagent must track running_subagent_count=1 alongside task-1"
+        );
+
+        // 5. Settle subagent `sub-audit-1` to IDLE in native SQLite -> subagent settles and wake_observing arms.
+        write_native_agy_summary_status(
+            &native_home,
+            "sub-audit-1",
+            "CASCADE_RUN_STATUS_IDLE",
+            &native_sid,
+        );
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_subagent_settled = false;
+        while Instant::now() < deadline && !saw_subagent_settled {
+            if let CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+            {
+                if status.running_subagent_count == 0 && status.wake_observing {
+                    saw_subagent_settled = true;
+                }
+                store.apply_agy_background_status_updated(t, status);
+            }
+        }
+        assert!(
+            saw_subagent_settled,
+            "settling native subagent to IDLE must decrement running_subagent_count and arm wake_observing"
+        );
+
+        // 6. Write background task-1 settlement (`SYSTEM_MESSAGE`) + autonomous wake reply (`PLANNER_RESPONSE`)
+        //    to native `transcript.jsonl` and mark parent session `CASCADE_RUN_STATUS_IDLE`.
+        append_native_agy_transcript_line(
+            &native_home,
+            &native_sid,
+            &serde_json::json!({
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] sender={native_sid}/task-1\nTask id \"{native_sid}/task-1\" finished with result: Command exited with code 0\n24 tests passed\n</SYSTEM_MESSAGE>")
+            }),
+        );
+        append_native_agy_transcript_line(
+            &native_home,
+            &native_sid,
+            &serde_json::json!({
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "thinking": "Summarize settled background task and subagent results.",
+                "content": "自主唤醒总结：后台任务 task-1 已成功结清（24 tests passed），子代理审计完成。"
+            }),
+        );
+        write_native_agy_summary_status(&native_home, &native_sid, "CASCADE_RUN_STATUS_IDLE", "");
+
+        let mut saw_wake_reply = false;
+        let mut saw_settlement_notice = false;
+        let mut saw_completed_after_wake = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !(saw_wake_reply && saw_settlement_notice && saw_completed_after_wake)
+        {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => match &item.item {
+                    TranscriptItem::AssistantMessage { content, .. }
+                        if content.contains("自主唤醒总结：后台任务 task-1 已成功结清") =>
+                    {
+                        saw_wake_reply = true;
+                    }
+                    TranscriptItem::SystemNotice { content, .. }
+                        if content.contains("task-1") && content.contains("finished") =>
+                    {
+                        saw_settlement_notice = true;
+                    }
+                    _ => {}
+                },
+                CoreEvent::AgyBackgroundStatusUpdated {
+                    thread_id: t,
+                    status,
+                } if t == thread_id => {
+                    store.apply_agy_background_status_updated(t, status);
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => {
+                    saw_completed_after_wake = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_settlement_notice, "background task settlement notice must sync to transcript");
+        assert!(saw_wake_reply, "autonomous wake reply must sync to transcript");
+        assert!(
+            saw_completed_after_wake,
+            "thread state must transition from '后台监听中' to Completed after wake settles"
+        );
+        let final_bg = store.agy_background_status_for(&thread_id).unwrap();
+        assert_eq!(final_bg.detached_task_count, 0);
+        assert_eq!(final_bg.running_subagent_count, 0);
+        assert!(!final_bg.wake_observing);
+        assert!(!final_bg.keepalive_active);
+
+        // Wait several extra poll intervals and verify strict idempotency (zero duplicate rows in SQLite).
+        thread::sleep(Duration::from_millis(200));
+        handle.shutdown();
+
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let tail = db.load_transcript_tail(&thread_id, 100).unwrap();
+        let wake_count = tail
+            .items
+            .iter()
+            .filter(|s| match &s.item {
+                TranscriptItem::AssistantMessage { content, .. } => {
+                    content.contains("自主唤醒总结：后台任务 task-1 已成功结清")
+                }
+                _ => false,
+            })
+            .count();
+        let settle_notice_count = tail
+            .items
+            .iter()
+            .filter(|s| match &s.item {
+                TranscriptItem::SystemNotice { content, .. } => {
+                    content.contains("task-1") && content.contains("finished")
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(wake_count, 1, "autonomous wake reply must be persisted strictly once");
+        assert_eq!(
+            settle_notice_count, 1,
+            "background settlement notice must be persisted strictly once"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_04_agy_unknown_and_active_background_block_auto_and_manual_reclaim_then_idle_reclaims_to_zero_and_cold_resumes()
+    {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+        use crate::process::ProcessJob;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m3-04-keepalive-reclaim-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-m3-04");
+        let native_home = dir.join("agy-home");
+        let agy_dir = dir.join("agy-state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&native_home).unwrap();
+        let db_path = dir.join("workbench.db");
+        let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, true);
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_f = Arc::clone(&spawn_count);
+        let first_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+        let first_job_f = Arc::clone(&first_job);
+        let agy_dir_c = agy_dir.clone();
+        let ws_c = workspace.clone();
+
+        let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let n = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_c),
+                n == 1,
+            );
+            let client = AgyClient::spawn(&cfg)?;
+            if n == 1 {
+                let job = client.job().expect("Job Object attached");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                *first_job_f.lock().unwrap() = Some(job);
+            }
+            Ok(client)
+        });
+
+        let handle = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default()
+                .with_agy_native_home(Some(native_home.clone()))
+                .with_agy_idle_reclaim_timeout(Some(Duration::from_millis(180)))
+                .with_agy_wake_poll_interval(Duration::from_millis(40))
+                .with_agy_wake_expect_timeout(Duration::from_secs(10)),
+            None,
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        let mut store = WorkbenchStore::empty_for_persistence();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, projects } => {
+                let id = project.id.clone();
+                store.apply_workspace_opened(project, projects);
+                id
+            }
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        // 1. Start turn 1 with NO `conversation_summaries.db` -> native status is strictly `Unknown`!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "建立原生会话但无状态库".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut thread_id = String::new();
+        let mut orig_sid = String::new();
+        let mut saw_completed = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !saw_completed {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted {
+                    thread,
+                    user_item,
+                    created_new_thread,
+                } => {
+                    thread_id = thread.id.clone();
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                }
+                CoreEvent::NativeSessionUpdated {
+                    thread_id: t,
+                    native_session_id: Some(sid),
+                } if t == thread_id => {
+                    orig_sid = sid.clone();
+                    store.apply_native_session_updated(&t, Some(sid));
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    turn_metrics,
+                } if t == thread_id => {
+                    store.apply_thread_state_updated(&t, ThreadRunState::Completed, turn_metrics);
+                    saw_completed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_completed && !orig_sid.is_empty());
+        let job1 = first_job.lock().unwrap().clone().expect("job1 captured");
+        assert!(job1.alive_pids().unwrap().len() >= 2);
+
+        // 2. Auto idle reclaim fires -> MUST be hard-blocked by `UnknownBackgroundTasks`!
+        let mut saw_auto_unknown_block = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_auto_unknown_block {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.harness == HarnessKind::Agy
+                && report.phase == ReclaimPhase::Blocked
+                && report.auto_triggered
+            {
+                let kinds: Vec<ReclaimBlockerKind> =
+                    report.blockers.iter().map(|b| b.kind).collect();
+                assert!(
+                    kinds.contains(&ReclaimBlockerKind::UnknownBackgroundTasks),
+                    "missing DB must trigger UnknownBackgroundTasks keepalive block, got {kinds:?}"
+                );
+                assert!(report.process_running);
+                store.apply_process_reclaim_updated(report);
+                saw_auto_unknown_block = true;
+            }
+        }
+        assert!(saw_auto_unknown_block, "auto idle reclaim must be blocked when native status is Unknown");
+        assert!(
+            job1.alive_pids().unwrap().len() >= 2,
+            "agy process tree MUST stay alive when native status is Unknown"
+        );
+
+        // 3. Manual reclaim with unrecognized DB status `""` -> STILL blocked by `UnknownBackgroundTasks`!
+        write_native_agy_summary_status(&native_home, &orig_sid, "", "");
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Agy,
+            })
+            .unwrap();
+        let mut saw_manual_unknown_block = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_manual_unknown_block {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.harness == HarnessKind::Agy
+                && report.phase == ReclaimPhase::Blocked
+                && !report.auto_triggered
+            {
+                assert!(
+                    report
+                        .blockers
+                        .iter()
+                        .any(|b| b.kind == ReclaimBlockerKind::UnknownBackgroundTasks)
+                );
+                saw_manual_unknown_block = true;
+            }
+        }
+        assert!(saw_manual_unknown_block);
+
+        // 4. Native status `RUNNING` -> blocked by `ActiveBackgroundTasks`!
+        write_native_agy_summary_status(&native_home, &orig_sid, "CASCADE_RUN_STATUS_RUNNING", "");
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Agy,
+            })
+            .unwrap();
+        let mut saw_running_block = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_running_block {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.harness == HarnessKind::Agy
+                && report.phase == ReclaimPhase::Blocked
+                && !report.auto_triggered
+            {
+                assert!(
+                    report
+                        .blockers
+                        .iter()
+                        .any(|b| b.kind == ReclaimBlockerKind::ActiveBackgroundTasks)
+                );
+                saw_running_block = true;
+            }
+        }
+        assert!(saw_running_block);
+
+        // 5. Detached task + wake observation window BOTH block reclaim even if DB flips to IDLE prematurely!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(thread_id.clone()),
+                content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Running { action_summary },
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+                && action_summary.starts_with("后台监听中")
+            {
+                break;
+            }
+        }
+        // Kill task-3 so only task-1 remains; flip DB to IDLE -> local detached task-1 STILL blocks!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(thread_id.clone()),
+                content: format!("KILL_BG_TASK:{orig_sid}/task-3"),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+                && status.detached_task_count == 1
+            {
+                break;
+            }
+        }
+        write_native_agy_summary_status(&native_home, &orig_sid, "CASCADE_RUN_STATUS_IDLE", "");
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Agy,
+            })
+            .unwrap();
+        let mut saw_detached_block = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_detached_block {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.harness == HarnessKind::Agy
+                && report.phase == ReclaimPhase::Blocked
+                && !report.auto_triggered
+            {
+                assert!(
+                    report
+                        .blockers
+                        .iter()
+                        .any(|b| b.kind == ReclaimBlockerKind::ActiveBackgroundTasks
+                            && b.detail.contains("脱离后台任务"))
+                );
+                saw_detached_block = true;
+            }
+        }
+        assert!(saw_detached_block);
+
+        // Settle task-1 WITHOUT wake reply yet -> wake_observing MUST still block reclaim!
+        append_native_agy_transcript_line(
+            &native_home,
+            &orig_sid,
+            &serde_json::json!({
+                "step_index": 10,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("[Message] sender={orig_sid}/task-1\nTask id \"{orig_sid}/task-1\" finished with result: Command exited with code 0\nok\n</SYSTEM_MESSAGE>")
+            }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+                && status.detached_task_count == 0
+                && status.wake_observing
+            {
+                break;
+            }
+        }
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Agy,
+            })
+            .unwrap();
+        let mut saw_wake_block = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_wake_block {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.harness == HarnessKind::Agy
+                && report.phase == ReclaimPhase::Blocked
+                && !report.auto_triggered
+            {
+                assert!(
+                    report
+                        .blockers
+                        .iter()
+                        .any(|b| b.kind == ReclaimBlockerKind::ActiveBackgroundTasks
+                            && b.detail.contains("自主唤醒"))
+                );
+                saw_wake_block = true;
+            }
+        }
+        assert!(saw_wake_block);
+
+        // 6. Publish wake reply with native IDLE -> wake clears -> auto idle reclaim drains Job Object to 0!
+        append_native_agy_transcript_line(
+            &native_home,
+            &orig_sid,
+            &serde_json::json!({
+                "step_index": 11,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "后台任务结清完毕，现可安全空闲回收。"
+            }),
+        );
+
+        let mut saw_auto_reclaimed = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !saw_auto_reclaimed {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.harness == HarnessKind::Agy
+                && report.phase == ReclaimPhase::Reclaimed
+            {
+                assert!(report.auto_triggered);
+                assert_eq!(report.alive_child_processes, 0);
+                assert!(!report.process_running);
+                store.apply_process_reclaim_updated(report);
+                saw_auto_reclaimed = true;
+            }
+        }
+        assert!(
+            saw_auto_reclaimed,
+            "once background task + wake window settle and native is IDLE, agy must auto-reclaim"
+        );
+        assert!(
+            job1.alive_pids().unwrap().is_empty(),
+            "Job Object (root + grandchild) MUST drain to 0 survivors after agy idle reclaim"
+        );
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // 7. Send next prompt -> cold-resumes exact `orig_sid` via `session/load` and records `resume_latency_ms`!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "冷续原会话并核对耗时".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut resumed_sid = None;
+        let mut resume_latency = None;
+        let mut final_reply = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ProcessReclaimUpdated(report)
+                    if report.harness == HarnessKind::Agy =>
+                {
+                    if report.last_resume_latency_ms.is_some() {
+                        resumed_sid = report.last_resumed_session_id.clone();
+                        resume_latency = report.last_resume_latency_ms;
+                    }
+                    store.apply_process_reclaim_updated(report);
+                }
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        final_reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+        assert_eq!(resumed_sid.as_deref(), Some(orig_sid.as_str()));
+        assert!(resume_latency.is_some(), "cold resume must report resume_latency_ms");
+        assert!(
+            final_reply.contains(&format!("AGY_ECHO({orig_sid}): 冷续原会话并核对耗时")),
+            "cold resume reply must come from original native session, got: {final_reply}"
+        );
+        let agy_card = store.process_reclaim_for(HarnessKind::Agy);
+        assert_eq!(agy_card.last_resumed_session_id.as_deref(), Some(orig_sid.as_str()));
+        assert!(agy_card.last_resume_latency_ms.is_some());
+
+        handle.shutdown();
+
+        let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+        assert_eq!(
+            wire_log
+                .lines()
+                .filter(|l| l.contains("\"method\":\"session/new\""))
+                .count(),
+            1
+        );
+        assert_eq!(
+            wire_log
+                .lines()
+                .filter(|l| l.contains("\"method\":\"session/load\"") && l.contains(&orig_sid))
+                .count(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_04_agy_mid_reclaim_prompt_buffers_drains_job_to_zero_session_load_resumes_and_records_latency()
+    {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+        use crate::process::ProcessJob;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m3-04-mid-reclaim-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-m3-04-mid");
+        let native_home = dir.join("agy-home");
+        let agy_dir = dir.join("agy-state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&native_home).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_f = Arc::clone(&spawn_count);
+        let first_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+        let first_job_f = Arc::clone(&first_job);
+        let agy_dir_c = agy_dir.clone();
+        let ws_c = workspace.clone();
+
+        let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let n = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+            let (mut cfg, _) = create_fake_agy_launch_config(
+                &agy_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_c),
+                n == 1,
+            );
+            if n == 1 {
+                cfg.env
+                    .push(("FAKE_AGY_EXIT_DELAY_MS".to_string(), "280".to_string()));
+            }
+            let client = AgyClient::spawn(&cfg)?;
+            if n == 1 {
+                let job = client.job().expect("job1");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                *first_job_f.lock().unwrap() = Some(job);
+            }
+            Ok(client)
+        });
+
+        let handle = CoreRuntime::spawn_file_with_all_factories(
+            db_path,
+            CoreRuntimeConfig::default()
+                .with_agy_native_home(Some(native_home.clone()))
+                .with_agy_idle_reclaim_timeout(None),
+            None,
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        let mut store = WorkbenchStore::empty_for_persistence();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, projects } => {
+                let id = project.id.clone();
+                store.apply_workspace_opened(project, projects);
+                id
+            }
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "建立 agy 会话以测回收途中暂存".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let mut thread_id = String::new();
+        let mut orig_sid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+                CoreEvent::NativeSessionUpdated {
+                    thread_id: t,
+                    native_session_id: Some(sid),
+                } if t == thread_id => orig_sid = sid,
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+        assert!(!orig_sid.is_empty());
+        write_native_agy_summary_status(&native_home, &orig_sid, "CASCADE_RUN_STATUS_IDLE", "");
+        let job1 = first_job.lock().unwrap().clone().expect("job1 captured");
+        assert!(job1.alive_pids().unwrap().len() >= 2);
+
+        // Trigger manual agy reclaim; as soon as `Reclaiming` arrives, send a new prompt!
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Agy,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.harness == HarnessKind::Agy
+                && report.phase == ReclaimPhase::Reclaiming
+            {
+                store.apply_process_reclaim_updated(report);
+                break;
+            }
+        }
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "agy 回收途中暂存消息".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut saw_queued_during_reclaim = false;
+        let mut saw_reclaimed_zero = false;
+        let mut saw_resumed_with_latency = false;
+        let mut final_reply = String::new();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ProcessReclaimUpdated(report) if report.harness == HarnessKind::Agy => {
+                    if report.phase == ReclaimPhase::Reclaiming && report.queued_prompts == 1 {
+                        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+                        saw_queued_during_reclaim = true;
+                    } else if report.phase == ReclaimPhase::Reclaimed {
+                        assert_eq!(report.alive_child_processes, 0);
+                        assert!(job1.alive_pids().unwrap().is_empty());
+                        saw_reclaimed_zero = true;
+                    } else if report.phase == ReclaimPhase::Idle
+                        && let Some(latency_ms) = report.last_resume_latency_ms
+                    {
+                        assert_eq!(
+                            report.last_resumed_session_id.as_deref(),
+                            Some(orig_sid.as_str())
+                        );
+                        assert!(latency_ms >= 10, "expected measurable wait+cold-resume latency, got {latency_ms}");
+                        saw_resumed_with_latency = true;
+                    }
+                    store.apply_process_reclaim_updated(report);
+                }
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        final_reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id && saw_reclaimed_zero => break,
+                _ => {}
+            }
+        }
+
+        assert!(saw_queued_during_reclaim, "prompt must queue serially during agy Reclaiming");
+        assert!(saw_reclaimed_zero, "old agy Job Object must drain to 0 survivors");
+        assert!(saw_resumed_with_latency, "cold resume must emit resume_latency_ms");
+        assert!(
+            final_reply.contains(&format!("AGY_ECHO({orig_sid}): agy 回收途中暂存消息")),
+            "queued prompt must run on resumed original session, got: {final_reply}"
+        );
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r014_agy_stop_turn_flushes_in_flight_thought_and_text_to_sqlite() {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-r014-stop-flush-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-r014-flush");
+        let agy_dir = dir.join("agy-state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let agy_dir_c = agy_dir.clone();
+        let ws_c = workspace.clone();
+        let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_c),
+                false,
+            );
+            AgyClient::spawn(&cfg)
+        });
+
+        let handle = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+            None,
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: None,
+                content: "STREAM_HOLD_FOR_STOP".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut thread_id = String::new();
+        let mut saw_stream_delta = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !saw_stream_delta {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+                CoreEvent::StreamTextDelta {
+                    thread_id: t,
+                    delta,
+                    ..
+                } if t == thread_id && delta.contains("Partial agy streamed reply before StopTurn") =>
+                {
+                    saw_stream_delta = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_stream_delta, "must observe in-flight streamed agy text before StopTurn");
+
+        // Trigger StopTurn while partial text is still purely in-flight (not yet completed).
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: thread_id.clone(),
+            })
+            .unwrap();
+
+        let mut saw_flushed_upsert = false;
+        let mut saw_turn_stopped = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !saw_turn_stopped {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage {
+                        content,
+                        is_streaming,
+                        ..
+                    } = item.item
+                        && content.contains("Partial agy streamed reply before StopTurn")
+                        && !is_streaming
+                    {
+                        saw_flushed_upsert = true;
+                    }
+                }
+                CoreEvent::TurnStopped { updated_thread, .. } if updated_thread.id == thread_id => {
+                    saw_turn_stopped = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_flushed_upsert, "StopTurn must flush in-flight agy text before removing active turn");
+        assert!(saw_turn_stopped);
+
+        handle.shutdown();
+
+        // Re-open SQLite directly and assert BOTH thought & partial text survived StopTurn!
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let tail = db.load_transcript_tail(&thread_id, 40).unwrap();
+        let has_persisted_thought = tail.items.iter().any(|s| match &s.item {
+            TranscriptItem::ToolCall(rec) if rec.tool_name == "reasoning" => {
+                matches!(&rec.payload, ToolPayload::Text { detail } if detail.contains("Inspecting reclaim state before stop."))
+            }
+            _ => false,
+        });
+        let has_persisted_partial_text = tail.items.iter().any(|s| match &s.item {
+            TranscriptItem::AssistantMessage {
+                content,
+                is_streaming,
+                ..
+            } => content.contains("Partial agy streamed reply before StopTurn") && !is_streaming,
+            _ => false,
+        });
+        assert!(
+            has_persisted_thought,
+            "SQLite must preserve agy thought block flushed before StopTurn"
+        );
+        assert!(
+            has_persisted_partial_text,
+            "SQLite must preserve agy partial streamed text flushed before StopTurn"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

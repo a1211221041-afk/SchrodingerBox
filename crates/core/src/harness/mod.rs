@@ -1,6 +1,7 @@
-//! Local Harness protocol adapters (`M1-04` Codex app-server stdio core; `M2-01` Pi RPC stdio core; `M3-01` agy ACP stdio core).
+//! Local Harness protocol adapters (`M1-04` Codex app-server stdio core; `M2-01` Pi RPC stdio core; `M3-01`–`M3-04` agy ACP & background wake core).
 
 pub mod agy;
+pub mod agy_background;
 pub mod codex;
 pub mod pi;
 

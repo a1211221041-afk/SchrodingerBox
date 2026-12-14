@@ -451,6 +451,31 @@ pub struct WorkspaceThreadGroup<'a> {
     pub threads: Vec<&'a ThreadSummary>,
 }
 
+/// Live detached-background, subagent, wake-observer, and native-status telemetry for an agy
+/// thread (`M3-03` & `M3-04`), surfaced in the thread header and right-panel Info tab.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgyBackgroundStatus {
+    pub detached_task_count: usize,
+    pub running_subagent_count: usize,
+    pub wake_observing: bool,
+    /// Native `conversation_summaries` status code: `"idle"`, `"running"`, or `"unknown"`.
+    pub native_status: String,
+    /// True whenever detached tasks, subagents, wake observation, or non-idle/unknown native status
+    /// enforce mandatory keepalive and block idle process reclaim.
+    pub keepalive_active: bool,
+    /// Human-readable status summary (e.g. `"后台监听中：1 个后台任务"`).
+    pub summary: String,
+}
+
+impl AgyBackgroundStatus {
+    pub fn is_listening(&self) -> bool {
+        self.detached_task_count > 0
+            || self.running_subagent_count > 0
+            || self.wake_observing
+            || self.native_status == "running"
+    }
+}
+
 /// Pure UI-agnostic workbench navigation and thread store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkbenchStore {
@@ -465,8 +490,10 @@ pub struct WorkbenchStore {
     pub filter: SidebarFilter,
     pub memory_readings: MemoryReadings,
     pub process_reclaim: ProcessReclaimReport,
-    /// Per-harness idle-reclaim & cold-resume reports so Codex and Pi coexist cleanly (`M2-04`).
+    /// Per-harness idle-reclaim & cold-resume reports so Codex, Pi, and agy coexist cleanly (`M2-04` / `M3-04`).
     pub harness_reclaim_reports: BTreeMap<HarnessKind, ProcessReclaimReport>,
+    /// Per-thread agy detached background task / subagent / wake-observer keepalive telemetry (`M3-03` / `M3-04`).
+    pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
     /// Per-thread disconnect recovery / explicit retry banners shown above the composer dock (`M1-09`).
     pub disconnect_banners: BTreeMap<String, DisconnectBannerState>,
     pub available_models: Vec<ModelOption>,
@@ -520,6 +547,7 @@ impl WorkbenchStore {
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
+            agy_background_statuses: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -559,6 +587,7 @@ impl WorkbenchStore {
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
+            agy_background_statuses: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1176,6 +1205,7 @@ impl WorkbenchStore {
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
+            agy_background_statuses: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -2263,6 +2293,20 @@ impl WorkbenchStore {
             return self.process_reclaim.clone();
         }
         ProcessReclaimReport::default_for_harness(harness)
+    }
+
+    /// Updates live agy detached background-task / subagent / wake-observer keepalive status (`M3-03`/`M3-04`).
+    pub fn apply_agy_background_status_updated(
+        &mut self,
+        thread_id: String,
+        status: AgyBackgroundStatus,
+    ) {
+        self.agy_background_statuses.insert(thread_id, status);
+    }
+
+    /// Returns the latest agy background/keepalive status for `thread_id`, if any.
+    pub fn agy_background_status_for(&self, thread_id: &str) -> Option<&AgyBackgroundStatus> {
+        self.agy_background_statuses.get(thread_id)
     }
 
     pub fn disconnect_banner_for(&self, thread_id: &str) -> Option<&DisconnectBannerState> {

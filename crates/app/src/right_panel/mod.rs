@@ -21,7 +21,9 @@ use workbench_core::layout::{
     WindowControlsSlot,
 };
 use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
-use workbench_core::model::{HarnessKind, MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore};
+use workbench_core::model::{
+    AgyBackgroundStatus, HarnessKind, MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore,
+};
 use workbench_core::theme::ThemeMode;
 
 use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
@@ -298,6 +300,9 @@ fn render_info_tab(
     let active_thread = store.active_thread();
     let workspace = store.active_thread_workspace();
     let readings = &store.memory_readings;
+    let active_agy_bg = active_thread
+        .filter(|t| t.harness == HarnessKind::Agy)
+        .and_then(|t| store.agy_background_status_for(&t.id));
 
     let (hero_color, hero_title, hero_subtitle) = match active_thread {
         Some(thread) => {
@@ -307,6 +312,10 @@ fn render_info_tab(
                     "待审批".to_string(),
                     format!("{} 项挂起交互等待你处理", thread.pending_interactions.len()),
                 )
+            } else if let Some(bg) = active_agy_bg
+                && bg.is_listening()
+            {
+                (theme.caution, "后台监听中".to_string(), bg.summary.clone())
             } else {
                 match &thread.state {
                     ThreadRunState::Running { action_summary } => {
@@ -505,7 +514,7 @@ fn render_info_tab(
                         ),
                 ),
         )
-        // Idle-process reclaim gate & cold-resume latency card (`M1-08` Codex / `M2-04` Pi)
+        // Idle-process reclaim gate & cold-resume latency card (`M1-08` Codex / `M2-04` Pi / `M3-04` agy)
         .child(render_idle_reclaim_card(
             theme,
             active_harness,
@@ -513,6 +522,10 @@ fn render_info_tab(
             readings.active_harness_processes,
             cx,
         ))
+        // Live agy background task / subagent / wake-observer keepalive card (`M3-03` / `M3-04`)
+        .when(active_harness == HarnessKind::Agy, |col| {
+            col.child(render_agy_background_card(theme, active_agy_bg))
+        })
         // Workspace & Harness context card
         .child(
             div()
@@ -826,7 +839,7 @@ fn render_idle_reclaim_card(
                 report.alive_child_processes
             ),
             HarnessKind::Agy => format!(
-                "agy ACP 托管 {} 个子进程（后台保活与回收门禁将在 M3-04 启用）",
+                "agy ACP 托管 {} 个子进程 · 后台任务与原生状态保活门禁已启用",
                 report.alive_child_processes
             ),
             HarnessKind::Codex => {
@@ -837,7 +850,7 @@ fn render_idle_reclaim_card(
         match target_harness {
             HarnessKind::Pi => "零常驻 Pi 进程 · 空闲达阈值自动回收，发消息时冷续原会话".to_string(),
             HarnessKind::Agy => {
-                "零常驻 agy 进程 · 首次发送任务按需拉起 agy acp --stdio 或 session/load 冷续"
+                "零常驻 agy 进程 · 全部后台结清且原生确认 IDLE 后自动回收，发消息经 session/load 冷续"
                     .to_string()
             }
             HarnessKind::Codex => "零常驻子进程 · 首次发送任务时按需冷启或恢复".to_string(),
@@ -957,7 +970,7 @@ fn render_idle_reclaim_card(
                                 } else {
                                     match target_harness {
                                         HarnessKind::Pi => "手动回收 Pi",
-                                        HarnessKind::Agy => "刷新 agy 状态",
+                                        HarnessKind::Agy => "手动回收 agy",
                                         HarnessKind::Codex => "手动回收空闲进程",
                                     }
                                 }),
@@ -1036,6 +1049,121 @@ fn render_idle_reclaim_card(
             };
             card.child(info_kv_row(theme, "最近冷续恢复", label, true))
         })
+}
+
+fn render_agy_background_card(
+    theme: &GpuiTheme,
+    status: Option<&AgyBackgroundStatus>,
+) -> impl IntoElement {
+    let detached = status.map_or(0, |s| s.detached_task_count);
+    let subagents = status.map_or(0, |s| s.running_subagent_count);
+    let wake_observing = status.is_some_and(|s| s.wake_observing);
+    let native_code = status
+        .map(|s| s.native_status.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let keepalive = status.is_some_and(|s| s.keepalive_active);
+    let (badge_color, badge_fg, badge_text) = if status.is_some_and(AgyBackgroundStatus::is_listening)
+    {
+        (theme.caution, theme.caution_ink, "后台监听中")
+    } else if keepalive {
+        (theme.caution, theme.caution_ink, "状态未知保活")
+    } else if status.is_some() {
+        (theme.good, theme.good_ink, "已结清")
+    } else {
+        (theme.text_faint, theme.text_faint, "未建立会话")
+    };
+    let native_label = match native_code {
+        "idle" => "IDLE（可回收）",
+        "running" => "RUNNING（保活）",
+        _ => "UNKNOWN（强制保活）",
+    };
+
+    div()
+        .id("right-panel-agy-background-card")
+        .rounded(theme.r_lg)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(if keepalive {
+            theme.caution.opacity(0.42)
+        } else {
+            theme.line
+        })
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("agy 后台与保活门禁"),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .h(px(18.))
+                        .rounded(theme.r_xs)
+                        .bg(badge_color.opacity(0.14))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .child(badge_text),
+                        ),
+                ),
+        )
+        .child(info_kv_row(
+            theme,
+            "脱离后台任务",
+            format!("{detached} 个"),
+            true,
+        ))
+        .child(info_kv_row(
+            theme,
+            "运行中子代理",
+            format!("{subagents} 个"),
+            true,
+        ))
+        .child(info_kv_row(
+            theme,
+            "唤醒观察窗口",
+            if wake_observing {
+                "监听中（等待唤醒回复）".to_string()
+            } else {
+                "已结清".to_string()
+            },
+            false,
+        ))
+        .child(info_kv_row(
+            theme,
+            "原生会话状态",
+            native_label.to_string(),
+            true,
+        ))
+        .child(info_kv_row(
+            theme,
+            "保活门禁策略",
+            if keepalive {
+                "强制保活（禁止回收）".to_string()
+            } else if status.is_some() {
+                "已放行（空闲达阈值可回收）".to_string()
+            } else {
+                "按需冷启（零常驻进程）".to_string()
+            },
+            false,
+        ))
 }
 
 fn info_kv_row(

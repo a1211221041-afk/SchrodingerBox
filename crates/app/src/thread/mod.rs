@@ -19,9 +19,9 @@ use workbench_core::layout::{
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    HarnessKind, MarkdownBlock, ScrollAnchorState, ScrollCommand, SelectionBlockKey,
-    StreamApplyResult, StreamDeltaBatcher, ThreadRunState, ThreadSummary, TranscriptItem,
-    TranscriptSelection, WorkbenchStore, word_range_at,
+    AgyBackgroundStatus, HarnessKind, MarkdownBlock, ScrollAnchorState, ScrollCommand,
+    SelectionBlockKey, StreamApplyResult, StreamDeltaBatcher, ThreadRunState, ThreadSummary,
+    TranscriptItem, TranscriptSelection, WorkbenchStore, word_range_at,
 };
 
 use crate::cards::{render_code_block_card, render_interaction_card, render_tool_call_card};
@@ -381,14 +381,31 @@ pub fn render_thread_sheet(
     let active_harness = store.active_harness();
     let active_models = store.active_available_models();
     let active_thinking_levels = store.active_thinking_levels();
-    // R-009: include NeedsAttention / pending interactions so users can stop & settle from the dock.
+    let active_agy_bg = active_thread
+        .filter(|t| t.harness == HarnessKind::Agy)
+        .and_then(|t| store.agy_background_status_for(&t.id));
+    let is_agy_bg_listening_only = active_thread.is_some_and(|t| {
+        t.harness == HarnessKind::Agy
+            && !t.has_pending_interactions()
+            && t.state
+                .running_summary()
+                .is_some_and(|s| s.starts_with("后台监听中"))
+    });
+    // R-009: include NeedsAttention / pending interactions so users can stop & settle from the dock;
+    // when agy foreground turn ended and only background listening remains, keep Send available.
     let is_running = active_thread.is_some_and(|t| {
-        t.state.is_running()
+        (t.state.is_running() && !is_agy_bg_listening_only)
             || t.state == ThreadRunState::NeedsAttention
             || t.has_pending_interactions()
     });
     let turn_metrics = store.active_turn_metrics();
-    let state_label = active_thread.map(|t| t.state.label());
+    let state_label = if is_agy_bg_listening_only
+        || active_agy_bg.is_some_and(AgyBackgroundStatus::is_listening)
+    {
+        Some("后台监听中")
+    } else {
+        active_thread.map(|t| t.state.label())
+    };
     let (status_left, status_right) = format_composer_status_strip(
         &turn_metrics,
         state_label,
@@ -422,6 +439,7 @@ pub fn render_thread_sheet(
             workspace_name,
             active_thread,
             active_harness,
+            active_agy_bg,
             window,
             cx,
         ))
@@ -686,6 +704,7 @@ fn render_thread_header(
     workspace_name: &str,
     active_thread: Option<&ThreadSummary>,
     active_harness: HarnessKind,
+    active_agy_bg: Option<&AgyBackgroundStatus>,
     window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -806,6 +825,56 @@ fn render_thread_header(
                                 .text_color(badge_fg)
                                 .child(harness_label.to_string()),
                         ),
+                )
+                .when_some(
+                    active_agy_bg.filter(|bg| bg.keepalive_active || bg.is_listening()),
+                    |row, bg| {
+                        let pill_text = if bg.detached_task_count > 0 && bg.running_subagent_count > 0 {
+                            format!(
+                                "后台监听中 · {} 任务 / {} 子代理",
+                                bg.detached_task_count, bg.running_subagent_count
+                            )
+                        } else if bg.detached_task_count > 0 {
+                            format!("后台监听中 · {} 任务", bg.detached_task_count)
+                        } else if bg.running_subagent_count > 0 {
+                            format!("后台监听中 · {} 子代理", bg.running_subagent_count)
+                        } else if bg.wake_observing {
+                            "后台监听中 · 等待唤醒".to_string()
+                        } else if bg.native_status == "running" {
+                            "后台保活 · 原生运行中".to_string()
+                        } else {
+                            "状态未知 · 强制保活".to_string()
+                        };
+                        row.child(
+                            div()
+                                .id("thread-header-agy-keepalive-pill")
+                                .px(px(7.))
+                                .h(px(20.))
+                                .rounded(theme.r_xs)
+                                .bg(theme.caution.opacity(0.14))
+                                .border_1()
+                                .border_color(theme.caution.opacity(0.4))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(theme.caution),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.caution_ink)
+                                        .child(pill_text),
+                                ),
+                        )
+                    },
                 ),
         )
         .child(drag_spacer(chrome_mode))

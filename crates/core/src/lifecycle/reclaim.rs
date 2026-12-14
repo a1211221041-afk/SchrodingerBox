@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 /// Default idle threshold before an eligible Pi per-session process is automatically reclaimed
 /// (`M2-04`, 5 minutes in production; configurable in `CoreRuntimeConfig` for fast tests).
 pub const DEFAULT_PI_IDLE_RECLAIM_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default idle threshold before an eligible agy per-session ACP process is automatically reclaimed
+/// once all detached tasks/subagents/wake windows settle and native status confirms `IDLE` (`M3-04`).
+pub const DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Background / detached task count known for a hosted session.
 ///
@@ -52,6 +55,9 @@ pub struct SessionReclaimSnapshot {
     pub pending_server_requests: usize,
     /// Background/detached task status (must be explicitly `Known(0)`).
     pub background_tasks: BackgroundTasksState,
+    /// Optional detailed reason describing active/unknown background state (e.g. agy tasks/subagents/wake/native status).
+    #[serde(default)]
+    pub background_detail: Option<String>,
     /// Number of queued outgoing prompts waiting to be sent for this session.
     pub queued_messages: usize,
     /// Number of unconfirmed steer/guidance instructions pending for this session.
@@ -76,6 +82,7 @@ impl SessionReclaimSnapshot {
             pending_interactions: 0,
             pending_server_requests: 0,
             background_tasks: BackgroundTasksState::Known(0),
+            background_detail: None,
             queued_messages: 0,
             pending_steers: 0,
         }
@@ -223,13 +230,21 @@ pub fn evaluate_shared_process_reclaim(sessions: &[SessionReclaimSnapshot]) -> R
                 thread_id: session.thread_id.clone(),
                 thread_title: title.clone(),
                 kind: ReclaimBlockerKind::ActiveBackgroundTasks,
-                detail: format!("仍有 {count} 个运行中后台任务"),
+                detail: session
+                    .background_detail
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("仍有 {count} 个运行中后台任务")),
             }),
             BackgroundTasksState::Unknown => blockers.push(ReclaimBlocker {
                 thread_id: session.thread_id.clone(),
                 thread_title: title.clone(),
                 kind: ReclaimBlockerKind::UnknownBackgroundTasks,
-                detail: "后台任务数量未知，按保活规则禁止回收".to_string(),
+                detail: session
+                    .background_detail
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "后台任务数量未知，按保活规则禁止回收".to_string()),
             }),
         }
 

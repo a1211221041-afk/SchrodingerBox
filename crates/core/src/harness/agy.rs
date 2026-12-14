@@ -2396,7 +2396,7 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn compact_tool_name(name: &str) -> String {
+pub(crate) fn compact_tool_name(name: &str) -> String {
     let base = name
         .rsplit_once(':')
         .map(|(_, r)| r)
@@ -2540,7 +2540,7 @@ fn extract_content_body_text(content: &[Value]) -> String {
     parts.join("\n")
 }
 
-fn extract_tool_output_text(raw_output: Option<&Value>, content: &[Value]) -> String {
+pub(crate) fn extract_tool_output_text(raw_output: Option<&Value>, content: &[Value]) -> String {
     if let Some(raw) = raw_output {
         if let Some(s) = raw.as_str() {
             return s.to_string();
@@ -2664,6 +2664,7 @@ const { spawn } = require('child_process');
 
 const stateDir = process.env.FAKE_AGY_STATE_DIR || process.cwd();
 const spawnGrandchild = process.env.FAKE_AGY_SPAWN_GRANDCHILD === '1';
+const exitDelayMs = Number(process.env.FAKE_AGY_EXIT_DELAY_MS || '0') || 0;
 const logPath = path.join(stateDir, 'agy-wire.log');
 fs.mkdirSync(stateDir, { recursive: true });
 
@@ -3180,6 +3181,142 @@ rl.on('line', async (line) => {
       return;
     }
 
+    if (promptText === 'STREAM_HOLD_FOR_STOP') {
+      sendUpdate({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Inspecting reclaim state before stop.' },
+      });
+      sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Partial agy streamed reply before StopTurn' },
+      });
+      // Stay open until session/cancel arrives
+      return;
+    }
+
+    if (promptText === 'SPAWN_BG_AND_DAEMON_AND_CRON') {
+      // 1. Finite run_command background task (MUST be tracked)
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-bg-cmd',
+        name: 'run_command',
+        title: 'Run long cargo test',
+        kind: 'execute',
+        status: 'in_progress',
+        args: { CommandLine: 'cargo test --long', IsDaemon: false },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-bg-cmd',
+        status: 'completed',
+        rawOutput: `Tool is running as a background task with task id: ${sessionId}/task-1`,
+      });
+      // 2. Persistent daemon run_command (MUST be excluded)
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-daemon-cmd',
+        name: 'run_command',
+        title: 'Start dev server daemon',
+        kind: 'execute',
+        status: 'in_progress',
+        args: { CommandLine: 'npm run dev', IsDaemon: true },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-daemon-cmd',
+        status: 'completed',
+        rawOutput: `Tool is running as a background task with task id: ${sessionId}/task-2`,
+      });
+      // 3. One-shot schedule timer (MUST be tracked)
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-oneshot-sched',
+        name: 'schedule',
+        title: 'One-shot 30s check',
+        kind: 'other',
+        status: 'in_progress',
+        args: { DurationSeconds: 30, Prompt: 'Check test status' },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-oneshot-sched',
+        status: 'completed',
+        rawOutput: `Tool is running as a background task with task id: ${sessionId}/task-3`,
+      });
+      // 4. Recurring cron schedule (MUST be excluded)
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-cron-sched',
+        name: 'schedule',
+        title: 'Periodic cron watcher',
+        kind: 'other',
+        status: 'in_progress',
+        args: { CronExpression: '*/5 * * * *', Prompt: 'Periodic poll' },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-cron-sched',
+        status: 'completed',
+        rawOutput: `Tool is running as a background task with task id: ${sessionId}/task-4`,
+      });
+      sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Foreground turn ended while background tasks continue.' },
+      });
+      finishPrompt(entry, 'end_turn', { inputTokens: 30, outputTokens: 20, totalTokens: 50 });
+      return;
+    }
+
+    if (promptText.startsWith('KILL_BG_TASK:')) {
+      const targetTaskId = promptText.slice('KILL_BG_TASK:'.length).trim();
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-kill-task',
+        name: 'manage_task',
+        title: 'Kill background task',
+        kind: 'other',
+        status: 'in_progress',
+        args: { Action: 'kill', TaskId: targetTaskId },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-kill-task',
+        status: 'completed',
+        rawOutput: `Killed task ${targetTaskId}`,
+      });
+      sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: `Cancelled ${targetTaskId}` },
+      });
+      finishPrompt(entry, 'end_turn', null);
+      return;
+    }
+
+    if (promptText.startsWith('SPAWN_SUBAGENT:')) {
+      const subId = promptText.slice('SPAWN_SUBAGENT:'.length).trim();
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-subagent-' + subId,
+        name: 'invoke_subagent',
+        title: 'Spawn research subagent',
+        kind: 'other',
+        status: 'in_progress',
+        args: { TypeName: 'research', Role: 'Background Auditor', Prompt: 'Audit modules' },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-subagent-' + subId,
+        status: 'completed',
+        rawOutput: { conversationId: subId, status: 'started' },
+      });
+      sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: `Spawned subagent ${subId}` },
+      });
+      finishPrompt(entry, 'end_turn', null);
+      return;
+    }
+
     // Default echo reply
     sendUpdate({
       sessionUpdate: 'agent_message_chunk',
@@ -3190,10 +3327,17 @@ rl.on('line', async (line) => {
 });
 
 rl.on('close', () => {
-  if (grandchild) {
-    try { grandchild.kill(); } catch {}
+  const finishExit = () => {
+    if (grandchild) {
+      try { grandchild.kill(); } catch {}
+    }
+    process.exit(0);
+  };
+  if (exitDelayMs > 0) {
+    setTimeout(finishExit, exitDelayMs);
+  } else {
+    finishExit();
   }
-  process.exit(0);
 });
 "#;
 
