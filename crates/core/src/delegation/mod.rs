@@ -22,7 +22,12 @@ pub mod tools;
 
 use std::fmt;
 
-pub use tools::{VerifiedToolCaller, execute_dynamic_tool_call};
+pub use tools::{
+    DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES, DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
+    MAX_THREAD_READ_MESSAGES_MAX_BYTES, MAX_THREAD_READ_RESULT_MAX_BYTES, ParsedThreadTarget,
+    VerifiedToolCaller, execute_dynamic_tool_call, format_prompt_with_thread_references,
+    parse_thread_reference_target,
+};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};

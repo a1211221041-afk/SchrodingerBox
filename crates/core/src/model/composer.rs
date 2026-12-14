@@ -305,6 +305,30 @@ impl ThreadReference {
         format!("workbench://local/threads/{thread_id}")
     }
 
+    /// Canonical short thread URI used in lightweight prompt references and `thread read`
+    /// (`thread://<thread_id>` for local threads, `thread://<host_id>/<thread_id>` for remote).
+    pub fn canonical_uri(&self) -> String {
+        let tid = self.thread_id.trim();
+        if let Some(host) = self
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"))
+        {
+            format!("thread://{host}/{tid}")
+        } else {
+            format!("thread://{tid}")
+        }
+    }
+
+    /// Returns `true` when this reference targets a non-local remote host.
+    pub fn is_remote(&self) -> bool {
+        self.host_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"))
+    }
+
     /// Creates a local thread reference for `(thread_id, title, harness)`.
     pub fn local(
         thread_id: impl Into<String>,
@@ -322,10 +346,110 @@ impl ThreadReference {
         }
     }
 
+    /// Creates a remote-host thread reference (`thread://<host_id>/<thread_id>`).
+    pub fn remote(
+        host_id: impl Into<String>,
+        thread_id: impl Into<String>,
+        title: impl Into<String>,
+        harness: HarnessKind,
+    ) -> Self {
+        let host_id = host_id.into();
+        let thread_id = thread_id.into();
+        let uri = format!("thread://{}/{}", host_id.trim(), thread_id.trim());
+        Self {
+            uri,
+            thread_id,
+            host_id: Some(host_id),
+            title: title.into(),
+            harness,
+        }
+    }
+
     /// Returns `true` when `other` refers to the same logical thread (for chip deduplication).
     pub fn matches_same_thread(&self, other: &Self) -> bool {
         self.uri == other.uri
             || (self.thread_id == other.thread_id && self.host_id == other.host_id)
+    }
+}
+
+/// Default UTF-8 byte budget for manually inserted offline/fallback thread reference excerpts.
+pub const DEFAULT_MANUAL_EXCERPT_MAX_BYTES: usize = 4 * 1024;
+/// Hard upper bound for manually inserted thread reference excerpts (`16 KiB`).
+pub const MAX_MANUAL_EXCERPT_BYTES: usize = 16 * 1024;
+
+/// Bounded excerpt returned by `CoreWorker` for manual insertion into the composer draft (`M4-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReferenceExcerpt {
+    pub target_draft_key: String,
+    pub thread_id: String,
+    pub uri: String,
+    pub title: String,
+    pub harness: HarnessKind,
+    pub excerpt: String,
+    pub item_seq: Option<i64>,
+    pub byte_len: usize,
+    pub truncated: bool,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+}
+
+/// Formats a bounded excerpt as a clean quote block for manual insertion into a composer draft.
+pub fn format_manual_thread_excerpt_block(
+    title: &str,
+    canonical_uri: &str,
+    excerpt: &str,
+    truncated: bool,
+) -> String {
+    let short_title = sanitize_reference_short_label(title);
+    let suffix = if truncated { "（已按字节上限截断）" } else { "" };
+    let quoted_body = excerpt
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                ">".to_string()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("> 引用会话 [{short_title}] ({canonical_uri}){suffix}\n{quoted_body}")
+}
+
+/// Appends a formatted excerpt block to existing composer draft text with clean paragraph spacing.
+pub fn append_excerpt_to_draft_text(existing: &str, excerpt_block: &str) -> String {
+    let trimmed_block = excerpt_block.trim();
+    if trimmed_block.is_empty() {
+        return existing.to_string();
+    }
+    if existing.trim().is_empty() {
+        format!("{trimmed_block}\n\n")
+    } else if existing.ends_with("\n\n") {
+        format!("{existing}{trimmed_block}\n")
+    } else if existing.ends_with('\n') {
+        format!("{existing}\n{trimmed_block}\n")
+    } else {
+        format!("{existing}\n\n{trimmed_block}\n")
+    }
+}
+
+/// Single-line truncated short label (`<= 24` Unicode scalar values) shared by prompt references
+/// and manual excerpt quote headers.
+pub fn sanitize_reference_short_label(title: &str) -> String {
+    let collapsed = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return "未命名会话".to_string();
+    }
+    const MAX_CHARS: usize = 24;
+    let mut chars = collapsed.chars();
+    let short: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
     }
 }
 

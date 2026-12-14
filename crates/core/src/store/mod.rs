@@ -105,6 +105,51 @@ pub struct DraftRecord {
     pub updated_at_ms: i64,
 }
 
+/// Finalized assistant message returned by `thread read --view result` (`M4-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadResultItem {
+    pub item_seq: i64,
+    pub item_id: String,
+    pub content: String,
+    pub timestamp: String,
+    pub byte_len: usize,
+    pub truncated: bool,
+}
+
+/// Output of [`WorkbenchDb::read_thread_result`] (`M4-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadResultView {
+    pub latest_seq: Option<i64>,
+    pub max_bytes: usize,
+    pub result: Option<ThreadReadResultItem>,
+}
+
+/// Single user or finalized assistant message returned by `thread read --view messages` (`M4-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadMessageItem {
+    pub item_seq: i64,
+    pub item_id: String,
+    pub role: String,
+    pub content: String,
+    pub timestamp: String,
+    pub byte_len: usize,
+    pub truncated: bool,
+}
+
+/// Output of [`WorkbenchDb::read_thread_messages`] using `item_seq` cursor + strict byte budget (`M4-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadMessagesView {
+    pub earliest_seq: Option<i64>,
+    pub latest_seq: Option<i64>,
+    pub next_before_seq: Option<i64>,
+    pub next_after_seq: Option<i64>,
+    pub has_more: bool,
+    pub total_bytes: usize,
+    pub max_bytes: usize,
+    pub truncated: bool,
+    pub messages: Vec<ThreadReadMessageItem>,
+}
+
 /// Action requested against a pending interaction card stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InteractionResolveAction {
@@ -1273,6 +1318,227 @@ impl WorkbenchDb {
             total_items,
             has_more,
             payload_blobs,
+        })
+    }
+
+    /// Reads the latest committed (`is_streaming == false`) assistant final reply for `thread_id`,
+    /// strictly excluding tool calls/outputs, interaction cards, system notices, and `payload_blobs`,
+    /// bounded by UTF-8 `max_bytes` (`M4-09`).
+    pub fn read_thread_result(
+        &self,
+        thread_id: &str,
+        max_bytes: usize,
+    ) -> Result<ThreadReadResultView, StoreError> {
+        let budget = max_bytes.max(1);
+        let latest_seq: Option<i64> = self.conn.query_row(
+            "SELECT MAX(item_seq) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_kind = 'assistant'
+             ORDER BY item_seq DESC",
+        )?;
+        let mut rows = stmt.query(params![thread_id])?;
+        let mut result = None;
+        while let Some(row) = rows.next()? {
+            let item_seq: i64 = row.get(0)?;
+            let payload_json: String = row.get(1)?;
+            let item: TranscriptItem = serde_json::from_str(&payload_json)?;
+            if let TranscriptItem::AssistantMessage {
+                id,
+                content,
+                timestamp,
+                is_streaming: false,
+                ..
+            } = item
+            {
+                let (snippet, truncated) = truncate_utf8_bytes(&content, budget);
+                let byte_len = snippet.len();
+                result = Some(ThreadReadResultItem {
+                    item_seq,
+                    item_id: id,
+                    content: snippet.to_string(),
+                    timestamp,
+                    byte_len,
+                    truncated,
+                });
+                break;
+            }
+        }
+
+        Ok(ThreadReadResultView {
+            latest_seq,
+            max_bytes: budget,
+            result,
+        })
+    }
+
+    /// Paginates user and finalized (`is_streaming == false`) assistant messages for `thread_id`
+    /// using SQLite `item_seq` cursors (`before_seq` or `after_seq`) and a strict UTF-8 `max_bytes`
+    /// budget (`M4-09`). Strictly excludes tool outputs, interaction cards, notices, and blobs,
+    /// and never fabricates turn counts.
+    pub fn read_thread_messages(
+        &self,
+        thread_id: &str,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<ThreadReadMessagesView, StoreError> {
+        if before_seq.is_some() && after_seq.is_some() {
+            return Err(StoreError::InvalidInput(
+                "before_seq and after_seq cannot be specified together".into(),
+            ));
+        }
+
+        let effective_limit = limit.max(1);
+        let budget = max_bytes.max(1);
+        let mut messages: Vec<ThreadReadMessageItem> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut has_more = false;
+        let mut view_truncated = false;
+
+        let mut push_candidate = |item_seq: i64, payload_json: &str| -> Result<bool, StoreError> {
+            let item: TranscriptItem = serde_json::from_str(payload_json)?;
+            let (id, role, content, timestamp) = match item {
+                TranscriptItem::UserMessage {
+                    id,
+                    content,
+                    timestamp,
+                } => (id, "user", content, timestamp),
+                TranscriptItem::AssistantMessage {
+                    id,
+                    content,
+                    timestamp,
+                    is_streaming: false,
+                    ..
+                } => (id, "assistant", content, timestamp),
+                _ => return Ok(true),
+            };
+
+            if messages.len() >= effective_limit
+                || messages.first().is_some_and(|m| m.truncated)
+            {
+                has_more = true;
+                return Ok(false);
+            }
+
+            let content_len = content.len();
+            if total_bytes.saturating_add(content_len) <= budget {
+                total_bytes += content_len;
+                messages.push(ThreadReadMessageItem {
+                    item_seq,
+                    item_id: id,
+                    role: role.to_string(),
+                    content,
+                    timestamp,
+                    byte_len: content_len,
+                    truncated: false,
+                });
+                return Ok(true);
+            }
+
+            if messages.is_empty() {
+                // Single message exceeds the entire page budget: truncate cleanly on UTF-8 boundary
+                // so cursor pagination always makes forward progress.
+                let (snippet, was_truncated) = truncate_utf8_bytes(&content, budget);
+                let byte_len = snippet.len();
+                total_bytes = byte_len;
+                view_truncated |= was_truncated;
+                messages.push(ThreadReadMessageItem {
+                    item_seq,
+                    item_id: id,
+                    role: role.to_string(),
+                    content: snippet.to_string(),
+                    timestamp,
+                    byte_len,
+                    truncated: was_truncated,
+                });
+                return Ok(true);
+            }
+
+            has_more = true;
+            view_truncated = true;
+            Ok(false)
+        };
+
+        if let Some(after) = after_seq {
+            let mut stmt = self.conn.prepare(
+                "SELECT item_seq, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1
+                   AND item_kind IN ('user', 'assistant')
+                   AND item_seq > ?2
+                 ORDER BY item_seq ASC",
+            )?;
+            let mut rows = stmt.query(params![thread_id, after])?;
+            while let Some(row) = rows.next()? {
+                let item_seq: i64 = row.get(0)?;
+                let payload_json: String = row.get(1)?;
+                if !push_candidate(item_seq, &payload_json)? {
+                    break;
+                }
+            }
+        } else if let Some(before) = before_seq {
+            let mut stmt = self.conn.prepare(
+                "SELECT item_seq, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1
+                   AND item_kind IN ('user', 'assistant')
+                   AND item_seq < ?2
+                 ORDER BY item_seq DESC",
+            )?;
+            let mut rows = stmt.query(params![thread_id, before])?;
+            while let Some(row) = rows.next()? {
+                let item_seq: i64 = row.get(0)?;
+                let payload_json: String = row.get(1)?;
+                if !push_candidate(item_seq, &payload_json)? {
+                    break;
+                }
+            }
+            messages.reverse();
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT item_seq, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1
+                   AND item_kind IN ('user', 'assistant')
+                 ORDER BY item_seq DESC",
+            )?;
+            let mut rows = stmt.query(params![thread_id])?;
+            while let Some(row) = rows.next()? {
+                let item_seq: i64 = row.get(0)?;
+                let payload_json: String = row.get(1)?;
+                if !push_candidate(item_seq, &payload_json)? {
+                    break;
+                }
+            }
+            messages.reverse();
+        }
+
+        let earliest_seq = messages.first().map(|m| m.item_seq);
+        let latest_seq = messages.last().map(|m| m.item_seq);
+        let next_before_seq = if after_seq.is_none() && has_more {
+            earliest_seq
+        } else {
+            None
+        };
+        let next_after_seq = latest_seq;
+
+        Ok(ThreadReadMessagesView {
+            earliest_seq,
+            latest_seq,
+            next_before_seq,
+            next_after_seq,
+            has_more,
+            total_bytes,
+            max_bytes: budget,
+            truncated: view_truncated,
+            messages,
         })
     }
 
@@ -2635,6 +2901,18 @@ fn truncate_inline_preview(text: &str, max_bytes: usize) -> String {
         text.len(),
         lines
     )
+}
+
+/// Truncates `input` at the largest valid UTF-8 character boundary `<= max_bytes`.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
+    if input.len() <= max_bytes {
+        return (input, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&input[..end], true)
 }
 
 fn transcript_item_kind(item: &TranscriptItem) -> &'static str {

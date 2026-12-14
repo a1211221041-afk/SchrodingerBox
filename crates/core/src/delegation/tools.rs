@@ -7,6 +7,8 @@
 //! - Any `caller_thread_id`, `caller_principal`, or `parent_thread_id` field smuggled inside
 //!   model-supplied `arguments` is strictly ignored.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::delegation::{
@@ -15,15 +17,142 @@ use crate::delegation::{
     register_delegation,
 };
 use crate::harness::codex::CodexDynamicToolCallResponse;
-use crate::model::{HarnessKind, TranscriptItem};
+use crate::model::{HarnessKind, ThreadReference, sanitize_reference_short_label};
 use crate::store::WorkbenchDb;
 
-/// Default UTF-8 byte cap for minimal `thread_read` (`view = "result"`) before `M4-09` adds
-/// caller-configurable pagination cursors and explicit byte budgets.
-const DEFAULT_THREAD_READ_RESULT_MAX_BYTES: usize = 32 * 1024;
+/// Default UTF-8 byte budget for `thread_read` (`view = "result"`, `16 KiB`).
+pub const DEFAULT_THREAD_READ_RESULT_MAX_BYTES: usize = 16 * 1024;
+/// Hard UTF-8 byte cap for `thread_read` (`view = "result"`, `32 KiB`).
+pub const MAX_THREAD_READ_RESULT_MAX_BYTES: usize = 32 * 1024;
+/// Default UTF-8 byte budget for `thread_read` (`view = "messages"`, `32 KiB`).
+pub const DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES: usize = 32 * 1024;
+/// Hard UTF-8 byte cap for `thread_read` (`view = "messages"`, `32 KiB`).
+pub const MAX_THREAD_READ_MESSAGES_MAX_BYTES: usize = 32 * 1024;
 const DEFAULT_THREAD_READ_MESSAGE_LIMIT: usize = 20;
 const MAX_THREAD_READ_MESSAGE_LIMIT: usize = 100;
-const MAX_RESULT_SCAN_PAGES: usize = 8;
+
+/// Parsed target of a `thread_read` argument accepting raw thread IDs or canonical URIs (`M4-09`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedThreadTarget {
+    pub thread_id: String,
+    pub host_id: Option<String>,
+}
+
+/// Parses a bare thread ID or thread URI:
+/// - `<thread_id>` -> local
+/// - `thread://<thread_id>` -> local
+/// - `thread://<host_id>/<thread_id>` -> remote (or local when `host_id == "local"`)
+/// - `workbench://local/threads/<thread_id>` -> local legacy chip URI
+pub fn parse_thread_reference_target(raw: &str) -> Result<ParsedThreadTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("thread reference must not be empty".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("thread://") {
+        let rest = rest.trim().trim_matches('/');
+        if rest.is_empty() {
+            return Err("invalid thread URI: missing thread_id".to_string());
+        }
+        if let Some((host, tid)) = rest.split_once('/') {
+            let host = host.trim();
+            let tid = tid.trim();
+            if host.is_empty() || tid.is_empty() || tid.contains('/') {
+                return Err(format!("invalid thread URI '{trimmed}'"));
+            }
+            let host_id = (!host.eq_ignore_ascii_case("local")).then(|| host.to_string());
+            return Ok(ParsedThreadTarget {
+                thread_id: tid.to_string(),
+                host_id,
+            });
+        }
+        return Ok(ParsedThreadTarget {
+            thread_id: rest.to_string(),
+            host_id: None,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("workbench://") {
+        if let Some(tid) = rest.strip_prefix("local/threads/") {
+            let tid = tid.trim().trim_matches('/');
+            if tid.is_empty() || tid.contains('/') {
+                return Err(format!("invalid workbench thread URI '{trimmed}'"));
+            }
+            return Ok(ParsedThreadTarget {
+                thread_id: tid.to_string(),
+                host_id: None,
+            });
+        }
+        return Err(format!("unsupported workbench URI '{trimmed}'"));
+    }
+    if trimmed.contains("://") {
+        return Err(format!("unsupported thread URI scheme in '{trimmed}'"));
+    }
+    Ok(ParsedThreadTarget {
+        thread_id: trimmed.to_string(),
+        host_id: None,
+    })
+}
+
+/// Formats a prompt with lightweight, on-demand thread reference hints (`M4-09`).
+///
+/// Strictly:
+/// - Returns `user_text` unchanged when `references` is empty.
+/// - Appends ONLY deduplicated short labels, canonical URIs (`thread://<id>` or
+///   `thread://<host>/<id>`), and concise on-demand read instructions (`thread_read` for Codex,
+///   `workbench-cli thread read` for Pi/agy).
+/// - NEVER inlines referenced transcript history and NEVER fabricates turn counts.
+pub fn format_prompt_with_thread_references(
+    user_text: &str,
+    references: &[ThreadReference],
+) -> String {
+    if references.is_empty() {
+        return user_text.to_string();
+    }
+
+    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    for reference in references {
+        let tid = reference.thread_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        let host_key = reference
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"))
+            .map(str::to_string);
+        if !seen.insert((host_key, tid.to_string())) {
+            continue;
+        }
+        let short_label = sanitize_reference_short_label(&reference.title);
+        let canonical_uri = reference.canonical_uri();
+        lines.push(format!(
+            "- [{short_label}] ({}) {canonical_uri}",
+            reference.harness.label()
+        ));
+    }
+
+    if lines.is_empty() {
+        return user_text.to_string();
+    }
+
+    let mut block = String::from(
+        "[Referenced Threads (on-demand read only)]\n",
+    );
+    for line in lines {
+        block.push_str(&line);
+        block.push('\n');
+    }
+    block.push_str(
+        "Read on demand via `thread_read` (Codex) or `workbench-cli thread read --thread-id <uri> --view result|messages` (Pi/agy).",
+    );
+
+    if user_text.trim().is_empty() {
+        block
+    } else {
+        format!("{block}\n\n{user_text}")
+    }
+}
 
 /// Verified caller identity resolved solely from protocol wire metadata (`native_thread_id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,12 +395,38 @@ fn handle_thread_read(
     arguments: &Value,
     now_ms: i64,
 ) -> CodexDynamicToolCallResponse {
-    let target_thread_id = match non_empty_str_arg(arguments, "thread_id") {
+    let raw_target = match non_empty_str_arg(arguments, "thread_id")
+        .or_else(|| non_empty_str_arg(arguments, "uri"))
+    {
         Some(v) => v,
         None => {
-            return invalid_arg_error(caller, "thread_read requires non-empty string 'thread_id'");
+            return invalid_arg_error(
+                caller,
+                "thread_read requires non-empty string 'thread_id' (raw ID or thread:// URI)",
+            );
         }
     };
+
+    let parsed_target = match parse_thread_reference_target(&raw_target) {
+        Ok(t) => t,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+
+    if let Some(remote_host) = parsed_target.host_id {
+        return CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": 501,
+            "error": "remote_host_offline",
+            "message": format!(
+                "remote host '{remote_host}' is unavailable locally; use the manual excerpt button in the composer if needed"
+            ),
+            "caller_thread_id": caller.thread_id,
+            "host_id": remote_host,
+            "thread_id": parsed_target.thread_id,
+        }));
+    }
+
+    let target_thread_id = parsed_target.thread_id;
 
     let view = arguments
         .get("view")
@@ -307,9 +462,21 @@ fn handle_thread_read(
         }
     };
 
+    let canonical_uri = format!("thread://{}", meta.id);
+
     if view == "result" {
-        let mut page = match db.load_transcript_tail(&target_thread_id, 64) {
-            Ok(p) => p,
+        let max_bytes = match optional_positive_usize_arg(
+            arguments,
+            "max_bytes",
+            DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
+            MAX_THREAD_READ_RESULT_MAX_BYTES,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return invalid_arg_error(caller, &msg),
+        };
+
+        let result_view = match db.read_thread_result(&meta.id, max_bytes) {
+            Ok(v) => v,
             Err(err) => {
                 return CodexDynamicToolCallResponse::err_json(&json!({
                     "ok": false,
@@ -319,64 +486,57 @@ fn handle_thread_read(
                 }));
             }
         };
-        let latest_seq = page.latest_seq;
-        let mut found: Option<Value> = None;
-
-        for _ in 0..MAX_RESULT_SCAN_PAGES {
-            for seq_item in page.items.iter().rev() {
-                if let TranscriptItem::AssistantMessage {
-                    id,
-                    content,
-                    timestamp,
-                    is_streaming: false,
-                    ..
-                } = &seq_item.item
-                {
-                    let (snippet, truncated) =
-                        truncate_utf8(content, DEFAULT_THREAD_READ_RESULT_MAX_BYTES);
-                    found = Some(json!({
-                        "item_seq": seq_item.item_seq,
-                        "item_id": id,
-                        "content": snippet,
-                        "timestamp": timestamp,
-                        "truncated": truncated,
-                    }));
-                    break;
-                }
-            }
-            if found.is_some() || !page.has_more {
-                break;
-            }
-            let Some(earliest) = page.earliest_seq else {
-                break;
-            };
-            match db.load_transcript_before(&target_thread_id, earliest, 64) {
-                Ok(prev) if !prev.items.is_empty() => page = prev,
-                _ => break,
-            }
-        }
 
         return CodexDynamicToolCallResponse::ok_json(&json!({
             "ok": true,
             "view": "result",
             "caller_thread_id": caller.thread_id,
             "thread_id": meta.id,
+            "uri": canonical_uri,
             "title": meta.title,
             "harness": meta.harness.code(),
-            "latest_seq": latest_seq,
-            "result": found,
+            "latest_seq": result_view.latest_seq,
+            "max_bytes": result_view.max_bytes,
+            "result": result_view.result,
         }));
     }
 
-    // Minimal `messages` view (user & finalized assistant messages ordered ascending by `item_seq`).
-    let limit = arguments
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-        .map(|v| v.clamp(1, MAX_THREAD_READ_MESSAGE_LIMIT))
-        .unwrap_or(DEFAULT_THREAD_READ_MESSAGE_LIMIT);
-    let fetch_size = (limit * 3).clamp(32, 300);
-    let page = match db.load_transcript_tail(&target_thread_id, fetch_size) {
+    // `messages` view: SQLite `item_seq` cursor pagination with strict UTF-8 byte budget.
+    let before_seq = match optional_i64_arg(arguments, "before_seq") {
+        Ok(v) => v,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+    let after_seq = match optional_i64_arg(arguments, "after_seq") {
+        Ok(v) => v,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+    if before_seq.is_some() && after_seq.is_some() {
+        return invalid_arg_error(
+            caller,
+            "thread_read 'before_seq' and 'after_seq' cannot be specified together",
+        );
+    }
+
+    let limit = match optional_positive_usize_arg(
+        arguments,
+        "limit",
+        DEFAULT_THREAD_READ_MESSAGE_LIMIT,
+        MAX_THREAD_READ_MESSAGE_LIMIT,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+    let max_bytes = match optional_positive_usize_arg(
+        arguments,
+        "max_bytes",
+        DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES,
+        MAX_THREAD_READ_MESSAGES_MAX_BYTES,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+
+    let page = match db.read_thread_messages(&meta.id, before_seq, after_seq, limit, max_bytes) {
         Ok(p) => p,
         Err(err) => {
             return CodexDynamicToolCallResponse::err_json(&json!({
@@ -388,64 +548,55 @@ fn handle_thread_read(
         }
     };
 
-    let mut messages: Vec<Value> = page
-        .items
-        .into_iter()
-        .filter_map(|seq_item| match seq_item.item {
-            TranscriptItem::UserMessage {
-                id,
-                content,
-                timestamp,
-            } => Some(json!({
-                "item_seq": seq_item.item_seq,
-                "item_id": id,
-                "role": "user",
-                "content": content,
-                "timestamp": timestamp,
-            })),
-            TranscriptItem::AssistantMessage {
-                id,
-                content,
-                timestamp,
-                is_streaming: false,
-                ..
-            } => Some(json!({
-                "item_seq": seq_item.item_seq,
-                "item_id": id,
-                "role": "assistant",
-                "content": content,
-                "timestamp": timestamp,
-            })),
-            _ => None,
-        })
-        .collect();
-
-    let trimmed_for_limit = messages.len() > limit;
-    if trimmed_for_limit {
-        let keep_from = messages.len() - limit;
-        messages.drain(..keep_from);
-    }
-    let earliest_seq = messages
-        .first()
-        .and_then(|m| m.get("item_seq"))
-        .and_then(Value::as_i64);
-    let latest_seq = messages
-        .last()
-        .and_then(|m| m.get("item_seq"))
-        .and_then(Value::as_i64);
-
     CodexDynamicToolCallResponse::ok_json(&json!({
         "ok": true,
         "view": "messages",
         "caller_thread_id": caller.thread_id,
         "thread_id": meta.id,
+        "uri": canonical_uri,
         "title": meta.title,
         "harness": meta.harness.code(),
-        "earliest_seq": earliest_seq,
-        "latest_seq": latest_seq,
-        "has_more": page.has_more || trimmed_for_limit,
-        "messages": messages,
+        "earliest_seq": page.earliest_seq,
+        "latest_seq": page.latest_seq,
+        "next_before_seq": page.next_before_seq,
+        "next_after_seq": page.next_after_seq,
+        "has_more": page.has_more,
+        "total_bytes": page.total_bytes,
+        "max_bytes": page.max_bytes,
+        "truncated": page.truncated,
+        "messages": page.messages,
     }))
+}
+
+fn optional_i64_arg(args: &Value, key: &str) -> Result<Option<i64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("argument '{key}' must be an integer")),
+    }
+}
+
+fn optional_positive_usize_arg(
+    args: &Value,
+    key: &str,
+    default_val: usize,
+    max_val: usize,
+) -> Result<usize, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default_val),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| format!("argument '{key}' must be a positive integer"))?;
+            if raw == 0 {
+                return Err(format!("argument '{key}' must be >= 1"));
+            }
+            let parsed = usize::try_from(raw).unwrap_or(max_val);
+            Ok(parsed.clamp(1, max_val))
+        }
+    }
 }
 
 fn non_empty_str_arg(args: &Value, key: &str) -> Option<String> {
@@ -473,15 +624,4 @@ fn invalid_arg_error(caller: &VerifiedToolCaller, message: &str) -> CodexDynamic
         "message": message,
         "caller_thread_id": caller.thread_id,
     }))
-}
-
-fn truncate_utf8(input: &str, max_bytes: usize) -> (&str, bool) {
-    if input.len() <= max_bytes {
-        return (input, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&input[..end], true)
 }

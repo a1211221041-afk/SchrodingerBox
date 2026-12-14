@@ -560,6 +560,7 @@ fn render_reference_chips_slot(
                 .gap(px(6.))
                 .children(references.iter().enumerate().map(|(idx, reference)| {
                     let remove_uri = reference.uri.clone();
+                    let excerpt_ref = reference.clone();
                     let short_title = format_reference_chip_title(&reference.title);
                     let (tag_bg, tag_fg) = match reference.harness {
                         HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
@@ -571,7 +572,7 @@ fn render_reference_chips_slot(
                         .h(px(24.))
                         .pl(px(6.))
                         .pr(px(4.))
-                        .max_w(px(240.))
+                        .max_w(px(304.))
                         .rounded(theme.r_sm)
                         .bg(theme.accent_soft)
                         .border_1()
@@ -606,6 +607,36 @@ fn render_reference_chips_slot(
                                 .text_color(theme.text)
                                 .truncate()
                                 .child(short_title),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("btn-insert-ref-excerpt-{idx}")))
+                                .px(px(5.))
+                                .h(px(16.))
+                                .rounded(theme.r_xs)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .hover(|s| s.bg(theme.hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_insert_thread_reference_excerpt(
+                                        excerpt_ref.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("插入摘录"),
+                                ),
                         )
                         .child(
                             div()
@@ -911,5 +942,35 @@ mod tests {
         let formatted = format_reference_chip_title(long);
         assert!(formatted.ends_with('…'));
         assert_eq!(formatted.chars().count(), 25);
+    }
+
+    #[test]
+    fn manual_excerpt_insertion_formats_quote_and_bumps_draft_version() {
+        use workbench_core::model::{
+            WorkbenchStore, append_excerpt_to_draft_text, format_manual_thread_excerpt_block,
+        };
+
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_id = store.active_thread_id.clone();
+        let chip = ThreadReference::local("thr-ref-9", "排障记录", HarnessKind::Codex);
+        let p1 = store
+            .attach_draft_reference(active_id.as_deref(), chip.clone())
+            .expect("attach chip");
+        let v1 = p1.version;
+
+        let block = format_manual_thread_excerpt_block(
+            &chip.title,
+            &chip.canonical_uri(),
+            "根因是未关闭旧句柄。",
+            true,
+        );
+        assert!(block.contains("thread://thr-ref-9"));
+        assert!(block.contains("已按字节上限截断"));
+
+        let merged = append_excerpt_to_draft_text("请继续核对：", &block);
+        let p2 = store.set_draft_text(active_id.as_deref(), merged.clone());
+        assert_eq!(p2.version, v1 + 1);
+        assert_eq!(p2.references.len(), 1);
+        assert!(p2.text.contains("根因是未关闭旧句柄。"));
     }
 }

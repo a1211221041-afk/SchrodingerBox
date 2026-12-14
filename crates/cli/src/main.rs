@@ -395,17 +395,35 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             for (k, v) in flags {
                 let val = v.unwrap_or_default();
                 match k.as_str() {
-                    "--thread-id" => {
+                    "--thread-id" | "--uri" => {
                         args_map.insert("thread_id".into(), Value::String(val));
                     }
                     "--view" => {
                         args_map.insert("view".into(), Value::String(val));
+                    }
+                    "--before-seq" => {
+                        let n = val.trim().parse::<i64>().map_err(|err| {
+                            CliError::usage(format!("invalid --before-seq '{val}': {err}"))
+                        })?;
+                        args_map.insert("before_seq".into(), Value::Number(n.into()));
+                    }
+                    "--after-seq" => {
+                        let n = val.trim().parse::<i64>().map_err(|err| {
+                            CliError::usage(format!("invalid --after-seq '{val}': {err}"))
+                        })?;
+                        args_map.insert("after_seq".into(), Value::Number(n.into()));
                     }
                     "--limit" => {
                         let n = val.trim().parse::<u64>().map_err(|err| {
                             CliError::usage(format!("invalid --limit '{val}': {err}"))
                         })?;
                         args_map.insert("limit".into(), Value::Number(n.into()));
+                    }
+                    "--max-bytes" => {
+                        let n = val.trim().parse::<u64>().map_err(|err| {
+                            CliError::usage(format!("invalid --max-bytes '{val}': {err}"))
+                        })?;
+                        args_map.insert("max_bytes".into(), Value::Number(n.into()));
                     }
                     other => {
                         return Err(CliError::usage(format!(
@@ -415,7 +433,9 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 }
             }
             if !args_map.contains_key("thread_id") {
-                return Err(CliError::usage("'thread read' requires --thread-id <id>"));
+                return Err(CliError::usage(
+                    "'thread read' requires --thread-id <id|thread://uri>",
+                ));
             }
             Ok(ParsedInvocation {
                 pipe,
@@ -580,7 +600,7 @@ fn print_usage() {
             "  -V, --version            Show version\n\n",
             "SUBCOMMANDS:\n",
             "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--workspace-id <id>] [--target-host-id <id>]\n",
-            "  thread read    --thread-id <id> [--view result|messages] [--limit <n>]\n",
+            "  thread read    --thread-id <id|uri> [--view result|messages] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
             "  thread send    --thread-id <id> --message <text>\n",
             "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
             "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--reason <text>]\n"
@@ -871,20 +891,49 @@ mod tests {
             "thread",
             "read",
             "--thread-id",
-            "thr-1",
+            "thread://thr-1",
             "--view",
             "messages",
+            "--before-seq",
+            "42",
             "--limit",
             "15",
+            "--max-bytes",
+            "8192",
         ]))
         .expect("parse thread read");
-        assert!(matches!(
-            read.action,
+        match read.action {
             CliAction::Command {
-                command_name: "thread_read",
-                ..
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "thread_read");
+                assert_eq!(args["thread_id"], json!("thread://thr-1"));
+                assert_eq!(args["view"], json!("messages"));
+                assert_eq!(args["before_seq"], json!(42));
+                assert_eq!(args["limit"], json!(15));
+                assert_eq!(args["max_bytes"], json!(8192));
             }
-        ));
+            other => panic!("unexpected thread read action: {other:?}"),
+        }
+
+        let read_after = parse_args(&to_args(&[
+            "thread",
+            "read",
+            "--uri",
+            "thread://thr-1",
+            "--view",
+            "messages",
+            "--after-seq",
+            "10",
+        ]))
+        .expect("parse thread read with --uri and --after-seq");
+        match read_after.action {
+            CliAction::Command { args, .. } => {
+                assert_eq!(args["thread_id"], json!("thread://thr-1"));
+                assert_eq!(args["after_seq"], json!(10));
+            }
+            other => panic!("unexpected thread read after action: {other:?}"),
+        }
 
         let send = parse_args(&to_args(&[
             "thread",

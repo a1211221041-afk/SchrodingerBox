@@ -24,12 +24,14 @@ use workbench_core::layout::{
 };
 use workbench_core::lifecycle::{DisconnectBannerState, ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::{
-    ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    DraftPayload, HarnessKind, InteractionPayload, PayloadBlobKind, PayloadSliceRange,
-    SelectionBlockKey, SidebarNavTab, StreamBatchFlush, SubmitOrigin, ThinkingLevel,
-    ThreadReference, TranscriptItem, TranscriptSelection, WorkbenchStore,
-    decide_composer_enter_action,
+    ComposerEnterAction, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind, InteractionPayload, PayloadBlobKind,
+    PayloadSliceRange, SelectionBlockKey, SidebarNavTab, StreamBatchFlush, SubmitOrigin,
+    ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, TranscriptItem, TranscriptSelection,
+    WorkbenchStore, append_excerpt_to_draft_text, decide_composer_enter_action,
+    format_manual_thread_excerpt_block,
 };
+use workbench_core::store::truncate_utf8_bytes;
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
 use workbench_core::replay::{
     M1StressBenchReport, ReplayBenchStats, ReplayScenario, STRESS_LARGE_DIFF_MIN_BYTES,
@@ -595,6 +597,118 @@ impl WorkbenchShell {
             self.schedule_draft_save(payload, cx);
         }
         cx.notify();
+    }
+
+    /// Requests a strictly byte-bounded read-only excerpt for `reference` and inserts it into the
+    /// active composer draft without disrupting IME composition (`M4-09`).
+    pub fn request_insert_thread_reference_excerpt(
+        &mut self,
+        reference: ThreadReference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_textarea.read(cx).is_composing() {
+            return;
+        }
+        let target_draft_key = DraftPayload::draft_key_for(self.store.active_thread_id.as_deref());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ExtractThreadReferenceExcerpt {
+                target_draft_key,
+                reference,
+                max_bytes: DEFAULT_MANUAL_EXCERPT_MAX_BYTES,
+            });
+            cx.notify();
+            return;
+        }
+
+        // In-memory demo fallback without CoreRuntime: read latest finalized assistant or user text.
+        if let Some(thread) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == reference.thread_id)
+        {
+            let latest_text = thread
+                .transcript
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    TranscriptItem::AssistantMessage {
+                        content,
+                        is_streaming: false,
+                        ..
+                    } if !content.trim().is_empty() => Some(content.as_str()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    thread.transcript.iter().rev().find_map(|item| match item {
+                        TranscriptItem::UserMessage { content, .. }
+                            if !content.trim().is_empty() =>
+                        {
+                            Some(content.as_str())
+                        }
+                        _ => None,
+                    })
+                });
+            if let Some(raw) = latest_text {
+                let (snippet, truncated) =
+                    truncate_utf8_bytes(raw, DEFAULT_MANUAL_EXCERPT_MAX_BYTES);
+                let excerpt = ThreadReferenceExcerpt {
+                    target_draft_key,
+                    thread_id: reference.thread_id.clone(),
+                    uri: reference.canonical_uri(),
+                    title: reference.title.clone(),
+                    harness: reference.harness,
+                    excerpt: snippet.to_string(),
+                    item_seq: None,
+                    byte_len: snippet.len(),
+                    truncated,
+                    available: true,
+                    unavailable_reason: None,
+                };
+                self.apply_thread_reference_excerpt_ready(excerpt, window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_thread_reference_excerpt_ready(
+        &mut self,
+        excerpt: ThreadReferenceExcerpt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active_id = self.store.active_thread_id.clone();
+        let active_key = DraftPayload::draft_key_for(active_id.as_deref());
+        if excerpt.target_draft_key != active_key {
+            return false;
+        }
+        if !excerpt.available || excerpt.excerpt.trim().is_empty() {
+            if let Some(reason) = excerpt.unavailable_reason {
+                self.last_core_error = Some(reason);
+                return true;
+            }
+            return false;
+        }
+        // Protect active IME composition: never call `set_value` while user is composing.
+        if self.composer_textarea.read(cx).is_composing() {
+            return false;
+        }
+        let block = format_manual_thread_excerpt_block(
+            &excerpt.title,
+            &excerpt.uri,
+            &excerpt.excerpt,
+            excerpt.truncated,
+        );
+        let current_text = self.composer_textarea.read(cx).value().to_string();
+        let merged = append_excerpt_to_draft_text(&current_text, &block);
+        let payload = self.store.set_draft_text(active_id.as_deref(), merged.clone());
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.set_value(merged, window, cx));
+        true
     }
 
     pub fn begin_sidebar_row_press(
@@ -1177,6 +1291,9 @@ impl WorkbenchShell {
                     self.transcript.apply_tail_stream_update(res);
                 }
                 true
+            }
+            CoreEvent::ThreadReferenceExcerptReady(excerpt) => {
+                self.apply_thread_reference_excerpt_ready(excerpt, window, cx)
             }
             CoreEvent::Error { operation, message } => {
                 self.last_core_error = Some(format!("{operation}: {message}"));

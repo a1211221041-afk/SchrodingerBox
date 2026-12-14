@@ -25,10 +25,11 @@ use crate::control::{
     discover_workbench_cli_binary,
 };
 use crate::delegation::{
-    DelegationListFilter, DelegationPhase, VerifiedToolCaller, create_manual_retry_attempt,
-    execute_dynamic_tool_call, get_delegation, get_delegation_by_key, list_delegations,
-    mark_accepted, mark_dispatching, mark_terminal, reconcile_in_flight_delegations,
-    register_delegation,
+    DelegationListFilter, DelegationPhase, NativeAcceptanceEvidence, VerifiedToolCaller,
+    create_manual_retry_attempt, execute_dynamic_tool_call, format_prompt_with_thread_references,
+    get_delegation, get_delegation_by_key, list_delegations, mark_accepted, mark_dispatching,
+    mark_terminal, mark_unknown_dispatch, parse_thread_reference_target,
+    reconcile_in_flight_delegations, register_delegation,
 };
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
@@ -67,9 +68,10 @@ use crate::lifecycle::{
     reconcile_disconnect_against_native_turns,
 };
 use crate::model::{
-    AgyBackgroundStatus, DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution,
-    ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
-    SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
+    AgyBackgroundStatus, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, HarnessKind,
+    InitialStoreSnapshot, InteractionResolution, MAX_MANUAL_EXCERPT_BYTES, ModelOption,
+    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem,
+    StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
     ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus,
     TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
     merge_confirmed_diff_files,
@@ -390,6 +392,13 @@ pub enum UiCommand {
         thread_id: String,
         mode_id: String,
     },
+    /// Extracts a strictly byte-bounded read-only excerpt from a referenced thread for manual
+    /// insertion into the composer draft when the source is offline or tool-less (`M4-09`).
+    ExtractThreadReferenceExcerpt {
+        target_draft_key: String,
+        reference: ThreadReference,
+        max_bytes: usize,
+    },
     Shutdown,
 }
 
@@ -422,6 +431,7 @@ impl UiCommand {
             Self::ConfirmDisconnectRetry { .. } => "ConfirmDisconnectRetry",
             Self::DismissDisconnectRetry { .. } => "DismissDisconnectRetry",
             Self::SetAgySessionMode { .. } => "SetAgySessionMode",
+            Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -585,6 +595,8 @@ pub enum CoreEvent {
         item_id: String,
         delta: String,
     },
+    /// Bounded excerpt prepared by `CoreWorker` for manual composer draft insertion (`M4-09`).
+    ThreadReferenceExcerptReady(ThreadReferenceExcerpt),
     Error {
         operation: String,
         message: String,
@@ -1616,6 +1628,9 @@ struct CoreWorker {
     notice_seq: u64,
     control_pipe_name: Option<String>,
     session_credentials: SessionCredentialRegistry,
+    /// Maps locally spawned delegated `child_thread_id -> delegation_id` for native acceptance
+    /// and terminal phase persistence (`M4-10`).
+    active_delegations_by_child: HashMap<String, String>,
 }
 
 impl CoreWorker {
@@ -1767,6 +1782,518 @@ impl CoreWorker {
         env
     }
 
+    fn extract_thread_reference_excerpt(
+        &self,
+        target_draft_key: String,
+        reference: &ThreadReference,
+        max_bytes: usize,
+        now: i64,
+    ) -> ThreadReferenceExcerpt {
+        let budget = if max_bytes == 0 {
+            DEFAULT_MANUAL_EXCERPT_MAX_BYTES
+        } else {
+            max_bytes.min(MAX_MANUAL_EXCERPT_BYTES)
+        };
+        let canonical_uri = reference.canonical_uri();
+
+        if reference.is_remote() {
+            return ThreadReferenceExcerpt {
+                target_draft_key,
+                thread_id: reference.thread_id.clone(),
+                uri: canonical_uri,
+                title: reference.title.clone(),
+                harness: reference.harness,
+                excerpt: String::new(),
+                item_seq: None,
+                byte_len: 0,
+                truncated: false,
+                available: false,
+                unavailable_reason: Some(format!(
+                    "远端主机 '{}' 离线或未连通，暂无法拉取会话摘录",
+                    reference.host_id.as_deref().unwrap_or("remote")
+                )),
+            };
+        }
+
+        let target_tid = if !reference.thread_id.trim().is_empty() {
+            reference.thread_id.trim().to_string()
+        } else {
+            match parse_thread_reference_target(&reference.uri) {
+                Ok(parsed) if parsed.host_id.is_none() => parsed.thread_id,
+                _ => {
+                    return ThreadReferenceExcerpt {
+                        target_draft_key,
+                        thread_id: reference.thread_id.clone(),
+                        uri: canonical_uri,
+                        title: reference.title.clone(),
+                        harness: reference.harness,
+                        excerpt: String::new(),
+                        item_seq: None,
+                        byte_len: 0,
+                        truncated: false,
+                        available: false,
+                        unavailable_reason: Some("无效的引用会话标识".to_string()),
+                    };
+                }
+            }
+        };
+
+        let meta = self.db.get_thread_metadata(&target_tid, now).ok().flatten();
+        let title = meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| reference.title.clone());
+        let harness = meta.as_ref().map(|m| m.harness).unwrap_or(reference.harness);
+
+        if let Ok(result_view) = self.db.read_thread_result(&target_tid, budget)
+            && let Some(item) = result_view.result
+        {
+            return ThreadReferenceExcerpt {
+                target_draft_key,
+                thread_id: target_tid,
+                uri: canonical_uri,
+                title,
+                harness,
+                excerpt: item.content,
+                item_seq: Some(item.item_seq),
+                byte_len: item.byte_len,
+                truncated: item.truncated,
+                available: true,
+                unavailable_reason: None,
+            };
+        }
+
+        if let Ok(msg_view) = self
+            .db
+            .read_thread_messages(&target_tid, None, None, 1, budget)
+            && let Some(last_msg) = msg_view.messages.into_iter().last()
+        {
+            return ThreadReferenceExcerpt {
+                target_draft_key,
+                thread_id: target_tid,
+                uri: canonical_uri,
+                title,
+                harness,
+                excerpt: last_msg.content,
+                item_seq: Some(last_msg.item_seq),
+                byte_len: last_msg.byte_len,
+                truncated: last_msg.truncated,
+                available: true,
+                unavailable_reason: None,
+            };
+        }
+
+        ThreadReferenceExcerpt {
+            target_draft_key,
+            thread_id: target_tid,
+            uri: canonical_uri,
+            title,
+            harness,
+            excerpt: String::new(),
+            item_seq: None,
+            byte_len: 0,
+            truncated: false,
+            available: false,
+            unavailable_reason: Some("该引用会话尚无可摘录的已提交消息".to_string()),
+        }
+    }
+
+    fn has_harness_factory(&self, harness: HarnessKind) -> bool {
+        match harness {
+            HarnessKind::Codex => self.codex_factory.is_some(),
+            HarnessKind::Pi => self.pi_factory.is_some(),
+            HarnessKind::Agy => self.agy_factory.is_some(),
+        }
+    }
+
+    /// After a brand-new local `delegate_start` is registered, automatically creates the child
+    /// thread with `SubmitOrigin::Delegation` (zero focus steal, zero draft clear), transitions
+    /// `delegation_requests` to `Dispatching`, dispatches to the target Harness, and returns the
+    /// refreshed tool response containing `child_thread_id` and latest phase (`M4-10`).
+    fn maybe_dispatch_registered_delegation(
+        &mut self,
+        caller: &VerifiedToolCaller,
+        arguments: &serde_json::Value,
+        resp: CodexDynamicToolCallResponse,
+        now: i64,
+    ) -> CodexDynamicToolCallResponse {
+        if !resp.success {
+            return resp;
+        }
+        let Some(mut body) = resp
+            .content_items
+            .first()
+            .and_then(|item| match item {
+                CodexDynamicToolOutputItem::InputText { text } => {
+                    serde_json::from_str::<serde_json::Value>(text).ok()
+                }
+            })
+        else {
+            return resp;
+        };
+        if body
+            .get("deduplicated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return resp;
+        }
+        let Some(delegation_val) = body.get("delegation") else {
+            return resp;
+        };
+        if delegation_val
+            .get("phase")
+            .and_then(serde_json::Value::as_str)
+            != Some("registered")
+        {
+            return resp;
+        }
+        if delegation_val
+            .get("target_host_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|h| !h.trim().is_empty())
+        {
+            return resp;
+        }
+        let Some(delegation_id) = delegation_val
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            return resp;
+        };
+        let Some(workspace_id) = delegation_val
+            .get("workspace_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            return resp;
+        };
+        let Some(target_harness) = delegation_val
+            .get("harness")
+            .and_then(serde_json::Value::as_str)
+            .and_then(HarnessKind::from_code)
+        else {
+            return resp;
+        };
+        if !self.has_harness_factory(target_harness) {
+            return resp;
+        }
+        let Some(prompt) = arguments
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return resp;
+        };
+        let model_id = arguments
+            .get("model_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let thinking_level = arguments
+            .get("thinking_level")
+            .and_then(serde_json::Value::as_str)
+            .and_then(ThinkingLevel::from_code);
+
+        let origin = SubmitOrigin::Delegation {
+            request_id: delegation_id.clone(),
+            parent_thread_id: caller.thread_id.clone(),
+        };
+        let Ok((mut child_thread, user_item, created_new_thread)) = self.db.submit_prompt(
+            &workspace_id,
+            None,
+            &prompt,
+            target_harness,
+            model_id.as_deref(),
+            thinking_level,
+            &origin,
+            now,
+        ) else {
+            return resp;
+        };
+
+        if let Ok(dispatched) = mark_dispatching(
+            &mut self.db,
+            &delegation_id,
+            Some(&child_thread.id),
+            now,
+        ) {
+            child_thread.parent_thread_id = dispatched.parent_thread_id.clone();
+            child_thread.delegation_request_id = Some(dispatched.id.clone());
+            child_thread.delegation_phase = Some(dispatched.phase);
+            self.active_delegations_by_child
+                .insert(child_thread.id.clone(), delegation_id.clone());
+        }
+
+        self.emit(CoreEvent::PromptSubmitted {
+            thread: child_thread.clone(),
+            user_item,
+            created_new_thread,
+            origin,
+        });
+
+        self.enqueue_and_dispatch_prompt(child_thread, prompt, model_id, thinking_level, now);
+
+        if let Ok(Some(latest_record)) = get_delegation(&self.db, &delegation_id)
+            && let Ok(val) = serde_json::to_value(&latest_record)
+        {
+            body["delegation"] = val;
+            return CodexDynamicToolCallResponse::ok_json(&body);
+        }
+        resp
+    }
+
+    fn resolve_active_delegation_id(&self, child_thread_id: &str) -> Option<String> {
+        if let Some(id) = self.active_delegations_by_child.get(child_thread_id) {
+            return Some(id.clone());
+        }
+        let (_, del_id) = self.thread_lineage(child_thread_id);
+        del_id.filter(|id| {
+            get_delegation(&self.db, id)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| {
+                    matches!(
+                        rec.phase,
+                        DelegationPhase::Registered
+                            | DelegationPhase::Dispatching
+                            | DelegationPhase::Accepted
+                    )
+                })
+        })
+    }
+
+    fn record_delegation_accepted_for_child(
+        &mut self,
+        child_thread_id: &str,
+        evidence: NativeAcceptanceEvidence,
+        now: i64,
+    ) {
+        let Some(delegation_id) = self.resolve_active_delegation_id(child_thread_id) else {
+            return;
+        };
+        if let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id)
+            && existing.phase == DelegationPhase::Dispatching
+        {
+            let _ = mark_accepted(
+                &mut self.db,
+                &delegation_id,
+                Some(child_thread_id),
+                &evidence,
+                now,
+            );
+        }
+    }
+
+    fn record_delegation_unknown_dispatch_for_child(
+        &mut self,
+        child_thread_id: &str,
+        reason: &str,
+        now: i64,
+    ) {
+        let Some(delegation_id) = self.resolve_active_delegation_id(child_thread_id) else {
+            return;
+        };
+        if let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id)
+            && existing.phase == DelegationPhase::Dispatching
+            && existing.native_acceptance.is_none()
+        {
+            let _ = mark_unknown_dispatch(&mut self.db, &delegation_id, reason, now);
+            self.active_delegations_by_child.remove(child_thread_id);
+        }
+    }
+
+    fn record_delegation_terminal_for_child(
+        &mut self,
+        child_thread_id: &str,
+        phase: DelegationPhase,
+        error_message: Option<&str>,
+        now: i64,
+    ) {
+        let Some(delegation_id) = self.resolve_active_delegation_id(child_thread_id) else {
+            return;
+        };
+        let result_cursor_seq = self
+            .db
+            .read_thread_result(child_thread_id, 64)
+            .ok()
+            .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+        if mark_terminal(
+            &mut self.db,
+            &delegation_id,
+            phase,
+            result_cursor_seq,
+            error_message,
+            now,
+        )
+        .is_ok()
+        {
+            self.active_delegations_by_child.remove(child_thread_id);
+        }
+    }
+
+    fn enqueue_and_dispatch_prompt(
+        &mut self,
+        submitted_thread: ThreadSummary,
+        harness_prompt: String,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        now: i64,
+    ) {
+        let effective_harness = submitted_thread.harness;
+        if effective_harness == HarnessKind::Codex && self.codex_factory.is_some() {
+            let queued_prompt = QueuedCodexPrompt {
+                thread: submitted_thread.clone(),
+                content: harness_prompt,
+                model_id,
+                thinking_level,
+                submitted_at: Instant::now(),
+            };
+            match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
+                PromptEnqueueAction::DispatchNow(prompt) => {
+                    self.dispatch_codex_prompt(
+                        &prompt.thread,
+                        &prompt.content,
+                        prompt.model_id,
+                        prompt.thinking_level,
+                        prompt.submitted_at,
+                    );
+                }
+                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                    let waiting_state = ThreadRunState::Running {
+                        action_summary: "等待空闲进程回收完成，即将恢复会话…".to_string(),
+                    };
+                    let metrics = submitted_thread.turn_metrics.clone();
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &submitted_thread.id,
+                        &waiting_state,
+                        &metrics,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: submitted_thread.id,
+                        state: waiting_state,
+                        turn_metrics: metrics,
+                    });
+                    self.emit_reclaim_report(
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        format!(
+                            "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
+                        ),
+                    );
+                }
+            }
+        } else if effective_harness == HarnessKind::Pi && self.pi_factory.is_some() {
+            let queued_prompt = QueuedPiPrompt {
+                thread: submitted_thread.clone(),
+                content: harness_prompt,
+                model_id,
+                thinking_level,
+                submitted_at: Instant::now(),
+            };
+            let enqueue_action = self
+                .pi_lifecycles
+                .entry(submitted_thread.id.clone())
+                .or_default()
+                .enqueue_prompt(queued_prompt);
+            match enqueue_action {
+                PromptEnqueueAction::DispatchNow(prompt) => {
+                    self.dispatch_pi_prompt(
+                        &prompt.thread,
+                        &prompt.content,
+                        prompt.model_id,
+                        prompt.thinking_level,
+                        prompt.submitted_at,
+                    );
+                }
+                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                    let waiting_state = ThreadRunState::Running {
+                        action_summary: "等待 Pi 空闲进程回收完成，即将恢复原会话…".to_string(),
+                    };
+                    let metrics = submitted_thread.turn_metrics.clone();
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &submitted_thread.id,
+                        &waiting_state,
+                        &metrics,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: submitted_thread.id.clone(),
+                        state: waiting_state,
+                        turn_metrics: metrics,
+                    });
+                    self.emit_pi_reclaim_report(
+                        Some(&submitted_thread.id),
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        format!(
+                            "Pi 回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复原会话并发送…"
+                        ),
+                        false,
+                    );
+                }
+            }
+        } else if effective_harness == HarnessKind::Agy && self.agy_factory.is_some() {
+            let queued_prompt = QueuedAgyPrompt {
+                thread: submitted_thread.clone(),
+                content: harness_prompt,
+                model_id,
+                thinking_level,
+                submitted_at: Instant::now(),
+            };
+            let enqueue_action = self
+                .agy_lifecycles
+                .entry(submitted_thread.id.clone())
+                .or_default()
+                .enqueue_prompt(queued_prompt);
+            match enqueue_action {
+                PromptEnqueueAction::DispatchNow(prompt) => {
+                    self.dispatch_agy_prompt(
+                        &prompt.thread,
+                        &prompt.content,
+                        prompt.model_id,
+                        prompt.thinking_level,
+                        prompt.submitted_at,
+                    );
+                }
+                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                    let waiting_state = ThreadRunState::Running {
+                        action_summary:
+                            "等待 agy 空闲进程回收完成，即将经 session/load 恢复原会话…"
+                                .to_string(),
+                    };
+                    let metrics = submitted_thread.turn_metrics.clone();
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &submitted_thread.id,
+                        &waiting_state,
+                        &metrics,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: submitted_thread.id.clone(),
+                        state: waiting_state,
+                        turn_metrics: metrics,
+                    });
+                    self.emit_agy_reclaim_report(
+                        Some(&submitted_thread.id),
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        format!(
+                            "agy 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
+                        ),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
     fn thread_lineage(&self, thread_id: &str) -> (Option<String>, Option<String>) {
         self.db
             .conn()
@@ -1851,6 +2378,7 @@ impl CoreWorker {
                     arguments,
                     now,
                 );
+                let resp = self.maybe_dispatch_registered_delegation(&caller, arguments, resp, now);
                 session_reply_from_dynamic_tool_response(resp)
             }
             SessionControlCommand::ThreadRead => {
@@ -3244,7 +3772,7 @@ impl CoreWorker {
             return;
         }
 
-        let setup_res: Result<i64, HarnessError> = (|| {
+        let setup_res: Result<(String, i64), HarnessError> = (|| {
             let ensure = self.ensure_agy_client_for_thread(
                 &thread.id,
                 &thread.workspace_id,
@@ -3277,11 +3805,12 @@ impl CoreWorker {
                 .agy_clients
                 .get(&thread.id)
                 .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
-            client.session_prompt_async(&sid, content)
+            let req_id = client.session_prompt_async(&sid, content)?;
+            Ok((sid, req_id))
         })();
 
         match setup_res {
-            Ok(req_id) => {
+            Ok((sid, req_id)) => {
                 let mut in_flight_prompt_ids = HashSet::new();
                 in_flight_prompt_ids.insert(req_id);
                 let metrics = TurnMetrics {
@@ -3312,6 +3841,14 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
+                self.record_delegation_accepted_for_child(
+                    &thread.id,
+                    NativeAcceptanceEvidence::Agy {
+                        session_id: sid,
+                        prompt_rpc_id: req_id,
+                    },
+                    now,
+                );
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: thread.id.clone(),
                     state: running,
@@ -3324,6 +3861,12 @@ impl CoreWorker {
                     &thread.id,
                     &idle,
                     &thread.turn_metrics,
+                    now,
+                );
+                self.record_delegation_terminal_for_child(
+                    &thread.id,
+                    DelegationPhase::Failed,
+                    Some(&err.message),
                     now,
                 );
                 self.emit(CoreEvent::ThreadStateUpdated {
@@ -4357,6 +4900,12 @@ impl CoreWorker {
                 });
 
                 if let Some(err) = error {
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Failed,
+                        Some(&err.message),
+                        now,
+                    );
                     self.persist_and_emit_notice(
                         &local_tid,
                         "agy-turn-failed",
@@ -4367,6 +4916,20 @@ impl CoreWorker {
                         operation: "AgyTurn".into(),
                         message: err.message,
                     });
+                } else if is_cancelled {
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Cancelled,
+                        Some("agy 回合已取消"),
+                        now,
+                    );
+                } else if !has_active_bg_work && !has_pending_interactions {
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Succeeded,
+                        None,
+                        now,
+                    );
                 }
                 self.sample_and_emit_memory();
             }
@@ -4643,6 +5206,12 @@ impl CoreWorker {
                         &local_tid,
                         &completed,
                         &meta.turn_metrics,
+                        now,
+                    );
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Succeeded,
+                        None,
                         now,
                     );
                     self.emit(CoreEvent::ThreadStateUpdated {
@@ -5189,6 +5758,27 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
+                if let Some(meta) = self.db.get_thread_metadata(&thread.id, now).ok().flatten()
+                    && let Some(sid) = meta
+                        .native_session_id
+                        .filter(|s| !s.trim().is_empty())
+                    && let Some(sfile) = self
+                        .db
+                        .get_thread_native_session_file(&thread.id)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                {
+                    self.record_delegation_accepted_for_child(
+                        &thread.id,
+                        NativeAcceptanceEvidence::Pi {
+                            session_id: sid,
+                            session_file: sfile,
+                            rpc_command_id: None,
+                        },
+                        now,
+                    );
+                }
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: thread.id.clone(),
                     state: running,
@@ -5201,6 +5791,12 @@ impl CoreWorker {
                     &thread.id,
                     &idle,
                     &thread.turn_metrics,
+                    now,
+                );
+                self.record_delegation_terminal_for_child(
+                    &thread.id,
+                    DelegationPhase::Failed,
+                    Some(&err.message),
                     now,
                 );
                 self.emit(CoreEvent::ThreadStateUpdated {
@@ -5963,7 +6559,8 @@ impl CoreWorker {
 
                 self.settle_running_tools_for_thread(&local_tid, now);
 
-                if let Some(err_msg) = error_message.filter(|s| !s.trim().is_empty()) {
+                let pi_err_notice = error_message.filter(|s| !s.trim().is_empty());
+                if let Some(ref err_msg) = pi_err_notice {
                     had_error = true;
                     self.persist_and_emit_notice(
                         &local_tid,
@@ -5991,6 +6588,21 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&local_tid, &final_state, &metrics, now);
+                if !has_pending {
+                    let (del_phase, del_err) = if had_error
+                        || matches!(stop_reason.as_deref(), Some("error"))
+                    {
+                        (
+                            DelegationPhase::Failed,
+                            pi_err_notice.as_deref().or(Some("Pi 回合执行失败")),
+                        )
+                    } else if matches!(stop_reason.as_deref(), Some("aborted")) {
+                        (DelegationPhase::Cancelled, Some("Pi 回合已取消"))
+                    } else {
+                        (DelegationPhase::Succeeded, None)
+                    };
+                    self.record_delegation_terminal_for_child(&local_tid, del_phase, del_err, now);
+                }
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: local_tid,
                     state: final_state,
@@ -7531,6 +8143,14 @@ impl CoreWorker {
                     if let Ok(turn) = result
                         && launch.connection_generation == live_generation
                     {
+                        let already_completed = !turn.turn_id.trim().is_empty()
+                            && self
+                                .last_completed_turn_ids
+                                .get(&thread.id)
+                                .is_some_and(|done_id| done_id == &turn.turn_id);
+                        if already_completed {
+                            return;
+                        }
                         if !turn.turn_id.trim().is_empty() {
                             self.cancelled_codex_turns
                                 .entry(thread.id.clone())
@@ -7564,6 +8184,7 @@ impl CoreWorker {
 
                 match result {
                     Ok(turn) => {
+                        let accepted_turn_id = turn.turn_id.clone();
                         let emit_running = if let Some(active) = self.active_turns.get_mut(&thread.id)
                             && active.launch_id == launch.launch_id
                             && active.connection_generation == launch.connection_generation
@@ -7579,6 +8200,17 @@ impl CoreWorker {
                         } else {
                             None
                         };
+                        if !accepted_turn_id.trim().is_empty() {
+                            self.record_delegation_accepted_for_child(
+                                &thread.id,
+                                NativeAcceptanceEvidence::Codex {
+                                    native_thread_id: native_tid.clone(),
+                                    turn_id: accepted_turn_id,
+                                    connection_generation: Some(launch.connection_generation),
+                                },
+                                now,
+                            );
+                        }
                         if let Some((running, metrics)) = emit_running {
                             let _ = self.db.update_thread_state_and_metrics(
                                 &thread.id,
@@ -7656,6 +8288,7 @@ impl CoreWorker {
                 thinking_level: effective_thinking,
                 disconnect_reason: err.message.clone(),
             };
+            self.record_delegation_unknown_dispatch_for_child(&thread.id, &err.message, now);
             self.pending_disconnect_checks
                 .insert(thread.id.clone(), check);
             let _ = self.db.append_journal_event(
@@ -7689,6 +8322,12 @@ impl CoreWorker {
             self.sample_and_emit_memory();
             return;
         }
+        self.record_delegation_terminal_for_child(
+            &thread.id,
+            DelegationPhase::Failed,
+            Some(&err.message),
+            now,
+        );
         let notice = TranscriptItem::system_notice(
             self.next_notice_id("codex-err"),
             format!("Codex 启动/派发失败：{}", err.message),
@@ -8344,6 +8983,11 @@ impl CoreWorker {
         );
         let response =
             execute_dynamic_tool_call(&mut self.db, &caller, &req.tool, &req.arguments, now);
+        let response = if req.tool.trim() == "delegate_start" {
+            self.maybe_dispatch_registered_delegation(&caller, &req.arguments, response, now)
+        } else {
+            response
+        };
 
         let _ = self.db.append_journal_event(
             Some(&caller_local_tid),
@@ -8878,6 +9522,10 @@ impl CoreWorker {
                     }
                 }
                 let finished_turn = self.active_turns.remove(&local_tid);
+                if finished_turn.is_some() {
+                    let _ = self.pending_turn_launches.cancel(&local_tid);
+                }
+                let finished_conn_gen = finished_turn.as_ref().map(|t| t.connection_generation);
                 self.compacting_threads.remove(&local_tid);
                 self.interrupting_turns.remove(&local_tid);
                 self.active_background_tasks.remove(&local_tid);
@@ -9007,12 +9655,51 @@ impl CoreWorker {
 
                 if status == CodexTurnStatus::Failed {
                     let msg = error_message.unwrap_or_else(|| "回合执行失败".to_string());
+                    if !has_pending_interactions {
+                        self.record_delegation_terminal_for_child(
+                            &local_tid,
+                            DelegationPhase::Failed,
+                            Some(&msg),
+                            now,
+                        );
+                    }
                     self.persist_and_emit_notice(
                         &local_tid,
                         "codex-turn-failed",
                         format!("Codex 回合失败：{msg}"),
                         now,
                     );
+                } else if !has_pending_interactions {
+                    match status {
+                        CodexTurnStatus::Completed => {
+                            if !turn_id.trim().is_empty() {
+                                self.record_delegation_accepted_for_child(
+                                    &local_tid,
+                                    NativeAcceptanceEvidence::Codex {
+                                        native_thread_id: native_tid.clone(),
+                                        turn_id: turn_id.clone(),
+                                        connection_generation: finished_conn_gen,
+                                    },
+                                    now,
+                                );
+                            }
+                            self.record_delegation_terminal_for_child(
+                                &local_tid,
+                                DelegationPhase::Succeeded,
+                                None,
+                                now,
+                            );
+                        }
+                        CodexTurnStatus::Interrupted => {
+                            self.record_delegation_terminal_for_child(
+                                &local_tid,
+                                DelegationPhase::Cancelled,
+                                Some("Codex 回合已中断"),
+                                now,
+                            );
+                        }
+                        CodexTurnStatus::Failed | CodexTurnStatus::InProgress => {}
+                    }
                 }
                 self.sample_and_emit_memory();
             }
@@ -9266,8 +9953,9 @@ impl CoreWorker {
                 origin,
                 references,
             } => {
-                // Full URI prompt injection for `references` belongs to M4-09 (ticket 022).
-                let _ = references;
+                // M4-09: User-visible transcript & draft retain raw user text; Harness receives
+                // lightweight short-label + canonical URI on-demand reference hints only.
+                let harness_prompt = format_prompt_with_thread_references(&content, &references);
                 match self.db.submit_prompt(
                     &workspace_id,
                     thread_id.as_deref(),
@@ -9301,160 +9989,13 @@ impl CoreWorker {
                             created_new_thread,
                             origin,
                         });
-                        let effective_harness = submitted_thread.harness;
-                        if effective_harness == HarnessKind::Codex && self.codex_factory.is_some()
-                        {
-                            let queued_prompt = QueuedCodexPrompt {
-                                thread: submitted_thread.clone(),
-                                content,
-                                model_id,
-                                thinking_level,
-                                submitted_at: Instant::now(),
-                            };
-                            match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
-                                PromptEnqueueAction::DispatchNow(prompt) => {
-                                    self.dispatch_codex_prompt(
-                                        &prompt.thread,
-                                        &prompt.content,
-                                        prompt.model_id,
-                                        prompt.thinking_level,
-                                        prompt.submitted_at,
-                                    );
-                                }
-                                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
-                                    let waiting_state = ThreadRunState::Running {
-                                        action_summary: "等待空闲进程回收完成，即将恢复会话…"
-                                            .to_string(),
-                                    };
-                                    let metrics = submitted_thread.turn_metrics.clone();
-                                    let _ = self.db.update_thread_state_and_metrics(
-                                        &submitted_thread.id,
-                                        &waiting_state,
-                                        &metrics,
-                                        now,
-                                    );
-                                    self.emit(CoreEvent::ThreadStateUpdated {
-                                        thread_id: submitted_thread.id,
-                                        state: waiting_state,
-                                        turn_metrics: metrics,
-                                    });
-                                    self.emit_reclaim_report(
-                                        ReclaimPhase::Reclaiming,
-                                        Vec::new(),
-                                        format!(
-                                            "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
-                                        ),
-                                    );
-                                }
-                            }
-                        } else if effective_harness == HarnessKind::Pi
-                            && self.pi_factory.is_some()
-                        {
-                            let queued_prompt = QueuedPiPrompt {
-                                thread: submitted_thread.clone(),
-                                content,
-                                model_id,
-                                thinking_level,
-                                submitted_at: Instant::now(),
-                            };
-                            let enqueue_action = self
-                                .pi_lifecycles
-                                .entry(submitted_thread.id.clone())
-                                .or_default()
-                                .enqueue_prompt(queued_prompt);
-                            match enqueue_action {
-                                PromptEnqueueAction::DispatchNow(prompt) => {
-                                    self.dispatch_pi_prompt(
-                                        &prompt.thread,
-                                        &prompt.content,
-                                        prompt.model_id,
-                                        prompt.thinking_level,
-                                        prompt.submitted_at,
-                                    );
-                                }
-                                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
-                                    let waiting_state = ThreadRunState::Running {
-                                        action_summary: "等待 Pi 空闲进程回收完成，即将恢复原会话…"
-                                            .to_string(),
-                                    };
-                                    let metrics = submitted_thread.turn_metrics.clone();
-                                    let _ = self.db.update_thread_state_and_metrics(
-                                        &submitted_thread.id,
-                                        &waiting_state,
-                                        &metrics,
-                                        now,
-                                    );
-                                    self.emit(CoreEvent::ThreadStateUpdated {
-                                        thread_id: submitted_thread.id.clone(),
-                                        state: waiting_state,
-                                        turn_metrics: metrics,
-                                    });
-                                    self.emit_pi_reclaim_report(
-                                        Some(&submitted_thread.id),
-                                        ReclaimPhase::Reclaiming,
-                                        Vec::new(),
-                                        format!(
-                                            "Pi 回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复原会话并发送…"
-                                        ),
-                                        false,
-                                    );
-                                }
-                            }
-                        } else if effective_harness == HarnessKind::Agy
-                            && self.agy_factory.is_some()
-                        {
-                            let queued_prompt = QueuedAgyPrompt {
-                                thread: submitted_thread.clone(),
-                                content,
-                                model_id,
-                                thinking_level,
-                                submitted_at: Instant::now(),
-                            };
-                            let enqueue_action = self
-                                .agy_lifecycles
-                                .entry(submitted_thread.id.clone())
-                                .or_default()
-                                .enqueue_prompt(queued_prompt);
-                            match enqueue_action {
-                                PromptEnqueueAction::DispatchNow(prompt) => {
-                                    self.dispatch_agy_prompt(
-                                        &prompt.thread,
-                                        &prompt.content,
-                                        prompt.model_id,
-                                        prompt.thinking_level,
-                                        prompt.submitted_at,
-                                    );
-                                }
-                                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
-                                    let waiting_state = ThreadRunState::Running {
-                                        action_summary:
-                                            "等待 agy 空闲进程回收完成，即将经 session/load 恢复原会话…"
-                                                .to_string(),
-                                    };
-                                    let metrics = submitted_thread.turn_metrics.clone();
-                                    let _ = self.db.update_thread_state_and_metrics(
-                                        &submitted_thread.id,
-                                        &waiting_state,
-                                        &metrics,
-                                        now,
-                                    );
-                                    self.emit(CoreEvent::ThreadStateUpdated {
-                                        thread_id: submitted_thread.id.clone(),
-                                        state: waiting_state,
-                                        turn_metrics: metrics,
-                                    });
-                                    self.emit_agy_reclaim_report(
-                                        Some(&submitted_thread.id),
-                                        ReclaimPhase::Reclaiming,
-                                        Vec::new(),
-                                        format!(
-                                            "agy 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
-                                        ),
-                                        false,
-                                    );
-                                }
-                            }
-                        }
+                        self.enqueue_and_dispatch_prompt(
+                            submitted_thread,
+                            harness_prompt,
+                            model_id,
+                            thinking_level,
+                            now,
+                        );
                     }
                     Err(err) => self.emit(CoreEvent::Error {
                         operation: op.to_string(),
@@ -9464,6 +10005,12 @@ impl CoreWorker {
                 return;
             }
             UiCommand::StopTurn { thread_id } => {
+                self.record_delegation_terminal_for_child(
+                    &thread_id,
+                    DelegationPhase::Cancelled,
+                    Some("会话回合已主动中止"),
+                    now,
+                );
                 let active_turn = self.active_turns.remove(&thread_id);
                 let _cancelled_launch = self.pending_turn_launches.cancel(&thread_id);
                 if let Some(ref turn) = active_turn {
@@ -10119,6 +10666,19 @@ impl CoreWorker {
                 .put_payload_blob(&item_id, &thread_id, kind, &content, now)
                 .map(|meta| Some(CoreEvent::PayloadBlobStored { meta }))
                 .map_err(|e| e.to_string()),
+            UiCommand::ExtractThreadReferenceExcerpt {
+                target_draft_key,
+                reference,
+                max_bytes,
+            } => {
+                let excerpt = self.extract_thread_reference_excerpt(
+                    target_draft_key,
+                    &reference,
+                    max_bytes,
+                    now,
+                );
+                Ok(Some(CoreEvent::ThreadReferenceExcerptReady(excerpt)))
+            }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::StopTurn { .. }
             | UiCommand::ResolveApproval { .. }
@@ -10340,6 +10900,7 @@ fn run_worker_loop(
         notice_seq: 0,
         control_pipe_name,
         session_credentials,
+        active_delegations_by_child: HashMap::new(),
     };
 
     loop {
@@ -20771,9 +21332,11 @@ mod tests {
         use crate::delegation::{DelegationListFilter, DelegationPhase};
 
         let dir = std::env::temp_dir().join(format!(
-            "gpui_workbench_m4_03_dual_{}",
+            "gpui_workbench_m4_03_dual_{}_{}",
+            std::process::id(),
             WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         let db_path = dir.join("workbench.sqlite");
 
         // Pre-seed a finished reference thread in SQLite for `thread_read` verification.
@@ -21209,13 +21772,35 @@ mod tests {
         assert!(!ok_snoop, "cross-thread delegation snoop must fail");
         assert_eq!(body_snoop["status_code"], serde_json::json!(403));
 
-        // Verify persisted SQLite state via dedicated oneshot ControlClient.
+        // Verify persisted SQLite state via dedicated oneshot ControlClient:
+        // Thread A's Codex delegation auto-dispatched a child thread (Dispatching/Accepted),
+        // while Thread B's Pi delegation (pi_factory disabled here) remains Registered.
         let listed = handle
             .control()
             .list_delegations(DelegationListFilter::default())
             .expect("list delegations");
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().all(|d| d.phase == DelegationPhase::Registered));
+        let del_a = listed
+            .iter()
+            .find(|d| d.harness == HarnessKind::Codex)
+            .expect("codex delegation");
+        assert!(
+            matches!(
+                del_a.phase,
+                DelegationPhase::Dispatching | DelegationPhase::Accepted
+            ),
+            "codex delegation should auto-dispatch child thread, got {:?}",
+            del_a.phase
+        );
+        assert!(
+            del_a.child_thread_id.is_some(),
+            "codex delegation must bind spawned child_thread_id"
+        );
+        let del_b = listed
+            .iter()
+            .find(|d| d.harness == HarnessKind::Pi)
+            .expect("pi delegation");
+        assert_eq!(del_b.phase, DelegationPhase::Registered);
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -21390,7 +21975,7 @@ mod tests {
                                             "turnId": "turn-live-2",
                                             "callId": "call-live-2",
                                             "tool": "delegate_start",
-                                            "arguments": { "request_id": "valid-turn-2", "prompt": "live task" }
+                                            "arguments": { "request_id": "valid-turn-2", "prompt": "live task", "harness": "pi" }
                                         }
                                     }),
                                 );
@@ -21636,6 +22221,7 @@ mod tests {
             notice_seq: 0,
             control_pipe_name: None,
             session_credentials: SessionCredentialRegistry::new(),
+            active_delegations_by_child: HashMap::new(),
         };
 
         worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(
@@ -21784,7 +22370,8 @@ mod tests {
                                             "tool": "delegate_start",
                                             "arguments": {
                                                 "request_id": "cold-survive-01",
-                                                "prompt": "persisted before restart"
+                                                "prompt": "persisted before restart",
+                                                "harness": "pi"
                                             }
                                         }
                                     }),

@@ -27,9 +27,11 @@ pub use cards::{
     sanitize_single_line_summary,
 };
 pub use composer::{
-    ComposerEnterAction, DraftPayload, ModelOption, PromptSubmittedOutcome, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadReference, TurnMetrics, decide_composer_enter_action,
-    format_compact_tokens,
+    ComposerEnterAction, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, MAX_MANUAL_EXCERPT_BYTES,
+    ModelOption, PromptSubmittedOutcome, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
+    ThreadReference, ThreadReferenceExcerpt, TurnMetrics, append_excerpt_to_draft_text,
+    decide_composer_enter_action, format_compact_tokens, format_manual_thread_excerpt_block,
+    sanitize_reference_short_label,
 };
 pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,

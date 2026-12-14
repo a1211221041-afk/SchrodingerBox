@@ -229,24 +229,42 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
         ),
         CodexDynamicToolSpec::function(
             "thread_read",
-            "Read-only access to another workbench thread's latest finalized assistant result or user/assistant messages from SQLite.",
+            "Read-only access to another workbench thread's latest finalized assistant result or cursor-paginated user/assistant messages from SQLite.",
             json!({
                 "type": "object",
                 "properties": {
                     "thread_id": {
                         "type": "string",
-                        "description": "Local workbench thread ID to inspect."
+                        "description": "Local workbench thread ID or canonical thread://<thread_id> URI."
+                    },
+                    "uri": {
+                        "type": "string",
+                        "description": "Optional alias for thread_id accepting thread://<thread_id> or thread://<host_id>/<thread_id>."
                     },
                     "view": {
                         "type": "string",
                         "enum": ["result", "messages"],
-                        "description": "View mode: 'result' returns the latest committed assistant message; 'messages' returns user/assistant messages."
+                        "description": "View mode: 'result' returns the latest committed assistant message; 'messages' returns cursor-paginated user/assistant messages."
+                    },
+                    "before_seq": {
+                        "type": "integer",
+                        "description": "Exclusive upper SQLite item_seq cursor for upward pagination in 'messages' view."
+                    },
+                    "after_seq": {
+                        "type": "integer",
+                        "description": "Exclusive lower SQLite item_seq cursor for forward incremental pagination in 'messages' view."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100,
                         "description": "Maximum number of messages to return in 'messages' view."
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32768,
+                        "description": "Strict UTF-8 byte budget cap (result defaults to 16384, messages defaults to 32768, max 32768)."
                     }
                 },
                 "required": ["thread_id"],
