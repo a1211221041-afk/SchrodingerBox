@@ -7,6 +7,8 @@
 //! - "需要你" quick-jump section + workspace-grouped thread tree with running summaries & pending dots
 //! - Bottom Oryn-style capsule navigation switching between "线程" and "项目"
 
+pub mod peer_panel;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
@@ -18,10 +20,17 @@ use gpui_component::input::{Input, InputState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{THREAD_HEADER_HEIGHT, WindowChromeMode};
 use workbench_core::model::{
-    DelegationBadge, HarnessKind, SidebarNavTab, ThreadReference, ThreadRunState, ThreadSummary,
-    WorkbenchStore,
+    DelegationBadge, HarnessKind, PeerConnectionStatus, SidebarNavTab, ThreadReference,
+    ThreadRunState, ThreadSummary, WorkbenchStore, infer_peer_transport_kind,
 };
+use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::theme::ThemeMode;
+
+pub use peer_panel::{
+    PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, filter_remote_threads,
+    format_short_host_tag, render_peer_manager_modal, render_peer_status_dot,
+    render_peer_status_pill, render_transport_badge,
+};
 
 use crate::composer::{DraggedThreadRef, ThreadDragPreview};
 use crate::layout::WorkbenchShell;
@@ -29,13 +38,26 @@ use crate::theme::GpuiTheme;
 use crate::window::drag_spacer;
 
 /// Explicit pointer travel threshold (in DIP) separating a gentle thread-switch click from
-/// an intentional thread drag into the composer (`M4-08`).
+/// an intentional thread drag into the composer (`M4-08`/`M6-06`).
 pub const THREAD_DRAG_THRESHOLD_PX: f32 = 6.0;
+
+/// Identifies whether a sidebar thread row press targeted a local thread or a remote host thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarRowPressTarget {
+    Local {
+        thread_id: String,
+        focus_interaction_id: Option<String>,
+    },
+    Remote {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct ActiveRowPress {
-    thread_id: String,
-    focus_interaction_id: Option<String>,
+    target: SidebarRowPressTarget,
     down_x: f32,
     down_y: f32,
     max_distance_px: f32,
@@ -43,8 +65,8 @@ struct ActiveRowPress {
     dropped: bool,
 }
 
-/// Deterministic pointer-gesture classifier guarding sidebar thread rows against accidental
-/// active-thread switches when initiating a drag (`M4-08`).
+/// Deterministic pointer-gesture classifier guarding sidebar thread rows (local & remote)
+/// against accidental active-thread switches when initiating a drag (`M4-08`/`M6-06`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThreadDragThresholdTracker {
     pressed: Option<ActiveRowPress>,
@@ -59,8 +81,32 @@ impl ThreadDragThresholdTracker {
         y: f32,
     ) {
         self.pressed = Some(ActiveRowPress {
-            thread_id,
-            focus_interaction_id,
+            target: SidebarRowPressTarget::Local {
+                thread_id,
+                focus_interaction_id,
+            },
+            down_x: x,
+            down_y: y,
+            max_distance_px: 0.0,
+            gpui_drag_started: false,
+            dropped: false,
+        });
+    }
+
+    pub fn begin_remote_press(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: String,
+        x: f32,
+        y: f32,
+    ) {
+        self.pressed = Some(ActiveRowPress {
+            target: SidebarRowPressTarget::Remote {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            },
             down_x: x,
             down_y: y,
             max_distance_px: 0.0,
@@ -103,30 +149,54 @@ impl ThreadDragThresholdTracker {
             .is_some_and(|p| p.max_distance_px >= THREAD_DRAG_THRESHOLD_PX)
     }
 
-    /// Returns `true` when `.on_click` on `thread_id` must be suppressed because the pointer
+    /// Returns `true` when `.on_click` on local `thread_id` must be suppressed because the pointer
     /// crossed the drag threshold or entered a drag/drop gesture.
     pub fn should_suppress_click(&self, thread_id: &str) -> bool {
         self.pressed.as_ref().is_some_and(|p| {
-            p.thread_id == thread_id
+            matches!(&p.target, SidebarRowPressTarget::Local { thread_id: tid, .. } if tid == thread_id)
                 && (p.max_distance_px >= THREAD_DRAG_THRESHOLD_PX
                     || p.gpui_drag_started
                     || p.dropped)
         })
     }
 
+    /// Returns `true` when `.on_click` on remote `(host_id, thread_id)` must be suppressed.
+    pub fn should_suppress_remote_click(&self, host_id: &str, thread_id: &str) -> bool {
+        self.pressed.as_ref().is_some_and(|p| {
+            matches!(
+                &p.target,
+                SidebarRowPressTarget::Remote { host_id: h, thread_id: tid, .. }
+                    if h == host_id && tid == thread_id
+            ) && (p.max_distance_px >= THREAD_DRAG_THRESHOLD_PX
+                || p.gpui_drag_started
+                || p.dropped)
+        })
+    }
+
     /// Clears the in-flight press on `MouseUp`. If GPUI started a drag at its built-in 2px
     /// threshold but the user released cleanly below [`THREAD_DRAG_THRESHOLD_PX`] without
-    /// dropping, returns `Some((thread_id, focus_interaction_id))` so a gentle slightly-shaky
-    /// click still selects the thread while any drag `>= 6px` never switches threads.
-    pub fn finish_mouse_up(&mut self) -> Option<(String, Option<String>)> {
+    /// dropping, returns `Some(target)` so a gentle shaky click still activates the row.
+    pub fn finish_mouse_up_target(&mut self) -> Option<SidebarRowPressTarget> {
         let press = self.pressed.take()?;
         if press.gpui_drag_started
             && press.max_distance_px < THREAD_DRAG_THRESHOLD_PX
             && !press.dropped
         {
-            Some((press.thread_id, press.focus_interaction_id))
+            Some(press.target)
         } else {
             None
+        }
+    }
+
+    /// Convenience wrapper preserved for existing local thread press tests.
+    #[cfg(test)]
+    pub fn finish_mouse_up(&mut self) -> Option<(String, Option<String>)> {
+        match self.finish_mouse_up_target()? {
+            SidebarRowPressTarget::Local {
+                thread_id,
+                focus_interaction_id,
+            } => Some((thread_id, focus_interaction_id)),
+            SidebarRowPressTarget::Remote { .. } => None,
         }
     }
 }
@@ -272,6 +342,7 @@ pub struct SidebarRenderProps<'a> {
     pub chrome_mode: WindowChromeMode,
     pub store: &'a WorkbenchStore,
     pub collapsed_parent_threads: &'a BTreeSet<String>,
+    pub peer_host_groups: &'a PeerHostGroupState,
     pub search_input: &'a Entity<InputState>,
     pub workspace_path_input: &'a Entity<InputState>,
 }
@@ -639,6 +710,7 @@ pub fn render_sidebar(
                         theme,
                         store,
                         props.collapsed_parent_threads,
+                        props.peer_host_groups,
                         cx,
                     ))
                 })
@@ -652,6 +724,85 @@ pub fn render_sidebar(
                     ))
                 }),
         )
+        // Compact multi-host pairing & shared-workspace entry strip (`M6-06`)
+        .child({
+            let active_peers = store.paired_peers.iter().filter(|p| !p.revoked).count();
+            let shared_ws = store.shared_workspaces.iter().filter(|w| w.enabled).count();
+            div()
+                .px(px(10.))
+                .pt(px(6.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("btn-sidebar-open-peer-manager")
+                        .h(px(28.))
+                        .px(px(9.))
+                        .rounded(theme.r_md)
+                        .cursor_pointer()
+                        .bg(if active_peers > 0 {
+                            theme.accent_soft
+                        } else {
+                            theme.inset
+                        })
+                        .border_1()
+                        .border_color(if active_peers > 0 {
+                            theme.brand.opacity(0.38)
+                        } else {
+                            theme.line
+                        })
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_peer_manager_modal(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w(px(0.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Globe.path())
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(if active_peers > 0 {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.text_faint
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if active_peers > 0 {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .truncate()
+                                        .child(if active_peers > 0 {
+                                            format!("多主机 · {active_peers} 台 / {shared_ws} 共享")
+                                        } else {
+                                            "多主机联动 · 配对与共享".to_string()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0()
+                                .child("管理"),
+                        ),
+                )
+        })
         // Compact background host mode status & quick toggle strip (`M5-04` / `M5-05`)
         .child({
             let bg_mode = store.background_host_mode;
@@ -793,135 +944,670 @@ fn render_threads_body(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     collapsed_parents: &BTreeSet<String>,
+    peer_host_groups: &PeerHostGroupState,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let needs_you = store.needs_you_threads();
     let groups = store.filtered_workspace_groups();
     let show_needs_you = !store.filter.inbox_only && !needs_you.is_empty();
+    let local_expanded = !peer_host_groups.local_collapsed;
+    let local_host_short = store
+        .local_host_identity
+        .as_ref()
+        .map(|id| format_short_host_tag(&id.host_id));
+    let local_total_threads: usize = groups.iter().map(|g| g.threads.len()).sum();
 
     div()
         .flex()
         .flex_col()
-        .gap(px(12.))
-        .when(show_needs_you, |col| {
-            col.child(render_needs_you_section(theme, store, &needs_you, cx))
-        })
-        .when(groups.is_empty(), |col| {
-            col.child(render_empty_filter_notice(theme, store, cx))
-        })
-        .children(groups.into_iter().map(|group| {
-            let ws = group.workspace;
-            let ws_id = ws.id.clone();
-            let ws_name = ws.name.clone();
-            let ws_badge = ws.short_badge.clone();
-            let thread_count = group.threads.len();
-
+        .gap(px(10.))
+        // Top-level "本机" host group (default expanded, M6-06)
+        .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                // Workspace directory group header
+                .gap(px(8.))
                 .child(
                     div()
+                        .id("btn-host-group-local")
                         .px(px(8.))
                         .h(px(26.))
+                        .rounded(theme.r_sm)
+                        .cursor_pointer()
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.bg(theme.hover))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(7.))
+                        .gap(px(6.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_local_host_group(cx);
+                        }))
                         .child(
-                            div()
-                                .w(px(18.))
-                                .h(px(18.))
-                                .rounded(theme.r_xs)
-                                .bg(theme.accent_soft)
-                                .border_1()
-                                .border_color(theme.line)
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                            svg()
+                                .path(if local_expanded {
+                                    IconName::ChevronDown.path()
+                                } else {
+                                    IconName::ChevronRight.path()
+                                })
+                                .size(px(11.))
                                 .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme.accent_ink)
-                                        .child(ws_badge),
-                                ),
+                                .text_color(theme.text_faint),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .text_size(px(theme.typo.ui_sm_size))
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded_full()
+                                .bg(theme.good)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .truncate()
-                                .child(ws_name),
+                                .child("本机"),
                         )
-                        .child(
+                        .when_some(local_host_short, |row, tag| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .font(theme.fonts.mono_font.clone())
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_faint)
+                                    .truncate()
+                                    .child(tag),
+                            )
+                        })
+                        .when(store.local_host_identity.is_none(), |row| row.child(div().flex_1()))
+                        .child(neutral_count_pill(theme, local_total_threads)),
+                )
+                .when(local_expanded, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .when(show_needs_you, |inner| {
+                                inner.child(render_needs_you_section(theme, store, &needs_you, cx))
+                            })
+                            .when(groups.is_empty(), |inner| {
+                                inner.child(render_empty_filter_notice(theme, store, cx))
+                            })
+                            .children(groups.into_iter().map(|group| {
+                                let ws = group.workspace;
+                                let ws_id = ws.id.clone();
+                                let ws_name = ws.name.clone();
+                                let ws_badge = ws.short_badge.clone();
+                                let thread_count = group.threads.len();
+
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    // Workspace directory group header
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .h(px(26.))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                                    .rounded(theme.r_xs)
+                                                    .bg(theme.accent_soft)
+                                                    .border_1()
+                                                    .border_color(theme.line)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(theme.accent_ink)
+                                                            .child(ws_badge),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(px(theme.typo.ui_sm_size))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text)
+                                                    .truncate()
+                                                    .child(ws_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "btn-ws-new-{ws_id}"
+                                                    )))
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .rounded(theme.r_xs)
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.start_new_thread(
+                                                                Some(ws_id.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::Plus.path())
+                                                            .size(px(12.))
+                                                            .text_color(theme.text_faint),
+                                                    ),
+                                            )
+                                            .child(neutral_count_pill(theme, thread_count)),
+                                    )
+                                    .children({
+                                        let tree_nodes = build_sidebar_thread_tree(
+                                            &group.threads,
+                                            collapsed_parents,
+                                        );
+                                        tree_nodes.into_iter().map(|node| {
+                                            let is_selected = store.active_remote_thread.is_none()
+                                                && store.active_thread_id.as_deref()
+                                                    == Some(node.thread.id.as_str());
+                                            render_thread_row(
+                                                theme,
+                                                &node,
+                                                is_selected,
+                                                store.filter.inbox_only,
+                                                cx,
+                                            )
+                                        })
+                                    })
+                            }))
+                            .when(store.search_has_more, |inner| {
+                                let loaded = store
+                                    .sqlite_search_result_ids
+                                    .as_ref()
+                                    .map_or(store.threads.len(), Vec::len);
+                                let total = store.search_total_matches;
+                                inner.child(
+                                    div()
+                                        .id("btn-load-more-threads")
+                                        .h(px(30.))
+                                        .px(px(10.))
+                                        .rounded(theme.r_md)
+                                        .bg(theme.inset)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.load_more_search_results(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.accent_ink)
+                                                .child(format!("加载更多会话（{loaded}/{total}）")),
+                                        ),
+                                )
+                            }),
+                    )
+                }),
+        )
+        // Paired remote Windows host groups (default collapsed; on-demand paginated load on expand, M6-06)
+        .when(!store.paired_peers.is_empty(), |col| {
+            col.children(store.paired_peers.iter().enumerate().map(|(idx, peer)| {
+                render_remote_host_group(theme, store, peer, idx, peer_host_groups, cx)
+            }))
+        })
+}
+
+fn render_remote_host_group(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    peer: &workbench_core::peer::PairedPeerRecord,
+    idx: usize,
+    peer_host_groups: &PeerHostGroupState,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let host_id = peer.host_id.clone();
+    let host_toggle = host_id.clone();
+    let host_refresh = host_id.clone();
+    let host_retry = host_id.clone();
+    let host_more = host_id.clone();
+    let expanded = peer_host_groups.is_remote_expanded(&host_id);
+    let status = store.peer_connection_status(peer);
+    let transport = infer_peer_transport_kind(peer);
+    let host_state = store.remote_host_states.get(&host_id);
+    let loading = host_state.is_some_and(|s| s.loading);
+    let last_error = host_state.and_then(|s| s.last_error.clone());
+    let has_more = host_state.is_some_and(|s| s.has_more);
+    let next_cursor = host_state.and_then(|s| s.next_cursor.clone());
+    let filtered_threads: Vec<&RemoteThreadSummary> = host_state
+        .map(|s| filter_remote_threads(&s.threads, &store.filter.search_query))
+        .unwrap_or_default();
+
+    div()
+        .id(SharedString::from(format!("remote-host-group-{idx}")))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .id(SharedString::from(format!("btn-host-group-remote-{idx}")))
+                .px(px(8.))
+                .h(px(28.))
+                .rounded(theme.r_sm)
+                .cursor_pointer()
+                .bg(if expanded { theme.raised } else { theme.inset })
+                .border_1()
+                .border_color(if peer.revoked {
+                    theme.bad.opacity(0.35)
+                } else if expanded {
+                    theme.brand.opacity(0.35)
+                } else {
+                    theme.line
+                })
+                .hover(|s| s.bg(theme.hover))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_remote_host_group(host_toggle.clone(), cx);
+                }))
+                .child(
+                    svg()
+                        .path(if expanded {
+                            IconName::ChevronDown.path()
+                        } else {
+                            IconName::ChevronRight.path()
+                        })
+                        .size(px(11.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_faint),
+                )
+                .child(render_peer_status_dot(theme, status))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if peer.revoked {
+                            theme.text_faint
+                        } else {
+                            theme.text
+                        })
+                        .truncate()
+                        .child(peer.display_name.clone()),
+                )
+                .child(render_transport_badge(theme, transport))
+                .child(render_peer_status_pill(theme, status))
+                .when(expanded && !peer.revoked, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("btn-refresh-remote-host-{idx}")))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded(theme.r_xs)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_remote_host_threads(host_refresh.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::RotateCcw.path())
+                                    .size(px(10.))
+                                    .text_color(theme.text_faint),
+                            ),
+                    )
+                }),
+        )
+        .when(expanded, |col| {
+            col.child(
+                div()
+                    .pl(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .when(peer.revoked, |inner| {
+                        inner.child(
                             div()
-                                .id(SharedString::from(format!("btn-ws-new-{ws_id}")))
-                                .w(px(20.))
-                                .h(px(20.))
-                                .rounded(theme.r_xs)
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(theme.r_sm)
+                                .bg(theme.bad.opacity(0.08))
+                                .border_1()
+                                .border_color(theme.bad.opacity(0.3))
+                                .text_size(px(10.5))
+                                .text_color(theme.bad)
+                                .child("该主机已吊销，请在「多主机联动」中恢复或解除配对。"),
+                        )
+                    })
+                    .when(!peer.revoked && loading && filtered_threads.is_empty(), |inner| {
+                        inner.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(7.))
+                                .rounded(theme.r_sm)
+                                .bg(theme.inset)
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .child("正在按需拉取远程会话…"),
+                        )
+                    })
+                    .when_some(last_error.filter(|_| !peer.revoked), |inner, err| {
+                        inner.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(theme.r_sm)
+                                .bg(theme.bad.opacity(0.09))
+                                .border_1()
+                                .border_color(theme.bad.opacity(0.32))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(10.))
+                                        .text_color(theme.bad)
+                                        .truncate()
+                                        .child(err),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-retry-remote-host-{idx}"
+                                        )))
+                                        .px(px(6.))
+                                        .h(px(18.))
+                                        .rounded(theme.r_xs)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_remote_host_threads(
+                                                host_retry.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(theme.text_muted)
+                                                .child("重试"),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(
+                        !peer.revoked
+                            && !loading
+                            && status == PeerConnectionStatus::Online
+                            && filtered_threads.is_empty(),
+                        |inner| {
+                            inner.child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .rounded(theme.r_sm)
+                                    .bg(theme.inset)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_faint)
+                                    .child("该主机共享工作区暂无匹配会话"),
+                            )
+                        },
+                    )
+                    .children(filtered_threads.into_iter().enumerate().map(|(row_idx, rt)| {
+                        let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
+                            v.host_id == rt.host_id && v.summary.thread_id == rt.thread_id
+                        });
+                        render_remote_thread_row(
+                            theme,
+                            rt,
+                            &peer.display_name,
+                            idx,
+                            row_idx,
+                            is_selected,
+                            cx,
+                        )
+                    }))
+                    .when(has_more && !peer.revoked, |inner| {
+                        let cursor_arg = next_cursor.clone();
+                        inner.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "btn-load-more-remote-host-{idx}"
+                                )))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(theme.r_sm)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_new_thread(Some(ws_id.clone()), window, cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_more_remote_host_threads(
+                                        host_more.clone(),
+                                        cursor_arg.clone(),
+                                        cx,
+                                    );
                                 }))
                                 .child(
-                                    svg()
-                                        .path(IconName::Plus.path())
-                                        .size(px(12.))
-                                        .text_color(theme.text_faint),
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.accent_ink)
+                                        .child(if loading {
+                                            "加载中…"
+                                        } else {
+                                            "加载更多远程会话"
+                                        }),
                                 ),
                         )
-                        .child(neutral_count_pill(theme, thread_count)),
-                )
-                .children({
-                    let tree_nodes = build_sidebar_thread_tree(&group.threads, collapsed_parents);
-                    tree_nodes.into_iter().map(|node| {
-                        let is_selected =
-                            store.active_thread_id.as_deref() == Some(node.thread.id.as_str());
-                        render_thread_row(theme, &node, is_selected, store.filter.inbox_only, cx)
-                    })
-                })
-        }))
-        .when(store.search_has_more, |col| {
-            let loaded = store
-                .sqlite_search_result_ids
-                .as_ref()
-                .map_or(store.threads.len(), Vec::len);
-            let total = store.search_total_matches;
-            col.child(
-                div()
-                    .id("btn-load-more-threads")
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(theme.r_md)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.load_more_search_results(cx);
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.caption_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.accent_ink)
-                            .child(format!("加载更多会话（{loaded}/{total}）")),
-                    ),
+                    }),
             )
         })
+        .into_any_element()
+}
+
+fn render_remote_thread_row(
+    theme: &GpuiTheme,
+    remote: &RemoteThreadSummary,
+    host_display_name: &str,
+    host_idx: usize,
+    row_idx: usize,
+    is_selected: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let host_id = remote.host_id.clone();
+    let thread_id = remote.thread_id.clone();
+    let sw_id = remote.shared_workspace_id.clone();
+    let host_down = host_id.clone();
+    let tid_down = thread_id.clone();
+    let sw_down = sw_id.clone();
+    let host_click = host_id.clone();
+    let tid_click = thread_id.clone();
+    let sw_click = sw_id.clone();
+
+    let thread_ref = remote.to_reference();
+    let ctx_ref = thread_ref.clone();
+    let drag_theme = theme.clone();
+    let drag_host_label = host_display_name.to_string();
+    let weak_shell = cx.weak_entity();
+    let has_pending = remote.pending_interaction_count > 0;
+    let subtitle = format!("{} · {}", remote.shared_workspace_id, remote.updated_label);
+
+    div()
+        .id(SharedString::from(format!(
+            "remote-thread-row-{host_idx}-{row_idx}"
+        )))
+        .w_full()
+        .px(px(9.))
+        .py(px(7.))
+        .rounded(if is_selected { theme.r_lg } else { theme.r_sm })
+        .cursor_pointer()
+        .border_1()
+        .border_color(if is_selected {
+            theme.brand.opacity(0.42)
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .when(is_selected, |el| el.bg(theme.active))
+        .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_remote_sidebar_row_press(
+                    host_down.clone(),
+                    tid_down.clone(),
+                    sw_down.clone(),
+                    event.position,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(
+            DraggedThreadRef(thread_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                let host_label = drag_host_label.clone();
+                cx.new(|_| {
+                    ThreadDragPreview::with_host_label(
+                        dragged.0.clone(),
+                        Some(host_label),
+                        drag_theme.clone(),
+                    )
+                })
+            },
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !this.should_suppress_remote_sidebar_row_click(&host_click, &tid_click) {
+                this.open_remote_thread(
+                    host_click.clone(),
+                    tid_click.clone(),
+                    Some(sw_click.clone()),
+                    window,
+                    cx,
+                );
+            }
+        }))
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(render_thread_state_dot(theme, &remote.state, has_pending))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(if is_selected {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_selected {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .truncate()
+                        .child(remote.title.clone()),
+                ),
+        )
+        .child(
+            div()
+                .pl(px(12.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .px(px(4.))
+                        .h(px(14.))
+                        .rounded(theme.r_xs)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(theme.text_faint)
+                                .child(remote.harness.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(10.))
+                        .text_color(theme.text_faint)
+                        .truncate()
+                        .child(subtitle),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_needs_you_section(
@@ -1417,6 +2103,35 @@ pub fn render_thread_context_menu(
                                         .child(menu.reference.harness.label()),
                                 ),
                         )
+                        .when_some(
+                            menu.reference
+                                .host_id
+                                .as_deref()
+                                .filter(|_| menu.reference.is_remote()),
+                            |row, host_id| {
+                                row.child(
+                                    div()
+                                        .px(px(4.))
+                                        .h(px(14.))
+                                        .rounded(theme.r_xs)
+                                        .bg(theme.accent_soft)
+                                        .border_1()
+                                        .border_color(theme.brand.opacity(0.35))
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .text_color(theme.accent_ink)
+                                                .child(format!(
+                                                    "@{}",
+                                                    format_short_host_tag(host_id)
+                                                )),
+                                        ),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1721,6 +2436,10 @@ fn render_projects_body(
             let is_active = store.active_workspace_id == ws.id;
             let ws_id_select = ws.id.clone();
             let ws_id_new = ws.id.clone();
+            let ws_id_share = ws.id.clone();
+            let shared_entry = store.shared_workspace_for_project(&ws.id);
+            let is_shared = shared_entry.is_some_and(|e| e.enabled);
+            let shared_id_opt = shared_entry.map(|e| e.shared_workspace_id.clone());
             let thread_count = store.thread_count_for_workspace(&ws.id);
             let pending_count = store.pending_count_for_workspace(&ws.id);
 
@@ -1847,9 +2566,68 @@ fn render_projects_body(
                                     format!("{thread_count} 条会话 · {}", ws.last_active_label)
                                 }),
                         )
-                        .when(pending_count > 0, |row| {
-                            row.child(inbox_count_pill(theme, pending_count, false))
-                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-project-share-{}",
+                                            ws.id
+                                        )))
+                                        .px(px(6.))
+                                        .h(px(19.))
+                                        .rounded(theme.r_xs)
+                                        .bg(if is_shared {
+                                            theme.good.opacity(0.16)
+                                        } else {
+                                            theme.inset
+                                        })
+                                        .border_1()
+                                        .border_color(if is_shared {
+                                            theme.good.opacity(0.42)
+                                        } else {
+                                            theme.line
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_shared_workspace_enabled(
+                                                ws_id_share.clone(),
+                                                shared_id_opt.clone(),
+                                                !is_shared,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if is_shared {
+                                                    theme.good_ink
+                                                } else {
+                                                    theme.text_faint
+                                                })
+                                                .child(if is_shared {
+                                                    "已共享"
+                                                } else {
+                                                    "共享白名单"
+                                                }),
+                                        ),
+                                )
+                                .when(pending_count > 0, |row| {
+                                    row.child(inbox_count_pill(theme, pending_count, false))
+                                }),
+                        ),
                 )
         }))
 }
@@ -2124,5 +2902,97 @@ mod tests {
             .expect("remove succeeds");
         assert_eq!(p2.version, 2);
         assert!(p2.references.is_empty());
+    }
+
+    #[test]
+    fn sidebar_host_groups_default_collapsed_and_trigger_on_demand_load_only_on_expand() {
+        let mut groups = PeerHostGroupState::new();
+        // Local host defaults to expanded; all paired remote hosts default to collapsed (zero prefetch).
+        assert!(!groups.local_collapsed);
+        assert!(!groups.is_remote_expanded("wb-office"));
+        assert!(groups.expanded_remote_host_ids().is_empty());
+
+        // Clicking a remote host header expands it and returns `true` (on-demand LoadRemoteHostThreads).
+        assert!(groups.toggle_remote_host("wb-office"));
+        assert!(groups.is_remote_expanded("wb-office"));
+        assert_eq!(groups.expanded_remote_host_ids(), vec!["wb-office".to_string()]);
+
+        // Clicking again collapses it and returns `false` (no load).
+        assert!(!groups.toggle_remote_host("wb-office"));
+        assert!(!groups.is_remote_expanded("wb-office"));
+
+        // Local host group toggles independently.
+        assert!(!groups.toggle_local());
+        assert!(groups.local_collapsed);
+        assert!(groups.toggle_local());
+        assert!(!groups.local_collapsed);
+
+        // Search filtering over remote host threads matches title & shared_workspace_id.
+        let r1 = RemoteThreadSummary {
+            host_id: "wb-office".into(),
+            shared_workspace_id: "sws-backend".into(),
+            thread_id: "rthr-1".into(),
+            title: "修复 mTLS 证书校验".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1000,
+            total_transcript_items: 4,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let r2 = RemoteThreadSummary {
+            shared_workspace_id: "sws-frontend".into(),
+            thread_id: "rthr-2".into(),
+            title: "调整左栏折叠动画".into(),
+            ..r1.clone()
+        };
+        let all = vec![r1, r2];
+        assert_eq!(filter_remote_threads(&all, "").len(), 2);
+        let matched = filter_remote_threads(&all, "mtls");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].thread_id, "rthr-1");
+        let matched_ws = filter_remote_threads(&all, "sws-frontend");
+        assert_eq!(matched_ws.len(), 1);
+        assert_eq!(matched_ws[0].thread_id, "rthr-2");
+
+        // Pairing countdown & fingerprint formatting helpers.
+        let (label, expired) = peer_panel::format_pairing_countdown(65_000, 10_000);
+        assert!(!expired);
+        assert_eq!(label, "剩余 55s");
+        let (exp_label, is_exp) = peer_panel::format_pairing_countdown(10_000, 10_001);
+        assert!(is_exp);
+        assert_eq!(exp_label, "已过期");
+        let short_fp = peer_panel::format_short_fingerprint(&"a1b2c3d4".repeat(8));
+        assert!(short_fp.contains('…'));
+        assert!(short_fp.starts_with("a1b2c3d4a1b2"));
+    }
+
+    #[test]
+    fn remote_thread_row_drag_threshold_suppresses_click_and_preserves_gentle_click() {
+        let mut tracker = ThreadDragThresholdTracker::default();
+
+        // 1. Intentional drag >= 6 DIP across remote thread row suppresses open_remote_thread.
+        tracker.begin_remote_press("wb-home".into(), "rthr-9".into(), "sws-1".into(), 20.0, 50.0);
+        assert!(tracker.record_move(28.0, 50.0));
+        tracker.mark_gpui_drag_started();
+        assert!(tracker.should_suppress_remote_click("wb-home", "rthr-9"));
+        assert_eq!(tracker.finish_mouse_up_target(), None);
+
+        // 2. Gentle shaky click (< 6 DIP, not dropped) recovers the remote click target cleanly.
+        tracker.begin_remote_press("wb-home".into(), "rthr-10".into(), "sws-1".into(), 20.0, 50.0);
+        assert!(!tracker.record_move(23.0, 51.0));
+        tracker.mark_gpui_drag_started();
+        assert!(tracker.should_suppress_remote_click("wb-home", "rthr-10"));
+        assert_eq!(
+            tracker.finish_mouse_up_target(),
+            Some(SidebarRowPressTarget::Remote {
+                host_id: "wb-home".into(),
+                thread_id: "rthr-10".into(),
+                shared_workspace_id: "sws-1".into(),
+            })
+        );
     }
 }

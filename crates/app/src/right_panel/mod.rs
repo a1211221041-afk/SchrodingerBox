@@ -297,10 +297,12 @@ fn render_info_tab(
     dpi_pct: i32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let active_thread = store.active_thread();
+    let active_remote = store.active_remote_thread();
+    let active_thread = store.active_display_thread();
     let workspace = store.active_thread_workspace();
     let readings = &store.memory_readings;
-    let active_agy_bg = active_thread
+    let active_agy_bg = store
+        .active_thread()
         .filter(|t| t.harness == HarnessKind::Agy)
         .and_then(|t| store.agy_background_status_for(&t.id));
 
@@ -346,15 +348,30 @@ fn render_info_tab(
         ),
     };
 
-    let ws_name = workspace.map(|w| w.name.as_str()).unwrap_or("未选择工作区");
-    let ws_path = workspace.map(|w| w.path.as_str()).unwrap_or("-");
+    let ws_name = active_remote
+        .map(|r| r.shared_workspace_id.as_str())
+        .or_else(|| workspace.map(|w| w.name.as_str()))
+        .unwrap_or("未选择工作区");
+    let ws_path = if let Some(remote) = active_remote {
+        format!("远程主机 · {} ({})", remote.host_display_name, remote.host_id)
+    } else {
+        workspace
+            .map(|w| w.path.clone())
+            .unwrap_or_else(|| "-".to_string())
+    };
     let active_harness = store.active_harness();
     let harness_label = active_harness.label();
     let reclaim_report = store.process_reclaim_for(active_harness);
-    let native_session_label = active_thread
-        .and_then(|t| t.native_session_id.as_deref())
-        .unwrap_or("未建立");
-    let native_session_file = active_thread
+    let native_session_label = active_remote
+        .map(|r| format!("thread://{}/{}", r.host_id, r.summary.thread_id))
+        .or_else(|| {
+            active_thread
+                .and_then(|t| t.native_session_id.as_deref())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "未建立".to_string());
+    let native_session_file = store
+        .active_thread()
         .and_then(|t| store.native_session_file_for(&t.id));
     let item_count = active_thread.map_or(0, |t| t.transcript.len());
     let (changed_files, changed_add, changed_del) = active_thread
@@ -532,6 +549,8 @@ fn render_info_tab(
             store.background_host_mode,
             cx,
         ))
+        // Multi-host pairing & shared-workspace summary card (`M6-06`)
+        .child(render_multi_host_summary_card(theme, store, cx))
         // Workspace & Harness context card
         .child(
             div()
@@ -573,12 +592,34 @@ fn render_info_tab(
                                 ),
                         ),
                 )
-                .child(info_kv_row(theme, "工作区", ws_name.to_string(), false))
-                .child(info_kv_row(theme, "本地路径", ws_path.to_string(), true))
                 .child(info_kv_row(
                     theme,
-                    "原生会话",
-                    native_session_label.to_string(),
+                    if active_remote.is_some() {
+                        "共享工作区"
+                    } else {
+                        "工作区"
+                    },
+                    ws_name.to_string(),
+                    false,
+                ))
+                .child(info_kv_row(
+                    theme,
+                    if active_remote.is_some() {
+                        "所属主机"
+                    } else {
+                        "本地路径"
+                    },
+                    ws_path,
+                    true,
+                ))
+                .child(info_kv_row(
+                    theme,
+                    if active_remote.is_some() {
+                        "规范 URI"
+                    } else {
+                        "原生会话"
+                    },
+                    native_session_label,
                     true,
                 ))
                 .when_some(native_session_file, |card, path| {
@@ -799,6 +840,108 @@ fn render_changes_tab(
                 true,
             )
         }))
+}
+
+fn render_multi_host_summary_card(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let active_peers = store.paired_peers.iter().filter(|p| !p.revoked).count();
+    let total_peers = store.paired_peers.len();
+    let enabled_shared = store.shared_workspaces.iter().filter(|w| w.enabled).count();
+    let local_id = store
+        .local_host_identity
+        .as_ref()
+        .map(|id| id.host_id.clone())
+        .unwrap_or_else(|| "待初始化".to_string());
+
+    div()
+        .id("card-multi-host-summary")
+        .rounded(theme.r_lg)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::Globe.path())
+                                .size(px(13.))
+                                .text_color(theme.accent_ink),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("多主机联动（Tailscale / mTLS）"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .h(px(18.))
+                        .rounded(theme.r_xs)
+                        .bg(theme.accent_soft)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.accent_ink)
+                                .child(format!("{active_peers}/{total_peers} 主机")),
+                        ),
+                ),
+        )
+        .child(info_kv_row(theme, "本机 ID", local_id, true))
+        .child(info_kv_row(
+            theme,
+            "共享白名单",
+            format!("{enabled_shared} 个本机工作区已开放"),
+            false,
+        ))
+        .child(
+            div()
+                .id("btn-right-panel-open-peer-manager")
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(theme.r_md)
+                .bg(theme.panel)
+                .border_1()
+                .border_color(theme.line)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_peer_manager_modal(window, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.accent_ink)
+                        .child("管理配对码、远程主机与共享工作区"),
+                ),
+        )
 }
 
 fn render_background_host_mode_card(

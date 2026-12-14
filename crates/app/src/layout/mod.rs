@@ -31,7 +31,8 @@ use workbench_core::model::{
     WorkbenchStore, append_excerpt_to_draft_text, decide_composer_enter_action,
     format_manual_thread_excerpt_block,
 };
-use workbench_core::store::truncate_utf8_bytes;
+use workbench_core::peer::IssuedPairingCode;
+use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
 use workbench_core::replay::{
     M1StressBenchReport, ReplayBenchStats, ReplayScenario, STRESS_LARGE_DIFF_MIN_BYTES,
@@ -43,8 +44,9 @@ use crate::AutomationConfig;
 use crate::composer::{ComposerPopupMenu, DraggedThreadRef};
 use crate::right_panel::{RightPanelRenderProps, render_right_panel};
 use crate::sidebar::{
-    SidebarRenderProps, ThreadContextMenuState, ThreadDragThresholdTracker, render_sidebar,
-    render_thread_context_menu,
+    PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, SidebarRenderProps,
+    SidebarRowPressTarget, ThreadContextMenuState, ThreadDragThresholdTracker,
+    render_peer_manager_modal, render_sidebar, render_thread_context_menu,
 };
 use crate::theme::{GpuiTheme, apply_theme_mode};
 use crate::thread::{ThreadSheetProps, TranscriptController, render_thread_sheet};
@@ -112,9 +114,15 @@ pub struct WorkbenchShell {
     memory_reports_seen: u64,
     search_input: Entity<InputState>,
     workspace_path_input: Entity<InputState>,
+    pairing_code_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
     composer_menu: Option<ComposerPopupMenu>,
     collapsed_parent_threads: BTreeSet<String>,
+    peer_host_groups: PeerHostGroupState,
+    peer_manager_open: bool,
+    issued_pairing_code: Option<IssuedPairingCode>,
+    peer_modal_feedback: Option<PeerModalFeedback>,
+    peer_countdown_task: Option<Task<()>>,
     thread_context_menu: Option<ThreadContextMenuState>,
     drag_tracker: ThreadDragThresholdTracker,
     question_inputs: BTreeMap<String, Entity<InputState>>,
@@ -196,6 +204,11 @@ impl WorkbenchShell {
                 .placeholder(r"输入本地路径，如 D:\Projects\demo")
                 .clean_on_escape()
         });
+        let pairing_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴对端 wbpair1:... 配对码")
+                .clean_on_escape()
+        });
         let composer_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("输入任务或指令…")
@@ -217,6 +230,17 @@ impl WorkbenchShell {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
                         this.submit_local_workspace(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &pairing_code_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.submit_pairing_code(window, cx);
                     }
                     _ => {}
                 },
@@ -416,9 +440,15 @@ impl WorkbenchShell {
             memory_reports_seen: 0,
             search_input,
             workspace_path_input,
+            pairing_code_input,
             composer_textarea,
             composer_menu: None,
             collapsed_parent_threads: BTreeSet::new(),
+            peer_host_groups: PeerHostGroupState::new(),
+            peer_manager_open: false,
+            issued_pairing_code: None,
+            peer_modal_feedback: None,
+            peer_countdown_task: None,
             thread_context_menu: None,
             drag_tracker: ThreadDragThresholdTracker::default(),
             question_inputs,
@@ -500,11 +530,11 @@ impl WorkbenchShell {
     }
 
     fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
-        let active_id = self.store.active_thread_id.clone();
-        if self.store.draft_for(active_id.as_deref()) == text {
+        let active_key = self.store.active_composer_draft_key();
+        if self.store.draft_for(active_key.as_deref()) == text {
             return;
         }
-        let payload = self.store.set_draft_text(active_id.as_deref(), text);
+        let payload = self.store.set_draft_text(active_key.as_deref(), text);
         if self.core_handle.is_some() {
             self.schedule_draft_save(payload, cx);
         }
@@ -569,18 +599,18 @@ impl WorkbenchShell {
     }
 
     /// Attaches `reference` as a deduplicated Thread Reference Chip to the currently active
-    /// composer draft (`M4-07`/`M4-08`) without changing `active_thread_id`, touching
-    /// `composer_textarea`, or interrupting IME composition.
+    /// composer draft (local or remote thread, `M4-07`/`M4-08`/`M6-06`) without changing
+    /// active thread, touching `composer_textarea`, or interrupting IME composition.
     pub fn attach_reference_to_active_composer(
         &mut self,
         reference: ThreadReference,
         cx: &mut Context<Self>,
     ) {
         self.thread_context_menu = None;
-        let active_id = self.store.active_thread_id.clone();
+        let active_key = self.store.active_composer_draft_key();
         if let Some(payload) = self
             .store
-            .attach_draft_reference(active_id.as_deref(), reference)
+            .attach_draft_reference(active_key.as_deref(), reference)
             && self.core_handle.is_some()
         {
             self.schedule_draft_save(payload, cx);
@@ -588,7 +618,7 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Handles a GPUI `.on_drop::<DraggedThreadRef>` onto the composer dock (`M4-08`).
+    /// Handles a GPUI `.on_drop::<DraggedThreadRef>` onto the composer dock (`M4-08`/`M6-06`).
     pub fn drop_thread_reference_into_composer(
         &mut self,
         reference: ThreadReference,
@@ -598,11 +628,13 @@ impl WorkbenchShell {
         self.attach_reference_to_active_composer(reference, cx);
     }
 
-    /// Removes one Thread Reference Chip by URI from the active composer draft (`M4-08`)
+    /// Removes one Thread Reference Chip by URI from the active composer draft (`M4-08`/`M6-06`)
     /// without touching `composer_textarea` or interrupting IME composition.
     pub fn remove_draft_reference(&mut self, uri: String, cx: &mut Context<Self>) {
-        let active_id = self.store.active_thread_id.clone();
-        if let Some(payload) = self.store.remove_draft_reference(active_id.as_deref(), &uri)
+        let active_key = self.store.active_composer_draft_key();
+        if let Some(payload) = self
+            .store
+            .remove_draft_reference(active_key.as_deref(), &uri)
             && self.core_handle.is_some()
         {
             self.schedule_draft_save(payload, cx);
@@ -611,7 +643,7 @@ impl WorkbenchShell {
     }
 
     /// Requests a strictly byte-bounded read-only excerpt for `reference` and inserts it into the
-    /// active composer draft without disrupting IME composition (`M4-09`).
+    /// active composer draft without disrupting IME composition (`M4-09`/`M6-06`).
     pub fn request_insert_thread_reference_excerpt(
         &mut self,
         reference: ThreadReference,
@@ -621,13 +653,44 @@ impl WorkbenchShell {
         if self.composer_textarea.read(cx).is_composing() {
             return;
         }
-        let target_draft_key = DraftPayload::draft_key_for(self.store.active_thread_id.as_deref());
+        let active_key = self.store.active_composer_draft_key();
+        let target_draft_key = DraftPayload::draft_key_for(active_key.as_deref());
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::ExtractThreadReferenceExcerpt {
                 target_draft_key,
                 reference,
                 max_bytes: DEFAULT_MANUAL_EXCERPT_MAX_BYTES,
             });
+            cx.notify();
+            return;
+        }
+
+        // In-memory / offline remote fallback without CoreRuntime:
+        if reference.is_remote() {
+            if let Some((snippet, item_seq, truncated)) = self
+                .store
+                .extract_cached_remote_excerpt(&reference, DEFAULT_MANUAL_EXCERPT_MAX_BYTES)
+            {
+                let excerpt = ThreadReferenceExcerpt {
+                    target_draft_key,
+                    thread_id: reference.thread_id.clone(),
+                    uri: reference.canonical_uri(),
+                    title: reference.title.clone(),
+                    harness: reference.harness,
+                    byte_len: snippet.len(),
+                    excerpt: snippet,
+                    item_seq,
+                    truncated,
+                    available: true,
+                    unavailable_reason: Some("对端离线，已从本地缓存视图插入受限摘录".into()),
+                };
+                self.apply_thread_reference_excerpt_ready(excerpt, window, cx);
+            } else {
+                self.last_core_error = Some(format!(
+                    "远端主机 '{}' 离线或未连通，且本地无该会话缓存摘录",
+                    reference.host_id.as_deref().unwrap_or("remote")
+                ));
+            }
             cx.notify();
             return;
         }
@@ -689,8 +752,8 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let active_id = self.store.active_thread_id.clone();
-        let active_key = DraftPayload::draft_key_for(active_id.as_deref());
+        let active_key_opt = self.store.active_composer_draft_key();
+        let active_key = DraftPayload::draft_key_for(active_key_opt.as_deref());
         if excerpt.target_draft_key != active_key {
             return false;
         }
@@ -705,6 +768,9 @@ impl WorkbenchShell {
         if self.composer_textarea.read(cx).is_composing() {
             return false;
         }
+        if let Some(notice) = excerpt.unavailable_reason {
+            self.last_core_error = Some(notice);
+        }
         let block = format_manual_thread_excerpt_block(
             &excerpt.title,
             &excerpt.uri,
@@ -713,7 +779,9 @@ impl WorkbenchShell {
         );
         let current_text = self.composer_textarea.read(cx).value().to_string();
         let merged = append_excerpt_to_draft_text(&current_text, &block);
-        let payload = self.store.set_draft_text(active_id.as_deref(), merged.clone());
+        let payload = self
+            .store
+            .set_draft_text(active_key_opt.as_deref(), merged.clone());
         if self.core_handle.is_some() {
             self.schedule_draft_save(payload, cx);
         }
@@ -740,6 +808,26 @@ impl WorkbenchShell {
         );
     }
 
+    pub fn begin_remote_sidebar_row_press(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thread_context_menu.take().is_some() {
+            cx.notify();
+        }
+        self.drag_tracker.begin_remote_press(
+            host_id,
+            thread_id,
+            shared_workspace_id,
+            f32::from(position.x),
+            f32::from(position.y),
+        );
+    }
+
     pub fn mark_sidebar_drag_started(&mut self) {
         self.drag_tracker.mark_gpui_drag_started();
     }
@@ -748,19 +836,46 @@ impl WorkbenchShell {
         self.drag_tracker.should_suppress_click(thread_id)
     }
 
+    pub fn should_suppress_remote_sidebar_row_click(&self, host_id: &str, thread_id: &str) -> bool {
+        self.drag_tracker
+            .should_suppress_remote_click(host_id, thread_id)
+    }
+
     fn on_search_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
         self.store.set_search_query(query.clone());
         if self.core_handle.is_some() {
             let inbox_only = self.store.filter.inbox_only;
+            let expanded_hosts = self.peer_host_groups.expanded_remote_host_ids();
             self.search_debounce_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(SEARCH_QUERY_DEBOUNCE).await;
                 let _ = weak.update(cx, |this, _| {
                     this.dispatch_core_command(UiCommand::SearchThreads {
-                        query,
+                        query: query.clone(),
                         inbox_only,
                         page: 0,
                         page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
                     });
+                    // Only re-query remote hosts that the user has explicitly expanded (never collapsed ones).
+                    let trimmed = query.trim();
+                    let remote_search = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    for host_id in expanded_hosts {
+                        let is_revoked = this
+                            .store
+                            .paired_peers
+                            .iter()
+                            .find(|p| p.host_id == host_id)
+                            .is_none_or(|p| p.revoked);
+                        if !is_revoked {
+                            this.store.mark_remote_host_loading(&host_id);
+                            this.dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                                host_id,
+                                shared_workspace_id: None,
+                                search: remote_search.clone(),
+                                cursor: None,
+                                limit: 20,
+                            });
+                        }
+                    }
                 });
             }));
         }
@@ -1325,26 +1440,169 @@ impl WorkbenchShell {
                 self.store.set_local_host_identity(identity);
                 true
             }
-            CoreEvent::PairingCodeGenerated(_) => true,
-            CoreEvent::PeerPaired { peers, .. }
-            | CoreEvent::PairedPeersLoaded(peers)
-            | CoreEvent::PairedPeerRevocationUpdated { peers, .. } => {
+            CoreEvent::PairingCodeGenerated(issued) => {
+                self.issued_pairing_code = Some(issued);
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(
+                    "已生成一次性配对码（10 分钟有效，单次消费防重放）".into(),
+                ));
+                self.ensure_peer_countdown_task(cx);
+                true
+            }
+            CoreEvent::PeerPaired { peer, peers } => {
+                let name = peer.display_name.clone();
+                self.store.set_paired_peers(peers);
+                self.pairing_code_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(format!(
+                    "已配对远程主机「{name}」并固定 mTLS 证书指纹"
+                )));
+                true
+            }
+            CoreEvent::PairedPeersLoaded(peers) => {
                 self.store.set_paired_peers(peers);
                 true
             }
-            CoreEvent::SharedWorkspaceUpdated { workspaces, .. }
-            | CoreEvent::SharedWorkspacesLoaded(workspaces) => {
+            CoreEvent::PairedPeerRevocationUpdated {
+                host_id,
+                revoked,
+                peers,
+            } => {
+                self.store.set_paired_peers(peers);
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(if revoked {
+                    format!("已吊销远程主机 {host_id} 的 mTLS 信任")
+                } else {
+                    format!("已恢复远程主机 {host_id} 的 mTLS 信任")
+                }));
+                true
+            }
+            CoreEvent::PairedPeerRemoved { host_id, peers } => {
+                let was_viewing = self
+                    .store
+                    .active_remote_thread
+                    .as_ref()
+                    .is_some_and(|v| v.host_id == host_id);
+                self.peer_host_groups.remove_remote_host(&host_id);
+                self.store.apply_paired_peer_removed(&host_id, peers);
+                if was_viewing {
+                    self.transcript
+                        .reset_for_thread(self.store.active_display_thread(), None);
+                    self.sync_composer_from_store_draft(window, cx);
+                }
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(format!(
+                    "已解除与远程主机 {host_id} 的配对并吊销信任"
+                )));
+                true
+            }
+            CoreEvent::SharedWorkspaceUpdated {
+                workspace,
+                workspaces,
+            } => {
+                self.store.set_shared_workspaces(workspaces);
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(if workspace.enabled {
+                    format!("已开放共享工作区白名单 ID：{}", workspace.shared_workspace_id)
+                } else {
+                    format!("已停用共享工作区白名单 ID：{}", workspace.shared_workspace_id)
+                }));
+                true
+            }
+            CoreEvent::SharedWorkspacesLoaded(workspaces) => {
                 self.store.set_shared_workspaces(workspaces);
                 true
             }
-            CoreEvent::PeerServerStarted { .. }
-            | CoreEvent::RemoteHostThreadsLoaded(_)
-            | CoreEvent::RemoteThreadOpened { .. }
-            | CoreEvent::RemoteThreadUpdated { .. }
-            | CoreEvent::RemoteThreadResynced { .. }
-            | CoreEvent::RemoteThreadClosed { .. }
-            | CoreEvent::RemoteDelegationsReconciled { .. } => true,
+            CoreEvent::PeerServerStarted { listen_addr, .. } => {
+                self.store.set_peer_server_listen_addr(Some(listen_addr));
+                true
+            }
+            CoreEvent::RemoteHostThreadsLoaded(page) => {
+                self.store.apply_remote_host_threads_loaded(page);
+                true
+            }
+            CoreEvent::RemoteThreadOpened {
+                host_id,
+                thread,
+                snapshot,
+                subscription_id,
+            } => {
+                self.store
+                    .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
+                self.question_inputs.clear();
+                self.question_textareas.clear();
+                self.transcript
+                    .reset_for_thread(self.store.active_display_thread(), None);
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::RemoteThreadUpdated {
+                host_id,
+                thread_id,
+                update,
+                ..
+            } => {
+                if let Some(res) =
+                    self.store
+                        .apply_remote_thread_updated(&host_id, &thread_id, &update)
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                true
+            }
+            CoreEvent::RemoteThreadResynced {
+                host_id,
+                thread_id,
+                items,
+                reason,
+                ..
+            } => {
+                if self
+                    .store
+                    .apply_remote_thread_resynced(&host_id, &thread_id, items, reason)
+                {
+                    self.transcript
+                        .reset_for_thread(self.store.active_display_thread(), None);
+                }
+                true
+            }
+            CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                if self.store.apply_remote_thread_closed(&host_id, &thread_id) {
+                    self.transcript
+                        .reset_for_thread(self.store.active_display_thread(), None);
+                    self.sync_composer_from_store_draft(window, cx);
+                }
+                true
+            }
+            CoreEvent::RemotePromptSubmitted {
+                draft_key,
+                draft_version,
+                ..
+            } => {
+                let cleared = self
+                    .store
+                    .clear_draft_if_version_matches(Some(&draft_key), draft_version);
+                let active_key = self.store.active_composer_draft_key();
+                if cleared
+                    && active_key.as_deref() == Some(draft_key.as_str())
+                    && !self.composer_textarea.read(cx).is_composing()
+                {
+                    self.composer_textarea
+                        .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                }
+                true
+            }
+            CoreEvent::RemoteDelegationsReconciled { .. } => true,
             CoreEvent::Error { operation, message } => {
+                if let Some(host_id) = extract_remote_error_host_id(&operation) {
+                    self.store.mark_remote_host_offline(&host_id, message.clone());
+                }
+                if matches!(
+                    operation.as_str(),
+                    "GeneratePairingCode"
+                        | "ConsumePairingCode"
+                        | "SetPairedPeerRevoked"
+                        | "RemovePairedPeer"
+                        | "SetSharedWorkspaceEnabled"
+                ) {
+                    self.peer_modal_feedback = Some(PeerModalFeedback::Error(message.clone()));
+                }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
             }
@@ -2170,6 +2428,9 @@ impl WorkbenchShell {
     ) {
         self.composer_menu = None;
         self.flush_pending_draft_save();
+        if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
         self.store.start_new_thread(workspace_id.as_deref());
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
@@ -2191,6 +2452,9 @@ impl WorkbenchShell {
     ) {
         self.composer_menu = None;
         self.flush_pending_draft_save();
+        if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
         self.store
             .start_new_thread_with_harness(workspace_id.as_deref(), harness);
         crate::remember_active_thread_id(cx, None);
@@ -2213,12 +2477,16 @@ impl WorkbenchShell {
     ) {
         self.composer_menu = None;
         self.flush_pending_draft_save();
+        let was_remote = self.store.active_remote_thread.is_some();
+        if was_remote && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
         let prev_thread_id = self.store.active_thread_id.clone();
         if self
             .store
             .select_thread(&thread_id, focus_interaction_id.as_deref())
         {
-            let same_thread = prev_thread_id.as_deref() == Some(thread_id.as_str());
+            let same_thread = !was_remote && prev_thread_id.as_deref() == Some(thread_id.as_str());
             if same_thread {
                 if let (Some(thread), Some(target_id)) = (
                     self.store.active_thread(),
@@ -2251,6 +2519,309 @@ impl WorkbenchShell {
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
             cx.notify();
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // M6-06: Multi-host sidebar grouping, pairing modal & remote thread views
+    // -------------------------------------------------------------------------
+
+    pub fn toggle_local_host_group(&mut self, cx: &mut Context<Self>) {
+        self.peer_host_groups.toggle_local();
+        cx.notify();
+    }
+
+    pub fn toggle_remote_host_group(&mut self, host_id: String, cx: &mut Context<Self>) {
+        let now_expanded = self.peer_host_groups.toggle_remote_host(&host_id);
+        let is_revoked = self
+            .store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == host_id)
+            .is_some_and(|p| p.revoked);
+        if now_expanded && !is_revoked {
+            self.refresh_remote_host_threads(host_id, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_remote_host_threads(&mut self, host_id: String, cx: &mut Context<Self>) {
+        let query = self.store.filter.search_query.trim().to_string();
+        let search = (!query.is_empty()).then_some(query);
+        self.store.mark_remote_host_loading(&host_id);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                host_id,
+                shared_workspace_id: None,
+                search,
+                cursor: None,
+                limit: 20,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn load_more_remote_host_threads(
+        &mut self,
+        host_id: String,
+        cursor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.store.filter.search_query.trim().to_string();
+        let search = (!query.is_empty()).then_some(query);
+        self.store.mark_remote_host_loading(&host_id);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                host_id,
+                shared_workspace_id: None,
+                search,
+                cursor,
+                limit: 20,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn open_remote_thread(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+        {
+            return;
+        }
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.flush_pending_draft_save();
+        self.pending_history_anchor = None;
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::OpenRemoteThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                stream_queue_capacity: None,
+            });
+        } else if let Some(summary) = self
+            .store
+            .remote_host_states
+            .get(&host_id)
+            .and_then(|s| s.threads.iter().find(|t| t.thread_id == thread_id))
+            .cloned()
+        {
+            let empty_page = workbench_core::model::TranscriptPage {
+                thread_id: thread_id.clone(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: summary.total_transcript_items,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            };
+            self.store
+                .apply_remote_thread_opened(host_id, summary, empty_page, 1);
+            self.transcript
+                .reset_for_thread(self.store.active_display_thread(), None);
+            self.sync_composer_from_store_draft(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_remote_thread_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_draft_save();
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        if self.store.close_active_remote_thread() {
+            self.transcript
+                .reset_for_thread(self.store.active_display_thread(), None);
+            self.sync_composer_from_store_draft(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_peer_manager_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.peer_manager_open = true;
+        if self.core_handle.is_some() {
+            if self.store.local_host_identity.is_none() {
+                self.dispatch_core_command(UiCommand::GetLocalHostIdentity);
+            }
+            self.dispatch_core_command(UiCommand::ListPairedPeers {
+                include_revoked: true,
+            });
+            self.dispatch_core_command(UiCommand::ListSharedWorkspaces {
+                only_enabled: false,
+            });
+        }
+        self.ensure_peer_countdown_task(cx);
+        let _ = window;
+        cx.notify();
+    }
+
+    pub fn close_peer_manager_modal(&mut self, cx: &mut Context<Self>) {
+        if self.peer_manager_open {
+            self.peer_manager_open = false;
+            self.peer_countdown_task = None;
+            cx.notify();
+        }
+    }
+
+    fn ensure_peer_countdown_task(&mut self, cx: &mut Context<Self>) {
+        if !self.peer_manager_open || self.issued_pairing_code.is_none() {
+            self.peer_countdown_task = None;
+            return;
+        }
+        if self.peer_countdown_task.is_some() {
+            return;
+        }
+        self.peer_countdown_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if !this.peer_manager_open {
+                            this.peer_countdown_task = None;
+                            return false;
+                        }
+                        let active = this
+                            .issued_pairing_code
+                            .as_ref()
+                            .is_some_and(|c| unix_epoch_ms() < c.payload.expires_at_ms);
+                        cx.notify();
+                        if !active {
+                            this.peer_countdown_task = None;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub fn generate_pairing_code(&mut self, cx: &mut Context<Self>) {
+        let display_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Windows-Host".to_string());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::GeneratePairingCode {
+                display_name,
+                endpoints: Vec::new(),
+                relay_url: None,
+                ttl_ms: None,
+            });
+        } else {
+            self.peer_modal_feedback = Some(PeerModalFeedback::Error(
+                "回放模式未连接本地核心运行时，无法签发配对码".into(),
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn submit_pairing_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.pairing_code_input.read(cx).value().trim().to_string();
+        if code.is_empty() {
+            return;
+        }
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ConsumePairingCode { code });
+        } else {
+            self.peer_modal_feedback = Some(PeerModalFeedback::Error(
+                "回放模式未连接本地核心运行时，无法写入配对记录".into(),
+            ));
+            let _ = window;
+        }
+        cx.notify();
+    }
+
+    pub fn set_paired_peer_revoked(
+        &mut self,
+        host_id: String,
+        revoked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetPairedPeerRevoked { host_id, revoked });
+        } else if let Some(peer) = self
+            .store
+            .paired_peers
+            .iter_mut()
+            .find(|p| p.host_id == host_id)
+        {
+            peer.revoked = revoked;
+            let updated = self.store.paired_peers.clone();
+            self.store.set_paired_peers(updated);
+        }
+        cx.notify();
+    }
+
+    pub fn remove_paired_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::RemovePairedPeer { host_id });
+        } else {
+            self.peer_host_groups.remove_remote_host(&host_id);
+            let remaining = self
+                .store
+                .paired_peers
+                .iter()
+                .filter(|p| p.host_id != host_id)
+                .cloned()
+                .collect();
+            self.store.apply_paired_peer_removed(&host_id, remaining);
+        }
+        cx.notify();
+    }
+
+    pub fn set_shared_workspace_enabled(
+        &mut self,
+        project_id: String,
+        shared_workspace_id: Option<String>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetSharedWorkspaceEnabled {
+                project_id,
+                shared_workspace_id,
+                enabled,
+            });
+        } else {
+            let now = unix_epoch_ms();
+            let sw_id = shared_workspace_id.unwrap_or_else(|| format!("sws-{project_id}"));
+            if let Some(existing) = self
+                .store
+                .shared_workspaces
+                .iter_mut()
+                .find(|w| w.project_id == project_id)
+            {
+                existing.enabled = enabled;
+                existing.updated_at_ms = now;
+            } else {
+                self.store
+                    .shared_workspaces
+                    .push(workbench_core::peer::SharedWorkspaceRecord {
+                        shared_workspace_id: sw_id,
+                        project_id,
+                        enabled,
+                        updated_at_ms: now,
+                    });
+            }
+        }
+        cx.notify();
     }
 
     pub fn select_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
@@ -2328,6 +2899,24 @@ impl WorkbenchShell {
         self.draft_save_task = None;
         self.pending_draft_flush = None;
 
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let draft_key = remote.draft_key();
+            let draft_payload = self.store.draft_payload_for(Some(&draft_key));
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::SendRemoteThreadPrompt {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    content: raw,
+                    references: draft_payload.references,
+                    draft_key,
+                    draft_version: draft_payload.version,
+                });
+            }
+            cx.notify();
+            return;
+        }
+
         if self.core_handle.is_some() {
             let workspace_id = self.store.active_workspace_id.clone();
             if self.store.active_thread_id.is_none() && workspace_id.is_empty() {
@@ -2374,7 +2963,7 @@ impl WorkbenchShell {
 
     pub fn on_transcript_scrolled(&mut self, cx: &mut Context<Self>) {
         self.transcript
-            .sync_scroll_anchor(self.store.active_thread());
+            .sync_scroll_anchor(self.store.active_display_thread());
         cx.notify();
     }
 
@@ -2428,7 +3017,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(thread) = self.store.active_thread() {
+        if let Some(thread) = self.store.active_display_thread() {
             window.focus(&self.transcript.focus_handle, cx);
             self.transcript
                 .begin_selection(thread, block_key, byte_ix, click_count);
@@ -2446,7 +3035,7 @@ impl WorkbenchShell {
         byte_ix: usize,
         cx: &mut Context<Self>,
     ) {
-        if let Some(thread) = self.store.active_thread()
+        if let Some(thread) = self.store.active_display_thread()
             && self
                 .transcript
                 .update_selection(thread, block_key, byte_ix)
@@ -2673,6 +3262,11 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .pairing_code_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .composer_textarea
                 .read(cx)
                 .focus_handle(cx)
@@ -2688,10 +3282,8 @@ impl WorkbenchShell {
     }
 
     fn sync_composer_from_store_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self
-            .store
-            .draft_for(self.store.active_thread_id.as_deref())
-            .to_string();
+        let active_key = self.store.active_composer_draft_key();
+        let draft = self.store.draft_for(active_key.as_deref()).to_string();
         if self.composer_textarea.read(cx).value().as_ref() != draft.as_str() {
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
@@ -2763,7 +3355,7 @@ impl WorkbenchShell {
             && !self.is_any_text_input_focused(window, cx)
             && let Some(selected) = self
                 .store
-                .active_thread()
+                .active_display_thread()
                 .and_then(|thread| self.transcript.selected_text(thread))
                 .map(str::to_string)
         {
@@ -2773,6 +3365,10 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.peer_manager_open {
+                self.close_peer_manager_modal(cx);
+                return;
+            }
             if self.thread_context_menu.take().is_some() {
                 cx.notify();
                 return;
@@ -2828,8 +3424,28 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
-        if let Some((thread_id, focus_id)) = self.drag_tracker.finish_mouse_up() {
-            self.select_thread(thread_id, focus_id, window, cx);
+        if let Some(target) = self.drag_tracker.finish_mouse_up_target() {
+            match target {
+                SidebarRowPressTarget::Local {
+                    thread_id,
+                    focus_interaction_id,
+                } => {
+                    self.select_thread(thread_id, focus_interaction_id, window, cx);
+                }
+                SidebarRowPressTarget::Remote {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id,
+                } => {
+                    self.open_remote_thread(
+                        host_id,
+                        thread_id,
+                        Some(shared_workspace_id),
+                        window,
+                        cx,
+                    );
+                }
+            }
             return;
         }
         if self.resizing_right {
@@ -2900,6 +3516,7 @@ impl Render for WorkbenchShell {
         let store_snapshot = self.store.clone();
         let search_input = self.search_input.clone();
         let workspace_path_input = self.workspace_path_input.clone();
+        let pairing_code_input = self.pairing_code_input.clone();
         let composer_textarea = self.composer_textarea.clone();
         let list_state = self.transcript.list_state.clone();
         let transcript_focus = self.transcript.focus_handle.clone();
@@ -2918,6 +3535,11 @@ impl Render for WorkbenchShell {
         let right_panel_shell = weak_shell.clone();
         let collapsed_diff_files = self.collapsed_diff_files.clone();
         let collapsed_parent_threads = self.collapsed_parent_threads.clone();
+        let peer_host_groups = self.peer_host_groups.clone();
+        let peer_manager_open = self.peer_manager_open;
+        let issued_pairing_code = self.issued_pairing_code.clone();
+        let peer_modal_feedback = self.peer_modal_feedback.clone();
+        let copied_key = self.transcript.copied_feedback_key().map(str::to_string);
         let thread_context_menu = self.thread_context_menu.clone();
 
         div()
@@ -2952,6 +3574,7 @@ impl Render for WorkbenchShell {
                         chrome_mode,
                         store: &store_snapshot,
                         collapsed_parent_threads: &collapsed_parent_threads,
+                        peer_host_groups: &peer_host_groups,
                         search_input: &search_input,
                         workspace_path_input: &workspace_path_input,
                     },
@@ -3037,7 +3660,42 @@ impl Render for WorkbenchShell {
             .when_some(thread_context_menu, |root, menu| {
                 root.child(render_thread_context_menu(&theme, &menu, vw, vh, cx))
             })
+            // Root-level multi-host pairing & shared workspace management modal (`M6-06`)
+            .when(peer_manager_open, |root| {
+                root.child(render_peer_manager_modal(
+                    &theme,
+                    PeerManagerModalProps {
+                        store: &store_snapshot,
+                        pairing_code_input: &pairing_code_input,
+                        issued_pairing_code: issued_pairing_code.as_ref(),
+                        now_ms: unix_epoch_ms(),
+                        feedback: peer_modal_feedback.as_ref(),
+                        copied_key: copied_key.as_deref(),
+                    },
+                    window,
+                    cx,
+                ))
+            })
     }
+}
+
+fn extract_remote_error_host_id(operation: &str) -> Option<String> {
+    for prefix in [
+        "LoadRemoteHostThreads(",
+        "OpenRemoteThread(",
+        "RemoteThreadStream(",
+        "SendRemoteThreadPrompt(",
+    ] {
+        if let Some(rest) = operation.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix(')')
+        {
+            let host = inner.split('/').next().unwrap_or(inner).trim();
+            if !host.is_empty() {
+                return Some(host.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn indent_json_block(json: &str, spaces: usize) -> String {
@@ -3154,5 +3812,127 @@ mod tests {
             policy.decide(CloseRequest::WindowClose),
             CloseDecision::ShutdownAndExit
         );
+    }
+
+    #[test]
+    fn shell_store_pairing_revocation_removal_shared_workspace_and_bidirectional_cross_host_drafts()
+    {
+        use workbench_core::model::{PeerConnectionStatus, ThreadRunState, TranscriptPage};
+        use workbench_core::peer::{PairedPeerRecord, RemoteThreadSummary, SharedWorkspaceRecord};
+
+        let mut store = WorkbenchStore::with_demo_data();
+        let local_tid = store.active_thread_id.clone().expect("active local thread");
+        let project_id = store.workspaces[0].id.clone();
+
+        // 1. Toggle shared workspace whitelist on local project.
+        assert!(store.shared_workspace_for_project(&project_id).is_none());
+        store.set_shared_workspaces(vec![SharedWorkspaceRecord {
+            shared_workspace_id: "sws-local-main".into(),
+            project_id: project_id.clone(),
+            enabled: true,
+            updated_at_ms: 1000,
+        }]);
+        let sw = store
+            .shared_workspace_for_project(&project_id)
+            .expect("shared workspace record");
+        assert!(sw.enabled);
+        assert_eq!(sw.shared_workspace_id, "sws-local-main");
+
+        // 2. Paired peer lifecycle: paired -> revoked -> restored -> removed.
+        let mut peer = PairedPeerRecord {
+            host_id: "wb-home-01".into(),
+            display_name: "Home Desktop".into(),
+            cert_sha256: "f".repeat(64),
+            endpoints: vec!["100.64.8.8:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked: false,
+            updated_at_ms: 1000,
+        };
+        store.set_paired_peers(vec![peer.clone()]);
+        assert_eq!(store.peer_connection_status(&peer), PeerConnectionStatus::Idle);
+
+        peer.revoked = true;
+        store.set_paired_peers(vec![peer.clone()]);
+        assert_eq!(
+            store.peer_connection_status(&peer),
+            PeerConnectionStatus::Revoked
+        );
+
+        peer.revoked = false;
+        store.set_paired_peers(vec![peer.clone()]);
+
+        // 3. Bidirectional cross-host drag drafts:
+        //    (a) Remote thread dropped into local thread composer.
+        let remote_summary = RemoteThreadSummary {
+            host_id: "wb-home-01".into(),
+            shared_workspace_id: "sws-home".into(),
+            thread_id: "rthr-home-1".into(),
+            title: "家用机编译日志".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 2000,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let remote_ref = remote_summary.to_reference();
+        let local_draft = store
+            .attach_draft_reference(Some(&local_tid), remote_ref.clone())
+            .expect("attach remote ref into local composer");
+        assert_eq!(local_draft.version, 1);
+        assert_eq!(
+            local_draft.references[0].canonical_uri(),
+            "thread://wb-home-01/rthr-home-1"
+        );
+
+        //    (b) Open remote thread & drop local thread into remote composer (independent draft key!).
+        store.apply_remote_thread_opened(
+            "wb-home-01".into(),
+            remote_summary,
+            TranscriptPage {
+                thread_id: "rthr-home-1".into(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            },
+            15,
+        );
+        let remote_draft_key = store
+            .active_composer_draft_key()
+            .expect("remote composer draft key");
+        assert_eq!(remote_draft_key, "remote::wb-home-01::rthr-home-1");
+
+        let local_ref = store.threads[0].to_reference();
+        let remote_draft = store
+            .attach_draft_reference(Some(&remote_draft_key), local_ref.clone())
+            .expect("attach local ref into remote composer");
+        assert_eq!(remote_draft.version, 1);
+        assert_eq!(remote_draft.references, vec![local_ref]);
+        // Local composer draft remains untouched.
+        assert_eq!(store.draft_references_for(Some(&local_tid)), &[remote_ref]);
+
+        // 4. Removing paired peer clears active remote view & host sidebar state.
+        store.apply_paired_peer_removed("wb-home-01", Vec::new());
+        assert!(store.paired_peers.is_empty());
+        assert!(store.active_remote_thread.is_none());
+        assert!(!store.remote_host_states.contains_key("wb-home-01"));
+
+        // 5. Error operation parser extracts remote host ID cleanly.
+        assert_eq!(
+            extract_remote_error_host_id("LoadRemoteHostThreads(wb-home-01)"),
+            Some("wb-home-01".to_string())
+        );
+        assert_eq!(
+            extract_remote_error_host_id("OpenRemoteThread(wb-home-01/rthr-1)"),
+            Some("wb-home-01".to_string())
+        );
+        assert_eq!(extract_remote_error_host_id("SaveDraft"), None);
     }
 }

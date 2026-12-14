@@ -12,8 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
-use crate::peer::{HostIdentitySummary, PairedPeerRecord, SharedWorkspaceRecord};
+use crate::peer::{
+    HostIdentitySummary, PairedPeerRecord, RemoteHostThreadsPage, RemoteResyncReason,
+    RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord, is_tailnet_ip,
+};
 use crate::process::LifecycleMode;
+use crate::store::truncate_utf8_bytes;
 use crate::theme::ToolCategory;
 
 /// Default tail / upward page size when loading thread transcripts from SQLite.
@@ -572,6 +576,342 @@ impl AgyBackgroundStatus {
     }
 }
 
+/// Transport path classification displayed beside a paired remote Windows host (`M6-06`, M7-ready).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerTransportKind {
+    /// Direct mTLS connection over a Tailscale Tailnet address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+    TailscaleDirect,
+    /// Direct mTLS connection over a non-tailnet TCP endpoint (e.g. LAN/loopback).
+    Direct,
+    /// Tunneled mTLS over a cloud Relay WSS endpoint (reserved for M7).
+    Relay,
+}
+
+impl PeerTransportKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TailscaleDirect => "Tailscale",
+            Self::Direct => "直连",
+            Self::Relay => "Relay",
+        }
+    }
+}
+
+/// Infers the display transport badge for a paired remote host from its configured endpoints / relay URL.
+pub fn infer_peer_transport_kind(peer: &PairedPeerRecord) -> PeerTransportKind {
+    let has_tailnet = peer.endpoints.iter().any(|ep| {
+        let trimmed = ep.trim();
+        if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+            return is_tailnet_ip(sock.ip());
+        }
+        let host = trimmed
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or(trimmed)
+            .split(':')
+            .next()
+            .unwrap_or(trimmed);
+        host.parse::<std::net::IpAddr>().is_ok_and(is_tailnet_ip)
+    });
+    if has_tailnet {
+        PeerTransportKind::TailscaleDirect
+    } else if !peer.endpoints.is_empty() {
+        PeerTransportKind::Direct
+    } else if peer.relay_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+        PeerTransportKind::Relay
+    } else {
+        PeerTransportKind::Direct
+    }
+}
+
+/// Live UI connectivity badge for a paired remote host (`M6-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PeerConnectionStatus {
+    #[default]
+    Idle,
+    Online,
+    Reconnecting,
+    Offline,
+    Revoked,
+}
+
+impl PeerConnectionStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "未展开",
+            Self::Online => "在线",
+            Self::Reconnecting => "重连中",
+            Self::Offline => "离线",
+            Self::Revoked => "已吊销",
+        }
+    }
+}
+
+/// Per-host on-demand sidebar pagination state (strictly empty until the user expands that host).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteHostSidebarState {
+    pub status: PeerConnectionStatus,
+    pub loading: bool,
+    pub last_error: Option<String>,
+    pub threads: Vec<RemoteThreadSummary>,
+    pub search: String,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// Currently opened remote thread view rendered in the center conversation sheet (`M6-06`).
+///
+/// Only ONE remote thread may be active at a time; switching away immediately closes & evicts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRemoteThreadState {
+    pub host_id: String,
+    pub host_display_name: String,
+    pub shared_workspace_id: String,
+    pub subscription_id: u64,
+    pub summary: RemoteThreadSummary,
+    pub items_by_seq: BTreeMap<i64, SequencedTranscriptItem>,
+    pub thread: ThreadSummary,
+    pub resync_notice: Option<String>,
+}
+
+impl ActiveRemoteThreadState {
+    pub fn from_opened(
+        host_id: String,
+        host_display_name: String,
+        summary: RemoteThreadSummary,
+        snapshot: TranscriptPage,
+        subscription_id: u64,
+    ) -> Self {
+        let mut items_by_seq = BTreeMap::new();
+        for entry in snapshot.items {
+            items_by_seq.insert(entry.item_seq, entry);
+        }
+        let transcript: Vec<TranscriptItem> =
+            items_by_seq.values().map(|e| e.item.clone()).collect();
+        let total_items = snapshot.total_items.max(transcript.len());
+        let earliest_loaded_seq = items_by_seq.keys().next().copied();
+        let thread = ThreadSummary {
+            id: summary.thread_id.clone(),
+            workspace_id: summary.shared_workspace_id.clone(),
+            title: summary.title.clone(),
+            harness: summary.harness,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: summary.state.clone(),
+            updated_label: summary.updated_label.clone(),
+            updated_at_ms: summary.updated_at_ms,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript,
+            archived_history_pages: Vec::new(),
+            total_transcript_items: total_items,
+            earliest_loaded_seq,
+            has_older_history: snapshot.has_more,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: summary.parent_thread_id.clone(),
+            delegation_request_id: summary.delegation_request_id.clone(),
+            delegation_phase: summary.delegation_phase,
+        };
+        Self {
+            host_id,
+            host_display_name,
+            shared_workspace_id: summary.shared_workspace_id.clone(),
+            subscription_id,
+            summary,
+            items_by_seq,
+            thread,
+            resync_notice: None,
+        }
+    }
+
+    pub fn draft_key(&self) -> String {
+        WorkbenchStore::remote_draft_key(&self.host_id, &self.summary.thread_id)
+    }
+
+    fn rebuild_transcript_vec(&mut self) {
+        self.thread.transcript = self
+            .items_by_seq
+            .values()
+            .map(|e| e.item.clone())
+            .collect();
+        self.thread.earliest_loaded_seq = self.items_by_seq.keys().next().copied();
+        self.thread.total_transcript_items = self
+            .thread
+            .total_transcript_items
+            .max(self.thread.transcript.len());
+        self.summary.total_transcript_items = self.thread.total_transcript_items;
+    }
+
+    pub fn apply_update(&mut self, update: &RemoteThreadViewUpdate) -> Option<StreamApplyResult> {
+        match update {
+            RemoteThreadViewUpdate::TranscriptItemAppended { item }
+            | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
+                let existed = self.items_by_seq.contains_key(&item.item_seq);
+                self.items_by_seq.insert(item.item_seq, (**item).clone());
+                self.rebuild_transcript_vec();
+                let idx = self
+                    .items_by_seq
+                    .keys()
+                    .position(|seq| *seq == item.item_seq)?;
+                if existed {
+                    Some(StreamApplyResult::UpdatedExisting { index: idx })
+                } else {
+                    Some(StreamApplyResult::AppendedNew { index: idx })
+                }
+            }
+            RemoteThreadViewUpdate::StreamTextDelta { item_id, delta } => {
+                for entry in self.items_by_seq.values_mut().rev() {
+                    if let TranscriptItem::AssistantMessage {
+                        id,
+                        content,
+                        is_streaming,
+                        ..
+                    } = &mut entry.item
+                        && id == item_id
+                    {
+                        content.push_str(delta);
+                        *is_streaming = true;
+                        break;
+                    }
+                }
+                for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
+                    if let TranscriptItem::AssistantMessage {
+                        id,
+                        content,
+                        is_streaming,
+                        ..
+                    } = item
+                        && id == item_id
+                    {
+                        content.push_str(delta);
+                        *is_streaming = true;
+                        return Some(StreamApplyResult::UpdatedExisting { index: idx });
+                    }
+                }
+                None
+            }
+            RemoteThreadViewUpdate::ReasoningDelta {
+                item_id,
+                delta,
+                is_summary,
+            } => {
+                for entry in self.items_by_seq.values_mut().rev() {
+                    if let TranscriptItem::ToolCall(record) = &mut entry.item
+                        && record.id == *item_id
+                    {
+                        if *is_summary {
+                            record.summary.push_str(delta);
+                        } else if let ToolPayload::Text { detail } = &mut record.payload {
+                            detail.push_str(delta);
+                        }
+                        break;
+                    }
+                }
+                for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
+                    if let TranscriptItem::ToolCall(record) = item
+                        && record.id == *item_id
+                    {
+                        if *is_summary {
+                            record.summary.push_str(delta);
+                        } else if let ToolPayload::Text { detail } = &mut record.payload {
+                            detail.push_str(delta);
+                        }
+                        return Some(StreamApplyResult::UpdatedExisting { index: idx });
+                    }
+                }
+                None
+            }
+            RemoteThreadViewUpdate::ToolOutputDelta { item_id, delta } => {
+                for entry in self.items_by_seq.values_mut().rev() {
+                    if let TranscriptItem::ToolCall(record) = &mut entry.item
+                        && record.id == *item_id
+                    {
+                        match &mut record.payload {
+                            ToolPayload::Command { output, .. } => output.push_str(delta),
+                            ToolPayload::Text { detail } => detail.push_str(delta),
+                            ToolPayload::ReadResult { preview, .. } => preview.push_str(delta),
+                            ToolPayload::Diff { .. } => {}
+                        }
+                        break;
+                    }
+                }
+                for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
+                    if let TranscriptItem::ToolCall(record) = item
+                        && record.id == *item_id
+                    {
+                        match &mut record.payload {
+                            ToolPayload::Command { output, .. } => output.push_str(delta),
+                            ToolPayload::Text { detail } => detail.push_str(delta),
+                            ToolPayload::ReadResult { preview, .. } => preview.push_str(delta),
+                            ToolPayload::Diff { .. } => {}
+                        }
+                        return Some(StreamApplyResult::UpdatedExisting { index: idx });
+                    }
+                }
+                None
+            }
+            RemoteThreadViewUpdate::ThreadStateUpdated {
+                state,
+                turn_metrics,
+            } => {
+                self.summary.state = state.clone();
+                self.thread.state = state.clone();
+                self.thread.turn_metrics = turn_metrics.clone();
+                None
+            }
+            RemoteThreadViewUpdate::ThreadTitleUpdated { title } => {
+                self.summary.title = title.clone();
+                self.thread.title = title.clone();
+                None
+            }
+            RemoteThreadViewUpdate::TurnMetricsUpdated { turn_metrics } => {
+                self.thread.turn_metrics = turn_metrics.clone();
+                None
+            }
+        }
+    }
+
+    pub fn apply_resync(&mut self, items: Vec<SequencedTranscriptItem>, reason: RemoteResyncReason) {
+        for entry in items {
+            self.items_by_seq.insert(entry.item_seq, entry);
+        }
+        self.rebuild_transcript_vec();
+        self.resync_notice = Some(match reason {
+            RemoteResyncReason::Reconnected => "已重连并按序号同步最新消息".into(),
+            RemoteResyncReason::Lagged { .. } => "已从远端快照补齐遗漏消息".into(),
+        });
+    }
+
+    pub fn extract_cached_excerpt(&self, max_bytes: usize) -> Option<(String, Option<i64>, bool)> {
+        let candidate = self
+            .items_by_seq
+            .values()
+            .rev()
+            .find_map(|entry| match &entry.item {
+                TranscriptItem::AssistantMessage {
+                    content,
+                    is_streaming: false,
+                    ..
+                } if !content.trim().is_empty() => Some((content.as_str(), entry.item_seq)),
+                _ => None,
+            })
+            .or_else(|| {
+                self.items_by_seq.values().rev().find_map(|entry| match &entry.item {
+                    TranscriptItem::UserMessage { content, .. } if !content.trim().is_empty() => {
+                        Some((content.as_str(), entry.item_seq))
+                    }
+                    _ => None,
+                })
+            })?;
+        let (snippet, truncated) = truncate_utf8_bytes(candidate.0, max_bytes.max(1));
+        Some((snippet.to_string(), Some(candidate.1), truncated))
+    }
+}
+
 /// Pure UI-agnostic workbench navigation and thread store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkbenchStore {
@@ -622,6 +962,12 @@ pub struct WorkbenchStore {
     pub paired_peers: Vec<PairedPeerRecord>,
     /// Persisted shared workspace whitelist entries hydrated from SQLite `shared_workspaces` (`M6-03`).
     pub shared_workspaces: Vec<SharedWorkspaceRecord>,
+    /// Local mTLS Peer RPC server listen address when started (`M6-04`/`M6-06`).
+    pub peer_server_listen_addr: Option<String>,
+    /// On-demand remote sidebar state keyed by `host_id` (always empty at boot; populated only on expand).
+    pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
+    /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
+    pub active_remote_thread: Option<ActiveRemoteThreadState>,
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -671,6 +1017,9 @@ impl WorkbenchStore {
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
+            peer_server_listen_addr: None,
+            remote_host_states: BTreeMap::new(),
+            active_remote_thread: None,
             workspaces,
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -715,6 +1064,9 @@ impl WorkbenchStore {
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
+            peer_server_listen_addr: None,
+            remote_host_states: BTreeMap::new(),
+            active_remote_thread: None,
             workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -1355,6 +1707,9 @@ impl WorkbenchStore {
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
+            peer_server_listen_addr: None,
+            remote_host_states: BTreeMap::new(),
+            active_remote_thread: None,
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -1391,17 +1746,44 @@ impl WorkbenchStore {
         }
     }
 
+    /// Returns the currently displayed thread in the center sheet (either active remote thread or local).
+    pub fn active_display_thread(&self) -> Option<&ThreadSummary> {
+        self.active_remote_thread
+            .as_ref()
+            .map(|r| &r.thread)
+            .or_else(|| self.active_thread())
+    }
+
+    pub fn active_remote_thread(&self) -> Option<&ActiveRemoteThreadState> {
+        self.active_remote_thread.as_ref()
+    }
+
+    /// Canonical draft key scoped to a remote thread (`remote::<host_id>::<thread_id>`).
+    pub fn remote_draft_key(host_id: &str, thread_id: &str) -> String {
+        format!("remote::{}::{}", host_id.trim(), thread_id.trim())
+    }
+
+    /// Active composer draft key: local thread ID, remote scoped key, or `None` in centered empty state.
+    pub fn active_composer_draft_key(&self) -> Option<String> {
+        if let Some(ref remote) = self.active_remote_thread {
+            Some(remote.draft_key())
+        } else {
+            self.active_thread_id.clone()
+        }
+    }
+
     pub fn is_empty_state(&self) -> bool {
-        self.active_thread().is_none()
+        self.active_display_thread().is_none()
     }
 
     pub fn is_active_thread_running(&self) -> bool {
-        self.active_thread().is_some_and(|t| t.state.is_running())
+        self.active_display_thread()
+            .is_some_and(|t| t.state.is_running())
     }
 
-    /// Returns the Harness governing the active thread, or the selected new-thread Harness in empty state.
+    /// Returns the Harness governing the active thread (remote or local), or the selected new-thread Harness.
     pub fn active_harness(&self) -> HarnessKind {
-        self.active_thread()
+        self.active_display_thread()
             .map(|t| t.harness)
             .unwrap_or(self.selected_new_thread_harness)
     }
@@ -1571,9 +1953,9 @@ impl WorkbenchStore {
         next
     }
 
-    /// Returns truthful turn metrics for the active thread, or all-`None` in empty state.
+    /// Returns truthful turn metrics for the active thread (remote or local), or all-`None` in empty state.
     pub fn active_turn_metrics(&self) -> TurnMetrics {
-        self.active_thread()
+        self.active_display_thread()
             .map(|t| t.turn_metrics.clone())
             .unwrap_or_else(TurnMetrics::empty)
     }
@@ -1784,6 +2166,7 @@ impl WorkbenchStore {
             self.active_workspace_id = ws_id.to_string();
         }
         self.active_thread_id = None;
+        self.active_remote_thread = None;
         self.focused_interaction_id = None;
         self.nav_tab = SidebarNavTab::Threads;
         if self.persistence_backed {
@@ -1814,6 +2197,7 @@ impl WorkbenchStore {
 
         self.active_workspace_id = workspace_id;
         self.active_thread_id = Some(thread_id.to_string());
+        self.active_remote_thread = None;
         self.focused_interaction_id = resolved_focus;
         self.ensure_composer_matches_harness(
             thread_harness,
@@ -1904,10 +2288,217 @@ impl WorkbenchStore {
 
     pub fn set_paired_peers(&mut self, peers: Vec<PairedPeerRecord>) {
         self.paired_peers = peers;
+        // Reflect revocation state into any cached remote host status.
+        for peer in &self.paired_peers {
+            if peer.revoked
+                && let Some(st) = self.remote_host_states.get_mut(&peer.host_id)
+            {
+                st.status = PeerConnectionStatus::Revoked;
+                st.loading = false;
+            }
+        }
+    }
+
+    pub fn apply_paired_peer_removed(&mut self, host_id: &str, peers: Vec<PairedPeerRecord>) {
+        self.paired_peers = peers;
+        self.remote_host_states.remove(host_id);
+        if self
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|view| view.host_id == host_id)
+        {
+            self.active_remote_thread = None;
+        }
     }
 
     pub fn set_shared_workspaces(&mut self, workspaces: Vec<SharedWorkspaceRecord>) {
         self.shared_workspaces = workspaces;
+    }
+
+    pub fn shared_workspace_for_project(&self, project_id: &str) -> Option<&SharedWorkspaceRecord> {
+        self.shared_workspaces
+            .iter()
+            .find(|ws| ws.project_id == project_id)
+    }
+
+    pub fn set_peer_server_listen_addr(&mut self, addr: Option<String>) {
+        self.peer_server_listen_addr = addr;
+    }
+
+    pub fn peer_display_name(&self, host_id: &str) -> String {
+        self.paired_peers
+            .iter()
+            .find(|p| p.host_id == host_id)
+            .map(|p| p.display_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| host_id.to_string())
+    }
+
+    pub fn peer_connection_status(&self, peer: &PairedPeerRecord) -> PeerConnectionStatus {
+        if peer.revoked {
+            return PeerConnectionStatus::Revoked;
+        }
+        self.remote_host_states
+            .get(&peer.host_id)
+            .map(|s| s.status)
+            .unwrap_or(PeerConnectionStatus::Idle)
+    }
+
+    pub fn mark_remote_host_loading(&mut self, host_id: &str) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        entry.loading = true;
+        entry.last_error = None;
+        if entry.status != PeerConnectionStatus::Online {
+            entry.status = PeerConnectionStatus::Reconnecting;
+        }
+    }
+
+    pub fn mark_remote_host_offline(&mut self, host_id: &str, error: String) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        entry.loading = false;
+        entry.status = PeerConnectionStatus::Offline;
+        entry.last_error = Some(error);
+    }
+
+    pub fn apply_remote_host_threads_loaded(&mut self, page: RemoteHostThreadsPage) {
+        let entry = self
+            .remote_host_states
+            .entry(page.host_id.clone())
+            .or_default();
+        entry.loading = false;
+        entry.status = PeerConnectionStatus::Online;
+        entry.last_error = None;
+        entry.search = page.search;
+        entry.next_cursor = page.next_cursor;
+        entry.has_more = page.has_more;
+        if page.is_append {
+            for thread in page.threads {
+                if let Some(existing) = entry
+                    .threads
+                    .iter_mut()
+                    .find(|t| t.thread_id == thread.thread_id)
+                {
+                    *existing = thread;
+                } else {
+                    entry.threads.push(thread);
+                }
+            }
+        } else {
+            entry.threads = page.threads;
+        }
+    }
+
+    pub fn apply_remote_thread_opened(
+        &mut self,
+        host_id: String,
+        summary: RemoteThreadSummary,
+        snapshot: TranscriptPage,
+        subscription_id: u64,
+    ) {
+        let display_name = self.peer_display_name(&host_id);
+        let entry = self.remote_host_states.entry(host_id.clone()).or_default();
+        entry.status = PeerConnectionStatus::Online;
+        entry.last_error = None;
+        if let Some(existing) = entry
+            .threads
+            .iter_mut()
+            .find(|t| t.thread_id == summary.thread_id)
+        {
+            *existing = summary.clone();
+        }
+        self.active_thread_id = None;
+        self.focused_interaction_id = None;
+        if self.persistence_backed {
+            self.evict_inactive_thread_caches(None);
+        }
+        self.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+            host_id,
+            display_name,
+            summary,
+            snapshot,
+            subscription_id,
+        ));
+    }
+
+    pub fn apply_remote_thread_updated(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        update: &RemoteThreadViewUpdate,
+    ) -> Option<StreamApplyResult> {
+        let view = self.active_remote_thread.as_mut()?;
+        if view.host_id != host_id || view.summary.thread_id != thread_id {
+            return None;
+        }
+        let res = view.apply_update(update);
+        if let Some(host_state) = self.remote_host_states.get_mut(host_id)
+            && let Some(row) = host_state
+                .threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+        {
+            row.state = view.summary.state.clone();
+            row.title = view.summary.title.clone();
+            row.total_transcript_items = view.summary.total_transcript_items;
+        }
+        res
+    }
+
+    pub fn apply_remote_thread_resynced(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        items: Vec<SequencedTranscriptItem>,
+        reason: RemoteResyncReason,
+    ) -> bool {
+        let Some(view) = self.active_remote_thread.as_mut() else {
+            return false;
+        };
+        if view.host_id != host_id || view.summary.thread_id != thread_id {
+            return false;
+        }
+        view.apply_resync(items, reason);
+        if let Some(host_state) = self.remote_host_states.get_mut(host_id) {
+            host_state.status = PeerConnectionStatus::Online;
+            host_state.last_error = None;
+        }
+        true
+    }
+
+    pub fn apply_remote_thread_closed(&mut self, host_id: &str, thread_id: &str) -> bool {
+        if self
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+        {
+            self.active_remote_thread = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn close_active_remote_thread(&mut self) -> bool {
+        self.active_remote_thread.take().is_some()
+    }
+
+    pub fn extract_cached_remote_excerpt(
+        &self,
+        reference: &ThreadReference,
+        max_bytes: usize,
+    ) -> Option<(String, Option<i64>, bool)> {
+        let host_id = reference.host_id.as_deref()?.trim();
+        let view = self.active_remote_thread.as_ref()?;
+        if view.host_id == host_id && view.summary.thread_id == reference.thread_id {
+            view.extract_cached_excerpt(max_bytes)
+        } else {
+            None
+        }
     }
 
     /// Returns the effective [`LifecycleMode`] derived from `background_host_mode` (`M5-04`).
@@ -4300,5 +4891,156 @@ mod tests {
             Some(DelegationBadge::UnknownDispatch)
         );
         assert_eq!(DelegationBadge::UnknownDispatch.label(), "UnknownDispatch");
+    }
+
+    #[test]
+    fn m6_06_store_remote_host_grouping_pagination_eviction_and_transport_inference() {
+        let mut store = WorkbenchStore::with_demo_data();
+        assert!(store.remote_host_states.is_empty());
+        assert!(store.active_remote_thread.is_none());
+
+        let peer_ts = PairedPeerRecord {
+            host_id: "wb-home".into(),
+            display_name: "Home-Win11".into(),
+            cert_sha256: "a".repeat(64),
+            endpoints: vec!["100.64.12.34:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked: false,
+            updated_at_ms: 1000,
+        };
+        let peer_lan = PairedPeerRecord {
+            host_id: "wb-lan".into(),
+            display_name: "Office-LAN".into(),
+            cert_sha256: "b".repeat(64),
+            endpoints: vec!["192.168.1.20:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked: false,
+            updated_at_ms: 1000,
+        };
+        let peer_relay = PairedPeerRecord {
+            host_id: "wb-cloud".into(),
+            display_name: "Cloud-Relay".into(),
+            cert_sha256: "c".repeat(64),
+            endpoints: Vec::new(),
+            relay_url: Some("wss://relay.example.com/ws".into()),
+            paired_at_ms: 1000,
+            revoked: false,
+            updated_at_ms: 1000,
+        };
+        assert_eq!(
+            infer_peer_transport_kind(&peer_ts),
+            PeerTransportKind::TailscaleDirect
+        );
+        assert_eq!(infer_peer_transport_kind(&peer_lan), PeerTransportKind::Direct);
+        assert_eq!(infer_peer_transport_kind(&peer_relay), PeerTransportKind::Relay);
+
+        store.set_paired_peers(vec![peer_ts.clone(), peer_lan, peer_relay]);
+        assert_eq!(
+            store.peer_connection_status(&peer_ts),
+            PeerConnectionStatus::Idle
+        );
+
+        let rt1 = RemoteThreadSummary {
+            host_id: "wb-home".into(),
+            shared_workspace_id: "sws-repo".into(),
+            thread_id: "rthr-1".into(),
+            title: "远端构建排查".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 2000,
+            total_transcript_items: 2,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let rt2 = RemoteThreadSummary {
+            thread_id: "rthr-2".into(),
+            title: "远端单测回归".into(),
+            ..rt1.clone()
+        };
+
+        // First page replaces; second page with `is_append = true` appends without duplicates.
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-home".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![rt1.clone()],
+            next_cursor: Some("cur-2".into()),
+            has_more: true,
+            is_append: false,
+        });
+        assert_eq!(
+            store.peer_connection_status(&peer_ts),
+            PeerConnectionStatus::Online
+        );
+        assert_eq!(store.remote_host_states["wb-home"].threads.len(), 1);
+
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-home".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![rt1.clone(), rt2.clone()],
+            next_cursor: None,
+            has_more: false,
+            is_append: true,
+        });
+        assert_eq!(store.remote_host_states["wb-home"].threads.len(), 2);
+
+        // Opening remote thread activates display thread & switches draft key to remote scoped key.
+        store.apply_remote_thread_opened(
+            "wb-home".into(),
+            rt1.clone(),
+            TranscriptPage {
+                thread_id: "rthr-1".into(),
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 1,
+                    item: TranscriptItem::assistant("r-msg-1", "远端助手已定位根因", "刚刚", false),
+                }],
+                earliest_seq: Some(1),
+                latest_seq: Some(1),
+                total_items: 1,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            },
+            7,
+        );
+        assert!(store.active_thread_id.is_none());
+        assert_eq!(
+            store.active_composer_draft_key().as_deref(),
+            Some("remote::wb-home::rthr-1")
+        );
+        let cached = store
+            .extract_cached_remote_excerpt(&rt1.to_reference(), 1024)
+            .expect("cached remote excerpt");
+        assert_eq!(cached.0, "远端助手已定位根因");
+
+        // Switching back to a local thread immediately clears active_remote_thread.
+        let local_tid = store.threads[0].id.clone();
+        assert!(store.select_thread(&local_tid, None));
+        assert!(store.active_remote_thread.is_none());
+
+        // Re-open and then remove paired peer -> clears both remote host cache and active view.
+        store.apply_remote_thread_opened(
+            "wb-home".into(),
+            rt1,
+            TranscriptPage {
+                thread_id: "rthr-1".into(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            },
+            8,
+        );
+        assert!(store.active_remote_thread.is_some());
+        store.apply_paired_peer_removed("wb-home", Vec::new());
+        assert!(store.active_remote_thread.is_none());
+        assert!(!store.remote_host_states.contains_key("wb-home"));
     }
 }

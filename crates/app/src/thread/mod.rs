@@ -19,9 +19,9 @@ use workbench_core::layout::{
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    AgyBackgroundStatus, HarnessKind, MarkdownBlock, ScrollAnchorState, ScrollCommand,
-    SelectionBlockKey, StreamApplyResult, StreamDeltaBatcher, ThreadRunState, ThreadSummary,
-    TranscriptItem, TranscriptSelection, WorkbenchStore, word_range_at,
+    ActiveRemoteThreadState, AgyBackgroundStatus, HarnessKind, MarkdownBlock, ScrollAnchorState,
+    ScrollCommand, SelectionBlockKey, StreamApplyResult, StreamDeltaBatcher, ThreadRunState,
+    ThreadSummary, TranscriptItem, TranscriptSelection, WorkbenchStore, word_range_at,
 };
 
 use crate::cards::{render_code_block_card, render_interaction_card, render_tool_call_card};
@@ -373,33 +373,44 @@ pub fn render_thread_sheet(
 ) -> impl IntoElement {
     let metrics = props.metrics;
     let store = props.store;
-    let active_thread = store.active_thread();
-    let workspace_name = store
-        .active_thread_workspace()
-        .map(|w| w.name.as_str())
+    let active_remote = store.active_remote_thread();
+    let active_thread = store.active_display_thread();
+    let workspace_name = active_remote
+        .map(|r| r.shared_workspace_id.as_str())
+        .or_else(|| store.active_thread_workspace().map(|w| w.name.as_str()))
         .unwrap_or("未选择工作区");
     let active_harness = store.active_harness();
     let active_models = store.active_available_models();
     let active_thinking_levels = store.active_thinking_levels();
-    let active_agy_bg = active_thread
+    let active_agy_bg = store
+        .active_thread()
         .filter(|t| t.harness == HarnessKind::Agy)
         .and_then(|t| store.agy_background_status_for(&t.id));
-    let is_agy_bg_listening_only = active_thread.is_some_and(|t| {
-        t.harness == HarnessKind::Agy
-            && !t.has_pending_interactions()
-            && t.state
-                .running_summary()
-                .is_some_and(|s| s.starts_with("后台监听中"))
-    });
+    let is_agy_bg_listening_only = active_remote.is_none()
+        && active_thread.is_some_and(|t| {
+            t.harness == HarnessKind::Agy
+                && !t.has_pending_interactions()
+                && t.state
+                    .running_summary()
+                    .is_some_and(|s| s.starts_with("后台监听中"))
+        });
     // R-009: include NeedsAttention / pending interactions so users can stop & settle from the dock;
     // when agy foreground turn ended and only background listening remains, keep Send available.
-    let is_running = active_thread.is_some_and(|t| {
-        (t.state.is_running() && !is_agy_bg_listening_only)
-            || t.state == ThreadRunState::NeedsAttention
-            || t.has_pending_interactions()
-    });
+    let is_running = active_remote.is_none()
+        && active_thread.is_some_and(|t| {
+            (t.state.is_running() && !is_agy_bg_listening_only)
+                || t.state == ThreadRunState::NeedsAttention
+                || t.has_pending_interactions()
+        });
     let turn_metrics = store.active_turn_metrics();
-    let state_label = if is_agy_bg_listening_only
+    let state_label = if let Some(remote) = active_remote {
+        Some(match &remote.summary.state {
+            ThreadRunState::Running { .. } => "远端运行中",
+            ThreadRunState::NeedsAttention => "远端待审批",
+            ThreadRunState::Completed => "远端已完成",
+            ThreadRunState::Idle => "远端实时订阅中",
+        })
+    } else if is_agy_bg_listening_only
         || active_agy_bg.is_some_and(AgyBackgroundStatus::is_listening)
     {
         Some("后台监听中")
@@ -413,10 +424,16 @@ pub fn render_thread_sheet(
         metrics.right_panel_auto_collapsed,
         active_thread.is_none(),
     );
+    let status_right = if let Some(remote) = active_remote {
+        format!("远程 · {} / {}", remote.host_display_name, workspace_name)
+    } else {
+        status_right
+    };
     let status_left = match props.core_error {
-        Some(err) => format!("本地存储异常：{err}"),
+        Some(err) => format!("提示：{err}"),
         None => status_left,
     };
+    let active_draft_key = store.active_composer_draft_key();
 
     div()
         .id("workbench-thread-sheet")
@@ -437,6 +454,7 @@ pub fn render_thread_sheet(
             metrics,
             props.chrome_mode,
             workspace_name,
+            active_remote,
             active_thread,
             active_harness,
             active_agy_bg,
@@ -464,9 +482,27 @@ pub fn render_thread_sheet(
             ))
         })
         .when_some(active_thread, |sheet, thread| {
-            let disconnect_banner = store.disconnect_banner_for(&thread.id).cloned();
+            let disconnect_banner = if active_remote.is_none() {
+                store.disconnect_banner_for(&thread.id).cloned()
+            } else {
+                None
+            };
+            let resync_notice = active_remote.and_then(|r| r.resync_notice.clone());
             let active_tid = thread.id.clone();
             sheet
+                .when_some(resync_notice, |s, notice| {
+                    s.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(5.))
+                            .bg(theme.accent_soft)
+                            .border_b_1()
+                            .border_color(theme.brand.opacity(0.32))
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.accent_ink)
+                            .child(notice),
+                    )
+                })
                 .child(render_thread_transcript_body(
                     theme,
                     thread,
@@ -517,7 +553,8 @@ pub fn render_thread_sheet(
                                         available_thinking_levels: &active_thinking_levels,
                                         open_menu: props.open_composer_menu,
                                         references: store
-                                            .draft_references_for(store.active_thread_id.as_deref()),
+                                            .draft_references_for(active_draft_key.as_deref()),
+                                        paired_peers: &store.paired_peers,
                                         turn_metrics: &turn_metrics,
                                         status_left: status_left.clone(),
                                         status_right: status_right.clone(),
@@ -704,6 +741,7 @@ fn render_thread_header(
     metrics: &LayoutMetrics,
     chrome_mode: WindowChromeMode,
     workspace_name: &str,
+    active_remote: Option<&ActiveRemoteThreadState>,
     active_thread: Option<&ThreadSummary>,
     active_harness: HarnessKind,
     active_agy_bg: Option<&AgyBackgroundStatus>,
@@ -766,7 +804,7 @@ fn render_thread_header(
                     ),
             )
         })
-        // Workspace / thread breadcrumb + Harness badge (with R-003 overflow_hidden protection)
+        // Workspace / thread breadcrumb + Remote host badge + Harness badge (with R-003 overflow_hidden protection)
         .child(
             div()
                 .flex()
@@ -775,6 +813,37 @@ fn render_thread_header(
                 .gap(px(6.))
                 .min_w(px(0.))
                 .overflow_hidden()
+                .when_some(active_remote, |row, remote| {
+                    row.child(
+                        div()
+                            .id("thread-header-remote-host-badge")
+                            .px(px(7.))
+                            .h(px(20.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.caution.opacity(0.16))
+                            .border_1()
+                            .border_color(theme.caution.opacity(0.45))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(theme.good),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.caution_ink)
+                                    .child(format!("远程 · {}", remote.host_display_name)),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .text_size(px(theme.typo.ui_sm_size))
@@ -880,6 +949,41 @@ fn render_thread_header(
                 ),
         )
         .child(drag_spacer(chrome_mode))
+        // Close active remote view (immediately unsubscribes & evicts remote cache, M6-05/M6-06)
+        .when(active_remote.is_some(), |header| {
+            header.child(
+                div()
+                    .id("btn-close-remote-thread-view")
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(theme.r_md)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_remote_thread_view(window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::X.path())
+                            .size(px(12.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .child("退出远程视图"),
+                    ),
+            )
+        })
         // Right panel toggle button
         .child(
             div()
@@ -1255,6 +1359,7 @@ fn render_empty_state(
                         available_thinking_levels: active_thinking_levels,
                         open_menu: open_composer_menu,
                         references: store.draft_references_for(store.active_thread_id.as_deref()),
+                        paired_peers: &store.paired_peers,
                         turn_metrics,
                         status_left,
                         status_right,

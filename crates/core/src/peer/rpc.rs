@@ -281,6 +281,17 @@ impl RemoteThreadSummary {
     pub fn canonical_uri(&self) -> String {
         format!("thread://{}/{}", self.host_id, self.thread_id)
     }
+
+    /// Converts this remote thread summary into a canonical cross-host [`ThreadReference`]
+    /// (`thread://<host_id>/<thread_id>`).
+    pub fn to_reference(&self) -> ThreadReference {
+        ThreadReference::remote(
+            self.host_id.clone(),
+            self.thread_id.clone(),
+            self.title.clone(),
+            self.harness,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -97,12 +97,12 @@ use crate::peer::{
     RemoteWatchRegisterParams, RemoteWatchRegisterResponse, SharedWorkspaceRecord,
     SubscribeThreadViewParams, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
     audit_remote_json_value, canonical_remote_delegate_payload_hash, connect_peer_endpoints,
-    consume_peer_pairing_code_into_db, send_watch_terminal_callback,
-    spawn_remote_thread_stream_task, validate_opaque_remote_id,
+    consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips,
+    send_watch_terminal_callback, spawn_remote_thread_stream_task, validate_opaque_remote_id,
 };
 use crate::peer::rpc::{AuthorizedThreadViewSnapshot, METHOD_AUTHORIZE_THREAD_VIEW};
 use crate::process::{ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler, ProcessTreeTelemetry};
-use crate::store::{InteractionResolveAction, WorkbenchDb, unix_epoch_ms};
+use crate::store::{InteractionResolveAction, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms};
 use crate::watch::{
     InitialTerminalSnapshot, RegisterWatchRequest, TargetSettlementContext, WatchListFilter,
     WatchState, WatchTerminalOutcome, can_settle_watch_for_target,
@@ -486,6 +486,11 @@ pub enum UiCommand {
         host_id: String,
         revoked: bool,
     },
+    /// Permanently removes a paired remote host, revokes its live mTLS trust, and closes any active
+    /// remote view bound to that host (`M6-06`, clears `R-025` #4).
+    RemovePairedPeer {
+        host_id: String,
+    },
     /// Enables or disables a local project in the `shared_workspaces` whitelist (`M6-03`).
     SetSharedWorkspaceEnabled {
         project_id: String,
@@ -521,6 +526,17 @@ pub enum UiCommand {
     },
     /// Closes the active remote thread view, unsubscribes on the peer, and evicts its cache (`M6-05`).
     CloseRemoteThread,
+    /// Sends a follow-up user prompt (with optional cross-host thread references) to an open remote
+    /// thread over mTLS `thread_send` (`M6-06`).
+    SendRemoteThreadPrompt {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        content: String,
+        references: Vec<ThreadReference>,
+        draft_key: String,
+        draft_version: u64,
+    },
     /// Reconciles in-flight `Dispatching` delegations targeting `host_id` via `delegate_reconcile`
     /// without ever automatically re-running unconfirmed attempts (`M6-04`).
     ReconcileRemoteDelegations {
@@ -565,6 +581,7 @@ impl UiCommand {
             Self::ConsumePairingCode { .. } => "ConsumePairingCode",
             Self::ListPairedPeers { .. } => "ListPairedPeers",
             Self::SetPairedPeerRevoked { .. } => "SetPairedPeerRevoked",
+            Self::RemovePairedPeer { .. } => "RemovePairedPeer",
             Self::SetSharedWorkspaceEnabled { .. } => "SetSharedWorkspaceEnabled",
             Self::ListSharedWorkspaces { .. } => "ListSharedWorkspaces",
             Self::StartPeerServer { .. } => "StartPeerServer",
@@ -572,6 +589,7 @@ impl UiCommand {
             Self::LoadRemoteHostThreads { .. } => "LoadRemoteHostThreads",
             Self::OpenRemoteThread { .. } => "OpenRemoteThread",
             Self::CloseRemoteThread => "CloseRemoteThread",
+            Self::SendRemoteThreadPrompt { .. } => "SendRemoteThreadPrompt",
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
             Self::Shutdown => "Shutdown",
         }
@@ -759,6 +777,11 @@ pub enum CoreEvent {
         revoked: bool,
         peers: Vec<PairedPeerRecord>,
     },
+    /// Paired remote host permanently removed from SQLite and live mTLS trust store (`M6-06`).
+    PairedPeerRemoved {
+        host_id: String,
+        peers: Vec<PairedPeerRecord>,
+    },
     /// Shared workspace whitelist entry created or toggled (`M6-03`).
     SharedWorkspaceUpdated {
         workspace: SharedWorkspaceRecord,
@@ -799,6 +822,13 @@ pub enum CoreEvent {
     RemoteThreadClosed {
         host_id: String,
         thread_id: String,
+    },
+    /// Prompt accepted by remote peer over mTLS `thread_send` (`M6-06`).
+    RemotePromptSubmitted {
+        host_id: String,
+        thread_id: String,
+        draft_key: String,
+        draft_version: u64,
     },
     /// Remote delegations reconciled after disconnect via `(caller_id, request_id)` + `payload_hash` (`M6-04`).
     RemoteDelegationsReconciled {
@@ -1824,7 +1854,23 @@ enum WorkerAsyncResult {
         host_id: String,
         shared_workspace_id: Option<String>,
         search: String,
+        is_append: bool,
         result: Result<ListRemoteThreadsResponse, PeerRpcError>,
+    },
+    /// Completed on-demand remote `read_thread` excerpt request for composer insertion (`M6-06`).
+    RemoteReferenceExcerptLoaded {
+        target_draft_key: String,
+        reference: ThreadReference,
+        max_bytes: usize,
+        result: Result<serde_json::Value, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `thread_send` prompt submission (`M6-06`).
+    RemotePromptSent {
+        host_id: String,
+        thread_id: String,
+        draft_key: String,
+        draft_version: u64,
+        result: Result<serde_json::Value, PeerRpcError>,
     },
     /// Live remote thread view stream signal (Opened / Push / Resynced / Error, `M6-05`).
     RemoteViewStream(RemoteViewStreamSignal),
@@ -9508,6 +9554,7 @@ impl CoreWorker {
                 host_id,
                 shared_workspace_id,
                 search,
+                is_append,
                 result,
             } => match result {
                 Ok(resp) => {
@@ -9518,6 +9565,7 @@ impl CoreWorker {
                         threads: resp.threads,
                         next_cursor: resp.next_cursor,
                         has_more: resp.has_more,
+                        is_append,
                     };
                     self.remote_views.record_host_threads_page(page.clone());
                     self.emit(CoreEvent::RemoteHostThreadsLoaded(page));
@@ -9525,6 +9573,49 @@ impl CoreWorker {
                 Err(err) => {
                     self.emit(CoreEvent::Error {
                         operation: format!("LoadRemoteHostThreads({host_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteReferenceExcerptLoaded {
+                target_draft_key,
+                reference,
+                max_bytes,
+                result,
+            } => {
+                let excerpt = self.finish_remote_thread_reference_excerpt(
+                    target_draft_key,
+                    &reference,
+                    max_bytes,
+                    result,
+                );
+                self.emit(CoreEvent::ThreadReferenceExcerptReady(excerpt));
+            }
+            WorkerAsyncResult::RemotePromptSent {
+                host_id,
+                thread_id,
+                draft_key,
+                draft_version,
+                result,
+            } => match result {
+                Ok(_) => {
+                    let _ = self.db.save_draft_versioned(
+                        (!draft_key.is_empty()).then_some(draft_key.as_str()),
+                        "",
+                        draft_version as i64,
+                        "[]",
+                        now,
+                    );
+                    self.emit(CoreEvent::RemotePromptSubmitted {
+                        host_id,
+                        thread_id,
+                        draft_key,
+                        draft_version,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
                         message: err.to_string(),
                     });
                 }
@@ -12108,13 +12199,22 @@ impl CoreWorker {
                 reference,
                 max_bytes,
             } => {
-                let excerpt = self.extract_thread_reference_excerpt(
-                    target_draft_key,
-                    &reference,
-                    max_bytes,
-                    now,
-                );
-                Ok(Some(CoreEvent::ThreadReferenceExcerptReady(excerpt)))
+                if reference.is_remote() {
+                    self.dispatch_extract_remote_thread_reference_excerpt(
+                        target_draft_key,
+                        reference,
+                        max_bytes,
+                    );
+                    Ok(None)
+                } else {
+                    let excerpt = self.extract_thread_reference_excerpt(
+                        target_draft_key,
+                        &reference,
+                        max_bytes,
+                        now,
+                    );
+                    Ok(Some(CoreEvent::ThreadReferenceExcerptReady(excerpt)))
+                }
             }
             UiCommand::SetBackgroundHostMode { enabled } => self
                 .db
@@ -12129,18 +12229,35 @@ impl CoreWorker {
                 endpoints,
                 relay_url,
                 ttl_ms,
-            } => self
-                .pairing_nonces
-                .issue_pairing_code(
-                    &self.host_identity,
-                    display_name,
-                    endpoints,
-                    relay_url,
-                    ttl_ms,
-                    now,
-                )
-                .map(|issued| Some(CoreEvent::PairingCodeGenerated(issued)))
-                .map_err(|e| e.to_string()),
+            } => {
+                let effective_endpoints = if endpoints.is_empty() {
+                    if let Some(addr) = self.peer_shared.server_addr() {
+                        vec![addr.to_string()]
+                    } else {
+                        discover_local_interface_tailnet_ips()
+                            .into_iter()
+                            .take(2)
+                            .map(|ip| match ip {
+                                std::net::IpAddr::V4(v4) => format!("{v4}:41234"),
+                                std::net::IpAddr::V6(v6) => format!("[{v6}]:41234"),
+                            })
+                            .collect()
+                    }
+                } else {
+                    endpoints
+                };
+                self.pairing_nonces
+                    .issue_pairing_code(
+                        &self.host_identity,
+                        display_name,
+                        effective_endpoints,
+                        relay_url,
+                        ttl_ms,
+                        now,
+                    )
+                    .map(|issued| Some(CoreEvent::PairingCodeGenerated(issued)))
+                    .map_err(|e| e.to_string())
+            }
             UiCommand::ConsumePairingCode { code } => consume_peer_pairing_code_into_db(
                 &mut self.db,
                 self.host_identity.host_id(),
@@ -12179,6 +12296,31 @@ impl CoreWorker {
                         revoked,
                         peers,
                     }))
+                }),
+            UiCommand::RemovePairedPeer { host_id } => self
+                .db
+                .remove_paired_peer(&host_id)
+                .map_err(|e| e.to_string())
+                .and_then(|removed| {
+                    if !removed {
+                        return Err(format!("paired peer '{host_id}' not found"));
+                    }
+                    self.peer_trust_store
+                        .sync_from_db(&self.db)
+                        .map_err(|e| e.to_string())?;
+                    self.remote_views.clear_host_threads_page(&host_id);
+                    if self
+                        .remote_views
+                        .active_view()
+                        .is_some_and(|v| v.host_id == host_id)
+                    {
+                        self.close_active_remote_thread_view();
+                    }
+                    let peers = self
+                        .db
+                        .list_paired_peers(true)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(CoreEvent::PairedPeerRemoved { host_id, peers }))
                 }),
             UiCommand::SetSharedWorkspaceEnabled {
                 project_id,
@@ -12255,6 +12397,26 @@ impl CoreWorker {
             }
             UiCommand::CloseRemoteThread => {
                 self.close_active_remote_thread_view();
+                Ok(None)
+            }
+            UiCommand::SendRemoteThreadPrompt {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                content,
+                references,
+                draft_key,
+                draft_version,
+            } => {
+                self.dispatch_send_remote_thread_prompt(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    content,
+                    references,
+                    draft_key,
+                    draft_version,
+                );
                 Ok(None)
             }
             UiCommand::ReconcileRemoteDelegations { host_id } => {
@@ -14378,6 +14540,7 @@ impl CoreWorker {
         let tx = self.async_result_tx.clone();
         let search_text = search.clone().unwrap_or_default();
         let sw_clone = shared_workspace_id.clone();
+        let is_append = cursor.as_deref().is_some_and(|c| !c.trim().is_empty());
         let params = ListRemoteThreadsParams {
             shared_workspace_id,
             search,
@@ -14395,9 +14558,296 @@ impl CoreWorker {
                 host_id: host,
                 shared_workspace_id: sw_clone,
                 search: search_text,
+                is_append,
                 result,
             });
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_send_remote_thread_prompt(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        shared_workspace_id: Option<String>,
+        content: String,
+        references: Vec<ThreadReference>,
+        draft_key: String,
+        draft_version: u64,
+    ) {
+        let host = host_id.trim().to_string();
+        let tid = thread_id.trim().to_string();
+        let endpoints = match self.peer_endpoints_for_host(&host) {
+            Ok(eps) => eps,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: format!("SendRemoteThreadPrompt({host}/{tid})"),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        let local_host_id = self.host_identity.host_id().to_string();
+        let normalized_refs: Vec<ThreadReference> = references
+            .into_iter()
+            .map(|r| {
+                if r.is_remote() {
+                    r
+                } else {
+                    ThreadReference::remote(
+                        local_host_id.clone(),
+                        r.thread_id,
+                        r.title,
+                        r.harness,
+                    )
+                }
+            })
+            .collect();
+        let message = format_prompt_with_thread_references(&content, &normalized_refs);
+        let rpc_params = RemoteThreadSendParams {
+            shared_workspace_id,
+            thread_id: tid.clone(),
+            message,
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_endpoints(&connector, &host, &endpoints).await?;
+                client.thread_send(&rpc_params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemotePromptSent {
+                host_id: host,
+                thread_id: tid,
+                draft_key,
+                draft_version,
+                result,
+            });
+        });
+    }
+
+    fn dispatch_extract_remote_thread_reference_excerpt(
+        &mut self,
+        target_draft_key: String,
+        reference: ThreadReference,
+        max_bytes: usize,
+    ) {
+        let budget = if max_bytes == 0 {
+            DEFAULT_MANUAL_EXCERPT_MAX_BYTES
+        } else {
+            max_bytes.min(MAX_MANUAL_EXCERPT_BYTES)
+        };
+        let host = reference
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let endpoints = match self.peer_endpoints_for_host(&host) {
+            Ok(eps) => eps,
+            Err(err) => {
+                let fallback = self.build_cached_remote_excerpt_fallback(
+                    target_draft_key,
+                    &reference,
+                    budget,
+                    err.to_string(),
+                );
+                self.emit(CoreEvent::ThreadReferenceExcerptReady(fallback));
+                return;
+            }
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let tid = reference.thread_id.clone();
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_endpoints(&connector, &host, &endpoints).await?;
+                let res_params = ReadRemoteThreadParams {
+                    shared_workspace_id: None,
+                    thread_id: tid.clone(),
+                    view: "result".into(),
+                    before_seq: None,
+                    after_seq: None,
+                    limit: None,
+                    max_bytes: Some(budget),
+                };
+                let first = client.read_thread(&res_params).await?;
+                if first.get("result").is_some_and(|v| !v.is_null()) {
+                    return Ok(first);
+                }
+                let msg_params = ReadRemoteThreadParams {
+                    shared_workspace_id: None,
+                    thread_id: tid,
+                    view: "messages".into(),
+                    before_seq: None,
+                    after_seq: None,
+                    limit: Some(1),
+                    max_bytes: Some(budget),
+                };
+                client.read_thread(&msg_params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteReferenceExcerptLoaded {
+                target_draft_key,
+                reference,
+                max_bytes: budget,
+                result,
+            });
+        });
+    }
+
+    fn finish_remote_thread_reference_excerpt(
+        &self,
+        target_draft_key: String,
+        reference: &ThreadReference,
+        budget: usize,
+        result: Result<serde_json::Value, PeerRpcError>,
+    ) -> ThreadReferenceExcerpt {
+        let canonical_uri = reference.canonical_uri();
+        match result {
+            Ok(val) => {
+                let title = val
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| reference.title.clone());
+                let harness = val
+                    .get("harness")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(HarnessKind::from_code)
+                    .unwrap_or(reference.harness);
+
+                if let Some(res_obj) = val.get("result").and_then(serde_json::Value::as_object)
+                    && let Some(content) = res_obj
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|c| !c.trim().is_empty())
+                {
+                    let (snippet, clipped) = truncate_utf8_bytes(content, budget);
+                    let truncated = clipped
+                        || res_obj
+                            .get("truncated")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                    let item_seq = res_obj
+                        .get("item_seq")
+                        .and_then(serde_json::Value::as_i64);
+                    return ThreadReferenceExcerpt {
+                        target_draft_key,
+                        thread_id: reference.thread_id.clone(),
+                        uri: canonical_uri,
+                        title,
+                        harness,
+                        excerpt: snippet.to_string(),
+                        item_seq,
+                        byte_len: snippet.len(),
+                        truncated,
+                        available: true,
+                        unavailable_reason: None,
+                    };
+                }
+
+                if let Some(last_msg) = val
+                    .get("messages")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(serde_json::Value::as_object)
+                    && let Some(content) = last_msg
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|c| !c.trim().is_empty())
+                {
+                    let (snippet, clipped) = truncate_utf8_bytes(content, budget);
+                    let truncated = clipped
+                        || last_msg
+                            .get("truncated")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                    let item_seq = last_msg
+                        .get("item_seq")
+                        .and_then(serde_json::Value::as_i64);
+                    return ThreadReferenceExcerpt {
+                        target_draft_key,
+                        thread_id: reference.thread_id.clone(),
+                        uri: canonical_uri,
+                        title,
+                        harness,
+                        excerpt: snippet.to_string(),
+                        item_seq,
+                        byte_len: snippet.len(),
+                        truncated,
+                        available: true,
+                        unavailable_reason: None,
+                    };
+                }
+
+                self.build_cached_remote_excerpt_fallback(
+                    target_draft_key,
+                    reference,
+                    budget,
+                    "远端会话尚无可摘录的已提交消息".to_string(),
+                )
+            }
+            Err(err) => self.build_cached_remote_excerpt_fallback(
+                target_draft_key,
+                reference,
+                budget,
+                err.to_string(),
+            ),
+        }
+    }
+
+    fn build_cached_remote_excerpt_fallback(
+        &self,
+        target_draft_key: String,
+        reference: &ThreadReference,
+        budget: usize,
+        remote_err: String,
+    ) -> ThreadReferenceExcerpt {
+        let canonical_uri = reference.canonical_uri();
+        let host = reference.host_id.as_deref().map(str::trim).unwrap_or("");
+        if let Some(active) = self.remote_views.active_view()
+            && active.host_id == host
+            && active.thread_id == reference.thread_id
+            && let Some((snippet, item_seq, truncated)) = active.extract_cached_excerpt(budget)
+        {
+            return ThreadReferenceExcerpt {
+                target_draft_key,
+                thread_id: reference.thread_id.clone(),
+                uri: canonical_uri,
+                title: active.summary.title.clone(),
+                harness: active.summary.harness,
+                byte_len: snippet.len(),
+                excerpt: snippet,
+                item_seq,
+                truncated,
+                available: true,
+                unavailable_reason: Some(format!(
+                    "对端离线（{remote_err}），已从本地缓存视图插入受限摘录"
+                )),
+            };
+        }
+
+        ThreadReferenceExcerpt {
+            target_draft_key,
+            thread_id: reference.thread_id.clone(),
+            uri: canonical_uri,
+            title: reference.title.clone(),
+            harness: reference.harness,
+            excerpt: String::new(),
+            item_seq: None,
+            byte_len: 0,
+            truncated: false,
+            available: false,
+            unavailable_reason: Some(format!(
+                "远端主机 '{}' 离线或不可达（{remote_err}），且本地无该会话缓存摘录",
+                if host.is_empty() { "remote" } else { host }
+            )),
+        }
     }
 
     fn dispatch_open_remote_thread(
@@ -26943,5 +27393,756 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6_06_remove_paired_peer_revokes_mtls_trust_and_closes_active_remote_view() {
+        let now = unix_epoch_ms();
+        let dir_a = std::env::temp_dir().join(format!(
+            "gpui-wb-m6-06-remove-a-{}-{now}",
+            std::process::id()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "gpui-wb-m6-06-remove-b-{}-{now}",
+            std::process::id()
+        ));
+        let ws_b_dir = dir_b.join("ws-shared");
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let cfg = CoreRuntimeConfig {
+            allow_loopback_peer_for_test: true,
+            ..CoreRuntimeConfig::default()
+        };
+        let host_a = CoreRuntime::spawn_file(dir_a.join("a.db"), cfg.clone());
+        let host_b = CoreRuntime::spawn_file(dir_b.join("b.db"), cfg);
+        let mut guard_a = EventSeqGuard::new();
+        let mut guard_b = EventSeqGuard::new();
+
+        // Start peer servers on loopback ephemeral ports.
+        let addr_loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        host_a
+            .try_send(UiCommand::StartPeerServer {
+                addr: addr_loopback,
+                allow_loopback_for_test: true,
+            })
+            .unwrap();
+        let (_host_a_id, listen_a) = loop {
+            if let CoreEvent::PeerServerStarted {
+                host_id,
+                listen_addr,
+            } = wait_event(&host_a, &mut guard_a).event
+            {
+                break (host_id, listen_addr);
+            }
+        };
+
+        host_b
+            .try_send(UiCommand::StartPeerServer {
+                addr: addr_loopback,
+                allow_loopback_for_test: true,
+            })
+            .unwrap();
+        let (host_b_id, listen_b) = loop {
+            if let CoreEvent::PeerServerStarted {
+                host_id,
+                listen_addr,
+            } = wait_event(&host_b, &mut guard_b).event
+            {
+                break (host_id, listen_addr);
+            }
+        };
+
+        // Mutual pairing via one-time pairing codes.
+        host_a
+            .try_send(UiCommand::GeneratePairingCode {
+                display_name: "Host-A".into(),
+                endpoints: vec![listen_a],
+                relay_url: None,
+                ttl_ms: None,
+            })
+            .unwrap();
+        let code_a = loop {
+            if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_a, &mut guard_a).event
+            {
+                break issued.code;
+            }
+        };
+
+        host_b
+            .try_send(UiCommand::GeneratePairingCode {
+                display_name: "Host-B".into(),
+                endpoints: vec![listen_b],
+                relay_url: None,
+                ttl_ms: None,
+            })
+            .unwrap();
+        let code_b = loop {
+            if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_b, &mut guard_b).event
+            {
+                break issued.code;
+            }
+        };
+
+        host_a
+            .try_send(UiCommand::ConsumePairingCode { code: code_b })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_a, &mut guard_a).event,
+                CoreEvent::PeerPaired { .. }
+            ) {
+                break;
+            }
+        }
+        host_b
+            .try_send(UiCommand::ConsumePairingCode { code: code_a })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::PeerPaired { .. }
+            ) {
+                break;
+            }
+        }
+        assert_eq!(host_a.peer_trust_store().active_count(), 1);
+        assert_eq!(host_b.peer_trust_store().active_count(), 1);
+
+        // Open & share workspace on B, create thread with one assistant item.
+        host_b
+            .try_send(UiCommand::OpenWorkspace {
+                path: ws_b_dir.to_string_lossy().to_string(),
+            })
+            .unwrap();
+        let project_b = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } =
+                wait_event(&host_b, &mut guard_b).event
+            {
+                break project;
+            }
+        };
+        host_b
+            .try_send(UiCommand::SetSharedWorkspaceEnabled {
+                project_id: project_b.id.clone(),
+                shared_workspace_id: Some("sws-b-remove-test".into()),
+                enabled: true,
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::SharedWorkspaceUpdated { .. }
+            ) {
+                break;
+            }
+        }
+        host_b
+            .try_send(UiCommand::CreateThread {
+                workspace_id: project_b.id.clone(),
+                title: "B 端共享会话".into(),
+                harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let thr_b = loop {
+            if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&host_b, &mut guard_b).event
+            {
+                break thread;
+            }
+        };
+        host_b
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: thr_b.id.clone(),
+                item: Box::new(TranscriptItem::assistant(
+                    "b-msg-1",
+                    "这是来自远端主机 B 的最终结论。",
+                    "刚刚",
+                    false,
+                )),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::TranscriptItemAppended { .. }
+            ) {
+                break;
+            }
+        }
+
+        // Open remote thread on A -> verifies live subscription & cached item count > 0.
+        host_a
+            .try_send(UiCommand::OpenRemoteThread {
+                host_id: host_b_id.clone(),
+                thread_id: thr_b.id.clone(),
+                shared_workspace_id: Some("sws-b-remove-test".into()),
+                tail_limit: 20,
+                stream_queue_capacity: None,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::RemoteThreadOpened { snapshot, .. } =
+                wait_event(&host_a, &mut guard_a).event
+            {
+                assert_eq!(snapshot.items.len(), 1);
+                break;
+            }
+        }
+        assert_eq!(host_a.remote_view_cached_items(), 1);
+
+        // Execute UiCommand::RemovePairedPeer on A -> must delete DB row, revoke live mTLS trust,
+        // and immediately close & evict the active remote view.
+        host_a
+            .try_send(UiCommand::RemovePairedPeer {
+                host_id: host_b_id.clone(),
+            })
+            .unwrap();
+        let mut saw_closed = false;
+        let mut saw_removed = false;
+        while !(saw_closed && saw_removed) {
+            match wait_event(&host_a, &mut guard_a).event {
+                CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                    assert_eq!(host_id, host_b_id);
+                    assert_eq!(thread_id, thr_b.id);
+                    saw_closed = true;
+                }
+                CoreEvent::PairedPeerRemoved { host_id, peers } => {
+                    assert_eq!(host_id, host_b_id);
+                    assert!(peers.is_empty());
+                    saw_removed = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(host_a.peer_trust_store().active_count(), 0);
+        assert_eq!(host_a.remote_view_cached_items(), 0);
+
+        // Subsequent remote load to the removed peer is rejected immediately.
+        host_a
+            .try_send(UiCommand::LoadRemoteHostThreads {
+                host_id: host_b_id.clone(),
+                shared_workspace_id: None,
+                search: None,
+                cursor: None,
+                limit: 10,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::Error { operation, .. } = wait_event(&host_a, &mut guard_a).event {
+                assert!(operation.contains(&host_b_id));
+                break;
+            }
+        }
+
+        host_a.shutdown_sync();
+        host_b.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn m6_06_remote_reference_excerpt_reads_online_and_falls_back_to_cached_view_when_offline() {
+        let now = unix_epoch_ms();
+        let dir_a = std::env::temp_dir().join(format!(
+            "gpui-wb-m6-06-excerpt-a-{}-{now}",
+            std::process::id()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "gpui-wb-m6-06-excerpt-b-{}-{now}",
+            std::process::id()
+        ));
+        let ws_b_dir = dir_b.join("ws-excerpt");
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let cfg = CoreRuntimeConfig {
+            allow_loopback_peer_for_test: true,
+            ..CoreRuntimeConfig::default()
+        };
+        let host_a = CoreRuntime::spawn_file(dir_a.join("a.db"), cfg.clone());
+        let host_b = CoreRuntime::spawn_file(dir_b.join("b.db"), cfg);
+        let mut guard_a = EventSeqGuard::new();
+        let mut guard_b = EventSeqGuard::new();
+
+        let addr_loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        host_a
+            .try_send(UiCommand::StartPeerServer {
+                addr: addr_loopback,
+                allow_loopback_for_test: true,
+            })
+            .unwrap();
+        let listen_a = loop {
+            if let CoreEvent::PeerServerStarted { listen_addr, .. } =
+                wait_event(&host_a, &mut guard_a).event
+            {
+                break listen_addr;
+            }
+        };
+        host_b
+            .try_send(UiCommand::StartPeerServer {
+                addr: addr_loopback,
+                allow_loopback_for_test: true,
+            })
+            .unwrap();
+        let (host_b_id, listen_b) = loop {
+            if let CoreEvent::PeerServerStarted {
+                host_id,
+                listen_addr,
+            } = wait_event(&host_b, &mut guard_b).event
+            {
+                break (host_id, listen_addr);
+            }
+        };
+
+        host_a
+            .try_send(UiCommand::GeneratePairingCode {
+                display_name: "Host-A".into(),
+                endpoints: vec![listen_a],
+                relay_url: None,
+                ttl_ms: None,
+            })
+            .unwrap();
+        let code_a = loop {
+            if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_a, &mut guard_a).event
+            {
+                break issued.code;
+            }
+        };
+        host_b
+            .try_send(UiCommand::GeneratePairingCode {
+                display_name: "Host-B".into(),
+                endpoints: vec![listen_b],
+                relay_url: None,
+                ttl_ms: None,
+            })
+            .unwrap();
+        let code_b = loop {
+            if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_b, &mut guard_b).event
+            {
+                break issued.code;
+            }
+        };
+
+        host_a
+            .try_send(UiCommand::ConsumePairingCode { code: code_b })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_a, &mut guard_a).event,
+                CoreEvent::PeerPaired { .. }
+            ) {
+                break;
+            }
+        }
+        host_b
+            .try_send(UiCommand::ConsumePairingCode { code: code_a })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::PeerPaired { .. }
+            ) {
+                break;
+            }
+        }
+
+        host_b
+            .try_send(UiCommand::OpenWorkspace {
+                path: ws_b_dir.to_string_lossy().to_string(),
+            })
+            .unwrap();
+        let project_b = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } =
+                wait_event(&host_b, &mut guard_b).event
+            {
+                break project;
+            }
+        };
+        host_b
+            .try_send(UiCommand::SetSharedWorkspaceEnabled {
+                project_id: project_b.id.clone(),
+                shared_workspace_id: Some("sws-b-excerpt".into()),
+                enabled: true,
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::SharedWorkspaceUpdated { .. }
+            ) {
+                break;
+            }
+        }
+        host_b
+            .try_send(UiCommand::CreateThread {
+                workspace_id: project_b.id.clone(),
+                title: "远端诊断线程".into(),
+                harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let thr_b = loop {
+            if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&host_b, &mut guard_b).event
+            {
+                break thread;
+            }
+        };
+        host_b
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: thr_b.id.clone(),
+                item: Box::new(TranscriptItem::assistant(
+                    "b-ans-1",
+                    "根因确认：Tailnet 监听端口被防火墙策略拦截。",
+                    "刚刚",
+                    false,
+                )),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::TranscriptItemAppended { .. }
+            ) {
+                break;
+            }
+        }
+
+        let remote_ref = ThreadReference::remote(
+            host_b_id.clone(),
+            thr_b.id.clone(),
+            "远端诊断线程",
+            HarnessKind::Codex,
+        );
+        assert_eq!(
+            remote_ref.canonical_uri(),
+            format!("thread://{}/{}", host_b_id, thr_b.id)
+        );
+
+        // 1. Online cross-host excerpt extraction succeeds via live Peer RPC read_thread.
+        host_a
+            .try_send(UiCommand::ExtractThreadReferenceExcerpt {
+                target_draft_key: "local-thr-1".into(),
+                reference: remote_ref.clone(),
+                max_bytes: 512,
+            })
+            .unwrap();
+        let online_excerpt = loop {
+            if let CoreEvent::ThreadReferenceExcerptReady(ex) =
+                wait_event(&host_a, &mut guard_a).event
+            {
+                break ex;
+            }
+        };
+        assert!(online_excerpt.available);
+        assert_eq!(online_excerpt.uri, remote_ref.canonical_uri());
+        assert!(online_excerpt.excerpt.contains("Tailnet 监听端口"));
+        assert!(online_excerpt.unavailable_reason.is_none());
+
+        // 2. Open remote view to cache locally, then take Host B offline -> fallback extracts bounded excerpt from cache!
+        host_a
+            .try_send(UiCommand::OpenRemoteThread {
+                host_id: host_b_id.clone(),
+                thread_id: thr_b.id.clone(),
+                shared_workspace_id: Some("sws-b-excerpt".into()),
+                tail_limit: 20,
+                stream_queue_capacity: None,
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_a, &mut guard_a).event,
+                CoreEvent::RemoteThreadOpened { .. }
+            ) {
+                break;
+            }
+        }
+        host_b.try_send(UiCommand::StopPeerServer).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        host_a
+            .try_send(UiCommand::ExtractThreadReferenceExcerpt {
+                target_draft_key: "local-thr-1".into(),
+                reference: remote_ref.clone(),
+                max_bytes: 64,
+            })
+            .unwrap();
+        let offline_cached = loop {
+            if let CoreEvent::ThreadReferenceExcerptReady(ex) =
+                wait_event(&host_a, &mut guard_a).event
+            {
+                break ex;
+            }
+        };
+        assert!(offline_cached.available);
+        assert!(offline_cached.byte_len <= 64);
+        assert!(offline_cached.excerpt.contains("根因确认"));
+        assert!(
+            offline_cached
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("本地缓存"))
+        );
+
+        // 3. Close cached remote view while B is still offline -> friendly unavailable notice.
+        host_a.try_send(UiCommand::CloseRemoteThread).unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_a, &mut guard_a).event,
+                CoreEvent::RemoteThreadClosed { .. }
+            ) {
+                break;
+            }
+        }
+        host_a
+            .try_send(UiCommand::ExtractThreadReferenceExcerpt {
+                target_draft_key: "local-thr-1".into(),
+                reference: remote_ref,
+                max_bytes: 512,
+            })
+            .unwrap();
+        let offline_empty = loop {
+            if let CoreEvent::ThreadReferenceExcerptReady(ex) =
+                wait_event(&host_a, &mut guard_a).event
+            {
+                break ex;
+            }
+        };
+        assert!(!offline_empty.available);
+        assert!(
+            offline_empty
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("离线"))
+        );
+
+        host_a.shutdown_sync();
+        host_b.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() {
+        let now = unix_epoch_ms();
+        let dir_a = std::env::temp_dir().join(format!(
+            "gpui-wb-m6-06-send-a-{}-{now}",
+            std::process::id()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "gpui-wb-m6-06-send-b-{}-{now}",
+            std::process::id()
+        ));
+        let ws_b_dir = dir_b.join("ws-send");
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let cfg = CoreRuntimeConfig {
+            allow_loopback_peer_for_test: true,
+            ..CoreRuntimeConfig::default()
+        };
+        let host_a = CoreRuntime::spawn_file(dir_a.join("a.db"), cfg.clone());
+        let host_b = CoreRuntime::spawn_file(dir_b.join("b.db"), cfg);
+        let mut guard_a = EventSeqGuard::new();
+        let mut guard_b = EventSeqGuard::new();
+
+        let addr_loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        host_a
+            .try_send(UiCommand::StartPeerServer {
+                addr: addr_loopback,
+                allow_loopback_for_test: true,
+            })
+            .unwrap();
+        let (host_a_id, listen_a) = loop {
+            if let CoreEvent::PeerServerStarted {
+                host_id,
+                listen_addr,
+            } = wait_event(&host_a, &mut guard_a).event
+            {
+                break (host_id, listen_addr);
+            }
+        };
+        host_b
+            .try_send(UiCommand::StartPeerServer {
+                addr: addr_loopback,
+                allow_loopback_for_test: true,
+            })
+            .unwrap();
+        let (host_b_id, listen_b) = loop {
+            if let CoreEvent::PeerServerStarted {
+                host_id,
+                listen_addr,
+            } = wait_event(&host_b, &mut guard_b).event
+            {
+                break (host_id, listen_addr);
+            }
+        };
+
+        host_a
+            .try_send(UiCommand::GeneratePairingCode {
+                display_name: "Host-A".into(),
+                endpoints: vec![listen_a],
+                relay_url: None,
+                ttl_ms: None,
+            })
+            .unwrap();
+        let code_a = loop {
+            if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_a, &mut guard_a).event
+            {
+                break issued.code;
+            }
+        };
+        host_b
+            .try_send(UiCommand::GeneratePairingCode {
+                display_name: "Host-B".into(),
+                endpoints: vec![listen_b],
+                relay_url: None,
+                ttl_ms: None,
+            })
+            .unwrap();
+        let code_b = loop {
+            if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_b, &mut guard_b).event
+            {
+                break issued.code;
+            }
+        };
+
+        host_a
+            .try_send(UiCommand::ConsumePairingCode { code: code_b })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_a, &mut guard_a).event,
+                CoreEvent::PeerPaired { .. }
+            ) {
+                break;
+            }
+        }
+        host_b
+            .try_send(UiCommand::ConsumePairingCode { code: code_a })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::PeerPaired { .. }
+            ) {
+                break;
+            }
+        }
+
+        host_b
+            .try_send(UiCommand::OpenWorkspace {
+                path: ws_b_dir.to_string_lossy().to_string(),
+            })
+            .unwrap();
+        let project_b = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } =
+                wait_event(&host_b, &mut guard_b).event
+            {
+                break project;
+            }
+        };
+        host_b
+            .try_send(UiCommand::SetSharedWorkspaceEnabled {
+                project_id: project_b.id.clone(),
+                shared_workspace_id: Some("sws-b-send".into()),
+                enabled: true,
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_b, &mut guard_b).event,
+                CoreEvent::SharedWorkspaceUpdated { .. }
+            ) {
+                break;
+            }
+        }
+        host_b
+            .try_send(UiCommand::CreateThread {
+                workspace_id: project_b.id.clone(),
+                title: "B 端收件会话".into(),
+                harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let thr_b = loop {
+            if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&host_b, &mut guard_b).event
+            {
+                break thread;
+            }
+        };
+
+        // Save a versioned remote draft on A before sending.
+        let draft_key = format!("remote::{host_b_id}::{}", thr_b.id);
+        let local_ref = ThreadReference::local("local-thr-9", "本机排查记录", HarnessKind::Codex);
+        host_a
+            .try_send(UiCommand::SaveDraft {
+                payload: DraftPayload {
+                    draft_key: draft_key.clone(),
+                    text: "请结合本机排查记录继续分析".into(),
+                    version: 3,
+                    references: vec![local_ref.clone()],
+                },
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&host_a, &mut guard_a).event,
+                CoreEvent::DraftSaved { .. }
+            ) {
+                break;
+            }
+        }
+
+        host_a
+            .try_send(UiCommand::SendRemoteThreadPrompt {
+                host_id: host_b_id.clone(),
+                thread_id: thr_b.id.clone(),
+                shared_workspace_id: Some("sws-b-send".into()),
+                content: "请结合本机排查记录继续分析".into(),
+                references: vec![local_ref],
+                draft_key: draft_key.clone(),
+                draft_version: 3,
+            })
+            .unwrap();
+
+        loop {
+            if let CoreEvent::RemotePromptSubmitted {
+                host_id,
+                thread_id,
+                draft_key: dk,
+                draft_version,
+            } = wait_event(&host_a, &mut guard_a).event
+            {
+                assert_eq!(host_id, host_b_id);
+                assert_eq!(thread_id, thr_b.id);
+                assert_eq!(dk, draft_key);
+                assert_eq!(draft_version, 3);
+                break;
+            }
+        }
+
+        // Verify Host B's transcript received the canonical cross-host URI `thread://<host_a_id>/local-thr-9`.
+        let expected_uri = format!("thread://{host_a_id}/local-thr-9");
+        let received_content = loop {
+            if let CoreEvent::PromptSubmitted { user_item, .. } =
+                wait_event(&host_b, &mut guard_b).event
+                && let TranscriptItem::UserMessage { content, .. } = user_item.item
+            {
+                break content;
+            }
+        };
+        assert!(
+            received_content.contains(&expected_uri),
+            "expected remote prompt to contain canonical cross-host URI '{expected_uri}', got: {received_content}"
+        );
+
+        host_a.shutdown_sync();
+        host_b.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

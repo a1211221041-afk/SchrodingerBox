@@ -17,6 +17,7 @@ use super::rpc::{
     PeerPushEvent, RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewResponse,
 };
 use crate::model::{SequencedTranscriptItem, ToolPayload, TranscriptItem, TranscriptPage};
+use crate::store::truncate_utf8_bytes;
 
 /// Cached single page of remote host threads fetched on demand (`M6-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,9 @@ pub struct RemoteHostThreadsPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub has_more: bool,
+    /// `true` when loaded via a pagination `cursor` so UI appends to existing rows.
+    #[serde(default)]
+    pub is_append: bool,
 }
 
 /// Cause of an automatic remote thread transcript snapshot resynchronization (`M6-05`).
@@ -89,6 +93,34 @@ impl ActiveRemoteThreadView {
     /// Returns the number of cached transcript items currently held in memory.
     pub fn cached_item_count(&self) -> usize {
         self.items_by_seq.len()
+    }
+
+    /// Extracts a strictly UTF-8 byte-bounded excerpt from the cached remote transcript
+    /// (latest finalized assistant reply, falling back to latest user message) for offline manual
+    /// insertion into the composer (`M6-06`).
+    pub fn extract_cached_excerpt(&self, max_bytes: usize) -> Option<(String, Option<i64>, bool)> {
+        let candidate = self
+            .items_by_seq
+            .values()
+            .rev()
+            .find_map(|entry| match &entry.item {
+                TranscriptItem::AssistantMessage {
+                    content,
+                    is_streaming: false,
+                    ..
+                } if !content.trim().is_empty() => Some((content.as_str(), entry.item_seq)),
+                _ => None,
+            })
+            .or_else(|| {
+                self.items_by_seq.values().rev().find_map(|entry| match &entry.item {
+                    TranscriptItem::UserMessage { content, .. } if !content.trim().is_empty() => {
+                        Some((content.as_str(), entry.item_seq))
+                    }
+                    _ => None,
+                })
+            })?;
+        let (snippet, truncated) = truncate_utf8_bytes(candidate.0, max_bytes.max(1));
+        Some((snippet.to_string(), Some(candidate.1), truncated))
     }
 
     /// Merges a resync/incremental [`TranscriptPage`] strictly by `item_seq` (idempotent, deduplicated).

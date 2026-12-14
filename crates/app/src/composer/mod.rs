@@ -27,25 +27,52 @@ use crate::theme::GpuiTheme;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraggedThreadRef(pub ThreadReference);
 
-/// Compact Oryn-styled floating drag ghost displayed while dragging a thread into the composer.
+/// Compact Oryn-styled floating drag ghost displayed while dragging a thread (local or remote)
+/// into the composer (`M4-08`/`M6-06`).
 pub struct ThreadDragPreview {
     reference: ThreadReference,
+    host_label: Option<String>,
     theme: GpuiTheme,
 }
 
 impl ThreadDragPreview {
     pub fn new(reference: ThreadReference, theme: GpuiTheme) -> Self {
-        Self { reference, theme }
+        Self {
+            reference,
+            host_label: None,
+            theme,
+        }
+    }
+
+    pub fn with_host_label(
+        reference: ThreadReference,
+        host_label: Option<String>,
+        theme: GpuiTheme,
+    ) -> Self {
+        Self {
+            reference,
+            host_label,
+            theme,
+        }
     }
 }
 
 impl Render for ThreadDragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
+        let remote_tag = self
+            .reference
+            .host_id
+            .as_deref()
+            .filter(|_| self.reference.is_remote())
+            .map(|hid| {
+                let raw = self.host_label.as_deref().unwrap_or(hid);
+                format!("@{}", crate::sidebar::format_short_host_tag(raw))
+            });
         div()
             .px(px(10.))
             .py(px(6.))
-            .max_w(px(260.))
+            .max_w(px(280.))
             .rounded(theme.r_md)
             .bg(theme.floating)
             .border_1()
@@ -55,6 +82,27 @@ impl Render for ThreadDragPreview {
             .flex_row()
             .items_center()
             .gap(px(6.))
+            .when_some(remote_tag, |row, tag| {
+                row.child(
+                    div()
+                        .px(px(4.))
+                        .h(px(16.))
+                        .rounded(theme.r_xs)
+                        .bg(theme.caution.opacity(0.16))
+                        .border_1()
+                        .border_color(theme.caution.opacity(0.42))
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.caution_ink)
+                                .child(tag),
+                        ),
+                )
+            })
             .child(
                 div()
                     .px(px(4.))
@@ -118,6 +166,7 @@ pub struct ComposerCardProps<'a> {
     pub available_thinking_levels: &'a [ThinkingLevel],
     pub open_menu: Option<ComposerPopupMenu>,
     pub references: &'a [ThreadReference],
+    pub paired_peers: &'a [workbench_core::peer::PairedPeerRecord],
     pub turn_metrics: &'a TurnMetrics,
     pub status_left: String,
     pub status_right: String,
@@ -269,7 +318,12 @@ pub fn render_composer_card(
                         .gap(px(10.))
                         // Always keep a stable sibling slot above Textarea so attaching or removing
                         // Thread Reference Chips NEVER shifts Textarea's child slot or breaks IME.
-                        .child(render_reference_chips_slot(theme, props.references, cx))
+                        .child(render_reference_chips_slot(
+                            theme,
+                            props.references,
+                            props.paired_peers,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .w_full()
@@ -547,6 +601,7 @@ pub fn render_composer_card(
 fn render_reference_chips_slot(
     theme: &GpuiTheme,
     references: &[ThreadReference],
+    paired_peers: &[workbench_core::peer::PairedPeerRecord],
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     div()
@@ -562,6 +617,18 @@ fn render_reference_chips_slot(
                     let remove_uri = reference.uri.clone();
                     let excerpt_ref = reference.clone();
                     let short_title = format_reference_chip_title(&reference.title);
+                    let remote_host_tag = reference
+                        .host_id
+                        .as_deref()
+                        .filter(|_| reference.is_remote())
+                        .map(|hid| {
+                            let label = paired_peers
+                                .iter()
+                                .find(|p| p.host_id == hid)
+                                .map(|p| p.display_name.as_str())
+                                .unwrap_or(hid);
+                            format!("@{}", crate::sidebar::format_short_host_tag(label))
+                        });
                     let (tag_bg, tag_fg) = match reference.harness {
                         HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
                         HarnessKind::Agy => (theme.good.opacity(0.16), theme.good_ink),
@@ -572,15 +639,40 @@ fn render_reference_chips_slot(
                         .h(px(24.))
                         .pl(px(6.))
                         .pr(px(4.))
-                        .max_w(px(304.))
+                        .max_w(px(360.))
                         .rounded(theme.r_sm)
                         .bg(theme.accent_soft)
                         .border_1()
-                        .border_color(theme.brand.opacity(0.38))
+                        .border_color(if remote_host_tag.is_some() {
+                            theme.caution.opacity(0.55)
+                        } else {
+                            theme.brand.opacity(0.38)
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(5.))
+                        .when_some(remote_host_tag, |chip, host_tag| {
+                            chip.child(
+                                div()
+                                    .px(px(4.))
+                                    .h(px(15.))
+                                    .rounded(theme.r_xs)
+                                    .bg(theme.caution.opacity(0.18))
+                                    .border_1()
+                                    .border_color(theme.caution.opacity(0.42))
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.caution_ink)
+                                            .child(host_tag),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .px(px(4.))
@@ -972,5 +1064,97 @@ mod tests {
         assert_eq!(p2.version, v1 + 1);
         assert_eq!(p2.references.len(), 1);
         assert!(p2.text.contains("根因是未关闭旧句柄。"));
+    }
+
+    #[test]
+    fn cross_host_reference_chip_canonical_uri_dedup_draft_version_and_offline_cached_excerpt() {
+        use workbench_core::model::{
+            SequencedTranscriptItem, ThreadRunState, TranscriptItem, TranscriptPage,
+            WorkbenchStore, append_excerpt_to_draft_text, format_manual_thread_excerpt_block,
+        };
+        use workbench_core::peer::RemoteThreadSummary;
+
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_local = store.active_thread_id.clone();
+
+        let remote_summary = RemoteThreadSummary {
+            host_id: "wb-office-01".into(),
+            shared_workspace_id: "sws-alpha".into(),
+            thread_id: "rthr-42".into(),
+            title: "远端性能优化报告".into(),
+            harness: HarnessKind::Pi,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 3000,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let remote_ref = remote_summary.to_reference();
+        assert!(remote_ref.is_remote());
+        assert_eq!(remote_ref.uri, "thread://wb-office-01/rthr-42");
+        assert_eq!(remote_ref.canonical_uri(), "thread://wb-office-01/rthr-42");
+
+        // Drag/right-click remote thread into local composer: bumps draft_version and deduplicates.
+        let p1 = store
+            .attach_draft_reference(active_local.as_deref(), remote_ref.clone())
+            .expect("attach remote chip");
+        assert_eq!(p1.version, 1);
+        assert_eq!(p1.references.len(), 1);
+        assert_eq!(p1.references[0].canonical_uri(), "thread://wb-office-01/rthr-42");
+        assert!(
+            store
+                .attach_draft_reference(active_local.as_deref(), remote_ref.clone())
+                .is_none(),
+            "duplicate cross-host chip must be deduplicated"
+        );
+        assert_eq!(store.draft_version_for(active_local.as_deref()), 1);
+
+        // Open remote thread to cache a local view, then verify bounded offline excerpt insertion.
+        store.apply_remote_thread_opened(
+            "wb-office-01".into(),
+            remote_summary,
+            TranscriptPage {
+                thread_id: "rthr-42".into(),
+                items: vec![SequencedTranscriptItem {
+                    item_seq: 1,
+                    item: TranscriptItem::assistant(
+                        "r-ans-1",
+                        "优化后 Release 私有工作集降至 24.1 MiB。",
+                        "刚刚",
+                        false,
+                    ),
+                }],
+                earliest_seq: Some(1),
+                latest_seq: Some(1),
+                total_items: 1,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            },
+            101,
+        );
+        let (snippet, seq, truncated) = store
+            .extract_cached_remote_excerpt(&remote_ref, 512)
+            .expect("offline cached excerpt available");
+        assert_eq!(seq, Some(1));
+        assert!(!truncated);
+        assert!(snippet.contains("24.1 MiB"));
+
+        let remote_draft_key = store.active_composer_draft_key();
+        let block = format_manual_thread_excerpt_block(
+            &remote_ref.title,
+            &remote_ref.canonical_uri(),
+            &snippet,
+            truncated,
+        );
+        assert!(block.contains("thread://wb-office-01/rthr-42"));
+        let p_remote = store.set_draft_text(
+            remote_draft_key.as_deref(),
+            append_excerpt_to_draft_text("", &block),
+        );
+        assert_eq!(p_remote.version, 1);
+        assert!(p_remote.text.contains("24.1 MiB"));
     }
 }
