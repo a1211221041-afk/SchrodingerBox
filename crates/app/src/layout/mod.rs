@@ -106,6 +106,7 @@ pub struct WorkbenchShell {
     composer_textarea: Entity<TextareaState>,
     composer_menu: Option<ComposerPopupMenu>,
     question_inputs: BTreeMap<String, Entity<InputState>>,
+    question_textareas: BTreeMap<String, Entity<TextareaState>>,
     collapsed_diff_files: BTreeSet<String>,
     last_right_panel_visible: bool,
     resizing_right: bool,
@@ -133,8 +134,9 @@ impl WorkbenchShell {
 
         let resolved_db_path = automation.resolved_db_path();
         let (mut store, core_handle) = if let Some(ref db_path) = resolved_db_path {
-            let runtime_cfg =
-                CoreRuntimeConfig::default().with_codex_auto(automation.codex_path.clone());
+            let runtime_cfg = CoreRuntimeConfig::default()
+                .with_codex_auto(automation.codex_path.clone())
+                .with_pi_auto(automation.pi_path.clone());
             let handle = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
@@ -221,8 +223,9 @@ impl WorkbenchShell {
             ),
         ];
 
-        // Provision real InputState entities for any pending structured question cards that accept custom text.
+        // Provision real InputState / TextareaState entities for any pending structured question cards.
         let mut question_inputs = BTreeMap::new();
+        let mut question_textareas = BTreeMap::new();
         for thread in &store.threads {
             for item in &thread.transcript {
                 if let TranscriptItem::Interaction { card, .. } = item
@@ -235,41 +238,70 @@ impl WorkbenchShell {
                         .clone()
                         .unwrap_or_else(|| "输入补充说明（可选）…".into());
                     let initial_text = detail.draft_free_text.clone();
-                    let input_entity = cx.new(|cx| {
-                        let mut state = InputState::new(window, cx)
-                            .placeholder(placeholder)
-                            .clean_on_escape();
-                        if !initial_text.is_empty() {
-                            state.set_value(initial_text, window, cx);
-                        }
-                        state
-                    });
                     let thread_id = thread.id.clone();
                     let interaction_id = card.id.clone();
-                    subscriptions.push(cx.subscribe_in(
-                        &input_entity,
-                        window,
-                        move |this, state, event: &InputEvent, _, cx| match event {
-                            InputEvent::Change => {
-                                let text = state.read(cx).value().to_string();
-                                this.store.set_question_free_text(
-                                    &thread_id,
-                                    &interaction_id,
-                                    text,
-                                );
-                                cx.notify();
+                    if detail.multiline {
+                        let textarea_entity = cx.new(|cx| {
+                            let mut state = TextareaState::new(window, cx)
+                                .placeholder(placeholder)
+                                .auto_grow(3, 8)
+                                .submit_on_enter(false);
+                            if !initial_text.is_empty() {
+                                state.set_value(initial_text, window, cx);
                             }
-                            InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
-                                this.submit_question(
-                                    thread_id.clone(),
-                                    interaction_id.clone(),
-                                    cx,
-                                );
+                            state
+                        });
+                        subscriptions.push(cx.subscribe_in(
+                            &textarea_entity,
+                            window,
+                            move |this, state, event: &InputEvent, _, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    let text = state.read(cx).value().to_string();
+                                    this.store.set_question_free_text(
+                                        &thread_id,
+                                        &interaction_id,
+                                        text,
+                                    );
+                                    cx.notify();
+                                }
+                            },
+                        ));
+                        question_textareas.insert(card.id.clone(), textarea_entity);
+                    } else {
+                        let input_entity = cx.new(|cx| {
+                            let mut state = InputState::new(window, cx)
+                                .placeholder(placeholder)
+                                .clean_on_escape();
+                            if !initial_text.is_empty() {
+                                state.set_value(initial_text, window, cx);
                             }
-                            _ => {}
-                        },
-                    ));
-                    question_inputs.insert(card.id.clone(), input_entity);
+                            state
+                        });
+                        subscriptions.push(cx.subscribe_in(
+                            &input_entity,
+                            window,
+                            move |this, state, event: &InputEvent, _, cx| match event {
+                                InputEvent::Change => {
+                                    let text = state.read(cx).value().to_string();
+                                    this.store.set_question_free_text(
+                                        &thread_id,
+                                        &interaction_id,
+                                        text,
+                                    );
+                                    cx.notify();
+                                }
+                                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                                    this.submit_question(
+                                        thread_id.clone(),
+                                        interaction_id.clone(),
+                                        cx,
+                                    );
+                                }
+                                _ => {}
+                            },
+                        ));
+                        question_inputs.insert(card.id.clone(), input_entity);
+                    }
                 }
             }
         }
@@ -335,6 +367,7 @@ impl WorkbenchShell {
             composer_textarea,
             composer_menu: None,
             question_inputs,
+            question_textareas,
             collapsed_diff_files: BTreeSet::new(),
             last_right_panel_visible,
             resizing_right: false,
@@ -397,6 +430,10 @@ impl WorkbenchShell {
 
     pub fn question_input_for(&self, interaction_id: &str) -> Option<Entity<InputState>> {
         self.question_inputs.get(interaction_id).cloned()
+    }
+
+    pub fn question_textarea_for(&self, interaction_id: &str) -> Option<Entity<TextareaState>> {
+        self.question_textareas.get(interaction_id).cloned()
     }
 
     fn dispatch_core_command(&mut self, cmd: UiCommand) {
@@ -524,13 +561,14 @@ impl WorkbenchShell {
             return;
         };
         let thread_id = thread.id.clone();
-        let pending_questions: Vec<(String, String, String)> = thread
+        let pending_questions: Vec<(String, String, String, bool)> = thread
             .transcript
             .iter()
             .filter_map(|item| {
                 if let TranscriptItem::Interaction { card, .. } = item
                     && card.is_pending()
                     && !self.question_inputs.contains_key(&card.id)
+                    && !self.question_textareas.contains_key(&card.id)
                     && let InteractionPayload::Question(detail) = &card.payload
                     && detail.allow_free_text
                 {
@@ -538,41 +576,72 @@ impl WorkbenchShell {
                         .free_text_placeholder
                         .clone()
                         .unwrap_or_else(|| "输入补充说明（可选）…".into());
-                    Some((card.id.clone(), placeholder, detail.draft_free_text.clone()))
+                    Some((
+                        card.id.clone(),
+                        placeholder,
+                        detail.draft_free_text.clone(),
+                        detail.multiline,
+                    ))
                 } else {
                     None
                 }
             })
             .collect();
 
-        for (interaction_id, placeholder, initial_text) in pending_questions {
-            let input_entity = cx.new(|cx| {
-                let mut state = InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .clean_on_escape();
-                if !initial_text.is_empty() {
-                    state.set_value(initial_text, window, cx);
-                }
-                state
-            });
+        for (interaction_id, placeholder, initial_text, multiline) in pending_questions {
             let tid = thread_id.clone();
             let iid = interaction_id.clone();
-            self._subscriptions.push(cx.subscribe_in(
-                &input_entity,
-                window,
-                move |this, state, event: &InputEvent, _, cx| match event {
-                    InputEvent::Change => {
-                        let text = state.read(cx).value().to_string();
-                        this.store.set_question_free_text(&tid, &iid, text);
-                        cx.notify();
+            if multiline {
+                let textarea_entity = cx.new(|cx| {
+                    let mut state = TextareaState::new(window, cx)
+                        .placeholder(placeholder)
+                        .auto_grow(3, 8)
+                        .submit_on_enter(false);
+                    if !initial_text.is_empty() {
+                        state.set_value(initial_text, window, cx);
                     }
-                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
-                        this.submit_question(tid.clone(), iid.clone(), cx);
+                    state
+                });
+                self._subscriptions.push(cx.subscribe_in(
+                    &textarea_entity,
+                    window,
+                    move |this, state, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let text = state.read(cx).value().to_string();
+                            this.store.set_question_free_text(&tid, &iid, text);
+                            cx.notify();
+                        }
+                    },
+                ));
+                self.question_textareas
+                    .insert(interaction_id, textarea_entity);
+            } else {
+                let input_entity = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .clean_on_escape();
+                    if !initial_text.is_empty() {
+                        state.set_value(initial_text, window, cx);
                     }
-                    _ => {}
-                },
-            ));
-            self.question_inputs.insert(interaction_id, input_entity);
+                    state
+                });
+                self._subscriptions.push(cx.subscribe_in(
+                    &input_entity,
+                    window,
+                    move |this, state, event: &InputEvent, _, cx| match event {
+                        InputEvent::Change => {
+                            let text = state.read(cx).value().to_string();
+                            this.store.set_question_free_text(&tid, &iid, text);
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                            this.submit_question(tid.clone(), iid.clone(), cx);
+                        }
+                        _ => {}
+                    },
+                ));
+                self.question_inputs.insert(interaction_id, input_entity);
+            }
         }
     }
 
@@ -700,6 +769,14 @@ impl WorkbenchShell {
                     .apply_native_session_updated(&thread_id, native_session_id);
                 true
             }
+            CoreEvent::NativeSessionFileUpdated {
+                thread_id,
+                native_session_file,
+            } => {
+                self.store
+                    .apply_native_session_file_updated(&thread_id, native_session_file);
+                true
+            }
             CoreEvent::PromptSubmitted {
                 thread,
                 user_item,
@@ -762,6 +839,7 @@ impl WorkbenchShell {
             } => {
                 let tid = updated_thread.id.clone();
                 self.question_inputs.remove(&interaction_id);
+                self.question_textareas.remove(&interaction_id);
                 if let Some(row_idx) = self.store.apply_interaction_resolved(
                     updated_thread,
                     &interaction_id,
@@ -811,6 +889,10 @@ impl WorkbenchShell {
             }
             CoreEvent::ModelsLoaded { harness, models } => {
                 self.store.apply_models_loaded(harness, models);
+                true
+            }
+            CoreEvent::ThinkingLevelsLoaded { harness, levels } => {
+                self.store.apply_thinking_levels_loaded(harness, levels);
                 true
             }
             CoreEvent::MemoryTelemetryUpdated(telemetry) => {
@@ -964,13 +1046,17 @@ impl WorkbenchShell {
         }
     }
 
-    pub fn refresh_codex_models(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_active_harness_models(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::RefreshModels {
-                harness: HarnessKind::Codex,
-            });
+            self.dispatch_core_command(UiCommand::RefreshModels { harness });
             cx.notify();
         }
+    }
+
+    pub fn select_new_thread_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.store.set_new_thread_harness(harness);
+        cx.notify();
     }
 
     pub fn reclaim_idle_codex_process(&mut self, cx: &mut Context<Self>) {
@@ -1721,6 +1807,28 @@ impl WorkbenchShell {
         self.flush_pending_draft_save();
         self.store.start_new_thread(workspace_id.as_deref());
         self.question_inputs.clear();
+        self.question_textareas.clear();
+        self.transcript.reset_for_thread(None, None);
+        self.layout.set_sidebar_nav(self.store.nav_tab);
+        self.sync_composer_from_store_draft(window, cx);
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn start_new_thread_with_harness(
+        &mut self,
+        workspace_id: Option<String>,
+        harness: HarnessKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.flush_pending_draft_save();
+        self.store
+            .start_new_thread_with_harness(workspace_id.as_deref(), harness);
+        self.question_inputs.clear();
+        self.question_textareas.clear();
         self.transcript.reset_for_thread(None, None);
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
@@ -1755,6 +1863,7 @@ impl WorkbenchShell {
             } else {
                 self.pending_history_anchor = None;
                 self.question_inputs.clear();
+                self.question_textareas.clear();
                 self.transcript.reset_for_thread(
                     self.store.active_thread(),
                     self.store.focused_interaction_id.as_deref(),
@@ -1857,11 +1966,7 @@ impl WorkbenchShell {
                 return;
             }
             let thread_id = self.store.active_thread_id.clone();
-            let harness = self
-                .store
-                .selected_model()
-                .map(|m| m.harness)
-                .unwrap_or(HarnessKind::Codex);
+            let harness = self.store.active_harness();
             let model_id = Some(self.store.selected_model_id.clone());
             let thinking_level = Some(self.store.thinking_level);
             self.dispatch_core_command(UiCommand::SubmitPrompt {
@@ -2114,9 +2219,14 @@ impl WorkbenchShell {
         };
 
         let free_text = self
-            .question_inputs
+            .question_textareas
             .get(&interaction_id)
-            .map(|input| input.read(cx).value().to_string())
+            .map(|ta| ta.read(cx).value().to_string())
+            .or_else(|| {
+                self.question_inputs
+                    .get(&interaction_id)
+                    .map(|input| input.read(cx).value().to_string())
+            })
             .unwrap_or(draft_text);
 
         if self.core_handle.is_some() {
@@ -2135,6 +2245,7 @@ impl WorkbenchShell {
             .resolve_question(&thread_id, &interaction_id, selected_options, Some(free_text))
         {
             self.question_inputs.remove(&interaction_id);
+            self.question_textareas.remove(&interaction_id);
             if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
                 self.transcript.remeasure_item(row_idx);
             }
@@ -2164,6 +2275,7 @@ impl WorkbenchShell {
             .and_then(|t| t.find_interaction_index(&interaction_id));
         if self.store.cancel_question(&thread_id, &interaction_id) {
             self.question_inputs.remove(&interaction_id);
+            self.question_textareas.remove(&interaction_id);
             if let Some(idx) = row_idx
                 && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
             {
@@ -2196,6 +2308,10 @@ impl WorkbenchShell {
                 .question_inputs
                 .values()
                 .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .question_textareas
+                .values()
+                .any(|ta| ta.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn sync_composer_from_store_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {

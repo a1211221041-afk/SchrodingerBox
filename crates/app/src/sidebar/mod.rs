@@ -15,7 +15,9 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{THREAD_HEADER_HEIGHT, WindowChromeMode};
-use workbench_core::model::{SidebarNavTab, ThreadRunState, ThreadSummary, WorkbenchStore};
+use workbench_core::model::{
+    HarnessKind, SidebarNavTab, ThreadRunState, ThreadSummary, WorkbenchStore,
+};
 use workbench_core::theme::ThemeMode;
 
 use crate::layout::WorkbenchShell;
@@ -302,6 +304,73 @@ pub fn render_sidebar(
                                 }),
                         )
                         .child(inbox_count_pill(theme, pending_total, inbox_active)),
+                )
+                // Quick dual-Harness new-thread pills (`Codex` / `Pi`, M2-02)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .children([HarnessKind::Codex, HarnessKind::Pi].into_iter().map(
+                            |target| {
+                                let is_active_new = store.active_thread_id.is_none()
+                                    && store.selected_new_thread_harness == target;
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "btn-sidebar-new-{}",
+                                        target.code()
+                                    )))
+                                    .flex_1()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_sm)
+                                    .cursor_pointer()
+                                    .bg(if is_active_new {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.inset
+                                    })
+                                    .border_1()
+                                    .border_color(if is_active_new {
+                                        theme.brand.opacity(0.45)
+                                    } else {
+                                        theme.line
+                                    })
+                                    .hover(|s| s.bg(theme.hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_new_thread_with_harness(
+                                            None, target, window, cx,
+                                        );
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Plus.path())
+                                            .size(px(11.))
+                                            .text_color(if is_active_new {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.text_faint
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if is_active_new {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(format!("新建 {}", target.label())),
+                                    )
+                            },
+                        )),
                 ),
         )
         // Scrollable main body: Threads tree or Projects manager
@@ -682,6 +751,37 @@ fn render_thread_row(
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
+                .child(
+                    div()
+                        .px(px(4.))
+                        .h(px(15.))
+                        .rounded(theme.r_xs)
+                        .bg(if thread.harness == HarnessKind::Pi {
+                            theme.accent_soft
+                        } else {
+                            theme.inset
+                        })
+                        .border_1()
+                        .border_color(if thread.harness == HarnessKind::Pi {
+                            theme.brand.opacity(0.35)
+                        } else {
+                            theme.line
+                        })
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if thread.harness == HarnessKind::Pi {
+                                    theme.accent_ink
+                                } else {
+                                    theme.text_faint
+                                })
+                                .child(thread.harness.label()),
+                        ),
+                )
                 .child(
                     div()
                         .flex_1()

@@ -19,9 +19,9 @@ use workbench_core::layout::{
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    MarkdownBlock, ScrollAnchorState, ScrollCommand, SelectionBlockKey, StreamApplyResult,
-    StreamDeltaBatcher, ThreadRunState, ThreadSummary, TranscriptItem, TranscriptSelection,
-    WorkbenchStore, word_range_at,
+    HarnessKind, MarkdownBlock, ScrollAnchorState, ScrollCommand, SelectionBlockKey,
+    StreamApplyResult, StreamDeltaBatcher, ThreadRunState, ThreadSummary, TranscriptItem,
+    TranscriptSelection, WorkbenchStore, word_range_at,
 };
 
 use crate::cards::{render_code_block_card, render_interaction_card, render_tool_call_card};
@@ -378,10 +378,9 @@ pub fn render_thread_sheet(
         .active_thread_workspace()
         .map(|w| w.name.as_str())
         .unwrap_or("未选择工作区");
-    let harness_label = active_thread
-        .map(|t| t.harness.label())
-        .or_else(|| store.selected_model().map(|m| m.harness.label()))
-        .unwrap_or("Codex");
+    let active_harness = store.active_harness();
+    let active_models = store.active_available_models();
+    let active_thinking_levels = store.active_thinking_levels();
     // R-009: include NeedsAttention / pending interactions so users can stop & settle from the dock.
     let is_running = active_thread.is_some_and(|t| {
         t.state.is_running()
@@ -422,7 +421,7 @@ pub fn render_thread_sheet(
             props.chrome_mode,
             workspace_name,
             active_thread,
-            harness_label,
+            active_harness,
             window,
             cx,
         ))
@@ -437,6 +436,9 @@ pub fn render_thread_sheet(
                 props.open_composer_menu,
                 &turn_metrics,
                 workspace_name,
+                active_harness,
+                &active_models,
+                &active_thinking_levels,
                 status_left.clone(),
                 status_right.clone(),
                 window,
@@ -490,9 +492,11 @@ pub fn render_thread_sheet(
                                         is_running,
                                         is_composing: props.is_composing,
                                         workspace_name,
+                                        active_harness,
                                         selected_model: store.selected_model(),
-                                        available_models: &store.available_models,
+                                        available_models: &active_models,
                                         thinking_level: store.thinking_level,
+                                        available_thinking_levels: &active_thinking_levels,
                                         open_menu: props.open_composer_menu,
                                         turn_metrics: &turn_metrics,
                                         status_left: status_left.clone(),
@@ -681,7 +685,7 @@ fn render_thread_header(
     chrome_mode: WindowChromeMode,
     workspace_name: &str,
     active_thread: Option<&ThreadSummary>,
-    harness_label: &str,
+    active_harness: HarnessKind,
     window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -695,6 +699,8 @@ fn render_thread_header(
         .unwrap_or_else(|| "新会话".to_string());
     let has_pending = active_thread.is_some_and(ThreadSummary::has_pending_interactions);
     let is_running = active_thread.is_some_and(|t| t.state.is_running());
+    let harness_label = active_harness.label();
+    let is_pi = active_harness == HarnessKind::Pi;
 
     div()
         .id("workbench-thread-header")
@@ -764,12 +770,21 @@ fn render_thread_header(
                 )
                 .child(
                     div()
+                        .id("thread-header-harness-badge")
                         .px(px(7.))
                         .h(px(20.))
                         .rounded(theme.r_xs)
-                        .bg(theme.raised)
+                        .bg(if is_pi {
+                            theme.accent_soft
+                        } else {
+                            theme.raised
+                        })
                         .border_1()
-                        .border_color(theme.line)
+                        .border_color(if is_pi {
+                            theme.brand.opacity(0.4)
+                        } else {
+                            theme.line
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
@@ -787,7 +802,12 @@ fn render_thread_header(
                         .child(
                             div()
                                 .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_muted)
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_pi {
+                                    theme.accent_ink
+                                } else {
+                                    theme.text_muted
+                                })
                                 .child(harness_label.to_string()),
                         ),
                 ),
@@ -864,6 +884,9 @@ fn render_empty_state(
     open_composer_menu: Option<ComposerPopupMenu>,
     turn_metrics: &workbench_core::model::TurnMetrics,
     workspace_name: &str,
+    active_harness: HarnessKind,
+    active_models: &[workbench_core::model::ModelOption],
+    active_thinking_levels: &[workbench_core::model::ThinkingLevel],
     status_left: String,
     status_right: String,
     window: &Window,
@@ -929,8 +952,73 @@ fn render_empty_state(
                             div()
                                 .text_size(px(theme.typo.ui_size))
                                 .text_color(theme.text_muted)
-                                .child("选择一个本地工作区，输入第一条任务开始新会话"),
+                                .child("选择目标 Harness 与本地工作区，输入第一条任务开始新会话"),
                         ),
+                )
+                // Target Harness segmented pill selector (`Codex` / `Pi`, M2-02)
+                .child(
+                    div()
+                        .p(px(3.))
+                        .rounded(theme.r_md)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .children([HarnessKind::Codex, HarnessKind::Pi].into_iter().map(
+                            |target| {
+                                let selected = active_harness == target;
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "empty-harness-{}",
+                                        target.code()
+                                    )))
+                                    .h(px(28.))
+                                    .px(px(14.))
+                                    .rounded(theme.r_sm)
+                                    .cursor_pointer()
+                                    .when(selected, |el| {
+                                        el.bg(theme.accent_soft)
+                                            .border_1()
+                                            .border_color(theme.brand.opacity(0.55))
+                                    })
+                                    .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_new_thread_harness(target, cx);
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Bot.path())
+                                            .size(px(12.))
+                                            .text_color(if selected {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.text_faint
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(if selected {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(if selected {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(target.label()),
+                                    )
+                            },
+                        )),
                 )
                 // Local workspace selector pills
                 .child(
@@ -1091,9 +1179,11 @@ fn render_empty_state(
                         is_running: false,
                         is_composing,
                         workspace_name,
+                        active_harness,
                         selected_model: store.selected_model(),
-                        available_models: &store.available_models,
+                        available_models: active_models,
                         thinking_level: store.thinking_level,
+                        available_thinking_levels: active_thinking_levels,
                         open_menu: open_composer_menu,
                         turn_metrics,
                         status_left,
@@ -1151,6 +1241,9 @@ fn render_thread_transcript_body(
                 let question_input = item
                     .interaction_id()
                     .and_then(|id| shell_ref.question_input_for(id));
+                let question_textarea = item
+                    .interaction_id()
+                    .and_then(|id| shell_ref.question_textarea_for(id));
                 let is_first = ix == 0;
                 let is_last = ix + 1 == active_thread.transcript.len();
 
@@ -1162,6 +1255,7 @@ fn render_thread_transcript_body(
                     selection,
                     copied_key,
                     question_input,
+                    question_textarea,
                     is_first,
                     is_last,
                     list_shell.clone(),
@@ -1297,6 +1391,7 @@ fn render_virtual_transcript_row(
     selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
     question_input: Option<Entity<InputState>>,
+    question_textarea: Option<Entity<TextareaState>>,
     is_first: bool,
     is_last: bool,
     shell: WeakEntity<WorkbenchShell>,
@@ -1323,6 +1418,7 @@ fn render_virtual_transcript_row(
                     selection,
                     copied_key,
                     question_input,
+                    question_textarea,
                     shell,
                 )),
         )
@@ -1338,6 +1434,7 @@ fn render_transcript_item(
     selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
     question_input: Option<Entity<InputState>>,
+    question_textarea: Option<Entity<TextareaState>>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
     match item {
@@ -1370,8 +1467,16 @@ fn render_transcript_item(
         }
         TranscriptItem::Interaction { card, .. } => {
             let is_focused = focused_interaction_id == Some(card.id.as_str());
-            render_interaction_card(theme, thread_id, card, is_focused, question_input, shell)
-                .into_any_element()
+            render_interaction_card(
+                theme,
+                thread_id,
+                card,
+                is_focused,
+                question_input,
+                question_textarea,
+                shell,
+            )
+            .into_any_element()
         }
         TranscriptItem::SystemNotice {
             content, timestamp, ..

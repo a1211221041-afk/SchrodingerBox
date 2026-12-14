@@ -6,8 +6,9 @@ pub mod job;
 pub mod memory;
 
 pub use discovery::{
-    CodexBinarySource, DiscoveredCodexBinary, discover_codex_binary,
-    discover_codex_binary_detailed,
+    CodexBinarySource, DiscoveredCodexBinary, DiscoveredPiBinary, PiBinarySource,
+    discover_codex_binary, discover_codex_binary_detailed, discover_pi_binary,
+    discover_pi_binary_detailed,
 };
 pub use job::{JobError, ManagedProcessTree, ProcessJob};
 pub use memory::{

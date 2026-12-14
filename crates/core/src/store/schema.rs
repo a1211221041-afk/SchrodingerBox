@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -91,6 +91,10 @@ ALTER TABLE threads ADD COLUMN turn_changes_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE threads ADD COLUMN has_unread_changes INTEGER NOT NULL DEFAULT 0;
 "#;
 
+const MIGRATION_003_SQL: &str = r#"
+ALTER TABLE threads ADD COLUMN native_session_file TEXT;
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -141,6 +145,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 2;
+    }
+
+    if current < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_003_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![3_i64, "003_native_session_file", now_ms],
+        )?;
+        tx.commit()?;
+        current = 3;
     }
 
     Ok(current)

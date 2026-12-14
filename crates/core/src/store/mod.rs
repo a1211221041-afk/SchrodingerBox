@@ -581,6 +581,79 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
+    /// Persists or updates both `native_session_id` and `native_session_file` for a thread
+    /// (used by M2-01 Pi RPC JSONL v3 session persistence).
+    pub fn update_thread_native_session_with_file(
+        &mut self,
+        thread_id: &str,
+        native_session_id: Option<&str>,
+        native_session_file: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET native_session_id = ?1,
+                 native_session_file = ?2,
+                 updated_at_ms = ?3
+             WHERE id = ?4",
+            params![native_session_id, native_session_file, now_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Persists or updates only `native_session_file` for a thread.
+    pub fn update_thread_native_session_file(
+        &mut self,
+        thread_id: &str,
+        native_session_file: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET native_session_file = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![native_session_file, now_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Reads the persisted `native_session_file` path for `thread_id`, if any.
+    pub fn get_thread_native_session_file(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT native_session_file FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Lists all non-empty `(thread_id -> native_session_file)` bindings persisted in SQLite.
+    pub fn list_thread_native_session_files(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, native_session_file
+             FROM threads
+             WHERE native_session_file IS NOT NULL AND TRIM(native_session_file) != ''",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, path) = row?;
+            out.insert(id, path);
+        }
+        Ok(out)
+    }
+
     /// Updates a thread's run state and turn metrics in SQLite, returning the refreshed metadata.
     pub fn update_thread_state_and_metrics(
         &mut self,
@@ -1349,10 +1422,12 @@ impl WorkbenchDb {
         let projects = self.list_projects(now_ms)?;
         let threads_page = self.search_threads("", false, 0, thread_page_size, now_ms)?;
         let drafts = self.load_all_drafts()?;
+        let native_session_files = self.list_thread_native_session_files()?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
             drafts,
+            native_session_files,
         })
     }
 
@@ -1869,9 +1944,15 @@ impl WorkbenchDb {
                             }
                         }
                         let final_text = if detail.allow_free_text {
-                            free_text
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
+                            free_text.and_then(|s| {
+                                if s.trim().is_empty() {
+                                    None
+                                } else if detail.multiline {
+                                    Some(s)
+                                } else {
+                                    Some(s.trim().to_string())
+                                }
+                            })
                         } else {
                             None
                         };
@@ -2798,9 +2879,9 @@ mod tests {
             .unwrap();
         }
 
-        // Opening via WorkbenchDb upgrades cleanly to schema v2 without losing existing rows.
-        let mut db = WorkbenchDb::open(&db_path).expect("upgrade v1 to v2");
-        assert_eq!(db.schema_version(), 2);
+        // Opening via WorkbenchDb upgrades cleanly to latest schema without losing existing rows.
+        let mut db = WorkbenchDb::open(&db_path).expect("upgrade v1 to latest");
+        assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
         let meta = db
             .get_thread_metadata("thr-v1", t0 + 1000)
             .unwrap()
@@ -2826,6 +2907,90 @@ mod tests {
         );
 
         drop(db);
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn sqlite_migration_v2_to_v3_adds_native_session_file_and_persists_pi_session_binding() {
+        let db_path = temp_db_path("v2-to-v3");
+        let t0 = 1_700_000_000_000_i64;
+
+        // Seed a schema v2 SQLite database (with v2 columns, without `native_session_file`).
+        {
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1700000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1700000000100);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO projects VALUES ('ws-pi', 'pi-lab', 'D:\\pi-lab', 'P', 1700000000000);
+                 INSERT INTO threads VALUES ('thr-pi-v2', 'ws-pi', 'Pi 历史会话', 'pi', 'pi-sess-legacy', 'anthropic/claude-sonnet-4', 'high', 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1700000000000, 1700000000000, '[]', 0);",
+            )
+            .unwrap();
+        }
+
+        // Upgrade v2 -> v3 and bind `native_session_id` + `native_session_file`.
+        let session_file = r"C:\Users\demo\.pi\agent\sessions\pi-sess-01.jsonl";
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v2 to v3");
+            assert_eq!(db.schema_version(), 3);
+            assert_eq!(db.get_thread_native_session_file("thr-pi-v2").unwrap(), None);
+
+            assert!(
+                db.update_thread_native_session_with_file(
+                    "thr-pi-v2",
+                    Some("pi-sess-01"),
+                    Some(session_file),
+                    t0 + 2000,
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                db.get_thread_native_session_file("thr-pi-v2")
+                    .unwrap()
+                    .as_deref(),
+                Some(session_file)
+            );
+        }
+
+        // Cold restart verifies `native_session_id` + `native_session_file` survive reload.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen v3 db");
+            assert_eq!(db.schema_version(), 3);
+            let meta = db
+                .get_thread_metadata("thr-pi-v2", t0 + 3000)
+                .unwrap()
+                .expect("pi thread exists");
+            assert_eq!(meta.harness, HarnessKind::Pi);
+            assert_eq!(meta.native_session_id.as_deref(), Some("pi-sess-01"));
+            assert_eq!(
+                db.get_thread_native_session_file("thr-pi-v2")
+                    .unwrap()
+                    .as_deref(),
+                Some(session_file)
+            );
+            let snap = db.load_initial_snapshot(20, t0 + 3000).unwrap();
+            assert_eq!(
+                snap.native_session_files
+                    .get("thr-pi-v2")
+                    .map(String::as_str),
+                Some(session_file)
+            );
+        }
+
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }
 }

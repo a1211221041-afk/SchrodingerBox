@@ -1,0 +1,2973 @@
+//! Pi (`pi --mode rpc`) NDJSON stdio protocol adapter, native JSONL v3 session-file validator,
+//! and 4-type `extension_ui_request` interaction bridge (`M2-01` & `M2-02`).
+//!
+//! Aligned with `codex-host/packages/adapters/pi/src/{pi-rpc-session.ts,pi-session-file.ts}` and
+//! `.workorders/001/TECH_BASELINES.md` §4.2:
+//! - Spawns one isolated `pi --mode rpc` subprocess per session inside a Windows Job Object
+//!   ([`ManagedProcessTree`]), optionally resuming an existing native session via `--session <file>`
+//! - Runs independent reader, writer, and stderr-drain threads connected by bounded `flume`
+//!   channels with anti-deadlock shutdown
+//! - Supports all Pi RPC commands: `get_state`, `get_available_models`,
+//!   `get_available_thinking_levels`, `get_entries`, `prompt`, `steer`, `abort`, `set_model`,
+//!   `set_thinking_level`, and single-consume `extension_ui_response`
+//! - Projects all streaming events: `agent_start`, `agent_end` / `agent_settled`, `message_update`
+//!   (text + thinking deltas), `tool_execution_start|update|end`, `compaction_start|end` &
+//!   `compaction.started|completed`, and blocking `extension_ui_request` (`select`, `confirm`,
+//!   `input`, `editor`)
+//! - Validates native JSONL v3 session headers (`type == "session"`, `version == 3`, non-empty
+//!   `id`, normalized `cwd` match) before reusing a persisted session file.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use flume::{Receiver, Sender, TrySendError};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::harness::HarnessError;
+use crate::model::{
+    ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
+    InteractionResolution, ModelOption, PendingInteractionKind, PendingInteractionRef,
+    QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+};
+use crate::process::{ManagedProcessTree, ProcessJob, discover_pi_binary};
+use crate::theme::ToolCategory;
+
+/// Bounded outbound NDJSON line queue capacity.
+pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 256;
+/// Bounded inbound projected event queue capacity.
+pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 1024;
+/// Default RPC request timeout.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum byte length permitted for the JSONL v3 session header line (64 KiB cap).
+pub const MAX_SESSION_HEADER_BYTES: usize = 64 * 1024;
+/// Number of recent stderr lines retained for diagnostics without risking pipe deadlock.
+const MAX_STDERR_LINES: usize = 32;
+
+/// Launch specification for a `pi --mode rpc` subprocess (real CLI or test fixture).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiLaunchConfig {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+}
+
+impl PiLaunchConfig {
+    /// Builds the standard `pi --mode rpc` launch configuration for `binary_path`.
+    pub fn for_binary(binary_path: PathBuf) -> Self {
+        Self {
+            program: binary_path,
+            args: vec!["--mode".to_string(), "rpc".to_string()],
+            cwd: None,
+            env: vec![
+                ("PI_SKIP_VERSION_CHECK".to_string(), "1".to_string()),
+                ("PI_TELEMETRY".to_string(), "0".to_string()),
+            ],
+        }
+    }
+
+    /// Discovers the local `pi` binary via M2-01 precedence and builds its launch config.
+    pub fn discover(override_path: Option<&Path>) -> Result<Self, HarnessError> {
+        let path = discover_pi_binary(override_path).ok_or_else(|| {
+            HarnessError::new(
+                "未在本机找到 pi 可执行文件（请通过 --pi-path 或 WORKBENCH_PI_PATH 指定路径）",
+            )
+        })?;
+        Ok(Self::for_binary(path))
+    }
+
+    /// Appends `--session <session_file>` to resume a native JSONL v3 session file.
+    pub fn with_session_file(mut self, session_file: impl Into<PathBuf>) -> Self {
+        let session_path = session_file.into();
+        if !self.args.iter().any(|arg| arg == "--session") {
+            self.args.push("--session".to_string());
+            self.args.push(session_path.to_string_lossy().into_owned());
+        }
+        self
+    }
+
+    /// Sets the working directory for the spawned Pi RPC process.
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+}
+
+/// Validated header parsed from line 1 of a native Pi JSONL v3 session file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiSessionHeader {
+    pub session_type: String,
+    pub version: u64,
+    pub id: String,
+    pub cwd: String,
+    pub timestamp: Option<String>,
+}
+
+/// Validation failure returned by [`parse_and_validate_pi_session_header`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiSessionHeaderError {
+    Io(String),
+    EmptyFile,
+    HeaderTooLarge { max_bytes: usize },
+    InvalidJson(String),
+    InvalidType { actual: Option<String> },
+    UnsupportedVersion { actual: Option<u64> },
+    MissingId,
+    MissingCwd,
+    CwdMismatch { expected: String, actual: String },
+}
+
+impl fmt::Display for PiSessionHeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "读取 Pi 会话文件失败：{err}"),
+            Self::EmptyFile => write!(f, "Pi 会话文件为空，缺少 JSONL v3 首行头"),
+            Self::HeaderTooLarge { max_bytes } => {
+                write!(f, "Pi 会话首行超出上限（>{max_bytes} 字节）")
+            }
+            Self::InvalidJson(err) => write!(f, "Pi 会话首行不是合法 JSON 对象：{err}"),
+            Self::InvalidType { actual } => write!(
+                f,
+                "Pi 会话首行 type 必须为 \"session\"，实际为 {:?}",
+                actual.as_deref().unwrap_or("<missing>")
+            ),
+            Self::UnsupportedVersion { actual } => write!(
+                f,
+                "Pi 会话首行 version 必须为 3，实际为 {:?}",
+                actual
+            ),
+            Self::MissingId => write!(f, "Pi 会话首行缺少非空 id 字段"),
+            Self::MissingCwd => write!(f, "Pi 会话首行缺少非空 cwd 字段"),
+            Self::CwdMismatch { expected, actual } => write!(
+                f,
+                "Pi 会话文件 cwd 与当前工作区不一致（期望：{expected}，实际：{actual}）"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PiSessionHeaderError {}
+
+/// Normalizes a local filesystem path for deterministic cross-spelling `cwd` comparison
+/// (handles `\\?\` verbatim prefixes, `/` vs `\`, trailing separators, `.` / `..`, and
+/// case-insensitivity on Windows).
+pub fn normalize_cwd_for_comparison(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let resolved = std::fs::canonicalize(Path::new(trimmed))
+        .ok()
+        .map(|p| strip_windows_verbatim_prefix(&p.to_string_lossy()))
+        .unwrap_or_else(|| lexical_normalize_path(trimmed));
+
+    finalize_normalized_path(&resolved)
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+fn lexical_normalize_path(raw: &str) -> String {
+    let cleaned = strip_windows_verbatim_prefix(raw.trim());
+    let unified = if cfg!(windows) {
+        cleaned.replace('/', "\\")
+    } else {
+        cleaned.replace('\\', "/")
+    };
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut prefix_part: Option<String> = None;
+    let mut has_root = false;
+
+    for comp in Path::new(&unified).components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_part = Some(p.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = stack.pop();
+            }
+            Component::Normal(seg) => {
+                stack.push(seg.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    let mut out = String::new();
+    if let Some(prefix) = prefix_part {
+        out.push_str(&prefix);
+    }
+    if has_root {
+        out.push_str(sep);
+    }
+    out.push_str(&stack.join(sep));
+    out
+}
+
+fn finalize_normalized_path(raw: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix(raw.trim());
+    let unified = if cfg!(windows) {
+        stripped.replace('/', "\\")
+    } else {
+        stripped
+    };
+
+    let without_trailing = unified.trim_end_matches(['\\', '/']);
+    let preserved = if without_trailing.is_empty() {
+        if cfg!(windows) {
+            "\\".to_string()
+        } else {
+            "/".to_string()
+        }
+    } else if without_trailing.len() == 2 && without_trailing.ends_with(':') {
+        format!("{without_trailing}\\")
+    } else {
+        without_trailing.to_string()
+    };
+
+    if cfg!(windows) {
+        preserved.to_lowercase()
+    } else {
+        preserved
+    }
+}
+
+/// Parses and validates the raw first line of a Pi JSONL v3 session file.
+pub fn parse_pi_session_header_line(
+    first_line: &str,
+) -> Result<PiSessionHeader, PiSessionHeaderError> {
+    let trimmed = first_line
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return Err(PiSessionHeaderError::EmptyFile);
+    }
+    if trimmed.len() > MAX_SESSION_HEADER_BYTES {
+        return Err(PiSessionHeaderError::HeaderTooLarge {
+            max_bytes: MAX_SESSION_HEADER_BYTES,
+        });
+    }
+
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|err| PiSessionHeaderError::InvalidJson(err.to_string()))?;
+    let Some(obj) = value.as_object() else {
+        return Err(PiSessionHeaderError::InvalidJson(
+            "root value is not a JSON object".to_string(),
+        ));
+    };
+
+    let session_type = obj.get("type").and_then(Value::as_str).map(str::to_string);
+    if session_type.as_deref() != Some("session") {
+        return Err(PiSessionHeaderError::InvalidType {
+            actual: session_type,
+        });
+    }
+
+    let version = obj.get("version").and_then(Value::as_u64);
+    if version != Some(3) {
+        return Err(PiSessionHeaderError::UnsupportedVersion { actual: version });
+    }
+
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(PiSessionHeaderError::MissingId)?
+        .to_string();
+
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(PiSessionHeaderError::MissingCwd)?
+        .to_string();
+
+    let timestamp = obj
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(PiSessionHeader {
+        session_type: "session".to_string(),
+        version: 3,
+        id,
+        cwd,
+        timestamp,
+    })
+}
+
+/// Reads line 1 of `session_file` under the 64 KiB cap and validates its JSONL v3 schema.
+pub fn read_pi_session_header(session_file: &Path) -> Result<PiSessionHeader, PiSessionHeaderError> {
+    let file =
+        File::open(session_file).map_err(|err| PiSessionHeaderError::Io(err.to_string()))?;
+    let mut reader = BufReader::new(file.take((MAX_SESSION_HEADER_BYTES + 2) as u64));
+    let mut first_line = String::new();
+    let bytes = reader
+        .read_line(&mut first_line)
+        .map_err(|err| PiSessionHeaderError::Io(err.to_string()))?;
+    if bytes == 0 {
+        return Err(PiSessionHeaderError::EmptyFile);
+    }
+    if bytes > MAX_SESSION_HEADER_BYTES && !first_line.ends_with('\n') {
+        return Err(PiSessionHeaderError::HeaderTooLarge {
+            max_bytes: MAX_SESSION_HEADER_BYTES,
+        });
+    }
+    parse_pi_session_header_line(&first_line)
+}
+
+/// Validates line 1 of a native Pi JSONL v3 session file (`type == "session"`, `version == 3`,
+/// non-empty `id`, and normalized `cwd` equality when `expected_cwd` is supplied).
+pub fn parse_and_validate_pi_session_header(
+    session_file: &Path,
+    expected_cwd: Option<&str>,
+) -> Result<PiSessionHeader, PiSessionHeaderError> {
+    let header = read_pi_session_header(session_file)?;
+    if let Some(expected) = expected_cwd
+        && !expected.trim().is_empty()
+    {
+        let norm_expected = normalize_cwd_for_comparison(expected);
+        let norm_actual = normalize_cwd_for_comparison(&header.cwd);
+        if norm_expected != norm_actual {
+            return Err(PiSessionHeaderError::CwdMismatch {
+                expected: expected.to_string(),
+                actual: header.cwd,
+            });
+        }
+    }
+    Ok(header)
+}
+
+/// One model entry returned by Pi `get_available_models` or `get_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiNativeModel {
+    pub provider: String,
+    pub id: String,
+    pub name: Option<String>,
+    pub reasoning: bool,
+    pub api: Option<String>,
+    pub context_window: Option<u64>,
+}
+
+impl PiNativeModel {
+    /// Canonical `provider/modelId` reference used across Pi sessions and SQLite `model_id`.
+    pub fn model_ref(&self) -> String {
+        if self.provider.trim().is_empty() || self.id.contains('/') {
+            self.id.clone()
+        } else {
+            format!("{}/{}", self.provider.trim(), self.id.trim())
+        }
+    }
+
+    pub fn to_model_option(&self) -> ModelOption {
+        let model_ref = self.model_ref();
+        let label = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.id.clone());
+        ModelOption {
+            id: model_ref,
+            label,
+            harness: HarnessKind::Pi,
+            context_window_tokens: self.context_window,
+        }
+    }
+}
+
+/// Splits a workbench model identifier (`provider/modelId` or bare `modelId`) into `(provider, modelId)`
+/// suitable for Pi's `set_model` RPC command.
+pub fn split_pi_model_ref(model_ref: &str, catalog: &[PiNativeModel]) -> Option<(String, String)> {
+    let trimmed = model_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((provider, id)) = trimmed.split_once('/')
+        && !provider.trim().is_empty()
+        && !id.trim().is_empty()
+    {
+        return Some((provider.trim().to_string(), id.trim().to_string()));
+    }
+    if let Some(found) = catalog.iter().find(|m| {
+        m.id.eq_ignore_ascii_case(trimmed) || m.model_ref().eq_ignore_ascii_case(trimmed)
+    }) {
+        return Some((found.provider.clone(), found.id.clone()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let inferred_provider = if lower.starts_with("claude") {
+        "anthropic"
+    } else if lower.starts_with("gpt") || lower.starts_with("o3") || lower.starts_with("o4") {
+        "openai"
+    } else if lower.starts_with("gemini") {
+        "google"
+    } else {
+        "default"
+    };
+    Some((inferred_provider.to_string(), trimmed.to_string()))
+}
+
+/// Optional context-window telemetry reported inside Pi `get_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiContextUsage {
+    pub tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub percent: Option<u8>,
+}
+
+/// Snapshot returned by Pi `get_state`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiSessionState {
+    pub session_id: String,
+    pub session_file: Option<String>,
+    pub model: Option<PiNativeModel>,
+    pub thinking_level: Option<String>,
+    pub is_streaming: bool,
+    pub is_compacting: bool,
+    pub message_count: Option<u64>,
+    pub context_usage: Option<PiContextUsage>,
+    pub raw: Value,
+}
+
+/// Snapshot returned by Pi `get_entries`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiSessionHistory {
+    pub entries: Vec<Value>,
+    pub leaf_id: Option<String>,
+}
+
+/// Result returned by Pi `steer`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiSteerResult {
+    pub disposition: Option<String>,
+    pub raw: Value,
+}
+
+/// Compaction terminal outcome reported by Pi `compaction_end` / `compaction.completed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PiCompactionOutcome {
+    Completed,
+    Aborted,
+    Failed,
+}
+
+/// Four blocking `extension_ui_request` dialog methods supported by Pi RPC (`M2-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiExtensionUiMethod {
+    Select { options: Vec<String> },
+    Confirm { message: String },
+    Input { placeholder: Option<String> },
+    Editor { prefill: Option<String> },
+}
+
+/// Blocking Pi `extension_ui_request` awaiting a single `extension_ui_response` write-back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiExtensionUiRequest {
+    pub id: String,
+    pub title: String,
+    pub timeout_ms: Option<u64>,
+    pub method: PiExtensionUiMethod,
+}
+
+impl PiExtensionUiRequest {
+    /// Deterministic workbench `InteractionCard.id` corresponding to this Pi UI request.
+    pub fn interaction_id(&self) -> String {
+        format!("pi-ui-{}", self.id)
+    }
+
+    /// Projects this Pi `extension_ui_request` onto the unified workbench [`InteractionCard`]
+    /// and left-sidebar [`PendingInteractionRef`].
+    pub fn to_interaction_card(&self) -> (InteractionCard, PendingInteractionRef) {
+        let interaction_id = self.interaction_id();
+        match &self.method {
+            PiExtensionUiMethod::Confirm { message } => {
+                let title = if self.title.trim().is_empty() {
+                    "Pi 确认请求".to_string()
+                } else {
+                    self.title.clone()
+                };
+                let summary = if !message.trim().is_empty() {
+                    message.lines().next().unwrap_or(&title).trim().to_string()
+                } else {
+                    title.clone()
+                };
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: None,
+                    title,
+                    summary: summary.clone(),
+                    payload: InteractionPayload::Approval(ApprovalDetail {
+                        target: ApprovalTargetKind::Confirm,
+                        command: None,
+                        cwd: None,
+                        diff_files: Vec::new(),
+                        reason: (!message.trim().is_empty()).then(|| message.clone()),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Approval,
+                    summary,
+                };
+                (card, pending)
+            }
+            PiExtensionUiMethod::Select { options } => {
+                let title = if self.title.trim().is_empty() {
+                    "Pi 选择请求".to_string()
+                } else {
+                    self.title.clone()
+                };
+                let q_options: Vec<QuestionOption> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, label)| QuestionOption {
+                        id: format!("opt-{idx}"),
+                        label: label.clone(),
+                        description: None,
+                    })
+                    .collect();
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: None,
+                    title: title.clone(),
+                    summary: title.clone(),
+                    payload: InteractionPayload::Question(QuestionDetail {
+                        prompt: title.clone(),
+                        multi_select: false,
+                        options: q_options,
+                        allow_free_text: false,
+                        multiline: false,
+                        free_text_placeholder: None,
+                        draft_selected: Vec::new(),
+                        draft_free_text: String::new(),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Question,
+                    summary: title,
+                };
+                (card, pending)
+            }
+            PiExtensionUiMethod::Input { placeholder } => {
+                let title = if self.title.trim().is_empty() {
+                    "Pi 文本输入请求".to_string()
+                } else {
+                    self.title.clone()
+                };
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: None,
+                    title: title.clone(),
+                    summary: title.clone(),
+                    payload: InteractionPayload::Question(QuestionDetail {
+                        prompt: title.clone(),
+                        multi_select: false,
+                        options: Vec::new(),
+                        allow_free_text: true,
+                        multiline: false,
+                        free_text_placeholder: placeholder
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| Some("输入回复内容…".to_string())),
+                        draft_selected: Vec::new(),
+                        draft_free_text: String::new(),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Question,
+                    summary: title,
+                };
+                (card, pending)
+            }
+            PiExtensionUiMethod::Editor { prefill } => {
+                let title = if self.title.trim().is_empty() {
+                    "Pi 多行编辑请求".to_string()
+                } else {
+                    self.title.clone()
+                };
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: None,
+                    title: title.clone(),
+                    summary: title.clone(),
+                    payload: InteractionPayload::Question(QuestionDetail {
+                        prompt: title.clone(),
+                        multi_select: false,
+                        options: Vec::new(),
+                        allow_free_text: true,
+                        multiline: true,
+                        free_text_placeholder: Some("编辑多行文本内容…".to_string()),
+                        draft_selected: Vec::new(),
+                        draft_free_text: prefill.clone().unwrap_or_default(),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Question,
+                    summary: title,
+                };
+                (card, pending)
+            }
+        }
+    }
+
+    /// Translates a workbench [`InteractionResolution`] into the exact Pi `extension_ui_response`
+    /// payload required by Pi RPC.
+    pub fn build_response(&self, resolution: &InteractionResolution) -> PiExtensionUiResponse {
+        match &self.method {
+            PiExtensionUiMethod::Confirm { .. } => match resolution {
+                InteractionResolution::Approved { .. } => PiExtensionUiResponse::Confirmed {
+                    id: self.id.clone(),
+                    confirmed: true,
+                },
+                InteractionResolution::Rejected { .. } => PiExtensionUiResponse::Confirmed {
+                    id: self.id.clone(),
+                    confirmed: false,
+                },
+                InteractionResolution::Cancelled
+                | InteractionResolution::Settled { .. }
+                | InteractionResolution::Submitted { .. } => {
+                    PiExtensionUiResponse::Cancelled { id: self.id.clone() }
+                }
+            },
+            PiExtensionUiMethod::Select { options } => match resolution {
+                InteractionResolution::Submitted {
+                    selected_options,
+                    free_text,
+                } => {
+                    let chosen = selected_options
+                        .first()
+                        .and_then(|opt_id| {
+                            opt_id
+                                .strip_prefix("opt-")
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .and_then(|idx| options.get(idx))
+                                .cloned()
+                                .or_else(|| Some(opt_id.clone()))
+                        })
+                        .or_else(|| {
+                            free_text
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                    match chosen {
+                        Some(value) => PiExtensionUiResponse::Value {
+                            id: self.id.clone(),
+                            value,
+                        },
+                        None => PiExtensionUiResponse::Cancelled { id: self.id.clone() },
+                    }
+                }
+                InteractionResolution::Cancelled
+                | InteractionResolution::Settled { .. }
+                | InteractionResolution::Approved { .. }
+                | InteractionResolution::Rejected { .. } => {
+                    PiExtensionUiResponse::Cancelled { id: self.id.clone() }
+                }
+            },
+            PiExtensionUiMethod::Input { .. } | PiExtensionUiMethod::Editor { .. } => {
+                match resolution {
+                    InteractionResolution::Submitted {
+                        free_text: Some(text),
+                        ..
+                    } => PiExtensionUiResponse::Value {
+                        id: self.id.clone(),
+                        value: text.clone(),
+                    },
+                    _ => PiExtensionUiResponse::Cancelled { id: self.id.clone() },
+                }
+            }
+        }
+    }
+
+    /// Builds the cancellation `extension_ui_response` used during abort / teardown.
+    pub fn build_cancel_response(&self) -> PiExtensionUiResponse {
+        PiExtensionUiResponse::Cancelled {
+            id: self.id.clone(),
+        }
+    }
+}
+
+/// Outbound `extension_ui_response` frame written back to Pi over NDJSON stdin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiExtensionUiResponse {
+    Value { id: String, value: String },
+    Confirmed { id: String, confirmed: bool },
+    Cancelled { id: String },
+}
+
+impl PiExtensionUiResponse {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Value { id, .. } | Self::Confirmed { id, .. } | Self::Cancelled { id } => {
+                id.as_str()
+            }
+        }
+    }
+
+    pub fn to_wire_json(&self) -> Value {
+        match self {
+            Self::Value { id, value } => json!({
+                "type": "extension_ui_response",
+                "id": id,
+                "value": value,
+            }),
+            Self::Confirmed { id, confirmed } => json!({
+                "type": "extension_ui_response",
+                "id": id,
+                "confirmed": confirmed,
+            }),
+            Self::Cancelled { id } => json!({
+                "type": "extension_ui_response",
+                "id": id,
+                "cancelled": true,
+            }),
+        }
+    }
+}
+
+/// Typed inbound NDJSON events emitted by [`PiClient`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PiEvent {
+    AgentStart,
+    AgentEnd {
+        stop_reason: Option<String>,
+        error_message: Option<String>,
+        authoritative_text: Option<String>,
+        authoritative_thinking: Option<String>,
+    },
+    MessageStart {
+        message_id: String,
+    },
+    TextDelta {
+        message_id: String,
+        delta: String,
+    },
+    TextEnd {
+        message_id: String,
+        content: Option<String>,
+    },
+    ThinkingDelta {
+        message_id: String,
+        delta: String,
+    },
+    ThinkingEnd {
+        message_id: String,
+        content: Option<String>,
+    },
+    MessageEnd {
+        message_id: String,
+        stop_reason: Option<String>,
+        error_message: Option<String>,
+        text: Option<String>,
+        thinking: Option<String>,
+    },
+    ToolExecutionStart {
+        tool_call_id: String,
+        tool_name: String,
+        args: Value,
+    },
+    ToolExecutionUpdate {
+        tool_call_id: String,
+        tool_name: Option<String>,
+        output: String,
+    },
+    ToolExecutionEnd {
+        tool_call_id: String,
+        tool_name: String,
+        result_text: String,
+        diff_files: Vec<UnifiedDiffFile>,
+        is_error: bool,
+    },
+    CompactionStarted {
+        reason: Option<String>,
+    },
+    CompactionCompleted {
+        outcome: PiCompactionOutcome,
+        summary: Option<String>,
+        error_message: Option<String>,
+    },
+    ExtensionUiRequest(PiExtensionUiRequest),
+    ExtensionUiNotify {
+        message: String,
+        level: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+    TransportClosed {
+        reason: String,
+        recent_stderr: Vec<String>,
+    },
+}
+
+/// Projects a Pi tool execution invocation into the unified workbench [`ToolCallRecord`].
+pub fn build_pi_tool_call_record(
+    tool_call_id: &str,
+    tool_name: &str,
+    args: &Value,
+    status: ToolStatus,
+    output_text: &str,
+    diff_files: Vec<UnifiedDiffFile>,
+    duration_ms: Option<u64>,
+) -> ToolCallRecord {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let path_arg = str_field(args, "path")
+        .or_else(|| str_field(args, "file_path"))
+        .or_else(|| str_field(args, "filePath"));
+    let cmd_arg = str_field(args, "command").or_else(|| str_field(args, "cmd"));
+
+    if matches!(lower.as_str(), "bash" | "exec" | "shell" | "run_command") || cmd_arg.is_some() {
+        let command = cmd_arg.unwrap_or_else(|| tool_name.to_string());
+        let line_count = (!output_text.is_empty()).then(|| output_text.lines().count());
+        return ToolCallRecord {
+            id: tool_call_id.to_string(),
+            category: ToolCategory::Exec,
+            tool_name: tool_name.to_string(),
+            summary: command.clone(),
+            status,
+            line_count,
+            duration_ms,
+            payload: ToolPayload::Command {
+                command,
+                output: output_text.to_string(),
+                exit_code: match status {
+                    ToolStatus::Succeeded => Some(0),
+                    ToolStatus::Failed => Some(1),
+                    ToolStatus::Running => None,
+                },
+                cwd: str_field(args, "cwd"),
+            },
+            expanded: false,
+        };
+    }
+
+    if matches!(lower.as_str(), "edit" | "write" | "patch" | "multi_edit") || !diff_files.is_empty()
+    {
+        let summary = if let Some(first) = diff_files.first() {
+            if diff_files.len() > 1 {
+                format!("{} 等 {} 个文件", first.path, diff_files.len())
+            } else {
+                first.path.clone()
+            }
+        } else if let Some(ref path) = path_arg {
+            path.clone()
+        } else {
+            format!("Pi {tool_name}")
+        };
+        let payload = if !diff_files.is_empty() {
+            ToolPayload::Diff { files: diff_files }
+        } else {
+            let detail = if !output_text.is_empty() {
+                output_text.to_string()
+            } else {
+                serde_json::to_string_pretty(args).unwrap_or_default()
+            };
+            ToolPayload::Text { detail }
+        };
+        return ToolCallRecord {
+            id: tool_call_id.to_string(),
+            category: ToolCategory::Edit,
+            tool_name: tool_name.to_string(),
+            summary,
+            status,
+            line_count: None,
+            duration_ms,
+            payload,
+            expanded: false,
+        };
+    }
+
+    if matches!(
+        lower.as_str(),
+        "read" | "grep" | "find" | "ls" | "glob" | "search"
+    ) {
+        let target = path_arg
+            .or_else(|| str_field(args, "pattern"))
+            .or_else(|| str_field(args, "query"))
+            .unwrap_or_else(|| tool_name.to_string());
+        let line_count = (!output_text.is_empty()).then(|| output_text.lines().count());
+        return ToolCallRecord {
+            id: tool_call_id.to_string(),
+            category: ToolCategory::Read,
+            tool_name: tool_name.to_string(),
+            summary: target.clone(),
+            status,
+            line_count,
+            duration_ms,
+            payload: ToolPayload::ReadResult {
+                path: target,
+                line_range: None,
+                preview: output_text.to_string(),
+            },
+            expanded: false,
+        };
+    }
+
+    let category = if lower.contains("web") || lower.contains("fetch") || lower.contains("http") {
+        ToolCategory::Web
+    } else {
+        ToolCategory::Agent
+    };
+    let detail = if !output_text.is_empty() {
+        output_text.to_string()
+    } else if !args.is_null() {
+        serde_json::to_string_pretty(args).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let line_count = (!detail.is_empty()).then(|| detail.lines().count());
+    ToolCallRecord {
+        id: tool_call_id.to_string(),
+        category,
+        tool_name: tool_name.to_string(),
+        summary: path_arg.unwrap_or_else(|| tool_name.to_string()),
+        status,
+        line_count,
+        duration_ms,
+        payload: ToolPayload::Text { detail },
+        expanded: false,
+    }
+}
+
+type PendingRpcMap = Arc<Mutex<HashMap<String, Sender<Result<Value, HarnessError>>>>>;
+type PendingExtensionUiMap = Arc<Mutex<HashMap<String, PiExtensionUiRequest>>>;
+
+enum WriterCommand {
+    Line(String),
+    Shutdown,
+}
+
+/// Non-blocking line-delimited NDJSON RPC stdio client for one `pi --mode rpc` session.
+pub struct PiClient {
+    process: Option<ManagedProcessTree>,
+    writer_tx: Option<Sender<WriterCommand>>,
+    event_rx: Receiver<PiEvent>,
+    pending_rpc: PendingRpcMap,
+    pending_extension_ui: PendingExtensionUiMap,
+    next_id: AtomicI64,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    reader_thread: Option<JoinHandle<()>>,
+    writer_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+}
+
+impl PiClient {
+    /// Spawns a dedicated `pi --mode rpc` subprocess inside a Windows Job Object
+    /// and starts independent stdio reader, writer, and stderr drain threads.
+    pub fn spawn(config: &PiLaunchConfig) -> Result<Self, HarnessError> {
+        let mut cmd = build_spawn_command(config);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref cwd) = config.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (k, v) in &config.env {
+            cmd.env(k, v);
+        }
+
+        let mut tree = ManagedProcessTree::spawn(&mut cmd)
+            .map_err(|err| HarnessError::new(format!("启动 Pi RPC 进程失败：{err}")))?;
+        let (stdin, stdout, stderr) = tree.take_stdio();
+        let stdin = stdin.ok_or_else(|| HarnessError::new("failed to capture pi stdin"))?;
+        let stdout = stdout.ok_or_else(|| HarnessError::new("failed to capture pi stdout"))?;
+
+        Ok(Self::from_streams(Some(tree), stdout, stdin, stderr))
+    }
+
+    /// Constructs a [`PiClient`] over arbitrary `Read` + `Write` streams for deterministic tests.
+    pub fn from_io<R, W>(reader: R, writer: W) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self::from_streams(None, reader, writer, None::<std::io::Empty>)
+    }
+
+    fn from_streams<R, W, E>(
+        process: Option<ManagedProcessTree>,
+        reader: R,
+        writer: W,
+        stderr: Option<E>,
+    ) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+        E: Read + Send + 'static,
+    {
+        let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
+        let (event_tx, event_rx) = flume::bounded::<PiEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
+        let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_extension_ui: PendingExtensionUiMap = Arc::new(Mutex::new(HashMap::new()));
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+
+        let stderr_thread = stderr.map(|err_stream| {
+            let buf_ref = Arc::clone(&stderr_lines);
+            thread::Builder::new()
+                .name("pi-rpc-stderr".to_string())
+                .spawn(move || {
+                    let mut br = BufReader::new(err_stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match br.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                                if !trimmed.is_empty()
+                                    && let Ok(mut guard) = buf_ref.lock()
+                                {
+                                    if guard.len() >= MAX_STDERR_LINES {
+                                        guard.pop_front();
+                                    }
+                                    guard.push_back(trimmed);
+                                }
+                            }
+                        }
+                    }
+                })
+                .expect("failed to spawn pi-rpc-stderr thread")
+        });
+
+        let writer_thread = thread::Builder::new()
+            .name("pi-rpc-writer".to_string())
+            .spawn(move || {
+                let mut bw = BufWriter::new(writer);
+                while let Ok(cmd) = writer_rx.recv() {
+                    match cmd {
+                        WriterCommand::Line(line) => {
+                            if bw.write_all(line.as_bytes()).is_err()
+                                || bw.write_all(b"\n").is_err()
+                                || bw.flush().is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WriterCommand::Shutdown => break,
+                    }
+                }
+            })
+            .expect("failed to spawn pi-rpc-writer thread");
+
+        let reader_pending_rpc = Arc::clone(&pending_rpc);
+        let reader_pending_ui = Arc::clone(&pending_extension_ui);
+        let reader_stderr = Arc::clone(&stderr_lines);
+        let reader_thread = thread::Builder::new()
+            .name("pi-rpc-reader".to_string())
+            .spawn(move || {
+                run_reader_loop(
+                    reader,
+                    reader_pending_rpc,
+                    reader_pending_ui,
+                    event_tx,
+                    reader_stderr,
+                );
+            })
+            .expect("failed to spawn pi-rpc-reader thread");
+
+        Self {
+            process,
+            writer_tx: Some(writer_tx),
+            event_rx,
+            pending_rpc,
+            pending_extension_ui,
+            next_id: AtomicI64::new(1),
+            stderr_lines,
+            reader_thread: Some(reader_thread),
+            writer_thread: Some(writer_thread),
+            stderr_thread,
+        }
+    }
+
+    pub fn event_receiver(&self) -> &Receiver<PiEvent> {
+        &self.event_rx
+    }
+
+    pub fn root_pid(&self) -> Option<u32> {
+        self.process.as_ref().map(ManagedProcessTree::root_pid)
+    }
+
+    pub fn alive_pids(&self) -> Vec<u32> {
+        self.process
+            .as_ref()
+            .and_then(|p| p.alive_pids().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn job(&self) -> Option<Arc<ProcessJob>> {
+        self.process.as_ref().map(ManagedProcessTree::job)
+    }
+
+    pub fn recent_stderr(&self) -> Vec<String> {
+        self.stderr_lines
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn pending_interaction_count(&self) -> usize {
+        self.pending_extension_ui
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0)
+    }
+
+    pub fn pending_interaction_ids(&self) -> Vec<String> {
+        self.pending_extension_ui
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn send_raw_line(&self, line: String) -> Result<(), HarnessError> {
+        let tx = self
+            .writer_tx
+            .as_ref()
+            .ok_or_else(|| HarnessError::new("Pi RPC 写入通道已关闭"))?;
+        tx.send_timeout(WriterCommand::Line(line), Duration::from_secs(5))
+            .map_err(|err| HarnessError::new(format!("写入 Pi RPC 指令失败：{err}")))
+    }
+
+    /// Sends one NDJSON RPC command (`{"id": "...", "type": command, ...}`) and waits for its
+    /// matching `{"type": "response", "id": "..."}` frame.
+    pub fn request(
+        &self,
+        command: &str,
+        mut payload: serde_json::Map<String, Value>,
+        timeout: Duration,
+    ) -> Result<Value, HarnessError> {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("wb-pi-{seq}");
+        let (resp_tx, resp_rx) = flume::bounded::<Result<Value, HarnessError>>(1);
+        {
+            let mut map = self
+                .pending_rpc
+                .lock()
+                .map_err(|_| HarnessError::new("Pi RPC pending map poisoned"))?;
+            map.insert(id.clone(), resp_tx);
+        }
+
+        payload.insert("id".to_string(), Value::String(id.clone()));
+        payload.insert("type".to_string(), Value::String(command.to_string()));
+        let serialized = serde_json::to_string(&Value::Object(payload))
+            .map_err(|err| HarnessError::new(format!("序列化 Pi RPC 指令失败：{err}")))?;
+
+        if let Err(err) = self.send_raw_line(serialized) {
+            if let Ok(mut map) = self.pending_rpc.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
+        }
+
+        match resp_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Ok(mut map) = self.pending_rpc.lock() {
+                    map.remove(&id);
+                }
+                Err(HarnessError::new(format!(
+                    "Pi RPC 指令 `{command}` 等待响应超时或连接中断：{err}"
+                )))
+            }
+        }
+    }
+
+    /// Queries the live session state (`get_state`).
+    pub fn get_state(&self) -> Result<PiSessionState, HarnessError> {
+        let data = self.request("get_state", serde_json::Map::new(), DEFAULT_RPC_TIMEOUT)?;
+        let session_id = str_field(&data, "sessionId").unwrap_or_default();
+        let session_file = str_field(&data, "sessionFile");
+        let model = data.get("model").and_then(parse_pi_native_model);
+        let thinking_level = str_field(&data, "thinkingLevel");
+        let is_streaming = data
+            .get("isStreaming")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_compacting = data
+            .get("isCompacting")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let message_count = data.get("messageCount").and_then(Value::as_u64);
+        let context_usage = data.get("contextUsage").and_then(parse_context_usage);
+
+        Ok(PiSessionState {
+            session_id,
+            session_file,
+            model,
+            thinking_level,
+            is_streaming,
+            is_compacting,
+            message_count,
+            context_usage,
+            raw: data,
+        })
+    }
+
+    /// Fetches all models exposed by the Pi runtime (`get_available_models`).
+    pub fn get_available_models(&self) -> Result<Vec<PiNativeModel>, HarnessError> {
+        let data = self.request(
+            "get_available_models",
+            serde_json::Map::new(),
+            DEFAULT_RPC_TIMEOUT,
+        )?;
+        let models = data
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(parse_pi_native_model)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(models)
+    }
+
+    /// Fetches available thinking levels (`get_available_thinking_levels`).
+    ///
+    /// Returns `Ok(None)` when the Pi runtime predates this command (`Unknown command`).
+    pub fn get_available_thinking_levels(&self) -> Result<Option<Vec<String>>, HarnessError> {
+        match self.request(
+            "get_available_thinking_levels",
+            serde_json::Map::new(),
+            DEFAULT_RPC_TIMEOUT,
+        ) {
+            Ok(data) => {
+                let levels = data
+                    .get("levels")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok(Some(levels))
+            }
+            Err(err)
+                if err
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("unknown command") =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Reads the live session entry tree (`get_entries`).
+    pub fn get_entries(&self) -> Result<PiSessionHistory, HarnessError> {
+        let data = self.request("get_entries", serde_json::Map::new(), DEFAULT_RPC_TIMEOUT)?;
+        let entries = data
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let leaf_id = str_field(&data, "leafId");
+        Ok(PiSessionHistory { entries, leaf_id })
+    }
+
+    /// Starts a new prompt turn (`prompt`).
+    pub fn prompt(&self, message: &str) -> Result<(), HarnessError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("message".to_string(), Value::String(message.to_string()));
+        let _ = self.request("prompt", payload, DEFAULT_RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Injects a steering message into an active turn (`steer`).
+    pub fn steer(&self, message: &str) -> Result<PiSteerResult, HarnessError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("message".to_string(), Value::String(message.to_string()));
+        let data = self.request("steer", payload, DEFAULT_RPC_TIMEOUT)?;
+        let disposition = str_field(&data, "disposition");
+        Ok(PiSteerResult {
+            disposition,
+            raw: data,
+        })
+    }
+
+    /// Aborts the currently executing turn (`abort`).
+    pub fn abort(&self) -> Result<(), HarnessError> {
+        let _ = self.request("abort", serde_json::Map::new(), Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    /// Switches the active model (`set_model`).
+    pub fn set_model(
+        &self,
+        provider: &str,
+        model_id: &str,
+    ) -> Result<Option<PiNativeModel>, HarnessError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("provider".to_string(), Value::String(provider.to_string()));
+        payload.insert("modelId".to_string(), Value::String(model_id.to_string()));
+        let data = self.request("set_model", payload, DEFAULT_RPC_TIMEOUT)?;
+        Ok(parse_pi_native_model(&data).or_else(|| data.get("model").and_then(parse_pi_native_model)))
+    }
+
+    /// Switches the active thinking level (`set_thinking_level`).
+    pub fn set_thinking_level(&self, level: &str) -> Result<(), HarnessError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("level".to_string(), Value::String(level.to_string()));
+        let _ = self.request("set_thinking_level", payload, DEFAULT_RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Atomically consumes a pending `extension_ui_request` by `response.id()` and writes its
+    /// `extension_ui_response` NDJSON frame strictly once.
+    ///
+    /// Returns `Ok(true)` if the response was written, or `Ok(false)` if the request was already
+    /// answered/cancelled/settled (preventing duplicate wire replies).
+    pub fn respond_extension_ui(
+        &self,
+        response: PiExtensionUiResponse,
+    ) -> Result<bool, HarnessError> {
+        let removed = {
+            let mut map = self
+                .pending_extension_ui
+                .lock()
+                .map_err(|_| HarnessError::new("Pi pending_extension_ui lock poisoned"))?;
+            map.remove(response.id())
+        };
+        if removed.is_none() {
+            return Ok(false);
+        }
+
+        let serialized = serde_json::to_string(&response.to_wire_json())
+            .map_err(|err| HarnessError::new(format!("序列化 extension_ui_response 失败：{err}")))?;
+        self.send_raw_line(serialized)?;
+        Ok(true)
+    }
+
+    /// Atomically drains every outstanding blocking `extension_ui_request` and writes a single
+    /// `cancelled: true` response for each (used on `StopTurn` / `abort` and graceful shutdown).
+    pub fn cancel_all_pending_extension_ui(&self) -> Vec<String> {
+        let drained: Vec<PiExtensionUiRequest> = {
+            let Ok(mut map) = self.pending_extension_ui.lock() else {
+                return Vec::new();
+            };
+            map.drain().map(|(_, req)| req).collect()
+        };
+        let mut cancelled_ids = Vec::with_capacity(drained.len());
+        for req in drained {
+            let wire = req.build_cancel_response().to_wire_json();
+            if let Ok(line) = serde_json::to_string(&wire) {
+                let _ = self.send_raw_line(line);
+            }
+            cancelled_ids.push(req.id);
+        }
+        cancelled_ids
+    }
+
+    /// Clears pending extension UI entries without writing to stdin (e.g. after transport EOF).
+    pub fn clear_pending_extension_ui(&self) -> usize {
+        self.pending_extension_ui
+            .lock()
+            .map(|mut map| {
+                let n = map.len();
+                map.clear();
+                n
+            })
+            .unwrap_or(0)
+    }
+
+    /// Gracefully cancels pending UI requests, closes stdin, tears down the Windows Job Object
+    /// process tree with zero survivors, and joins all stdio threads without writer deadlock.
+    pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
+        let _ = self.cancel_all_pending_extension_ui();
+
+        if let Some(tx) = self.writer_tx.take() {
+            let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(50));
+            drop(tx);
+        }
+
+        let writer_grace = timeout.min(Duration::from_millis(150));
+        let writer_deadline = Instant::now() + writer_grace;
+        let mut writer_finished = self
+            .writer_thread
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished);
+        while !writer_finished && Instant::now() < writer_deadline {
+            thread::sleep(Duration::from_millis(5));
+            writer_finished = self
+                .writer_thread
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished);
+        }
+
+        let mut proc_err: Option<HarnessError> = None;
+        if let Some(ref mut tree) = self.process {
+            let res = if writer_finished {
+                let grace = timeout.min(Duration::from_millis(400));
+                tree.shutdown_gracefully_or_terminate(grace, timeout)
+            } else {
+                tree.terminate_and_wait(timeout)
+            };
+            if let Err(err) = res {
+                proc_err = Some(HarnessError::new(format!(
+                    "终止 Pi RPC Job Object 进程树失败：{err}"
+                )));
+            }
+        }
+
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+
+        if let Some(err) = proc_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PiClient {
+    fn drop(&mut self) {
+        let _ = self.shutdown(Duration::from_secs(2));
+    }
+}
+
+fn build_spawn_command(config: &PiLaunchConfig) -> Command {
+    #[cfg(windows)]
+    {
+        let is_batch_shim = config
+            .program
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+            });
+        if is_batch_shim {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/d")
+                .arg("/v:off")
+                .arg("/c")
+                .arg(&config.program)
+                .args(&config.args);
+            return cmd;
+        }
+    }
+
+    let mut cmd = Command::new(&config.program);
+    cmd.args(&config.args);
+    cmd
+}
+
+fn run_reader_loop<R: Read>(
+    reader: R,
+    pending_rpc: PendingRpcMap,
+    pending_extension_ui: PendingExtensionUiMap,
+    event_tx: Sender<PiEvent>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut br = BufReader::new(reader);
+    let mut line = String::new();
+    let mut state = ReaderProjectionState::default();
+
+    let close_reason = loop {
+        line.clear();
+        match br.read_line(&mut line) {
+            Ok(0) => break "Pi RPC stdout reached EOF".to_string(),
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                handle_inbound_frame(
+                    value,
+                    &pending_rpc,
+                    &pending_extension_ui,
+                    &event_tx,
+                    &mut state,
+                );
+            }
+            Err(err) => break format!("Pi RPC stdout read error: {err}"),
+        }
+    };
+
+    if let Ok(mut map) = pending_rpc.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(HarnessError::new(format!(
+                "Pi RPC 连接已关闭：{close_reason}"
+            ))));
+        }
+    }
+    if let Ok(mut ui_map) = pending_extension_ui.lock() {
+        ui_map.clear();
+    }
+
+    let recent_stderr = stderr_lines
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default();
+    let _ = event_tx.send(PiEvent::TransportClosed {
+        reason: close_reason,
+        recent_stderr,
+    });
+}
+
+#[derive(Default)]
+struct ReaderProjectionState {
+    message_seq: u64,
+    active_message_id: Option<String>,
+    tool_args_by_id: HashMap<String, Value>,
+    tool_names_by_id: HashMap<String, String>,
+}
+
+impl ReaderProjectionState {
+    fn next_message_id(&mut self, explicit: Option<String>) -> String {
+        if let Some(id) = explicit.filter(|s| !s.trim().is_empty()) {
+            self.active_message_id = Some(id.clone());
+            return id;
+        }
+        self.message_seq += 1;
+        let id = format!("pi-msg-{}", self.message_seq);
+        self.active_message_id = Some(id.clone());
+        id
+    }
+
+    fn current_or_next_message_id(&mut self) -> String {
+        if let Some(ref existing) = self.active_message_id {
+            existing.clone()
+        } else {
+            self.next_message_id(None)
+        }
+    }
+}
+
+fn handle_inbound_frame(
+    value: Value,
+    pending_rpc: &PendingRpcMap,
+    pending_extension_ui: &PendingExtensionUiMap,
+    event_tx: &Sender<PiEvent>,
+    state: &mut ReaderProjectionState,
+) {
+    let Some(frame_type) = str_field(&value, "type") else {
+        return;
+    };
+
+    if frame_type == "response" {
+        if let Some(id) = str_field(&value, "id") {
+            let sender = pending_rpc
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&id));
+            if let Some(tx) = sender {
+                let success = value
+                    .get("success")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if success {
+                    let data = value.get("data").cloned().unwrap_or(Value::Null);
+                    let _ = tx.send(Ok(data));
+                } else {
+                    let err_msg = str_field(&value, "error")
+                        .unwrap_or_else(|| "Pi RPC command failed".to_string());
+                    let _ = tx.send(Err(HarnessError::new(err_msg)));
+                }
+            }
+        }
+        return;
+    }
+
+    match frame_type.as_str() {
+        "agent_start" => {
+            state.active_message_id = None;
+            push_event(event_tx, PiEvent::AgentStart);
+        }
+        "agent_end" | "agent_settled" => {
+            let (stop_reason, error_message, auth_text, auth_thinking) =
+                extract_agent_end_summary(&value);
+            state.active_message_id = None;
+            state.tool_args_by_id.clear();
+            state.tool_names_by_id.clear();
+            push_event(
+                event_tx,
+                PiEvent::AgentEnd {
+                    stop_reason,
+                    error_message,
+                    authoritative_text: auth_text,
+                    authoritative_thinking: auth_thinking,
+                },
+            );
+        }
+        "message_start" => {
+            let msg = value.get("message");
+            let role = msg.and_then(|m| str_field(m, "role"));
+            if role.as_deref() == Some("assistant") || role.is_none() {
+                let explicit_id = msg
+                    .and_then(|m| str_field(m, "id").or_else(|| str_field(m, "responseId")));
+                let message_id = state.next_message_id(explicit_id);
+                push_event(event_tx, PiEvent::MessageStart { message_id });
+            }
+        }
+        "message_update" => {
+            let Some(evt) = value.get("assistantMessageEvent") else {
+                return;
+            };
+            let Some(evt_type) = str_field(evt, "type") else {
+                return;
+            };
+            let message_id = state.current_or_next_message_id();
+            match evt_type.as_str() {
+                "text_delta" | "text" | "content_block_delta" => {
+                    if let Some(delta) = extract_delta_text(evt) {
+                        push_event(event_tx, PiEvent::TextDelta { message_id, delta });
+                    }
+                }
+                "text_end" => {
+                    let content = str_field(evt, "content").or_else(|| str_field(evt, "text"));
+                    push_event(event_tx, PiEvent::TextEnd { message_id, content });
+                }
+                "thinking_delta" | "reasoning_delta" | "thought_delta" | "thinking"
+                | "reasoning" => {
+                    if let Some(delta) = extract_thinking_delta(evt) {
+                        push_event(event_tx, PiEvent::ThinkingDelta { message_id, delta });
+                    }
+                }
+                "thinking_end" | "reasoning_end" | "thought_end" => {
+                    let content =
+                        str_field(evt, "content").or_else(|| str_field(evt, "thinking"));
+                    push_event(event_tx, PiEvent::ThinkingEnd { message_id, content });
+                }
+                "error" => {
+                    let msg = evt
+                        .get("error")
+                        .and_then(|e| str_field(e, "errorMessage").or_else(|| str_field(e, "message")))
+                        .or_else(|| str_field(evt, "errorMessage"))
+                        .or_else(|| str_field(evt, "message"))
+                        .unwrap_or_else(|| "Pi 流式响应发生错误".to_string());
+                    push_event(event_tx, PiEvent::Error { message: msg });
+                }
+                _ => {}
+            }
+        }
+        "message_end" | "turn_end" => {
+            let Some(msg) = value.get("message") else {
+                return;
+            };
+            let role = str_field(msg, "role");
+            if role.as_deref() != Some("assistant") && role.is_some() {
+                return;
+            }
+            let message_id = state.current_or_next_message_id();
+            let stop_reason = str_field(msg, "stopReason");
+            let error_message = str_field(msg, "errorMessage");
+            let (text, thinking) = extract_assistant_message_blocks(msg);
+            push_event(
+                event_tx,
+                PiEvent::MessageEnd {
+                    message_id,
+                    stop_reason,
+                    error_message,
+                    text,
+                    thinking,
+                },
+            );
+        }
+        "tool_execution_start" => {
+            let tool_call_id = str_field(&value, "toolCallId")
+                .or_else(|| str_field(&value, "id"))
+                .unwrap_or_else(|| "pi-tool-unknown".to_string());
+            let tool_name = str_field(&value, "toolName")
+                .or_else(|| str_field(&value, "name"))
+                .unwrap_or_else(|| "tool".to_string());
+            let args = value.get("args").cloned().unwrap_or(Value::Null);
+            state
+                .tool_args_by_id
+                .insert(tool_call_id.clone(), args.clone());
+            state
+                .tool_names_by_id
+                .insert(tool_call_id.clone(), tool_name.clone());
+            push_event(
+                event_tx,
+                PiEvent::ToolExecutionStart {
+                    tool_call_id,
+                    tool_name,
+                    args,
+                },
+            );
+        }
+        "tool_execution_update" => {
+            let tool_call_id = str_field(&value, "toolCallId")
+                .or_else(|| str_field(&value, "id"))
+                .unwrap_or_else(|| "pi-tool-unknown".to_string());
+            let tool_name = str_field(&value, "toolName")
+                .or_else(|| state.tool_names_by_id.get(&tool_call_id).cloned());
+            let output = value
+                .get("partialResult")
+                .or_else(|| value.get("result"))
+                .map(extract_tool_output_text)
+                .unwrap_or_default();
+            push_event(
+                event_tx,
+                PiEvent::ToolExecutionUpdate {
+                    tool_call_id,
+                    tool_name,
+                    output,
+                },
+            );
+        }
+        "tool_execution_end" => {
+            let tool_call_id = str_field(&value, "toolCallId")
+                .or_else(|| str_field(&value, "id"))
+                .unwrap_or_else(|| "pi-tool-unknown".to_string());
+            let tool_name = str_field(&value, "toolName")
+                .or_else(|| state.tool_names_by_id.remove(&tool_call_id))
+                .unwrap_or_else(|| "tool".to_string());
+            let args = state
+                .tool_args_by_id
+                .remove(&tool_call_id)
+                .unwrap_or(Value::Null);
+            let is_error = value
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let result_val = value.get("result").unwrap_or(&Value::Null);
+            let result_text = extract_tool_output_text(result_val);
+            let diff_files = extract_pi_tool_diff_files(&tool_name, &args, result_val, !is_error);
+            push_event(
+                event_tx,
+                PiEvent::ToolExecutionEnd {
+                    tool_call_id,
+                    tool_name,
+                    result_text,
+                    diff_files,
+                    is_error,
+                },
+            );
+        }
+        "compaction_start" | "compaction.started" | "auto_compaction_start" => {
+            let reason = str_field(&value, "reason");
+            push_event(event_tx, PiEvent::CompactionStarted { reason });
+        }
+        "compaction_end" | "compaction.completed" | "auto_compaction_end" => {
+            let outcome = match str_field(&value, "outcome").as_deref() {
+                Some("aborted") => PiCompactionOutcome::Aborted,
+                Some("failed") | Some("error") => PiCompactionOutcome::Failed,
+                Some("completed") | Some("ok") => PiCompactionOutcome::Completed,
+                _ => {
+                    if value.get("aborted").and_then(Value::as_bool) == Some(true) {
+                        PiCompactionOutcome::Aborted
+                    } else if str_field(&value, "errorMessage").is_some() {
+                        PiCompactionOutcome::Failed
+                    } else {
+                        PiCompactionOutcome::Completed
+                    }
+                }
+            };
+            let summary = value
+                .get("result")
+                .and_then(|r| str_field(r, "summary"))
+                .or_else(|| str_field(&value, "summary"));
+            let error_message = str_field(&value, "errorMessage")
+                .or_else(|| str_field(&value, "error"));
+            push_event(
+                event_tx,
+                PiEvent::CompactionCompleted {
+                    outcome,
+                    summary,
+                    error_message,
+                },
+            );
+        }
+        "extension_ui_request" => {
+            let Some(method) = str_field(&value, "method") else {
+                return;
+            };
+            if method == "notify" {
+                let message = str_field(&value, "message")
+                    .or_else(|| str_field(&value, "title"))
+                    .unwrap_or_default();
+                if !message.is_empty() {
+                    let level = str_field(&value, "notifyType").or_else(|| str_field(&value, "level"));
+                    push_event(event_tx, PiEvent::ExtensionUiNotify { message, level });
+                }
+                return;
+            }
+            if let Some(req) = parse_blocking_extension_ui_request(&value, &method) {
+                // Register BEFORE emitting event so caller can respond immediately without race.
+                if let Ok(mut map) = pending_extension_ui.lock() {
+                    map.insert(req.id.clone(), req.clone());
+                }
+                push_event(event_tx, PiEvent::ExtensionUiRequest(req));
+            }
+        }
+        "extension_error" | "error" => {
+            let message = str_field(&value, "error")
+                .or_else(|| str_field(&value, "message"))
+                .unwrap_or_else(|| "Pi 运行时报告未知错误".to_string());
+            push_event(event_tx, PiEvent::Error { message });
+        }
+        _ => {}
+    }
+}
+
+fn push_event(event_tx: &Sender<PiEvent>, event: PiEvent) {
+    match event_tx.try_send(event) {
+        Ok(()) => {}
+        Err(TrySendError::Full(ev)) => {
+            let _ = event_tx.send(ev);
+        }
+        Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
+fn parse_blocking_extension_ui_request(
+    value: &Value,
+    method: &str,
+) -> Option<PiExtensionUiRequest> {
+    let id = str_field(value, "id")?;
+    let title = str_field(value, "title").unwrap_or_default();
+    let timeout_ms = value.get("timeout").and_then(Value::as_u64);
+    let parsed_method = match method {
+        "select" => {
+            let options = value
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.as_str()
+                                .map(str::to_string)
+                                .or_else(|| str_field(item, "label"))
+                                .or_else(|| str_field(item, "value"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            PiExtensionUiMethod::Select { options }
+        }
+        "confirm" => {
+            let message = str_field(value, "message").unwrap_or_default();
+            PiExtensionUiMethod::Confirm { message }
+        }
+        "input" => {
+            let placeholder = str_field(value, "placeholder");
+            PiExtensionUiMethod::Input { placeholder }
+        }
+        "editor" => {
+            let prefill = str_field(value, "prefill");
+            PiExtensionUiMethod::Editor { prefill }
+        }
+        _ => return None,
+    };
+
+    Some(PiExtensionUiRequest {
+        id,
+        title,
+        timeout_ms,
+        method: parsed_method,
+    })
+}
+
+fn parse_pi_native_model(val: &Value) -> Option<PiNativeModel> {
+    let obj = val.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let provider = obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reasoning = obj
+        .get("reasoning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let api = obj
+        .get("api")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let context_window = obj
+        .get("contextWindow")
+        .or_else(|| obj.get("context_window"))
+        .and_then(Value::as_u64);
+
+    Some(PiNativeModel {
+        provider,
+        id,
+        name,
+        reasoning,
+        api,
+        context_window,
+    })
+}
+
+fn parse_context_usage(val: &Value) -> Option<PiContextUsage> {
+    let obj = val.as_object()?;
+    let tokens = obj.get("tokens").and_then(Value::as_u64);
+    let context_window = obj
+        .get("contextWindow")
+        .or_else(|| obj.get("context_window"))
+        .and_then(Value::as_u64);
+    let percent = obj
+        .get("percent")
+        .and_then(Value::as_f64)
+        .map(|p| p.round().clamp(0.0, 100.0) as u8);
+    if tokens.is_none() && context_window.is_none() && percent.is_none() {
+        return None;
+    }
+    Some(PiContextUsage {
+        tokens,
+        context_window,
+        percent,
+    })
+}
+
+fn extract_delta_text(evt: &Value) -> Option<String> {
+    evt.get("delta")
+        .and_then(|d| {
+            d.as_str()
+                .map(str::to_string)
+                .or_else(|| d.get("text").and_then(Value::as_str).map(str::to_string))
+        })
+        .or_else(|| evt.get("text").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_thinking_delta(evt: &Value) -> Option<String> {
+    evt.get("delta")
+        .and_then(|d| {
+            d.as_str()
+                .map(str::to_string)
+                .or_else(|| d.get("thinking").and_then(Value::as_str).map(str::to_string))
+                .or_else(|| d.get("text").and_then(Value::as_str).map(str::to_string))
+        })
+        .or_else(|| {
+            evt.get("thinking")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            evt.get("reasoning")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| evt.get("text").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_assistant_message_blocks(msg: &Value) -> (Option<String>, Option<String>) {
+    let mut text_parts = Vec::new();
+    let mut thinking_parts = Vec::new();
+    match msg.get("content") {
+        Some(Value::String(s)) if !s.is_empty() => text_parts.push(s.clone()),
+        Some(Value::Array(arr)) => {
+            for block in arr {
+                let kind = str_field(block, "type").unwrap_or_default();
+                match kind.as_str() {
+                    "text" | "output_text" => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            text_parts.push(t.to_string());
+                        }
+                    }
+                    "thinking" | "reasoning" | "thought" => {
+                        if let Some(t) = block
+                            .get("thinking")
+                            .or_else(|| block.get("text"))
+                            .and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            thinking_parts.push(t.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let text = (!text_parts.is_empty()).then(|| text_parts.join(""));
+    let thinking = (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n"));
+    (text, thinking)
+}
+
+fn extract_agent_end_summary(
+    value: &Value,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let Some(messages) = value.get("messages").and_then(Value::as_array) else {
+        return (
+            str_field(value, "stopReason"),
+            str_field(value, "errorMessage"),
+            None,
+            None,
+        );
+    };
+    let last_assistant = messages
+        .iter()
+        .rev()
+        .find(|m| str_field(m, "role").as_deref() == Some("assistant"));
+    let Some(msg) = last_assistant else {
+        return (None, None, None, None);
+    };
+    let stop_reason = str_field(msg, "stopReason");
+    let error_message = str_field(msg, "errorMessage");
+    let (text, thinking) = extract_assistant_message_blocks(msg);
+    (stop_reason, error_message, text, thinking)
+}
+
+fn extract_tool_output_text(val: &Value) -> String {
+    match val {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Object(map) => {
+            if let Some(content) = map.get("content") {
+                match content {
+                    Value::String(s) => return s.clone(),
+                    Value::Array(arr) => {
+                        let parts: Vec<&str> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                item.as_str().or_else(|| {
+                                    item.get("text")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| item.get("value").and_then(Value::as_str))
+                                })
+                            })
+                            .collect();
+                        if !parts.is_empty() {
+                            return parts.join("\n");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(output) = map.get("output").and_then(Value::as_str) {
+                return output.to_string();
+            }
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                return text.to_string();
+            }
+            serde_json::to_string_pretty(val).unwrap_or_default()
+        }
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    }
+}
+
+fn extract_pi_tool_diff_files(
+    tool_name: &str,
+    args: &Value,
+    result_val: &Value,
+    confirmed: bool,
+) -> Vec<UnifiedDiffFile> {
+    let path_arg = str_field(args, "path")
+        .or_else(|| str_field(args, "file_path"))
+        .or_else(|| str_field(args, "filePath"));
+
+    let diff_str = result_val
+        .get("details")
+        .and_then(|d| str_field(d, "diff"))
+        .or_else(|| str_field(result_val, "diff"));
+
+    if let Some(raw_diff) = diff_str {
+        let multi = UnifiedDiffFile::parse_multi_file_unified_diff(&raw_diff, confirmed);
+        if !multi.is_empty() {
+            return multi;
+        }
+        if let Some(path) = path_arg.clone() {
+            let parsed = UnifiedDiffFile::from_unified_diff(path, &raw_diff, confirmed);
+            if !parsed.hunks.is_empty() || parsed.additions > 0 || parsed.deletions > 0 {
+                return vec![parsed];
+            }
+        }
+    }
+
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower == "write"
+        && let Some(path) = path_arg
+        && let Some(content) = args.get("content").and_then(Value::as_str)
+    {
+        return vec![UnifiedDiffFile::from_whole_file_change(
+            path, content, true, confirmed,
+        )];
+    }
+
+    Vec::new()
+}
+
+fn str_field(val: &Value, key: &str) -> Option<String> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Shared Fake Pi RPC Node.js subprocess fixture for deterministic real-stdio + Windows Job Object
+/// tests across `pi.rs` and `command.rs`.
+#[cfg(test)]
+pub(crate) mod test_fixture {
+    use super::*;
+
+    const FAKE_PI_RPC_SCRIPT: &str = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+const args = process.argv.slice(2);
+let sessionFile = null;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--session' && args[i + 1]) {
+    sessionFile = args[i + 1];
+    i++;
+  }
+}
+
+const stateDir = process.env.FAKE_PI_STATE_DIR || process.cwd();
+const sessionCwd = process.env.FAKE_PI_SESSION_CWD || process.cwd();
+const unknownThinkingLevels = process.env.FAKE_PI_UNKNOWN_THINKING_LEVELS === '1';
+const logFile = process.env.FAKE_PI_LOG_FILE || path.join(stateDir, 'pi-rpc-log.jsonl');
+
+fs.mkdirSync(stateDir, { recursive: true });
+
+let sessionId = 'pi-sess-' + process.pid + '-' + Date.now();
+let entries = [];
+let leafId = null;
+
+if (sessionFile && fs.existsSync(sessionFile)) {
+  const lines = fs.readFileSync(sessionFile, 'utf8').split(/\r?\n/).filter(Boolean);
+  if (lines.length > 0) {
+    const header = JSON.parse(lines[0]);
+    if (header.id) sessionId = header.id;
+  }
+  for (let i = 1; i < lines.length; i++) {
+    try {
+      const entry = JSON.parse(lines[i]);
+      entries.push(entry);
+      if (entry.id) leafId = entry.id;
+    } catch {}
+  }
+} else {
+  if (!sessionFile) {
+    sessionFile = path.join(stateDir, sessionId + '.jsonl');
+  }
+  fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+  const header = {
+    type: 'session',
+    version: 3,
+    id: sessionId,
+    timestamp: new Date().toISOString(),
+    cwd: sessionCwd,
+  };
+  fs.writeFileSync(sessionFile, JSON.stringify(header) + '\n', 'utf8');
+}
+
+let currentModel = {
+  provider: 'anthropic',
+  id: 'claude-sonnet-4',
+  name: 'Claude Sonnet 4',
+  reasoning: true,
+  api: 'anthropic-messages',
+  contextWindow: 200000,
+};
+let currentThinking = 'high';
+let isStreaming = false;
+let pendingUiResolve = null;
+let aborted = false;
+
+const models = [
+  currentModel,
+  {
+    provider: 'openai',
+    id: 'gpt-5.3-codex',
+    name: 'GPT-5.3 Codex (Pi)',
+    reasoning: true,
+    api: 'openai-responses',
+    contextWindow: 200000,
+  },
+];
+
+function writeFrame(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+function logWire(obj) {
+  try {
+    fs.appendFileSync(logFile, JSON.stringify(obj) + '\n', 'utf8');
+  } catch {}
+}
+
+function appendEntry(entry) {
+  entries.push(entry);
+  leafId = entry.id;
+  fs.appendFileSync(sessionFile, JSON.stringify(entry) + '\n', 'utf8');
+}
+
+function respond(id, command, success, dataOrError) {
+  if (success) {
+    writeFrame({ type: 'response', id, command, success: true, data: dataOrError });
+  } else {
+    writeFrame({ type: 'response', id, command, success: false, error: dataOrError });
+  }
+}
+
+function waitForUiResponse(reqId) {
+  return new Promise((resolve) => {
+    pendingUiResolve = (resp) => {
+      if (resp && resp.id === reqId) {
+        pendingUiResolve = null;
+        resolve(resp);
+      }
+    };
+  });
+}
+
+async function runScenario(message) {
+  isStreaming = true;
+  aborted = false;
+  const userEntryId = 'ent-u-' + (entries.length + 1);
+  appendEntry({ type: 'message', id: userEntryId, parentId: leafId, message: { role: 'user', content: message } });
+
+  writeFrame({ type: 'agent_start' });
+  writeFrame({ type: 'message_start', message: { role: 'assistant', id: 'asst-' + Date.now() } });
+
+  if (message.includes('CRASH_ON_UI')) {
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-crash-confirm',
+      method: 'confirm',
+      title: '危险操作确认',
+      message: '进程即将意外退出以验证自动结清',
+    });
+    setTimeout(() => process.exit(42), 120);
+    return;
+  }
+
+  if (message.includes('WAIT_ABORT_UI')) {
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: '等待人工审批前已输出半句…' },
+    });
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-abort-confirm',
+      method: 'confirm',
+      title: '等待中断的确认卡片',
+      message: '请点击停止回合以验证 abort 自动结清',
+    });
+    const resp = await waitForUiResponse('ui-abort-confirm');
+    isStreaming = false;
+    writeFrame({
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: aborted || resp.cancelled ? 'aborted' : 'stop', content: [{ type: 'text', text: '已中断。' }] }],
+    });
+    return;
+  }
+
+  if (message.includes('ALL_FOUR_UI')) {
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-1-confirm',
+      method: 'confirm',
+      title: '执行迁移确认',
+      message: '是否允许写入 Schema v3 迁移？',
+    });
+    const r1 = await waitForUiResponse('ui-1-confirm');
+
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-2-select',
+      method: 'select',
+      title: '选择发布通道',
+      options: ['canary', 'stable'],
+    });
+    const r2 = await waitForUiResponse('ui-2-select');
+
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-3-input',
+      method: 'input',
+      title: '输入工单编号',
+      placeholder: '例如 012',
+    });
+    const r3 = await waitForUiResponse('ui-3-input');
+
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-4-editor',
+      method: 'editor',
+      title: '编辑多行发布说明',
+      prefill: 'line1\nline2',
+    });
+    const r4 = await waitForUiResponse('ui-4-editor');
+
+    const summary = `UI完成: confirm=${r1.confirmed}, select=${r2.value}, input=${r3.value}, editor=${JSON.stringify(r4.value)}`;
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: summary },
+    });
+    writeFrame({
+      type: 'message_end',
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: summary }] },
+    });
+    const asstEntryId = 'ent-a-' + (entries.length + 1);
+    appendEntry({ type: 'message', id: asstEntryId, parentId: leafId, message: { role: 'assistant', content: [{ type: 'text', text: summary }] } });
+    isStreaming = false;
+    writeFrame({
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: summary }] }],
+    });
+    return;
+  }
+
+  // Default full streaming + thinking + tool + compaction scenario
+  writeFrame({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'thinking_delta', delta: '分析 Pi RPC 协议状态…' },
+  });
+  writeFrame({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'thinking_end', content: '分析 Pi RPC 协议状态…' },
+  });
+
+  if (message.includes('WITH_TOOLS')) {
+    writeFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-bash-1',
+      toolName: 'bash',
+      args: { command: 'echo pi-rpc-ok', cwd: sessionCwd },
+    });
+    writeFrame({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-bash-1',
+      toolName: 'bash',
+      partialResult: { content: [{ type: 'text', text: 'pi-rpc-running\n' }] },
+    });
+    writeFrame({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-bash-1',
+      toolName: 'bash',
+      isError: false,
+      result: { content: [{ type: 'text', text: 'pi-rpc-ok\n' }] },
+    });
+
+    writeFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-edit-1',
+      toolName: 'edit',
+      args: { path: 'src/pi_demo.rs' },
+    });
+    writeFrame({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-edit-1',
+      toolName: 'edit',
+      isError: false,
+      result: {
+        content: [{ type: 'text', text: 'Edited src/pi_demo.rs' }],
+        details: { diff: '@@ -1,1 +1,2 @@\n fn main() {}\n+// pi edit\n' },
+      },
+    });
+
+    writeFrame({ type: 'compaction.started', reason: 'threshold' });
+    writeFrame({ type: 'compaction.completed', outcome: 'completed', summary: '已压缩 12 条早期上下文' });
+  }
+
+  const reply = `Pi(${currentModel.provider}/${currentModel.id}|${currentThinking}) 收到：${message}`;
+  const mid = Math.max(1, Math.floor(reply.length / 2));
+  writeFrame({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'text_delta', delta: reply.slice(0, mid) },
+  });
+  writeFrame({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'text_delta', delta: reply.slice(mid) },
+  });
+  writeFrame({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'text_end', content: reply },
+  });
+  writeFrame({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      stopReason: 'stop',
+      content: [
+        { type: 'thinking', thinking: '分析 Pi RPC 协议状态…' },
+        { type: 'text', text: reply },
+      ],
+    },
+  });
+  const asstEntryId = 'ent-a-' + (entries.length + 1);
+  appendEntry({ type: 'message', id: asstEntryId, parentId: leafId, message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
+  isStreaming = false;
+  writeFrame({
+    type: 'agent_end',
+    messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: reply }] }],
+  });
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (raw) => {
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  let frame;
+  try {
+    frame = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+  logWire(frame);
+
+  if (frame.type === 'extension_ui_response') {
+    if (pendingUiResolve) pendingUiResolve(frame);
+    return;
+  }
+
+  const id = frame.id || '';
+  switch (frame.type) {
+    case 'get_state':
+      respond(id, 'get_state', true, {
+        sessionId,
+        sessionFile,
+        model: currentModel,
+        thinkingLevel: currentThinking,
+        isStreaming,
+        isCompacting: false,
+        messageCount: entries.length,
+        contextUsage: { tokens: 12400, contextWindow: currentModel.contextWindow, percent: 6 },
+      });
+      break;
+    case 'get_available_models':
+      respond(id, 'get_available_models', true, { models });
+      break;
+    case 'get_available_thinking_levels':
+      if (unknownThinkingLevels) {
+        respond(id, 'get_available_thinking_levels', false, 'Unknown command: get_available_thinking_levels');
+      } else {
+        respond(id, 'get_available_thinking_levels', true, { levels: ['off', 'low', 'medium', 'high', 'xhigh'] });
+      }
+      break;
+    case 'get_entries':
+      respond(id, 'get_entries', true, { entries, leafId });
+      break;
+    case 'set_model': {
+      const found = models.find((m) => m.provider === frame.provider && m.id === frame.modelId);
+      currentModel = found || {
+        provider: frame.provider || 'anthropic',
+        id: frame.modelId || 'claude-sonnet-4',
+        name: frame.modelId || 'claude-sonnet-4',
+        reasoning: true,
+        api: 'anthropic-messages',
+        contextWindow: 200000,
+      };
+      respond(id, 'set_model', true, currentModel);
+      break;
+    }
+    case 'set_thinking_level':
+      currentThinking = frame.level || 'high';
+      respond(id, 'set_thinking_level', true, { level: currentThinking });
+      break;
+    case 'prompt':
+      respond(id, 'prompt', true, {});
+      runScenario(String(frame.message || ''));
+      break;
+    case 'steer':
+      respond(id, 'steer', true, { disposition: 'queued', message: frame.message });
+      break;
+    case 'abort':
+      aborted = true;
+      respond(id, 'abort', true, {});
+      if (pendingUiResolve) {
+        const fn = pendingUiResolve;
+        pendingUiResolve = null;
+        fn({ id: 'ui-abort-confirm', cancelled: true });
+      }
+      break;
+    default:
+      respond(id, frame.type || 'unknown', false, 'Unknown command: ' + frame.type);
+  }
+});
+
+rl.on('close', () => {
+  process.exit(0);
+});
+"#;
+
+    /// Writes the fake Pi RPC Node.js script into `dir` and returns a [`PiLaunchConfig`]
+    /// that executes it as a real OS child process over stdin/stdout inside a Windows Job Object.
+    pub fn create_fake_pi_launch_config(
+        dir: &Path,
+        session_cwd: &Path,
+        session_file: Option<&Path>,
+        unknown_thinking_levels: bool,
+    ) -> (PiLaunchConfig, PathBuf) {
+        std::fs::create_dir_all(dir).expect("create fake pi dir");
+        let script_path = dir.join("fake-pi-rpc.mjs");
+        std::fs::write(&script_path, FAKE_PI_RPC_SCRIPT).expect("write fake pi script");
+        let log_file = dir.join("wire-log.jsonl");
+
+        let mut args = vec![
+            script_path.to_string_lossy().into_owned(),
+            "--mode".to_string(),
+            "rpc".to_string(),
+        ];
+        if let Some(sf) = session_file {
+            args.push("--session".to_string());
+            args.push(sf.to_string_lossy().into_owned());
+        }
+
+        let mut env = vec![
+            (
+                "FAKE_PI_STATE_DIR".to_string(),
+                dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_PI_SESSION_CWD".to_string(),
+                session_cwd.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_PI_LOG_FILE".to_string(),
+                log_file.to_string_lossy().into_owned(),
+            ),
+        ];
+        if unknown_thinking_levels {
+            env.push(("FAKE_PI_UNKNOWN_THINKING_LEVELS".to_string(), "1".to_string()));
+        }
+
+        (
+            PiLaunchConfig {
+                program: PathBuf::from("node"),
+                args,
+                cwd: Some(session_cwd.to_path_buf()),
+                env,
+            },
+            log_file,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-pi-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn jsonl_v3_header_validator_accepts_valid_v3_and_rejects_malformed_or_mismatched_cwd() {
+        let root = temp_dir("jsonl-v3");
+        let workspace = root.join("DemoProject");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // 1. Valid JSONL v3 header with mixed slash/case spelling matches normalized cwd.
+        let valid_file = root.join("valid.jsonl");
+        let slash_cwd = workspace.to_string_lossy().replace('\\', "/") + "/";
+        std::fs::write(
+            &valid_file,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-sess-01\",\"timestamp\":\"2026-12-14T10:00:00Z\",\"cwd\":\"{}\"}}\n{{\"type\":\"message\",\"id\":\"e1\"}}\n",
+                slash_cwd.replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let header = parse_and_validate_pi_session_header(
+            &valid_file,
+            Some(&workspace.to_string_lossy()),
+        )
+        .expect("valid v3 header should pass");
+        assert_eq!(header.version, 3);
+        assert_eq!(header.id, "pi-sess-01");
+
+        // 2. Wrong cwd -> CwdMismatch
+        let other_ws = root.join("OtherProject");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let err = parse_and_validate_pi_session_header(
+            &valid_file,
+            Some(&other_ws.to_string_lossy()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PiSessionHeaderError::CwdMismatch { .. }));
+
+        // 3. Wrong version (v2) -> UnsupportedVersion
+        let v2_file = root.join("v2.jsonl");
+        std::fs::write(
+            &v2_file,
+            r#"{"type":"session","version":2,"id":"old","cwd":"D:\\demo"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_pi_session_header(&v2_file, None).unwrap_err(),
+            PiSessionHeaderError::UnsupportedVersion { actual: Some(2) }
+        );
+
+        // 4. Wrong type -> InvalidType
+        let wrong_type = root.join("wrong-type.jsonl");
+        std::fs::write(
+            &wrong_type,
+            r#"{"type":"message","version":3,"id":"x","cwd":"D:\\demo"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_pi_session_header(&wrong_type, None).unwrap_err(),
+            PiSessionHeaderError::InvalidType {
+                actual: Some("message".to_string())
+            }
+        );
+
+        // 5. Missing/blank id -> MissingId
+        let blank_id = root.join("blank-id.jsonl");
+        std::fs::write(
+            &blank_id,
+            r#"{"type":"session","version":3,"id":"   ","cwd":"D:\\demo"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_pi_session_header(&blank_id, None).unwrap_err(),
+            PiSessionHeaderError::MissingId
+        );
+
+        // 6. Missing cwd -> MissingCwd
+        let missing_cwd = root.join("missing-cwd.jsonl");
+        std::fs::write(&missing_cwd, r#"{"type":"session","version":3,"id":"s1"}"#).unwrap();
+        assert_eq!(
+            parse_and_validate_pi_session_header(&missing_cwd, None).unwrap_err(),
+            PiSessionHeaderError::MissingCwd
+        );
+
+        // 7. Empty file & invalid JSON & oversized header
+        let empty = root.join("empty.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(
+            parse_and_validate_pi_session_header(&empty, None).unwrap_err(),
+            PiSessionHeaderError::EmptyFile
+        );
+
+        let bad_json = root.join("bad.jsonl");
+        std::fs::write(&bad_json, "{not-json}\n").unwrap();
+        assert!(matches!(
+            parse_and_validate_pi_session_header(&bad_json, None).unwrap_err(),
+            PiSessionHeaderError::InvalidJson(_)
+        ));
+
+        let huge = root.join("huge.jsonl");
+        let pad = "a".repeat(MAX_SESSION_HEADER_BYTES + 128);
+        std::fs::write(
+            &huge,
+            format!(r#"{{"type":"session","version":3,"id":"{pad}","cwd":"D:\\demo"}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_pi_session_header(&huge, None).unwrap_err(),
+            PiSessionHeaderError::HeaderTooLarge {
+                max_bytes: MAX_SESSION_HEADER_BYTES
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_stdio_job_object_fake_pi_rpc_covers_all_commands_streams_tools_and_4_ui_types() {
+        let root = temp_dir("fake-pi-full");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let (cfg, log_file) = create_fake_pi_launch_config(&root, &workspace, None, false);
+        let mut client = PiClient::spawn(&cfg).expect("spawn fake pi rpc under Job Object");
+        let job = client.job().expect("Windows Job Object handle attached");
+        assert!(client.root_pid().is_some());
+        assert!(!client.alive_pids().is_empty());
+
+        // 1. get_state + validate JSONL v3 session file written by Pi subprocess
+        let state = client.get_state().expect("get_state");
+        assert!(!state.session_id.is_empty());
+        let session_file = state
+            .session_file
+            .clone()
+            .expect("sessionFile reported by get_state");
+        let header = parse_and_validate_pi_session_header(
+            Path::new(&session_file),
+            Some(&workspace.to_string_lossy()),
+        )
+        .expect("fake pi JSONL v3 session file validates");
+        assert_eq!(header.id, state.session_id);
+        assert_eq!(header.version, 3);
+
+        // 2. get_available_models + get_available_thinking_levels
+        let models = client.get_available_models().expect("get_available_models");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model_ref(), "anthropic/claude-sonnet-4");
+        let levels = client
+            .get_available_thinking_levels()
+            .expect("get_available_thinking_levels")
+            .expect("levels returned");
+        assert!(levels.contains(&"xhigh".to_string()));
+
+        // 3. set_model + set_thinking_level
+        let switched = client
+            .set_model("openai", "gpt-5.3-codex")
+            .expect("set_model")
+            .expect("switched model");
+        assert_eq!(switched.model_ref(), "openai/gpt-5.3-codex");
+        client
+            .set_thinking_level("xhigh")
+            .expect("set_thinking_level");
+
+        // 4. prompt + steer + streaming text/thinking + bash/edit tools + compaction
+        client
+            .prompt("WITH_TOOLS 验证完整 Pi 链路")
+            .expect("prompt");
+        let steer = client.steer("补充一条转向指令").expect("steer");
+        assert_eq!(steer.disposition.as_deref(), Some("queued"));
+
+        let mut saw_start = false;
+        let mut saw_thinking = String::new();
+        let mut saw_text = String::new();
+        let mut tool_starts = 0usize;
+        let mut tool_updates = 0usize;
+        let mut tool_ends = 0usize;
+        let mut saw_edit_diff = false;
+        let mut saw_compaction_start = false;
+        let mut saw_compaction_end = false;
+        let mut saw_end = false;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !saw_end && Instant::now() < deadline {
+            match client
+                .event_receiver()
+                .recv_timeout(Duration::from_millis(250))
+            {
+                Ok(PiEvent::AgentStart) => saw_start = true,
+                Ok(PiEvent::ThinkingDelta { delta, .. }) => saw_thinking.push_str(&delta),
+                Ok(PiEvent::TextDelta { delta, .. }) => saw_text.push_str(&delta),
+                Ok(PiEvent::ToolExecutionStart { .. }) => tool_starts += 1,
+                Ok(PiEvent::ToolExecutionUpdate { .. }) => tool_updates += 1,
+                Ok(PiEvent::ToolExecutionEnd { diff_files, .. }) => {
+                    tool_ends += 1;
+                    if !diff_files.is_empty() {
+                        saw_edit_diff = true;
+                    }
+                }
+                Ok(PiEvent::CompactionStarted { .. }) => saw_compaction_start = true,
+                Ok(PiEvent::CompactionCompleted {
+                    outcome: PiCompactionOutcome::Completed,
+                    ..
+                }) => saw_compaction_end = true,
+                Ok(PiEvent::AgentEnd { .. }) => saw_end = true,
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+        }
+        assert!(saw_start && saw_end, "expected agent_start and agent_end");
+        assert!(saw_thinking.contains("Pi RPC"));
+        assert!(saw_text.contains("openai/gpt-5.3-codex|xhigh"));
+        assert_eq!(tool_starts, 2);
+        assert_eq!(tool_updates, 1);
+        assert_eq!(tool_ends, 2);
+        assert!(saw_edit_diff);
+        assert!(saw_compaction_start && saw_compaction_end);
+
+        // 5. get_entries reflects persisted entries
+        let history = client.get_entries().expect("get_entries");
+        assert!(history.entries.len() >= 2);
+        assert!(history.leaf_id.is_some());
+
+        // 6. All 4 extension_ui_request types (confirm / select / input / editor) + atomic single reply
+        client.prompt("ALL_FOUR_UI").expect("prompt 4 ui types");
+        let mut ui_methods_seen = Vec::new();
+        let mut final_ui_text = String::new();
+        let ui_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < ui_deadline {
+            match client
+                .event_receiver()
+                .recv_timeout(Duration::from_millis(250))
+            {
+                Ok(PiEvent::ExtensionUiRequest(req)) => {
+                    let (card, pending) = req.to_interaction_card();
+                    assert_eq!(card.id, pending.id);
+                    let resolution = match &req.method {
+                        PiExtensionUiMethod::Confirm { .. } => {
+                            ui_methods_seen.push("confirm");
+                            InteractionResolution::Approved { note: None }
+                        }
+                        PiExtensionUiMethod::Select { .. } => {
+                            ui_methods_seen.push("select");
+                            InteractionResolution::Submitted {
+                                selected_options: vec!["opt-1".to_string()],
+                                free_text: None,
+                            }
+                        }
+                        PiExtensionUiMethod::Input { .. } => {
+                            ui_methods_seen.push("input");
+                            InteractionResolution::Submitted {
+                                selected_options: Vec::new(),
+                                free_text: Some("012".to_string()),
+                            }
+                        }
+                        PiExtensionUiMethod::Editor { prefill } => {
+                            ui_methods_seen.push("editor");
+                            assert_eq!(prefill.as_deref(), Some("line1\nline2"));
+                            InteractionResolution::Submitted {
+                                selected_options: Vec::new(),
+                                free_text: Some("line1\nline2\nline3".to_string()),
+                            }
+                        }
+                    };
+                    let resp = req.build_response(&resolution);
+                    assert!(
+                        client.respond_extension_ui(resp.clone()).expect("first reply"),
+                        "first reply must be sent"
+                    );
+                    assert!(
+                        !client.respond_extension_ui(resp).expect("duplicate reply"),
+                        "second reply on same id must be suppressed atomically"
+                    );
+                }
+                Ok(PiEvent::TextDelta { delta, .. }) => final_ui_text.push_str(&delta),
+                Ok(PiEvent::AgentEnd { .. }) => break,
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+        }
+        assert_eq!(ui_methods_seen, vec!["confirm", "select", "input", "editor"]);
+        assert!(final_ui_text.contains("confirm=true"));
+        assert!(final_ui_text.contains("select=stable"));
+        assert!(final_ui_text.contains("input=012"));
+        assert!(final_ui_text.contains(r#"editor="line1\nline2\nline3""#));
+
+        // Verify wire log contains exactly 4 extension_ui_response frames (no duplicates!)
+        let log_content = std::fs::read_to_string(&log_file).unwrap();
+        let ui_resp_count = log_content
+            .lines()
+            .filter(|l| l.contains(r#""type":"extension_ui_response""#))
+            .count();
+        assert_eq!(ui_resp_count, 4, "duplicate extension_ui_response leaked to wire");
+
+        // 7. abort during active WAIT_ABORT_UI turn
+        client.prompt("WAIT_ABORT_UI").expect("prompt wait abort");
+        let abort_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < abort_deadline {
+            if let Ok(PiEvent::ExtensionUiRequest(_)) = client
+                .event_receiver()
+                .recv_timeout(Duration::from_millis(200))
+            {
+                break;
+            }
+        }
+        assert_eq!(client.pending_interaction_count(), 1);
+        let cancelled = client.cancel_all_pending_extension_ui();
+        assert_eq!(cancelled, vec!["ui-abort-confirm".to_string()]);
+        client.abort().expect("abort command succeeds");
+        let abort_end_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_abort_end = false;
+        while Instant::now() < abort_end_deadline {
+            if let Ok(PiEvent::AgentEnd { .. }) = client
+                .event_receiver()
+                .recv_timeout(Duration::from_millis(200))
+            {
+                saw_abort_end = true;
+                break;
+            }
+        }
+        assert!(saw_abort_end);
+
+        // 8. Shutdown tears down Windows Job Object with zero surviving PIDs.
+        client
+            .shutdown(Duration::from_secs(3))
+            .expect("clean shutdown");
+        assert!(
+            job.alive_pids().expect("query job").is_empty(),
+            "Job Object must have zero survivors after PiClient::shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn get_available_thinking_levels_gracefully_returns_none_when_command_unknown() {
+        let root = temp_dir("pi-unknown-levels");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let (cfg, _) = create_fake_pi_launch_config(&root, &workspace, None, true);
+        let mut client = PiClient::spawn(&cfg).expect("spawn fake pi");
+        assert_eq!(
+            client
+                .get_available_thinking_levels()
+                .expect("unknown command should not fail"),
+            None
+        );
+        client.shutdown(Duration::from_secs(3)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

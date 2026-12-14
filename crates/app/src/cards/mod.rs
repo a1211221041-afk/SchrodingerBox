@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     ApprovalDetail, ApprovalTargetKind, DiffLineKind, InteractionCard, InteractionPayload,
@@ -796,6 +796,7 @@ pub fn render_interaction_card(
     card: &InteractionCard,
     is_focused: bool,
     question_input: Option<Entity<InputState>>,
+    question_textarea: Option<Entity<TextareaState>>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let resolved = card.is_resolved();
@@ -822,7 +823,9 @@ pub fn render_interaction_card(
             IconName::CircleAlert,
             theme.accent_ink,
             theme.brand.opacity(0.16),
-            if detail.options.is_empty() {
+            if detail.multiline {
+                "待提问 · 编辑"
+            } else if detail.options.is_empty() {
                 "待提问 · 输入"
             } else if detail.multi_select {
                 "待提问 · 多选"
@@ -943,6 +946,7 @@ pub fn render_interaction_card(
                 card,
                 detail,
                 question_input,
+                question_textarea,
                 shell,
             )
             .into_any_element(),
@@ -1130,6 +1134,7 @@ fn render_question_body(
     card: &InteractionCard,
     detail: &QuestionDetail,
     question_input: Option<Entity<InputState>>,
+    question_textarea: Option<Entity<TextareaState>>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let pending = card.is_pending();
@@ -1263,8 +1268,30 @@ fn render_question_body(
                     })),
             )
         })
-        // Optional free-text custom input while pending
-        .when(pending && detail.allow_free_text, |col| {
+        // Optional free-text custom input (single-line Input or multiline Textarea for Pi `editor`)
+        .when(pending && detail.allow_free_text && detail.multiline, |col| {
+            col.when_some(question_textarea, |c, textarea_entity| {
+                c.child(
+                    div()
+                        .w_full()
+                        .min_h(px(84.))
+                        .p(px(10.))
+                        .rounded(theme.r_md)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(theme.typo.code_size))
+                        .line_height(px(theme.typo.code_line_height))
+                        .child(
+                            Textarea::new(&textarea_entity)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                )
+            })
+        })
+        .when(pending && detail.allow_free_text && !detail.multiline, |col| {
             col.when_some(question_input, |c, input_entity| {
                 c.child(
                     div()

@@ -339,10 +339,12 @@ fn render_info_tab(
 
     let ws_name = workspace.map(|w| w.name.as_str()).unwrap_or("未选择工作区");
     let ws_path = workspace.map(|w| w.path.as_str()).unwrap_or("-");
-    let harness_label = active_thread.map(|t| t.harness.label()).unwrap_or("Codex");
+    let harness_label = store.active_harness().label();
     let native_session_label = active_thread
         .and_then(|t| t.native_session_id.as_deref())
         .unwrap_or("未建立");
+    let native_session_file = active_thread
+        .and_then(|t| store.native_session_file_for(&t.id));
     let item_count = active_thread.map_or(0, |t| t.transcript.len());
     let (changed_files, changed_add, changed_del) = active_thread
         .map(ThreadSummary::confirmed_diff_totals)
@@ -557,6 +559,9 @@ fn render_info_tab(
                     native_session_label.to_string(),
                     true,
                 ))
+                .when_some(native_session_file, |card, path| {
+                    card.child(info_kv_row(theme, "会话文件", path.to_string(), true))
+                })
                 .child(info_kv_row(
                     theme,
                     "转录条目",

@@ -1,6 +1,7 @@
-//! Local Harness protocol adapters (`M1-04` Codex app-server stdio core; reserved for Pi / agy).
+//! Local Harness protocol adapters (`M1-04` Codex app-server stdio core; `M2-01` Pi RPC stdio core; reserved for agy).
 
 pub mod codex;
+pub mod pi;
 
 use std::fmt;
 use std::sync::Arc;
@@ -73,5 +74,28 @@ pub const fn codex_reasoning_effort(level: Option<ThinkingLevel>) -> Option<&'st
         Some(ThinkingLevel::Medium) => Some("medium"),
         Some(ThinkingLevel::High) => Some("high"),
         Some(ThinkingLevel::Max) => Some("xhigh"),
+    }
+}
+
+/// Maps workbench [`ThinkingLevel`] to Pi RPC `set_thinking_level` wire values.
+pub const fn pi_thinking_level_str(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Max => "xhigh",
+    }
+}
+
+/// Parses Pi RPC thinking-level strings (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+pub fn thinking_level_from_pi(raw: &str) -> Option<ThinkingLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(ThinkingLevel::Off),
+        "minimal" | "low" => Some(ThinkingLevel::Low),
+        "medium" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" | "max" => Some(ThinkingLevel::Max),
+        _ => None,
     }
 }

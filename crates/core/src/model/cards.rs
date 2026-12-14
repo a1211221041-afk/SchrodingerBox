@@ -662,6 +662,7 @@ pub enum ApprovalTargetKind {
     FileChange,
     Elicitation,
     Permissions,
+    Confirm,
 }
 
 impl ApprovalTargetKind {
@@ -671,19 +672,20 @@ impl ApprovalTargetKind {
             Self::FileChange => "文件改动审批",
             Self::Elicitation => "MCP 确认请求",
             Self::Permissions => "权限授予请求",
+            Self::Confirm => "Pi 确认请求",
         }
     }
 
     pub const fn confirm_label(self) -> &'static str {
         match self {
             Self::Command | Self::FileChange => "批准",
-            Self::Elicitation | Self::Permissions => "确认",
+            Self::Elicitation | Self::Permissions | Self::Confirm => "确认",
         }
     }
 
     pub const fn reject_label(self) -> &'static str {
         match self {
-            Self::Command | Self::FileChange => "拒绝",
+            Self::Command | Self::FileChange | Self::Confirm => "拒绝",
             Self::Elicitation | Self::Permissions => "取消",
         }
     }
@@ -714,6 +716,8 @@ pub struct QuestionDetail {
     pub multi_select: bool,
     pub options: Vec<QuestionOption>,
     pub allow_free_text: bool,
+    #[serde(default)]
+    pub multiline: bool,
     pub free_text_placeholder: Option<String>,
     pub draft_selected: Vec<String>,
     pub draft_free_text: String,

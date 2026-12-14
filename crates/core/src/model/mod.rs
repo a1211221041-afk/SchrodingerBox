@@ -37,7 +37,7 @@ pub use transcript::{
 };
 
 /// Supported local agent harnesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub enum HarnessKind {
     #[default]
     Codex,
@@ -243,6 +243,8 @@ pub struct InitialStoreSnapshot {
     pub projects: Vec<WorkspaceProject>,
     pub threads_page: ThreadSearchPage,
     pub drafts: BTreeMap<Option<String>, String>,
+    #[serde(default)]
+    pub native_session_files: BTreeMap<String, String>,
 }
 
 /// Accounting returned by [`WorkbenchStore::evict_inactive_thread_caches`] for verification and telemetry.
@@ -468,6 +470,12 @@ pub struct WorkbenchStore {
     pub available_models: Vec<ModelOption>,
     pub selected_model_id: String,
     pub thinking_level: ThinkingLevel,
+    /// Target Harness chosen when creating a brand-new thread from the centered empty state (`M2-02`).
+    pub selected_new_thread_harness: HarnessKind,
+    /// Dynamic thinking levels reported per Harness (`get_available_thinking_levels` for Pi).
+    pub harness_thinking_levels: BTreeMap<HarnessKind, Vec<ThinkingLevel>>,
+    /// Persisted native session file paths keyed by local thread ID (Pi JSONL v3 `sessionFile`).
+    pub native_session_files: BTreeMap<String, String>,
     /// When `true`, switching threads automatically evicts non-active transcript/Diff view caches
     /// and relies on `CoreRuntime` + SQLite to load tail pages on demand.
     pub persistence_backed: bool,
@@ -513,6 +521,9 @@ impl WorkbenchStore {
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
+            selected_new_thread_harness: HarnessKind::Codex,
+            harness_thinking_levels: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             search_page: 0,
@@ -548,6 +559,9 @@ impl WorkbenchStore {
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
+            selected_new_thread_harness: HarnessKind::Codex,
+            harness_thinking_levels: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
             search_page: 0,
@@ -1125,6 +1139,7 @@ impl WorkbenchStore {
                                     },
                                 ],
                                 allow_free_text: true,
+                                multiline: false,
                                 free_text_placeholder: Some("补充说明（可选），例如特定多屏缩放场景…".into()),
                                 draft_selected: vec!["opt-custom-default".into()],
                                 draft_free_text: String::new(),
@@ -1160,6 +1175,9 @@ impl WorkbenchStore {
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
+            selected_new_thread_harness: HarnessKind::Codex,
+            harness_thinking_levels: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             search_page: 0,
@@ -1211,18 +1229,129 @@ impl WorkbenchStore {
         self.active_thread().is_some_and(|t| t.state.is_running())
     }
 
+    /// Returns the Harness governing the active thread, or the selected new-thread Harness in empty state.
+    pub fn active_harness(&self) -> HarnessKind {
+        self.active_thread()
+            .map(|t| t.harness)
+            .unwrap_or(self.selected_new_thread_harness)
+    }
+
+    /// Returns the persisted native session file path (e.g. Pi JSONL v3 `.jsonl`) for `thread_id`.
+    pub fn native_session_file_for(&self, thread_id: &str) -> Option<&str> {
+        self.native_session_files.get(thread_id).map(String::as_str)
+    }
+
+    /// Selects the target Harness for new threads created from the empty state and aligns
+    /// the composer's selected model & thinking level to that Harness.
+    pub fn set_new_thread_harness(&mut self, harness: HarnessKind) {
+        self.selected_new_thread_harness = harness;
+        if self.active_thread_id.is_none() {
+            self.ensure_composer_matches_harness(harness, None, None);
+        }
+    }
+
+    /// Switches to the centered empty state targeting `workspace_id` and `harness`.
+    pub fn start_new_thread_with_harness(
+        &mut self,
+        workspace_id: Option<&str>,
+        harness: HarnessKind,
+    ) {
+        self.start_new_thread(workspace_id);
+        self.set_new_thread_harness(harness);
+    }
+
+    /// Lists model options belonging specifically to `harness`.
+    pub fn models_for_harness(&self, harness: HarnessKind) -> Vec<ModelOption> {
+        self.available_models
+            .iter()
+            .filter(|m| m.harness == harness)
+            .cloned()
+            .collect()
+    }
+
+    /// Lists composer model options scoped to [`Self::active_harness`].
+    pub fn active_available_models(&self) -> Vec<ModelOption> {
+        let filtered = self.models_for_harness(self.active_harness());
+        if filtered.is_empty() {
+            self.available_models.clone()
+        } else {
+            filtered
+        }
+    }
+
+    /// Lists thinking levels available for `harness` (falls back to all 5 standard levels).
+    pub fn available_thinking_levels_for(&self, harness: HarnessKind) -> Vec<ThinkingLevel> {
+        self.harness_thinking_levels
+            .get(&harness)
+            .filter(|levels| !levels.is_empty())
+            .cloned()
+            .unwrap_or_else(|| ThinkingLevel::ALL.to_vec())
+    }
+
+    /// Lists composer thinking levels scoped to [`Self::active_harness`].
+    pub fn active_thinking_levels(&self) -> Vec<ThinkingLevel> {
+        self.available_thinking_levels_for(self.active_harness())
+    }
+
+    /// Ensures composer model & thinking selections belong to `harness` (respecting thread-saved overrides).
+    pub fn ensure_composer_matches_harness(
+        &mut self,
+        harness: HarnessKind,
+        preferred_model_id: Option<&str>,
+        preferred_thinking: Option<ThinkingLevel>,
+    ) {
+        if let Some(model_id) = preferred_model_id
+            && self
+                .available_models
+                .iter()
+                .any(|m| m.id == model_id && m.harness == harness)
+        {
+            self.selected_model_id = model_id.to_string();
+        } else {
+            let current_matches_harness = self
+                .available_models
+                .iter()
+                .any(|m| m.id == self.selected_model_id && m.harness == harness);
+            if !current_matches_harness
+                && let Some(first_for_harness) =
+                    self.available_models.iter().find(|m| m.harness == harness)
+            {
+                self.selected_model_id = first_for_harness.id.clone();
+            }
+        }
+
+        if let Some(level) = preferred_thinking {
+            self.thinking_level = level;
+        }
+        let allowed_levels = self.available_thinking_levels_for(harness);
+        if !allowed_levels.contains(&self.thinking_level) {
+            self.thinking_level = if allowed_levels.contains(&ThinkingLevel::High) {
+                ThinkingLevel::High
+            } else {
+                allowed_levels[0]
+            };
+        }
+    }
+
     pub fn selected_model(&self) -> Option<&ModelOption> {
         self.available_models
             .iter()
             .find(|m| m.id == self.selected_model_id)
+            .or_else(|| {
+                let harness = self.active_harness();
+                self.available_models.iter().find(|m| m.harness == harness)
+            })
             .or_else(|| self.available_models.first())
     }
 
     pub fn select_model(&mut self, model_id: &str) -> bool {
-        if self.available_models.iter().any(|m| m.id == model_id) {
+        if let Some(model) = self.available_models.iter().find(|m| m.id == model_id) {
+            let model_harness = model.harness;
             self.selected_model_id = model_id.to_string();
             if let Some(thread) = self.active_thread_mut() {
                 thread.model_id = Some(model_id.to_string());
+            } else {
+                self.selected_new_thread_harness = model_harness;
             }
             true
         } else {
@@ -1493,6 +1622,7 @@ impl WorkbenchStore {
             return false;
         };
         let workspace_id = thread.workspace_id.clone();
+        let thread_harness = thread.harness;
         let saved_model_id = thread.model_id.clone();
         let saved_thinking = thread.thinking_level;
         let resolved_focus = focus_interaction_id.map(str::to_string).or_else(|| {
@@ -1506,14 +1636,11 @@ impl WorkbenchStore {
         self.active_workspace_id = workspace_id;
         self.active_thread_id = Some(thread_id.to_string());
         self.focused_interaction_id = resolved_focus;
-        if let Some(model_id) = saved_model_id
-            && self.available_models.iter().any(|m| m.id == model_id)
-        {
-            self.selected_model_id = model_id;
-        }
-        if let Some(level) = saved_thinking {
-            self.thinking_level = level;
-        }
+        self.ensure_composer_matches_harness(
+            thread_harness,
+            saved_model_id.as_deref(),
+            saved_thinking,
+        );
         if self.persistence_backed {
             self.evict_inactive_thread_caches(Some(thread_id));
         }
@@ -1584,6 +1711,7 @@ impl WorkbenchStore {
                 .unwrap_or_default();
         }
         self.drafts = snapshot.drafts;
+        self.native_session_files = snapshot.native_session_files;
         self.apply_search_page(snapshot.threads_page, false);
     }
 
@@ -1670,6 +1798,7 @@ impl WorkbenchStore {
         thread_meta.has_older_history = tail_page.has_more;
         thread_meta.transcript_loaded = true;
 
+        let thread_harness = thread_meta.harness;
         let saved_model_id = thread_meta.model_id.clone();
         let saved_thinking = thread_meta.thinking_level;
         let workspace_id = thread_meta.workspace_id.clone();
@@ -1686,14 +1815,11 @@ impl WorkbenchStore {
 
         self.active_workspace_id = workspace_id;
         self.active_thread_id = Some(thread_id.clone());
-        if let Some(model_id) = saved_model_id
-            && self.available_models.iter().any(|m| m.id == model_id)
-        {
-            self.selected_model_id = model_id;
-        }
-        if let Some(level) = saved_thinking {
-            self.thinking_level = level;
-        }
+        self.ensure_composer_matches_harness(
+            thread_harness,
+            saved_model_id.as_deref(),
+            saved_thinking,
+        );
         if let Some(text) = draft {
             self.set_draft(Some(&thread_id), text);
         } else {
@@ -1788,6 +1914,9 @@ impl WorkbenchStore {
 
         if created_new_thread {
             self.evict_inactive_thread_caches(Some(&thread_id));
+            let created_harness = thread_meta.harness;
+            let created_model = thread_meta.model_id.clone();
+            let created_thinking = thread_meta.thinking_level;
             thread_meta.transcript = vec![user_item.item];
             thread_meta.total_transcript_items = 1;
             thread_meta.earliest_loaded_seq = Some(user_item.item_seq);
@@ -1800,6 +1929,12 @@ impl WorkbenchStore {
                 ids.insert(0, thread_id.clone());
             }
             self.active_thread_id = Some(thread_id);
+            self.selected_new_thread_harness = created_harness;
+            self.ensure_composer_matches_harness(
+                created_harness,
+                created_model.as_deref(),
+                created_thinking,
+            );
             self.focused_interaction_id = None;
             self.filter.inbox_only = false;
             self.nav_tab = SidebarNavTab::Threads;
@@ -2010,8 +2145,45 @@ impl WorkbenchStore {
         }
     }
 
+    /// Updates a thread's persisted `native_session_file` (e.g. Pi JSONL v3 `.jsonl`).
+    pub fn apply_native_session_file_updated(
+        &mut self,
+        thread_id: &str,
+        native_session_file: Option<String>,
+    ) {
+        match native_session_file.filter(|s| !s.trim().is_empty()) {
+            Some(path) => {
+                self.native_session_files
+                    .insert(thread_id.to_string(), path);
+            }
+            None => {
+                self.native_session_files.remove(thread_id);
+            }
+        }
+    }
+
+    /// Stores dynamically discovered thinking levels for `harness` (`M2-02`).
+    pub fn apply_thinking_levels_loaded(
+        &mut self,
+        harness: HarnessKind,
+        levels: Vec<ThinkingLevel>,
+    ) {
+        if levels.is_empty() {
+            return;
+        }
+        self.harness_thinking_levels.insert(harness, levels.clone());
+        if self.active_harness() == harness && !levels.contains(&self.thinking_level) {
+            self.thinking_level = if levels.contains(&ThinkingLevel::High) {
+                ThinkingLevel::High
+            } else {
+                levels[0]
+            };
+        }
+    }
+
     /// Replaces the model catalog entries belonging to `harness` with fresh models reported by
-    /// the live Harness server (`model/list`), keeping other harnesses' models intact.
+    /// the live Harness server (`model/list` or Pi `get_available_models`), keeping other
+    /// harnesses' models intact.
     pub fn apply_models_loaded(&mut self, harness: HarnessKind, models: Vec<ModelOption>) {
         if models.is_empty() {
             return;
@@ -2024,9 +2196,16 @@ impl WorkbenchStore {
             .collect();
         let mut merged = models;
         merged.extend(others);
-        let keep_selected = merged.iter().any(|m| m.id == self.selected_model_id);
+        let active_harness = self.active_harness();
+        let keep_selected = merged.iter().any(|m| {
+            m.id == self.selected_model_id && (active_harness != harness || m.harness == harness)
+        });
         if !keep_selected
-            && let Some(first) = merged.iter().find(|m| m.harness == harness).or(merged.first())
+            && let Some(first) = merged
+                .iter()
+                .find(|m| m.harness == active_harness)
+                .or_else(|| merged.iter().find(|m| m.harness == harness))
+                .or(merged.first())
         {
             self.selected_model_id = first.id.clone();
         }
@@ -2602,10 +2781,7 @@ impl WorkbenchStore {
         let thread_id = format!("thr-new-{}", self.next_thread_seq);
         self.next_thread_seq += 1;
         let title = derive_thread_title(content);
-        let harness = self
-            .selected_model()
-            .map(|m| m.harness)
-            .unwrap_or(HarnessKind::Codex);
+        let harness = self.selected_new_thread_harness;
 
         let new_thread = ThreadSummary {
             id: thread_id.clone(),
@@ -3093,6 +3269,7 @@ mod tests {
                     },
                 ],
                 allow_free_text: true,
+                multiline: false,
                 free_text_placeholder: None,
                 draft_selected: Vec::new(),
                 draft_free_text: String::new(),

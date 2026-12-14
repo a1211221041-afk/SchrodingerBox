@@ -15,7 +15,9 @@ use gpui::{
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
-use workbench_core::model::{ModelOption, ThinkingLevel, TurnMetrics, format_compact_tokens};
+use workbench_core::model::{
+    HarnessKind, ModelOption, ThinkingLevel, TurnMetrics, format_compact_tokens,
+};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
@@ -44,9 +46,11 @@ pub struct ComposerCardProps<'a> {
     pub is_running: bool,
     pub is_composing: bool,
     pub workspace_name: &'a str,
+    pub active_harness: HarnessKind,
     pub selected_model: Option<&'a ModelOption>,
     pub available_models: &'a [ModelOption],
     pub thinking_level: ThinkingLevel,
+    pub available_thinking_levels: &'a [ThinkingLevel],
     pub open_menu: Option<ComposerPopupMenu>,
     pub turn_metrics: &'a TurnMetrics,
     pub status_left: String,
@@ -148,13 +152,19 @@ pub fn render_composer_card(
         .when(model_open, |wrap| {
             wrap.child(render_model_popover(
                 theme,
+                props.active_harness,
                 props.available_models,
                 props.selected_model.map(|m| m.id.as_str()),
                 cx,
             ))
         })
         .when(thinking_open, |wrap| {
-            wrap.child(render_thinking_popover(theme, props.thinking_level, cx))
+            wrap.child(render_thinking_popover(
+                theme,
+                props.thinking_level,
+                props.available_thinking_levels,
+                cx,
+            ))
         })
         // Main L2 composer card
         .child(
@@ -453,10 +463,12 @@ pub fn render_composer_card(
 
 fn render_model_popover(
     theme: &GpuiTheme,
+    active_harness: HarnessKind,
     models: &[ModelOption],
     selected_id: Option<&str>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let harness_label = active_harness.label();
     div()
         .id("composer-model-popover")
         .absolute()
@@ -487,18 +499,18 @@ fn render_model_popover(
                         .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_faint)
-                        .child("选择模型"),
+                        .child(format!("选择 {harness_label} 模型")),
                 )
                 .child(
                     div()
-                        .id("btn-refresh-codex-models")
+                        .id("btn-refresh-harness-models")
                         .px(px(6.))
                         .h(px(20.))
                         .rounded(theme.r_xs)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_codex_models(cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_active_harness_models(active_harness, cx);
                         }))
                         .flex()
                         .flex_row()
@@ -514,7 +526,7 @@ fn render_model_popover(
                             div()
                                 .text_size(px(10.))
                                 .text_color(theme.text_faint)
-                                .child("同步 Codex"),
+                                .child(format!("同步 {harness_label}")),
                         ),
                 ),
         )
@@ -582,8 +594,14 @@ fn render_model_popover(
 fn render_thinking_popover(
     theme: &GpuiTheme,
     active_level: ThinkingLevel,
+    available_levels: &[ThinkingLevel],
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let levels = if available_levels.is_empty() {
+        ThinkingLevel::ALL
+    } else {
+        available_levels
+    };
     div()
         .id("composer-thinking-popover")
         .absolute()
@@ -609,7 +627,7 @@ fn render_thinking_popover(
                 .text_color(theme.text_faint)
                 .child("思考档位"),
         )
-        .children(ThinkingLevel::ALL.iter().copied().map(|level| {
+        .children(levels.iter().copied().map(|level| {
             let is_selected = active_level == level;
             div()
                 .id(SharedString::from(format!("thinking-opt-{}", level.code())))

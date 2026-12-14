@@ -1,6 +1,6 @@
-//! Automatic locator for the local `codex.exe` binary (`M1-03`).
+//! Automatic locators for local Harness binaries (`codex.exe` for `M1-03` and `pi` for `M2-01`).
 //!
-//! Resolution precedence:
+//! Codex resolution precedence:
 //! 1. Explicit override path (`--codex-path` / config override)
 //! 2. `WORKBENCH_CODEX_PATH` environment variable
 //! 3. `PATH` lookup for `codex.exe`
@@ -8,6 +8,13 @@
 //!    discovered via zero-subprocess Win32 AppModel Registry enumeration (since standard user tokens
 //!    lack directory-listing ACLs on `C:\Program Files\WindowsApps`) plus direct directory scan
 //! 5. `%USERPROFILE%\.codex\plugins\.plugin-appserver\codex.exe`
+//!
+//! Pi resolution precedence (`M2-01`):
+//! 1. Explicit override path (`--pi-path` / config override)
+//! 2. `WORKBENCH_PI_PATH` environment variable
+//! 3. `PATH` lookup for `pi.exe` / `pi.cmd` / `pi.bat` (or `pi` on non-Windows)
+//! 4. `%APPDATA%\npm\pi.cmd` / `pi.exe`
+//! 5. `%USERPROFILE%\.local\bin\pi.exe` / `pi.cmd`
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -134,6 +141,163 @@ fn discover_with_inputs(
         }
     }
 
+    None
+}
+
+/// Origin describing how a local `pi` binary was located.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PiBinarySource {
+    ExplicitOverride,
+    EnvOverride,
+    PathLookup,
+    AppDataNpm,
+    UserLocalBin,
+}
+
+impl PiBinarySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitOverride => "override",
+            Self::EnvOverride => "WORKBENCH_PI_PATH",
+            Self::PathLookup => "PATH",
+            Self::AppDataNpm => "%APPDATA%\\npm",
+            Self::UserLocalBin => "%USERPROFILE%\\.local\\bin",
+        }
+    }
+}
+
+/// Discovered `pi` executable path paired with its resolution source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPiBinary {
+    pub path: PathBuf,
+    pub source: PiBinarySource,
+}
+
+/// Discovers the best available local `pi` binary according to M2-01 precedence.
+pub fn discover_pi_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    discover_pi_binary_detailed(override_path).map(|found| found.path)
+}
+
+/// Discovers the best available local `pi` binary together with its discovery source.
+pub fn discover_pi_binary_detailed(override_path: Option<&Path>) -> Option<DiscoveredPiBinary> {
+    let env_override = std::env::var_os("WORKBENCH_PI_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let user_profile = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    discover_pi_with_inputs(
+        override_path,
+        env_override.as_deref(),
+        path_var.as_deref(),
+        appdata.as_deref(),
+        user_profile.as_deref(),
+    )
+}
+
+fn discover_pi_with_inputs(
+    override_path: Option<&Path>,
+    env_override: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    appdata: Option<&Path>,
+    user_profile: Option<&Path>,
+) -> Option<DiscoveredPiBinary> {
+    // 1. Explicit override (`--pi-path` / config)
+    if let Some(p) = override_path
+        && p.is_file()
+    {
+        return Some(DiscoveredPiBinary {
+            path: p.to_path_buf(),
+            source: PiBinarySource::ExplicitOverride,
+        });
+    }
+
+    // 2. `WORKBENCH_PI_PATH`
+    if let Some(p) = env_override
+        && p.is_file()
+    {
+        return Some(DiscoveredPiBinary {
+            path: p.to_path_buf(),
+            source: PiBinarySource::EnvOverride,
+        });
+    }
+
+    // 3. `PATH` lookup (`pi.exe`, `pi.cmd`, `pi.bat` on Windows; `pi` on Unix)
+    if let Some(found) = find_any_in_path(path_var, pi_path_candidates()) {
+        return Some(DiscoveredPiBinary {
+            path: found,
+            source: PiBinarySource::PathLookup,
+        });
+    }
+
+    // 4. `%APPDATA%\npm\pi.cmd` / `pi.exe`
+    if let Some(appdata_dir) = appdata {
+        let npm_dir = appdata_dir.join("npm");
+        for name in pi_npm_candidates() {
+            let candidate = npm_dir.join(name);
+            if candidate.is_file() {
+                return Some(DiscoveredPiBinary {
+                    path: candidate,
+                    source: PiBinarySource::AppDataNpm,
+                });
+            }
+        }
+    }
+
+    // 5. `%USERPROFILE%\.local\bin\pi.exe` / `pi.cmd`
+    if let Some(home) = user_profile {
+        let local_bin = home.join(".local").join("bin");
+        for name in pi_path_candidates() {
+            let candidate = local_bin.join(name);
+            if candidate.is_file() {
+                return Some(DiscoveredPiBinary {
+                    path: candidate,
+                    source: PiBinarySource::UserLocalBin,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn pi_path_candidates() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["pi.exe", "pi.cmd", "pi.bat"]
+    } else {
+        &["pi"]
+    }
+}
+
+fn pi_npm_candidates() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["pi.cmd", "pi.exe", "pi.bat"]
+    } else {
+        &["pi"]
+    }
+}
+
+fn find_any_in_path(
+    path_var: Option<&std::ffi::OsStr>,
+    candidates: &[&str],
+) -> Option<PathBuf> {
+    let raw = path_var?;
+    for dir in std::env::split_paths(raw) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     None
 }
 
@@ -565,6 +729,95 @@ mod tests {
             None
         );
         assert_eq!(parse_openai_codex_package_version("OpenAI.Codex_invalid"), None);
+    }
+
+    #[test]
+    fn pi_discovery_follows_strict_precedence_override_env_path_and_appdata_npm() {
+        let root = std::env::temp_dir().join(format!(
+            "gpui-workbench-pi-discovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let override_bin = root.join("override").join("pi.exe");
+        let env_bin = root.join("env").join("pi.cmd");
+        let path_dir = root.join("path_bin");
+        let path_bin = path_dir.join(if cfg!(windows) { "pi.cmd" } else { "pi" });
+        let appdata_dir = root.join("AppData");
+        let npm_cmd = appdata_dir
+            .join("npm")
+            .join(if cfg!(windows) { "pi.cmd" } else { "pi" });
+        let npm_exe = appdata_dir.join("npm").join("pi.exe");
+        let profile_dir = root.join("UserProfile");
+        let local_bin = profile_dir
+            .join(".local")
+            .join("bin")
+            .join(if cfg!(windows) { "pi.exe" } else { "pi" });
+
+        for p in [
+            &override_bin,
+            &env_bin,
+            &path_bin,
+            &npm_cmd,
+            &npm_exe,
+            &local_bin,
+        ] {
+            touch_file(p);
+        }
+
+        let path_env = OsString::from(path_dir.as_os_str());
+
+        let r1 = discover_pi_with_inputs(
+            Some(&override_bin),
+            Some(&env_bin),
+            Some(&path_env),
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r1.source, PiBinarySource::ExplicitOverride);
+        assert_eq!(r1.path, override_bin);
+
+        let r2 = discover_pi_with_inputs(
+            None,
+            Some(&env_bin),
+            Some(&path_env),
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r2.source, PiBinarySource::EnvOverride);
+        assert_eq!(r2.path, env_bin);
+
+        let r3 = discover_pi_with_inputs(
+            None,
+            None,
+            Some(&path_env),
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r3.source, PiBinarySource::PathLookup);
+        assert_eq!(r3.path, path_bin);
+
+        let r4 = discover_pi_with_inputs(
+            None,
+            None,
+            None,
+            Some(&appdata_dir),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r4.source, PiBinarySource::AppDataNpm);
+        assert_eq!(r4.path, npm_cmd);
+
+        let r5 = discover_pi_with_inputs(None, None, None, None, Some(&profile_dir)).unwrap();
+        assert_eq!(r5.source, PiBinarySource::UserLocalBin);
+        assert_eq!(r5.path, local_bin);
+
+        assert!(discover_pi_with_inputs(None, None, None, None, None).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

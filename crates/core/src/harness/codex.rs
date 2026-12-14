@@ -912,6 +912,7 @@ impl CodexServerRequest {
                         multi_select,
                         options,
                         allow_free_text,
+                        multiline: false,
                         free_text_placeholder: Some(if questions.iter().any(|q| q.is_secret) {
                             "输入补充回答…".to_string()
                         } else {
