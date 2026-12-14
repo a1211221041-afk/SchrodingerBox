@@ -74,11 +74,11 @@ use crate::lifecycle::{
 use crate::model::{
     AgyBackgroundStatus, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, HarnessKind,
     InitialStoreSnapshot, InteractionResolution, MAX_MANUAL_EXCERPT_BYTES, ModelOption,
-    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem,
-    StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
-    ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus,
-    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
-    merge_confirmed_diff_files,
+    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind,
+    SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
+    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord,
+    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
+    WorkspaceProject, merge_confirmed_diff_files,
 };
 use crate::theme::ToolCategory;
 use crate::peer::{
@@ -87,16 +87,17 @@ use crate::peer::{
     LivePeerTrustStore, METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
     METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREADS, METHOD_READ_THREAD, METHOD_THREAD_CANCEL,
     METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_WATCH_REGISTER,
-    METHOD_WATCH_TERMINAL_CALLBACK, PairedPeerRecord, PairingNonceRegistry, PeerError,
-    PeerMtlsAcceptor, PeerMtlsConnector, PeerNetworkRuntime, PeerRpcBackend, PeerRpcError,
-    PeerRpcServerMetrics, PeerRuntimeShared, ReadRemoteThreadParams, RemoteDelegateReconcileParams,
+    METHOD_WATCH_TERMINAL_CALLBACK, PairedPeerRecord, PairingNonceRegistry, PeerDialTarget,
+    PeerError, PeerMtlsAcceptor, PeerMtlsConnector, PeerNetworkRuntime, PeerRpcBackend,
+    PeerRpcClient, PeerRpcError, PeerRpcServerMetrics, PeerRuntimeShared, ReadRemoteThreadParams,
+    RelayRegistrationState, RelayTlsConfig, RemoteDelegateReconcileParams,
     RemoteDelegateReconcileResponse, RemoteDelegateStartParams, RemoteDelegateStartResponse,
     RemoteDelegateStatusParams, RemoteHostThreadsPage, RemoteHostViewManager, RemoteResyncReason,
     RemoteSharedWorkspaceInfo, RemoteThreadCancelParams, RemoteThreadSendParams,
     RemoteThreadSummary, RemoteThreadViewUpdate, RemoteViewPushOutcome, RemoteViewStreamSignal,
     RemoteWatchRegisterParams, RemoteWatchRegisterResponse, SharedWorkspaceRecord,
     SubscribeThreadViewParams, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
-    audit_remote_json_value, canonical_remote_delegate_payload_hash, connect_peer_endpoints,
+    audit_remote_json_value, canonical_remote_delegate_payload_hash, connect_peer_with_fallback,
     consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips,
     send_watch_terminal_callback, spawn_remote_thread_stream_task, validate_opaque_remote_id,
 };
@@ -226,6 +227,12 @@ pub struct CoreRuntimeConfig {
     pub peer_listen_addr: Option<SocketAddr>,
     /// Permits binding `peer_listen_addr` on loopback (`127.0.0.1`/`::1`) exclusively in tests.
     pub allow_loopback_peer_for_test: bool,
+    /// Optional default cloud Relay WSS URL applied on startup (overrides DB `peer_relay_url` if set, `M7-03`).
+    pub peer_relay_url: Option<String>,
+    /// Outer TLS trust configuration for outbound WSS Relay connections (`M7-03`).
+    pub peer_relay_tls: RelayTlsConfig,
+    /// When `true`, skips all direct TCP endpoints and forces outbound peer RPCs over Relay (`M7-04`).
+    pub peer_disable_direct_for_test: bool,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -245,6 +252,9 @@ impl Default for CoreRuntimeConfig {
             peer_identity_dir: None,
             peer_listen_addr: None,
             allow_loopback_peer_for_test: false,
+            peer_relay_url: None,
+            peer_relay_tls: RelayTlsConfig::SystemRoots,
+            peer_disable_direct_for_test: false,
         }
     }
 }
@@ -322,6 +332,21 @@ impl CoreRuntimeConfig {
     ) -> Self {
         self.peer_listen_addr = addr;
         self.allow_loopback_peer_for_test = allow_loopback_for_test;
+        self
+    }
+
+    pub fn with_peer_relay_url(
+        mut self,
+        relay_url: Option<String>,
+        relay_tls: RelayTlsConfig,
+    ) -> Self {
+        self.peer_relay_url = relay_url;
+        self.peer_relay_tls = relay_tls;
+        self
+    }
+
+    pub fn with_peer_disable_direct_for_test(mut self, disable: bool) -> Self {
+        self.peer_disable_direct_for_test = disable;
         self
     }
 }
@@ -508,6 +533,10 @@ pub enum UiCommand {
     },
     /// Stops the local mTLS Peer RPC listener (`M6-04`).
     StopPeerServer,
+    /// Persists and applies the local host's default cloud Relay WSS URL (`M7-03`).
+    SetPeerRelayUrl {
+        relay_url: Option<String>,
+    },
     /// On-demand paginated thread listing for an expanded remote host or search query (`M6-05`).
     LoadRemoteHostThreads {
         host_id: String,
@@ -586,6 +615,7 @@ impl UiCommand {
             Self::ListSharedWorkspaces { .. } => "ListSharedWorkspaces",
             Self::StartPeerServer { .. } => "StartPeerServer",
             Self::StopPeerServer => "StopPeerServer",
+            Self::SetPeerRelayUrl { .. } => "SetPeerRelayUrl",
             Self::LoadRemoteHostThreads { .. } => "LoadRemoteHostThreads",
             Self::OpenRemoteThread { .. } => "OpenRemoteThread",
             Self::CloseRemoteThread => "CloseRemoteThread",
@@ -793,6 +823,21 @@ pub enum CoreEvent {
     PeerServerStarted {
         host_id: String,
         listen_addr: String,
+    },
+    /// Persisted local cloud Relay WSS URL updated (`M7-03`).
+    PeerRelayConfigUpdated {
+        relay_url: Option<String>,
+    },
+    /// Live local host Relay `/register` daemon status update (`M7-03`).
+    PeerRelayStatusUpdated {
+        relay_url: Option<String>,
+        connected: bool,
+        message: String,
+    },
+    /// Observed active transport path for a paired remote host (`TailscaleDirect`/`Direct`/`Relay`, `M7-03`).
+    PeerTransportUpdated {
+        host_id: String,
+        transport: PeerTransportKind,
     },
     /// On-demand single page of remote host threads loaded (`M6-05`).
     RemoteHostThreadsLoaded(RemoteHostThreadsPage),
@@ -1218,6 +1263,16 @@ impl CoreHandle {
         self.peer_shared.mtls_acceptor()
     }
 
+    /// Returns the local host's current `workbench-relay` registration state (`M7-03`).
+    pub fn peer_relay_state(&self) -> RelayRegistrationState {
+        self.peer_shared.relay_state()
+    }
+
+    /// Returns the last observed active transport path (`TailscaleDirect`/`Direct`/`Relay`) for `host_id` (`M7-03`).
+    pub fn peer_active_transport(&self, host_id: &str) -> Option<PeerTransportKind> {
+        self.peer_shared.peer_active_transport(host_id)
+    }
+
     /// Constructs a [`PeerRpcBackend`] bound to this runtime's `ControlClient` and
     /// `EventSubscriptionRegistry` (for serving Peer RPC over any generic M7 Relay stream).
     pub fn peer_rpc_backend(&self) -> Option<PeerRpcBackend> {
@@ -1468,6 +1523,9 @@ impl CoreRuntime {
         let peer_identity_dir = config.peer_identity_dir.clone();
         let peer_listen_addr = config.peer_listen_addr;
         let allow_loopback_peer_for_test = config.allow_loopback_peer_for_test;
+        let peer_relay_url = config.peer_relay_url.clone();
+        let peer_relay_tls = config.peer_relay_tls.clone();
+        let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
@@ -1517,6 +1575,9 @@ impl CoreRuntime {
                     peer_identity_dir,
                     peer_listen_addr,
                     allow_loopback_peer_for_test,
+                    peer_relay_url,
+                    peer_relay_tls,
+                    peer_disable_direct_for_test,
                     worker_peer_shared,
                 );
             })
@@ -1899,6 +1960,13 @@ enum WorkerAsyncResult {
         host_id: String,
         entries: Vec<(String, Result<RemoteDelegateReconcileResponse, PeerRpcError>)>,
     },
+    /// Active transport kind observed on a successful outbound peer RPC (`M7-03`).
+    PeerTransportObserved {
+        host_id: String,
+        transport: PeerTransportKind,
+    },
+    /// Host-side Relay `/register` daemon state transition (`M7-03`).
+    PeerRelayStateChanged(RelayRegistrationState),
 }
 
 enum RemoteToolReplyTarget {
@@ -2054,6 +2122,12 @@ struct CoreWorker {
     remote_stream_gen: u64,
     /// Remote peers subscribed to local thread terminal watch callbacks (`target_thread_id -> list`).
     remote_watch_subscribers: HashMap<String, Vec<RemoteWatchSubscriber>>,
+    /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
+    peer_relay_url: Option<String>,
+    /// Outer TLS trust config for outbound WSS Relay connections (`M7-03`).
+    peer_relay_tls: RelayTlsConfig,
+    /// When `true`, skips all direct TCP endpoints to force Relay-only mode (`M7-04`).
+    peer_disable_direct_for_test: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -9666,6 +9740,34 @@ impl CoreWorker {
             WorkerAsyncResult::RemoteDelegationReconciled { host_id, entries } => {
                 self.finish_remote_delegation_reconcile(&host_id, entries, now);
             }
+            WorkerAsyncResult::PeerTransportObserved { host_id, transport } => {
+                if self
+                    .peer_shared
+                    .set_peer_active_transport(&host_id, transport)
+                {
+                    self.emit(CoreEvent::PeerTransportUpdated { host_id, transport });
+                }
+            }
+            WorkerAsyncResult::PeerRelayStateChanged(state) => {
+                self.peer_shared.set_relay_state(state.clone());
+                let (relay_url, connected, message) = match state {
+                    RelayRegistrationState::Disabled => (None, false, "未启用".to_string()),
+                    RelayRegistrationState::Connecting { relay_url } => {
+                        (Some(relay_url), false, "Relay 连接中…".to_string())
+                    }
+                    RelayRegistrationState::Registered { relay_url } => {
+                        (Some(relay_url), true, "Relay 已注册".to_string())
+                    }
+                    RelayRegistrationState::Error { relay_url, message } => {
+                        (Some(relay_url), false, message)
+                    }
+                };
+                self.emit(CoreEvent::PeerRelayStatusUpdated {
+                    relay_url,
+                    connected,
+                    message,
+                });
+            }
         }
     }
 
@@ -11995,6 +12097,9 @@ impl CoreWorker {
                 .load_initial_snapshot(thread_page_size, now)
                 .map(|mut snap| {
                     snap.local_host_identity = Some(self.host_identity.summary());
+                    if snap.peer_relay_url.is_none() {
+                        snap.peer_relay_url = self.peer_relay_url.clone();
+                    }
                     Some(CoreEvent::InitialStateLoaded(snap))
                 })
                 .map_err(|e| e.to_string()),
@@ -12230,28 +12335,32 @@ impl CoreWorker {
                 relay_url,
                 ttl_ms,
             } => {
-                let effective_endpoints = if endpoints.is_empty() {
-                    if let Some(addr) = self.peer_shared.server_addr() {
-                        vec![addr.to_string()]
-                    } else {
-                        discover_local_interface_tailnet_ips()
-                            .into_iter()
-                            .take(2)
-                            .map(|ip| match ip {
-                                std::net::IpAddr::V4(v4) => format!("{v4}:41234"),
-                                std::net::IpAddr::V6(v6) => format!("[{v6}]:41234"),
-                            })
-                            .collect()
-                    }
-                } else {
+                let effective_endpoints = if !endpoints.is_empty() {
                     endpoints
+                } else if self.peer_disable_direct_for_test {
+                    Vec::new()
+                } else if let Some(addr) = self.peer_shared.server_addr() {
+                    vec![addr.to_string()]
+                } else {
+                    discover_local_interface_tailnet_ips()
+                        .into_iter()
+                        .take(2)
+                        .map(|ip| match ip {
+                            std::net::IpAddr::V4(v4) => format!("{v4}:41234"),
+                            std::net::IpAddr::V6(v6) => format!("[{v6}]:41234"),
+                        })
+                        .collect()
                 };
+                let effective_relay = relay_url
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| self.peer_relay_url.clone());
                 self.pairing_nonces
                     .issue_pairing_code(
                         &self.host_identity,
                         display_name,
                         effective_endpoints,
-                        relay_url,
+                        effective_relay,
                         ttl_ms,
                         now,
                     )
@@ -12308,6 +12417,7 @@ impl CoreWorker {
                     self.peer_trust_store
                         .sync_from_db(&self.db)
                         .map_err(|e| e.to_string())?;
+                    self.peer_shared.clear_peer_active_transport(&host_id);
                     self.remote_views.clear_host_threads_page(&host_id);
                     if self
                         .remote_views
@@ -12363,6 +12473,16 @@ impl CoreWorker {
                 self.stop_peer_server();
                 Ok(None)
             }
+            UiCommand::SetPeerRelayUrl { relay_url } => self
+                .db
+                .set_peer_relay_url(relay_url.as_deref(), now)
+                .map_err(|e| e.to_string())
+                .and_then(|saved| {
+                    self.peer_relay_url = saved.clone();
+                    self.start_or_update_relay_registration()
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(CoreEvent::PeerRelayConfigUpdated { relay_url: saved }))
+                }),
             UiCommand::LoadRemoteHostThreads {
                 host_id,
                 shared_workspace_id,
@@ -12482,6 +12602,57 @@ impl CoreWorker {
         self.peer_shared.set_server_state(None, None);
     }
 
+    fn stop_relay_registration(&mut self) {
+        self.peer_net.stop_relay_registration();
+        self.peer_shared.set_relay_state(RelayRegistrationState::Disabled);
+    }
+
+    fn start_or_update_relay_registration(&mut self) -> Result<(), PeerError> {
+        let Some(relay_url) = self
+            .peer_relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.stop_relay_registration();
+            self.emit(CoreEvent::PeerRelayStatusUpdated {
+                relay_url: None,
+                connected: false,
+                message: "未启用".into(),
+            });
+            return Ok(());
+        };
+
+        let acceptor = PeerMtlsAcceptor::new(
+            &self.host_identity,
+            Arc::new(self.peer_trust_store.clone()),
+        )?;
+        let backend = Arc::new(PeerRpcBackend::new(
+            self.host_identity.host_id().to_string(),
+            self.peer_control_client.clone(),
+            self.subscriptions.clone(),
+        ));
+        if self.peer_shared.server_metrics().is_none() {
+            self.peer_shared
+                .set_server_state(self.peer_shared.server_addr(), Some(Arc::clone(backend.metrics())));
+        }
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        self.peer_net.start_relay_registration(
+            relay_url,
+            self.peer_relay_tls.clone(),
+            self.host_identity.clone(),
+            acceptor,
+            backend,
+            move |state| {
+                peer_shared.set_relay_state(state.clone());
+                let _ = tx.send(WorkerAsyncResult::PeerRelayStateChanged(state));
+            },
+        )?;
+        Ok(())
+    }
+
     fn peer_mtls_connector(&self) -> PeerMtlsConnector {
         PeerMtlsConnector::new(
             self.host_identity.clone(),
@@ -12489,7 +12660,7 @@ impl CoreWorker {
         )
     }
 
-    fn peer_endpoints_for_host(&self, host_id: &str) -> Result<Vec<String>, PeerRpcError> {
+    fn peer_dial_target_for_host(&self, host_id: &str) -> Result<PeerDialTarget, PeerRpcError> {
         let trimmed = host_id.trim();
         let peer = self
             .db
@@ -12507,12 +12678,26 @@ impl CoreWorker {
                 format!("remote host '{trimmed}' has been revoked"),
             ));
         }
-        if peer.endpoints.is_empty() {
+        let relay_url = peer
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.peer_relay_url.clone());
+        let has_direct = !self.peer_disable_direct_for_test && !peer.endpoints.is_empty();
+        if !has_direct && relay_url.is_none() {
             return Err(PeerRpcError::transport(format!(
-                "remote host '{trimmed}' has no reachable endpoints"
+                "remote host '{trimmed}' has no reachable endpoints or configured relay_url"
             )));
         }
-        Ok(peer.endpoints)
+        Ok(PeerDialTarget {
+            host_id: peer.host_id,
+            endpoints: peer.endpoints,
+            relay_url,
+            relay_tls: self.peer_relay_tls.clone(),
+            disable_direct: self.peer_disable_direct_for_test,
+        })
     }
 
     fn authorize_shared_thread(
@@ -13420,11 +13605,13 @@ impl CoreWorker {
         };
         let rt = self.peer_net.handle();
         let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
         for sub in subs {
             if sub.expires_at_ms <= now {
                 continue;
             }
-            let Ok(endpoints) = self.peer_endpoints_for_host(&sub.caller_host_id) else {
+            let Ok(dial_target) = self.peer_dial_target_for_host(&sub.caller_host_id) else {
                 continue;
             };
             let callback = WatchTerminalCallbackParams {
@@ -13436,9 +13623,16 @@ impl CoreWorker {
                 failure_reason: reason.map(str::to_string),
             };
             let conn = connector.clone();
-            let caller_host = sub.caller_host_id;
+            let tx_c = tx.clone();
+            let shared_c = Arc::clone(&peer_shared);
+            let host_id = dial_target.host_id.clone();
             rt.spawn(async move {
-                let _ = send_watch_terminal_callback(conn, caller_host, endpoints, callback).await;
+                if let Ok(transport) =
+                    send_watch_terminal_callback(conn, dial_target, callback).await
+                    && shared_c.set_peer_active_transport(&host_id, transport)
+                {
+                    let _ = tx_c.send(WorkerAsyncResult::PeerTransportObserved { host_id, transport });
+                }
             });
         }
     }
@@ -13668,8 +13862,8 @@ impl CoreWorker {
                     self.send_remote_tool_reply(reply_target, base_resp);
                     return;
                 };
-                let endpoints = match self.peer_endpoints_for_host(&target_host_id) {
-                    Ok(eps) => eps,
+                let dial_target = match self.peer_dial_target_for_host(&target_host_id) {
+                    Ok(t) => t,
                     Err(err) => {
                         let _ = mark_terminal(
                             &mut self.db,
@@ -13742,14 +13936,20 @@ impl CoreWorker {
 
                 let connector = self.peer_mtls_connector();
                 let tx = self.async_result_tx.clone();
+                let peer_shared = Arc::clone(&self.peer_shared);
                 let caller_tid = caller.thread_id.clone();
                 let caller_principal = caller.caller_principal.clone();
                 let local_del_id = local_rec.id;
                 let rt = self.peer_net.handle();
                 rt.spawn(async move {
                     let result = async {
-                        let client =
-                            connect_peer_endpoints(&connector, &target_host_id, &endpoints).await?;
+                        let client = connect_peer_and_report_transport(
+                            &connector,
+                            &dial_target,
+                            &peer_shared,
+                            &tx,
+                        )
+                        .await?;
                         client.delegate_start(&rpc_params).await
                     }
                     .await;
@@ -13782,8 +13982,8 @@ impl CoreWorker {
                     }
                 };
                 let host_id = parsed.host_id.unwrap_or_default();
-                let endpoints = match self.peer_endpoints_for_host(&host_id) {
-                    Ok(eps) => eps,
+                let dial_target = match self.peer_dial_target_for_host(&host_id) {
+                    Ok(t) => t,
                     Err(err) => {
                         let status = if err.code == "remote_host_offline" {
                             501
@@ -13834,14 +14034,20 @@ impl CoreWorker {
                 };
                 let connector = self.peer_mtls_connector();
                 let tx = self.async_result_tx.clone();
+                let peer_shared = Arc::clone(&self.peer_shared);
                 let caller_tid = caller.thread_id.clone();
                 let caller_principal = caller.caller_principal.clone();
                 let tid = parsed.thread_id;
                 let rt = self.peer_net.handle();
                 rt.spawn(async move {
                     let result = async {
-                        let client =
-                            connect_peer_endpoints(&connector, &host_id, &endpoints).await?;
+                        let client = connect_peer_and_report_transport(
+                            &connector,
+                            &dial_target,
+                            &peer_shared,
+                            &tx,
+                        )
+                        .await?;
                         client.read_thread(&rpc_params).await
                     }
                     .await;
@@ -13881,8 +14087,8 @@ impl CoreWorker {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                let endpoints = match self.peer_endpoints_for_host(&host_id) {
-                    Ok(eps) => eps,
+                let dial_target = match self.peer_dial_target_for_host(&host_id) {
+                    Ok(t) => t,
                     Err(err) => {
                         self.send_remote_tool_reply(
                             reply_target,
@@ -13912,14 +14118,20 @@ impl CoreWorker {
                 };
                 let connector = self.peer_mtls_connector();
                 let tx = self.async_result_tx.clone();
+                let peer_shared = Arc::clone(&self.peer_shared);
                 let caller_tid = caller.thread_id.clone();
                 let caller_principal = caller.caller_principal.clone();
                 let tid = parsed.thread_id;
                 let rt = self.peer_net.handle();
                 rt.spawn(async move {
                     let result = async {
-                        let client =
-                            connect_peer_endpoints(&connector, &host_id, &endpoints).await?;
+                        let client = connect_peer_and_report_transport(
+                            &connector,
+                            &dial_target,
+                            &peer_shared,
+                            &tx,
+                        )
+                        .await?;
                         client.thread_send(&rpc_params).await
                     }
                     .await;
@@ -13949,8 +14161,8 @@ impl CoreWorker {
                 let host_id = explicit_host
                     .or_else(|| parsed_tid.as_ref().and_then(|p| p.host_id.clone()))
                     .unwrap_or_default();
-                let endpoints = match self.peer_endpoints_for_host(&host_id) {
-                    Ok(eps) => eps,
+                let dial_target = match self.peer_dial_target_for_host(&host_id) {
+                    Ok(t) => t,
                     Err(err) => {
                         self.send_remote_tool_reply(
                             reply_target,
@@ -13990,14 +14202,20 @@ impl CoreWorker {
                 };
                 let connector = self.peer_mtls_connector();
                 let tx = self.async_result_tx.clone();
+                let peer_shared = Arc::clone(&self.peer_shared);
                 let caller_tid = caller.thread_id.clone();
                 let caller_principal = caller.caller_principal.clone();
                 let tid_opt = rpc_params.thread_id.clone();
                 let rt = self.peer_net.handle();
                 rt.spawn(async move {
                     let result = async {
-                        let client =
-                            connect_peer_endpoints(&connector, &host_id, &endpoints).await?;
+                        let client = connect_peer_and_report_transport(
+                            &connector,
+                            &dial_target,
+                            &peer_shared,
+                            &tx,
+                        )
+                        .await?;
                         client.thread_cancel(&rpc_params).await
                     }
                     .await;
@@ -14030,8 +14248,8 @@ impl CoreWorker {
                     }
                 };
                 let host_id = parsed.host_id.unwrap_or_default();
-                let endpoints = match self.peer_endpoints_for_host(&host_id) {
-                    Ok(eps) => eps,
+                let dial_target = match self.peer_dial_target_for_host(&host_id) {
+                    Ok(t) => t,
                     Err(err) => {
                         self.send_remote_tool_reply(
                             reply_target,
@@ -14087,14 +14305,20 @@ impl CoreWorker {
                 };
                 let connector = self.peer_mtls_connector();
                 let tx = self.async_result_tx.clone();
+                let peer_shared = Arc::clone(&self.peer_shared);
                 let caller_tid = caller.thread_id.clone();
                 let caller_principal = caller.caller_principal.clone();
                 let tid = parsed.thread_id;
                 let rt = self.peer_net.handle();
                 rt.spawn(async move {
                     let result = async {
-                        let client =
-                            connect_peer_endpoints(&connector, &host_id, &endpoints).await?;
+                        let client = connect_peer_and_report_transport(
+                            &connector,
+                            &dial_target,
+                            &peer_shared,
+                            &tx,
+                        )
+                        .await?;
                         let resp = client.watch_register(&rpc_params).await?;
                         serde_json::to_value(resp)
                             .map_err(|e| PeerRpcError::new(500, "encode_error", e.to_string()))
@@ -14344,8 +14568,8 @@ impl CoreWorker {
 
     fn dispatch_reconcile_remote_delegations(&mut self, host_id: &str, _now: i64) {
         let trimmed_host = host_id.trim().to_string();
-        let endpoints = match self.peer_endpoints_for_host(&trimmed_host) {
-            Ok(eps) => eps,
+        let dial_target = match self.peer_dial_target_for_host(&trimmed_host) {
+            Ok(t) => t,
             Err(err) => {
                 self.emit(CoreEvent::Error {
                     operation: format!("ReconcileRemoteDelegations({trimmed_host})"),
@@ -14378,9 +14602,17 @@ impl CoreWorker {
 
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
         let rt = self.peer_net.handle();
         rt.spawn(async move {
-            let client = match connect_peer_endpoints(&connector, &trimmed_host, &endpoints).await {
+            let client = match connect_peer_and_report_transport(
+                &connector,
+                &dial_target,
+                &peer_shared,
+                &tx,
+            )
+            .await
+            {
                 Ok(c) => c,
                 Err(err) => {
                     let entries = in_flight
@@ -14526,8 +14758,8 @@ impl CoreWorker {
         limit: usize,
     ) {
         let host = host_id.trim().to_string();
-        let endpoints = match self.peer_endpoints_for_host(&host) {
-            Ok(eps) => eps,
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
             Err(err) => {
                 self.emit(CoreEvent::Error {
                     operation: format!("LoadRemoteHostThreads({host})"),
@@ -14538,6 +14770,7 @@ impl CoreWorker {
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
         let search_text = search.clone().unwrap_or_default();
         let sw_clone = shared_workspace_id.clone();
         let is_append = cursor.as_deref().is_some_and(|c| !c.trim().is_empty());
@@ -14550,7 +14783,13 @@ impl CoreWorker {
         let rt = self.peer_net.handle();
         rt.spawn(async move {
             let result = async {
-                let client = connect_peer_endpoints(&connector, &host, &endpoints).await?;
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
                 client.list_threads(&params).await
             }
             .await;
@@ -14577,8 +14816,8 @@ impl CoreWorker {
     ) {
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
-        let endpoints = match self.peer_endpoints_for_host(&host) {
-            Ok(eps) => eps,
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
             Err(err) => {
                 self.emit(CoreEvent::Error {
                     operation: format!("SendRemoteThreadPrompt({host}/{tid})"),
@@ -14611,10 +14850,17 @@ impl CoreWorker {
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
         let rt = self.peer_net.handle();
         rt.spawn(async move {
             let result = async {
-                let client = connect_peer_endpoints(&connector, &host, &endpoints).await?;
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
                 client.thread_send(&rpc_params).await
             }
             .await;
@@ -14645,8 +14891,8 @@ impl CoreWorker {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let endpoints = match self.peer_endpoints_for_host(&host) {
-            Ok(eps) => eps,
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
             Err(err) => {
                 let fallback = self.build_cached_remote_excerpt_fallback(
                     target_draft_key,
@@ -14660,11 +14906,18 @@ impl CoreWorker {
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
         let tid = reference.thread_id.clone();
         let rt = self.peer_net.handle();
         rt.spawn(async move {
             let result = async {
-                let client = connect_peer_endpoints(&connector, &host, &endpoints).await?;
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
                 let res_params = ReadRemoteThreadParams {
                     shared_workspace_id: None,
                     thread_id: tid.clone(),
@@ -14863,8 +15116,8 @@ impl CoreWorker {
 
         let host = host_id.trim().to_string();
         let tid = thread_id.trim().to_string();
-        let endpoints = match self.peer_endpoints_for_host(&host) {
-            Ok(eps) => eps,
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
             Err(err) => {
                 self.emit(CoreEvent::Error {
                     operation: format!("OpenRemoteThread({host}/{tid})"),
@@ -14883,8 +15136,7 @@ impl CoreWorker {
             &rt,
             stream_gen,
             connector,
-            host,
-            endpoints,
+            dial_target,
             shared_workspace_id,
             tid,
             tail_limit.clamp(1, 500),
@@ -14917,12 +15169,22 @@ impl CoreWorker {
         match signal {
             RemoteViewStreamSignal::Opened {
                 generation,
+                transport,
                 response,
             } => {
                 if active_gen != Some(generation) {
                     return;
                 }
                 let host_id = response.host_id.clone();
+                if self
+                    .peer_shared
+                    .set_peer_active_transport(&host_id, transport)
+                {
+                    self.emit(CoreEvent::PeerTransportUpdated {
+                        host_id: host_id.clone(),
+                        transport,
+                    });
+                }
                 let thread = response.thread.clone();
                 let snapshot = response.snapshot.clone();
                 let subscription_id = response.subscription_id;
@@ -14961,12 +15223,21 @@ impl CoreWorker {
                 generation,
                 host_id,
                 thread_id,
+                transport,
                 new_subscription_id,
                 snapshot,
                 reason,
             } => {
                 if active_gen != Some(generation) {
                     return;
+                }
+                if let Some(t) = transport
+                    && self.peer_shared.set_peer_active_transport(&host_id, t)
+                {
+                    self.emit(CoreEvent::PeerTransportUpdated {
+                        host_id: host_id.clone(),
+                        transport: t,
+                    });
                 }
                 if let Some((items, latest_seq)) = self.remote_views.apply_resync_snapshot(
                     &host_id,
@@ -15110,6 +15381,22 @@ fn session_reply_from_dynamic_tool_response(
     }
 }
 
+async fn connect_peer_and_report_transport(
+    connector: &PeerMtlsConnector,
+    target: &PeerDialTarget,
+    peer_shared: &Arc<PeerRuntimeShared>,
+    async_result_tx: &Sender<WorkerAsyncResult>,
+) -> Result<PeerRpcClient, PeerRpcError> {
+    let connected = connect_peer_with_fallback(connector, target).await?;
+    if peer_shared.set_peer_active_transport(&target.host_id, connected.transport) {
+        let _ = async_result_tx.send(WorkerAsyncResult::PeerTransportObserved {
+            host_id: target.host_id.clone(),
+            transport: connected.transport,
+        });
+    }
+    Ok(connected.client)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     source: DbSource,
@@ -15131,6 +15418,9 @@ fn run_worker_loop(
     peer_identity_dir: Option<PathBuf>,
     peer_listen_addr: Option<SocketAddr>,
     allow_loopback_peer_for_test: bool,
+    peer_relay_url_override: Option<String>,
+    peer_relay_tls: RelayTlsConfig,
+    peer_disable_direct_for_test: bool,
     peer_shared: Arc<PeerRuntimeShared>,
 ) {
     let seq_gen = SeqGenerator::new();
@@ -15180,6 +15470,17 @@ fn run_worker_loop(
     let peer_trust_store = peer_shared.trust_store().clone();
     let _ = peer_trust_store.sync_from_db(&db);
     let peer_net = Arc::new(PeerNetworkRuntime::new());
+    let initial_peer_relay_url = if let Some(override_url) = peer_relay_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db.set_peer_relay_url(Some(override_url), boot_now)
+            .ok()
+            .flatten()
+    } else {
+        db.get_peer_relay_url().ok().flatten()
+    };
 
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(128);
 
@@ -15268,6 +15569,9 @@ fn run_worker_loop(
         active_remote_stream: None,
         remote_stream_gen: 0,
         remote_watch_subscribers: HashMap::new(),
+        peer_relay_url: initial_peer_relay_url,
+        peer_relay_tls,
+        peer_disable_direct_for_test,
     };
 
     if let Some(listen_addr) = peer_listen_addr {
@@ -15285,6 +15589,15 @@ fn run_worker_loop(
                 });
             }
         }
+    }
+
+    if worker.peer_relay_url.is_some()
+        && let Err(err) = worker.start_or_update_relay_registration()
+    {
+        worker.emit(CoreEvent::Error {
+            operation: "StartPeerRelay".into(),
+            message: err.to_string(),
+        });
     }
 
     if let Some(reconcile) = startup_watch_reconcile {
@@ -15426,6 +15739,7 @@ fn run_worker_loop(
             | Some(WorkerInput::Command(Err(_))) => {
                 worker.flush_drafts();
                 worker.close_active_remote_thread_view();
+                worker.stop_relay_registration();
                 worker.stop_peer_server();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
@@ -26638,6 +26952,9 @@ mod tests {
             active_remote_stream: None,
             remote_stream_gen: 0,
             remote_watch_subscribers: HashMap::new(),
+            peer_relay_url: None,
+            peer_relay_tls: RelayTlsConfig::SystemRoots,
+            peer_disable_direct_for_test: false,
         };
 
         worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(

@@ -39,6 +39,8 @@ pub const INLINE_PAYLOAD_PREVIEW_BYTES: usize = 8 * 1024;
 
 /// Preference key in `app_preferences` controlling optional close-to-tray background host mode (`M5-04`).
 pub const PREF_BACKGROUND_HOST_MODE: &str = "background_host_mode";
+/// Preference key in `app_preferences` storing the local host's default cloud Relay WSS URL (`M7-03`).
+pub const PREF_PEER_RELAY_URL: &str = "peer_relay_url";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -2108,6 +2110,37 @@ impl WorkbenchDb {
         Ok(enabled)
     }
 
+    /// Reads the persisted default cloud Relay WSS URL from `app_preferences` (`M7-03`).
+    pub fn get_peer_relay_url(&self) -> Result<Option<String>, StoreError> {
+        let raw = self.get_preference(PREF_PEER_RELAY_URL)?;
+        Ok(raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Persists or clears the default cloud Relay WSS URL in `app_preferences` (`M7-03`).
+    pub fn set_peer_relay_url(
+        &mut self,
+        relay_url: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<String>, StoreError> {
+        match relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => {
+                let normalized = crate::peer::validate_relay_url(url)
+                    .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+                self.set_preference(PREF_PEER_RELAY_URL, &normalized, now_ms)?;
+                Ok(Some(normalized))
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM app_preferences WHERE key = ?1",
+                    params![PREF_PEER_RELAY_URL],
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Inserts or updates a paired remote host in `paired_peers` (`Schema v7`, `M6-01`).
     pub fn upsert_paired_peer(
         &mut self,
@@ -2647,6 +2680,7 @@ impl WorkbenchDb {
             .collect();
         let native_session_files = self.list_thread_native_session_files()?;
         let background_host_mode = self.get_background_host_mode()?;
+        let peer_relay_url = self.get_peer_relay_url()?;
         let paired_peers = self.list_paired_peers(true)?;
         let shared_workspaces = self.list_shared_workspaces(false)?;
         Ok(InitialStoreSnapshot {
@@ -2659,6 +2693,7 @@ impl WorkbenchDb {
             local_host_identity: None,
             paired_peers,
             shared_workspaces,
+            peer_relay_url,
         })
     }
 
@@ -4943,5 +4978,34 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn peer_relay_url_persists_validates_and_clears_in_app_preferences() {
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let t0 = 1_750_000_100_000_i64;
+        assert_eq!(db.get_peer_relay_url().unwrap(), None);
+
+        let saved = db
+            .set_peer_relay_url(Some("wss://Relay.Example.COM/"), t0)
+            .expect("save wss relay url");
+        assert_eq!(saved.as_deref(), Some("wss://relay.example.com"));
+        assert_eq!(
+            db.get_peer_relay_url().unwrap().as_deref(),
+            Some("wss://relay.example.com")
+        );
+        let snap = db.load_initial_snapshot(10, t0 + 1).unwrap();
+        assert_eq!(snap.peer_relay_url.as_deref(), Some("wss://relay.example.com"));
+
+        // Non-loopback plaintext ws:// must be rejected without corrupting saved value.
+        assert!(db.set_peer_relay_url(Some("ws://relay.example.com"), t0 + 2).is_err());
+        assert_eq!(
+            db.get_peer_relay_url().unwrap().as_deref(),
+            Some("wss://relay.example.com")
+        );
+
+        // Clearing sets preference to None.
+        assert_eq!(db.set_peer_relay_url(None, t0 + 3).unwrap(), None);
+        assert_eq!(db.get_peer_relay_url().unwrap(), None);
     }
 }

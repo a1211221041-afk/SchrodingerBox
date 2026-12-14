@@ -270,6 +270,9 @@ pub struct InitialStoreSnapshot {
     /// Persisted shared workspace whitelist entries (`M6-03`).
     #[serde(default)]
     pub shared_workspaces: Vec<SharedWorkspaceRecord>,
+    /// Persisted default cloud Relay WSS URL (`M7-03`).
+    #[serde(default)]
+    pub peer_relay_url: Option<String>,
 }
 
 /// Accounting returned by [`WorkbenchStore::evict_inactive_thread_caches`] for verification and telemetry.
@@ -592,7 +595,7 @@ impl PeerTransportKind {
         match self {
             Self::TailscaleDirect => "Tailscale",
             Self::Direct => "直连",
-            Self::Relay => "Relay",
+            Self::Relay => "Relay 穿透",
         }
     }
 }
@@ -652,6 +655,7 @@ impl PeerConnectionStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteHostSidebarState {
     pub status: PeerConnectionStatus,
+    pub active_transport: Option<PeerTransportKind>,
     pub loading: bool,
     pub last_error: Option<String>,
     pub threads: Vec<RemoteThreadSummary>,
@@ -964,6 +968,12 @@ pub struct WorkbenchStore {
     pub shared_workspaces: Vec<SharedWorkspaceRecord>,
     /// Local mTLS Peer RPC server listen address when started (`M6-04`/`M6-06`).
     pub peer_server_listen_addr: Option<String>,
+    /// Configured default cloud Relay WSS URL persisted in SQLite `app_preferences` (`M7-03`).
+    pub peer_relay_url: Option<String>,
+    /// Whether the local host is currently registered online on `peer_relay_url` (`M7-03`).
+    pub peer_relay_connected: bool,
+    /// Human-readable status text for the local host's Relay registration daemon (`M7-03`).
+    pub peer_relay_status_message: Option<String>,
     /// On-demand remote sidebar state keyed by `host_id` (always empty at boot; populated only on expand).
     pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
     /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
@@ -1018,6 +1028,9 @@ impl WorkbenchStore {
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
+            peer_relay_url: None,
+            peer_relay_connected: false,
+            peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             workspaces,
@@ -1065,6 +1078,9 @@ impl WorkbenchStore {
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
+            peer_relay_url: None,
+            peer_relay_connected: false,
+            peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             workspaces: Vec::new(),
@@ -1708,6 +1724,9 @@ impl WorkbenchStore {
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
             peer_server_listen_addr: None,
+            peer_relay_url: None,
+            peer_relay_connected: false,
+            peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
             workspaces,
@@ -2279,6 +2298,7 @@ impl WorkbenchStore {
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
+        self.peer_relay_url = snapshot.peer_relay_url;
         self.apply_search_page(snapshot.threads_page, false);
     }
 
@@ -2323,6 +2343,44 @@ impl WorkbenchStore {
 
     pub fn set_peer_server_listen_addr(&mut self, addr: Option<String>) {
         self.peer_server_listen_addr = addr;
+    }
+
+    pub fn set_peer_relay_url(&mut self, relay_url: Option<String>) {
+        self.peer_relay_url = relay_url;
+        if self.peer_relay_url.is_none() {
+            self.peer_relay_connected = false;
+            self.peer_relay_status_message = None;
+        }
+    }
+
+    pub fn set_peer_relay_status(
+        &mut self,
+        relay_url: Option<String>,
+        connected: bool,
+        message: Option<String>,
+    ) {
+        if relay_url.is_some() {
+            self.peer_relay_url = relay_url;
+        }
+        self.peer_relay_connected = connected;
+        self.peer_relay_status_message = message;
+    }
+
+    pub fn set_peer_active_transport(&mut self, host_id: &str, transport: PeerTransportKind) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        entry.active_transport = Some(transport);
+    }
+
+    /// Returns the live observed transport kind for `peer` when available, otherwise falls back to
+    /// inferring from configured endpoints / `relay_url` (`M7-03`).
+    pub fn peer_transport_kind(&self, peer: &PairedPeerRecord) -> PeerTransportKind {
+        self.remote_host_states
+            .get(&peer.host_id)
+            .and_then(|s| s.active_transport)
+            .unwrap_or_else(|| infer_peer_transport_kind(peer))
     }
 
     pub fn peer_display_name(&self, host_id: &str) -> String {
@@ -5042,5 +5100,27 @@ mod tests {
         store.apply_paired_peer_removed("wb-home", Vec::new());
         assert!(store.active_remote_thread.is_none());
         assert!(!store.remote_host_states.contains_key("wb-home"));
+    }
+
+    #[test]
+    fn store_peer_transport_kind_prefers_live_observed_over_inferred() {
+        let mut store = WorkbenchStore::empty_state();
+        let peer = PairedPeerRecord {
+            host_id: "wb-peer-fb".into(),
+            display_name: "Fallback Peer".into(),
+            cert_sha256: "d".repeat(64),
+            endpoints: vec!["100.64.0.9:41234".into()],
+            relay_url: Some("wss://relay.example.com".into()),
+            paired_at_ms: 1000,
+            revoked: false,
+            updated_at_ms: 1000,
+        };
+        assert_eq!(
+            store.peer_transport_kind(&peer),
+            PeerTransportKind::TailscaleDirect
+        );
+        store.set_peer_active_transport(&peer.host_id, PeerTransportKind::Relay);
+        assert_eq!(store.peer_transport_kind(&peer), PeerTransportKind::Relay);
+        assert_eq!(PeerTransportKind::Relay.label(), "Relay 穿透");
     }
 }

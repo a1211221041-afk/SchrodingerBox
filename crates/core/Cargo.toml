@@ -7,13 +7,19 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 flume.workspace = true
+futures-util.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
+rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+workbench-relay = { path = "../relay" }

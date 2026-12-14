@@ -19,6 +19,7 @@ pub mod identity;
 pub mod mtls;
 pub mod pairing;
 pub mod policy;
+pub mod relay_client;
 pub mod remote_view;
 pub mod rpc;
 pub mod runtime;
@@ -48,6 +49,11 @@ pub use policy::{
     RemoteDelegateRequest, RemotePeerRequest, RemoteThreadReadRequest, audit_remote_json_value,
     authorize_remote_request_json, dispatch_authorized_remote_request, validate_opaque_remote_id,
 };
+pub use relay_client::{
+    HEADER_TUNNEL_TOKEN, ParsedRelayUrl, RelayRegistrationHandle, RelayRegistrationState,
+    RelayTlsConfig, RelayWsTransport, WsOpaqueStream, dial_peer_via_relay, open_relay_dial_stream,
+    relay_close_codes, spawn_relay_registration_daemon, validate_relay_url,
+};
 pub use remote_view::{
     ActiveRemoteThreadView, RemoteHostThreadsPage, RemoteHostViewManager, RemoteResyncReason,
     RemoteViewPushOutcome, RemoteViewSubscriptionRef, is_strictly_ascending_unique,
@@ -69,8 +75,10 @@ pub use rpc::{
     canonical_remote_delegate_payload_hash, read_rpc_frame, write_rpc_frame,
 };
 pub use runtime::{
-    ActiveRemoteStreamHandle, PeerNetworkRuntime, PeerRuntimeShared, RemoteViewStreamSignal,
-    connect_peer_endpoints, send_watch_terminal_callback, spawn_remote_thread_stream_task,
+    ActiveRemoteStreamHandle, ConnectedPeerClient, PeerDialTarget, PeerNetworkRuntime,
+    PeerRuntimeShared, RemoteViewStreamSignal, classify_endpoint_transport,
+    connect_peer_endpoints, connect_peer_with_fallback, send_watch_terminal_callback,
+    spawn_remote_thread_stream_task,
 };
 pub use service::{
     PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics, accept_and_serve_stream,

@@ -11,7 +11,7 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    PeerConnectionStatus, PeerTransportKind, WorkbenchStore, infer_peer_transport_kind,
+    PeerConnectionStatus, PeerTransportKind, WorkbenchStore,
 };
 use workbench_core::peer::{IssuedPairingCode, RemoteThreadSummary};
 
@@ -134,6 +134,7 @@ pub enum PeerModalFeedback {
 pub struct PeerManagerModalProps<'a> {
     pub store: &'a WorkbenchStore,
     pub pairing_code_input: &'a Entity<InputState>,
+    pub relay_url_input: &'a Entity<InputState>,
     pub issued_pairing_code: Option<&'a IssuedPairingCode>,
     pub now_ms: i64,
     pub feedback: Option<&'a PeerModalFeedback>,
@@ -151,6 +152,11 @@ pub fn render_peer_manager_modal(
     let store = props.store;
     let input_focused = props
         .pairing_code_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
+    let relay_input_focused = props
+        .relay_url_input
         .read(cx)
         .focus_handle(cx)
         .is_focused(window);
@@ -295,6 +301,14 @@ pub fn render_peer_manager_modal(
                             props.issued_pairing_code,
                             props.now_ms,
                             props.copied_key,
+                            cx,
+                        ))
+                        // 1.5 Cloud Relay WSS outbound 443 configuration (`M7-03`)
+                        .child(render_relay_config_card(
+                            theme,
+                            store,
+                            props.relay_url_input,
+                            relay_input_focused,
                             cx,
                         ))
                         // 2. Paste remote pairing code
@@ -584,6 +598,147 @@ fn render_local_identity_card(
         })
 }
 
+fn render_relay_config_card(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    relay_url_input: &Entity<InputState>,
+    input_focused: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let has_configured = store
+        .peer_relay_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let (badge_bg, badge_border, badge_fg, badge_label) = if store.peer_relay_connected {
+        (
+            theme.good.opacity(0.14),
+            theme.good.opacity(0.42),
+            theme.good_ink,
+            "Relay 已注册",
+        )
+    } else if has_configured {
+        (
+            theme.caution.opacity(0.16),
+            theme.caution.opacity(0.45),
+            theme.caution_ink,
+            store
+                .peer_relay_status_message
+                .as_deref()
+                .unwrap_or("Relay 连接中…"),
+        )
+    } else {
+        (theme.inset, theme.line, theme.text_faint, "未配置 Relay")
+    };
+
+    div()
+        .rounded(theme.r_lg)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("云端 Relay 穿透（出站 443 WSS · 端到端 mTLS）"),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .h(px(18.))
+                        .rounded(theme.r_xs)
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(badge_border)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .truncate()
+                                .max_w(px(160.))
+                                .child(badge_label.to_string()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_sm)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(if input_focused {
+                            theme.brand.opacity(0.75)
+                        } else {
+                            theme.line
+                        })
+                        .flex()
+                        .items_center()
+                        .text_size(px(theme.typo.caption_size))
+                        .child(
+                            Input::new(relay_url_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-save-peer-relay-url")
+                        .h(px(30.))
+                        .px(px(11.))
+                        .rounded(theme.r_sm)
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.brand.opacity(0.45))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_peer_relay_url(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_ink)
+                                .child("保存"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(theme.text_faint)
+                .child("Tailscale/直连不可达时自动回退至 Relay 隧道；生成配对码时自动附带此地址，留空保存可关闭。"),
+        )
+}
+
 fn render_consume_pairing_card(
     theme: &GpuiTheme,
     pairing_code_input: &Entity<InputState>,
@@ -729,7 +884,7 @@ fn render_paired_peers_card(
         })
         .children(store.paired_peers.iter().enumerate().map(|(idx, peer)| {
             let status = store.peer_connection_status(peer);
-            let transport = infer_peer_transport_kind(peer);
+            let transport = store.peer_transport_kind(peer);
             let host_revoke = peer.host_id.clone();
             let host_remove = peer.host_id.clone();
             let next_revoked = !peer.revoked;

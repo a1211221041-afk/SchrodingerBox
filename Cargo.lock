@@ -7651,16 +7651,20 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flume",
+ "futures-util",
  "rcgen",
  "ring",
  "rusqlite",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
+ "workbench-relay",
 ]
 
 [[package]]

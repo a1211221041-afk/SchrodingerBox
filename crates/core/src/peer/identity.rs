@@ -302,6 +302,49 @@ impl HostIdentity {
     pub fn private_key_der(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_pkcs8_der.clone()))
     }
+
+    /// Signs a `workbench-relay` `/register` domain-separated challenge using this host's Ed25519
+    /// private key (`M7-03`).
+    ///
+    /// Canonical message: `"workbench-relay-register-v1\n<relay_host>\n<host_id>\n<challenge_b64>"`.
+    /// Returns `(public_key_b64, signature_b64)` encoded as unpadded URL-safe Base64.
+    pub fn sign_relay_register_challenge(
+        &self,
+        relay_host: &str,
+        challenge_b64: &str,
+    ) -> Result<(String, String), PeerError> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let norm_host = relay_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm_host.is_empty() || norm_host.len() > 253 {
+            return Err(PeerError::InvalidInput(
+                "relay_host must be between 1 and 253 characters".into(),
+            ));
+        }
+        let decoded_challenge = URL_SAFE_NO_PAD
+            .decode(challenge_b64.as_bytes())
+            .map_err(|err| PeerError::InvalidInput(format!("invalid relay challenge base64url: {err}")))?;
+        if decoded_challenge.len() != 32 {
+            return Err(PeerError::InvalidInput(format!(
+                "relay challenge must be 32 bytes, got {}",
+                decoded_challenge.len()
+            )));
+        }
+
+        let ring_kp = Ed25519KeyPair::from_pkcs8(&self.key_pkcs8_der).map_err(|err| {
+            PeerError::Crypto(format!("failed to parse host Ed25519 PKCS#8 key: {err}"))
+        })?;
+        let canonical = format!(
+            "workbench-relay-register-v1\n{norm_host}\n{}\n{challenge_b64}",
+            self.host_id
+        );
+        let sig = ring_kp.sign(canonical.as_bytes());
+        Ok((
+            URL_SAFE_NO_PAD.encode(ring_kp.public_key().as_ref()),
+            URL_SAFE_NO_PAD.encode(sig.as_ref()),
+        ))
+    }
 }
 
 fn decode_single_pem_certificate(cert_pem: &str) -> Result<Vec<u8>, PeerError> {

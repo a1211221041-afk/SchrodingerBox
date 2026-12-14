@@ -115,6 +115,7 @@ pub struct WorkbenchShell {
     search_input: Entity<InputState>,
     workspace_path_input: Entity<InputState>,
     pairing_code_input: Entity<InputState>,
+    relay_url_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
     composer_menu: Option<ComposerPopupMenu>,
     collapsed_parent_threads: BTreeSet<String>,
@@ -209,6 +210,11 @@ impl WorkbenchShell {
                 .placeholder("粘贴对端 wbpair1:... 配对码")
                 .clean_on_escape()
         });
+        let relay_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("wss://relay.example.com（出站 443，留空关闭）")
+                .clean_on_escape()
+        });
         let composer_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("输入任务或指令…")
@@ -241,6 +247,17 @@ impl WorkbenchShell {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
                         this.submit_pairing_code(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &relay_url_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.save_peer_relay_url(window, cx);
                     }
                     _ => {}
                 },
@@ -441,6 +458,7 @@ impl WorkbenchShell {
             search_input,
             workspace_path_input,
             pairing_code_input,
+            relay_url_input,
             composer_textarea,
             composer_menu: None,
             collapsed_parent_threads: BTreeSet::new(),
@@ -1063,6 +1081,9 @@ impl WorkbenchShell {
                 }
                 let effective_bg = self.store.background_host_mode;
                 crate::sync_app_background_host_mode(cx, effective_bg);
+                let relay_val = self.store.peer_relay_url.clone().unwrap_or_default();
+                self.relay_url_input
+                    .update(cx, |input, cx| input.set_value(relay_val, window, cx));
                 self.initial_state_loaded = true;
                 self.sync_composer_from_store_draft(window, cx);
                 true
@@ -1511,6 +1532,30 @@ impl WorkbenchShell {
             }
             CoreEvent::PeerServerStarted { listen_addr, .. } => {
                 self.store.set_peer_server_listen_addr(Some(listen_addr));
+                true
+            }
+            CoreEvent::PeerRelayConfigUpdated { relay_url } => {
+                let text = relay_url.clone().unwrap_or_default();
+                self.store.set_peer_relay_url(relay_url.clone());
+                self.relay_url_input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(match relay_url {
+                    Some(url) => format!("已保存 Relay 地址：{url}"),
+                    None => "已关闭云端 Relay 穿透配置".to_string(),
+                }));
+                true
+            }
+            CoreEvent::PeerRelayStatusUpdated {
+                relay_url,
+                connected,
+                message,
+            } => {
+                self.store
+                    .set_peer_relay_status(relay_url, connected, Some(message));
+                true
+            }
+            CoreEvent::PeerTransportUpdated { host_id, transport } => {
+                self.store.set_peer_active_transport(&host_id, transport);
                 true
             }
             CoreEvent::RemoteHostThreadsLoaded(page) => {
@@ -2721,13 +2766,29 @@ impl WorkbenchShell {
             self.dispatch_core_command(UiCommand::GeneratePairingCode {
                 display_name,
                 endpoints: Vec::new(),
-                relay_url: None,
+                relay_url: self.store.peer_relay_url.clone(),
                 ttl_ms: None,
             });
         } else {
             self.peer_modal_feedback = Some(PeerModalFeedback::Error(
                 "回放模式未连接本地核心运行时，无法签发配对码".into(),
             ));
+        }
+        cx.notify();
+    }
+
+    pub fn save_peer_relay_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.relay_url_input.read(cx).value().trim().to_string();
+        let relay_url = (!raw.is_empty()).then_some(raw);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetPeerRelayUrl { relay_url });
+        } else {
+            self.store.set_peer_relay_url(relay_url.clone());
+            self.peer_modal_feedback = Some(PeerModalFeedback::Success(match relay_url {
+                Some(url) => format!("回放模式已更新 Relay 地址：{url}"),
+                None => "回放模式已清空 Relay 地址".to_string(),
+            }));
+            let _ = window;
         }
         cx.notify();
     }
@@ -3517,6 +3578,7 @@ impl Render for WorkbenchShell {
         let search_input = self.search_input.clone();
         let workspace_path_input = self.workspace_path_input.clone();
         let pairing_code_input = self.pairing_code_input.clone();
+        let relay_url_input = self.relay_url_input.clone();
         let composer_textarea = self.composer_textarea.clone();
         let list_state = self.transcript.list_state.clone();
         let transcript_focus = self.transcript.focus_handle.clone();
@@ -3667,6 +3729,7 @@ impl Render for WorkbenchShell {
                     PeerManagerModalProps {
                         store: &store_snapshot,
                         pairing_code_input: &pairing_code_input,
+                        relay_url_input: &relay_url_input,
                         issued_pairing_code: issued_pairing_code.as_ref(),
                         now_ms: unix_epoch_ms(),
                         feedback: peer_modal_feedback.as_ref(),
@@ -3794,6 +3857,7 @@ mod tests {
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
+            peer_relay_url: None,
         };
         store.apply_initial_snapshot(snap);
         assert!(store.background_host_mode);

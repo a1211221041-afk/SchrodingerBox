@@ -21,7 +21,7 @@ use gpui_kit_assets::IconName;
 use workbench_core::layout::{THREAD_HEADER_HEIGHT, WindowChromeMode};
 use workbench_core::model::{
     DelegationBadge, HarnessKind, PeerConnectionStatus, SidebarNavTab, ThreadReference,
-    ThreadRunState, ThreadSummary, WorkbenchStore, infer_peer_transport_kind,
+    ThreadRunState, ThreadSummary, WorkbenchStore,
 };
 use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::theme::ThemeMode;
@@ -1195,7 +1195,7 @@ fn render_remote_host_group(
     let host_more = host_id.clone();
     let expanded = peer_host_groups.is_remote_expanded(&host_id);
     let status = store.peer_connection_status(peer);
-    let transport = infer_peer_transport_kind(peer);
+    let transport = store.peer_transport_kind(peer);
     let host_state = store.remote_host_states.get(&host_id);
     let loading = host_state.is_some_and(|s| s.loading);
     let last_error = host_state.and_then(|s| s.last_error.clone());

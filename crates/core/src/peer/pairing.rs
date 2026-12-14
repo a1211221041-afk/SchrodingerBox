@@ -241,7 +241,7 @@ fn sanitize_endpoints(endpoints: Vec<String>) -> Result<Vec<String>, PeerError> 
     Ok(cleaned)
 }
 
-fn sanitize_relay_url(relay_url: Option<String>) -> Result<Option<String>, PeerError> {
+pub(crate) fn sanitize_relay_url(relay_url: Option<String>) -> Result<Option<String>, PeerError> {
     match relay_url {
         None => Ok(None),
         Some(raw) => {
@@ -249,12 +249,8 @@ fn sanitize_relay_url(relay_url: Option<String>) -> Result<Option<String>, PeerE
             if trimmed.is_empty() {
                 return Ok(None);
             }
-            if !trimmed.starts_with("wss://") && !trimmed.starts_with("https://") {
-                return Err(PeerError::InvalidInput(
-                    "relay_url must use wss:// or https:// scheme".into(),
-                ));
-            }
-            Ok(Some(trimmed.to_string()))
+            let normalized = super::relay_client::validate_relay_url(trimmed)?;
+            Ok(Some(normalized))
         }
     }
 }
