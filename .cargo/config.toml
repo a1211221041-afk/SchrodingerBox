@@ -1,0 +1,4 @@
+# Toolchain host target is locked to 1.100.0-x86_64-pc-windows-msvc via rust-toolchain.toml,
+# so standard `cargo build --release` outputs directly to `target/release/workbench.exe`.
+[target.x86_64-pc-windows-msvc]
+rustflags = []

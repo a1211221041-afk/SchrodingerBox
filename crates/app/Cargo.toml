@@ -1,0 +1,16 @@
+[package]
+name = "workbench-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "workbench"
+path = "src/main.rs"
+
+[dependencies]
+workbench-core = { path = "../core" }
+gpui.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+gpui-platform.workspace = true

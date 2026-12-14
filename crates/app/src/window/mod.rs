@@ -1,0 +1,269 @@
+//! Windows window configuration, native caption hit-testing controls, and `--native-titlebar` fallback.
+
+use gpui::{
+    App, Bounds, InteractiveElement, IntoElement, ParentElement, Styled, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    svg,
+};
+use gpui_kit_assets::IconName;
+use workbench_core::layout::{RightPanelTab, WINDOW_CONTROL_SIZE, WindowChromeMode};
+use workbench_core::theme::ThemeMode;
+
+use crate::theme::GpuiTheme;
+
+/// Startup configuration parsed from CLI arguments and environment variables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchConfig {
+    pub theme: ThemeMode,
+    pub width: f32,
+    pub height: f32,
+    pub chrome_mode: WindowChromeMode,
+    pub initial_tab: RightPanelTab,
+    pub sidebar_collapsed: bool,
+    pub right_panel_override: Option<bool>,
+}
+
+impl Default for LaunchConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            width: 1440.0,
+            height: 860.0,
+            chrome_mode: WindowChromeMode::Custom,
+            initial_tab: RightPanelTab::Info,
+            sidebar_collapsed: false,
+            right_panel_override: None,
+        }
+    }
+}
+
+impl LaunchConfig {
+    pub fn from_env_and_args() -> Self {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let native_env = std::env::var("WORKBENCH_NATIVE_TITLEBAR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        Self::parse_args(&args, native_env)
+    }
+
+    pub fn parse_args(args: &[String], native_env: bool) -> Self {
+        let mut cfg = Self::default();
+        if native_env {
+            cfg.chrome_mode = WindowChromeMode::Native;
+        }
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--theme" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(mode) = ThemeMode::from_cli_str(val) {
+                            cfg.theme = mode;
+                        }
+                        i += 1;
+                    }
+                }
+                "--width" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(w) = val.parse::<f32>() {
+                            if w.is_finite() && (640.0..=3840.0).contains(&w) {
+                                cfg.width = w;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                "--height" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(h) = val.parse::<f32>() {
+                            if h.is_finite() && (480.0..=2160.0).contains(&h) {
+                                cfg.height = h;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                "--native-titlebar" => {
+                    cfg.chrome_mode = WindowChromeMode::Native;
+                }
+                "--custom-titlebar" => {
+                    cfg.chrome_mode = WindowChromeMode::Custom;
+                }
+                "--tab" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(tab) = RightPanelTab::from_cli_str(val) {
+                            cfg.initial_tab = tab;
+                        }
+                        i += 1;
+                    }
+                }
+                "--sidebar-collapsed" => {
+                    cfg.sidebar_collapsed = true;
+                }
+                "--right-collapsed" => {
+                    cfg.right_panel_override = Some(false);
+                }
+                "--right-open" => {
+                    cfg.right_panel_override = Some(true);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        cfg
+    }
+}
+
+/// Builds GPUI `WindowOptions` supporting both Oryn custom chrome and native OS titlebar fallback.
+pub fn build_window_options(config: &LaunchConfig, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(config.width), px(config.height)), cx);
+    let appears_transparent = config.chrome_mode == WindowChromeMode::Custom;
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(640.), px(480.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Harness Workbench".into()),
+            appears_transparent,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        ..Default::default()
+    }
+}
+
+/// Empty flexible spacer inside top bars that acts as a Windows `HTCAPTION` drag / double-click
+/// maximize / Aero snap handle in custom chrome mode.
+pub fn drag_spacer(chrome_mode: WindowChromeMode) -> impl IntoElement {
+    div()
+        .flex_1()
+        .h_full()
+        .min_w(px(16.))
+        .when(chrome_mode == WindowChromeMode::Custom, |el| {
+            el.window_control_area(WindowControlArea::Drag)
+        })
+}
+
+/// Renders the three 32 DIP rounded ghost Windows caption controls (Minimize, Maximize/Restore, Close).
+///
+/// Uses `WindowControlArea::Min / Max / Close` so `gpui-pre-windows` returns `HTMINBUTTON`,
+/// `HTMAXBUTTON` (enabling native Windows 11 Snap Layouts flyout on hover), and `HTCLOSE`.
+pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoElement {
+    let is_maximized = window.is_maximized();
+    let is_active = window.is_window_active();
+    let icon_color = if is_active {
+        theme.text_muted
+    } else {
+        theme.text_ghost
+    };
+    let hover_bg = theme.hover;
+    let hover_fg = theme.text;
+    let close_hover_bg = theme.close_hover_bg();
+    let close_hover_fg = theme.bad;
+    let radius = theme.r_md;
+
+    let max_icon = if is_maximized {
+        IconName::WindowRestore
+    } else {
+        IconName::WindowMaximize
+    };
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .flex_shrink_0()
+        .child(caption_button(
+            "win-btn-min",
+            IconName::WindowMinimize,
+            WindowControlArea::Min,
+            radius,
+            icon_color,
+            hover_bg,
+            hover_fg,
+        ))
+        .child(caption_button(
+            "win-btn-max",
+            max_icon,
+            WindowControlArea::Max,
+            radius,
+            icon_color,
+            hover_bg,
+            hover_fg,
+        ))
+        .child(caption_button(
+            "win-btn-close",
+            IconName::WindowClose,
+            WindowControlArea::Close,
+            radius,
+            icon_color,
+            close_hover_bg,
+            close_hover_fg,
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn caption_button(
+    id: &'static str,
+    icon: IconName,
+    area: WindowControlArea,
+    radius: gpui::Pixels,
+    fg: gpui::Hsla,
+    hover_bg: gpui::Hsla,
+    hover_fg: gpui::Hsla,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(WINDOW_CONTROL_SIZE))
+        .h(px(WINDOW_CONTROL_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded(radius)
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .window_control_area(area)
+        .child(svg().path(icon.path()).size(px(14.)).text_color(fg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parser_supports_theme_dimensions_and_native_titlebar() {
+        let args: Vec<String> = [
+            "--theme",
+            "light",
+            "--width",
+            "1100",
+            "--height",
+            "720",
+            "--native-titlebar",
+            "--tab",
+            "changes",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let cfg = LaunchConfig::parse_args(&args, false);
+        assert_eq!(cfg.theme, ThemeMode::Light);
+        assert_eq!(cfg.width, 1100.0);
+        assert_eq!(cfg.height, 720.0);
+        assert_eq!(cfg.chrome_mode, WindowChromeMode::Native);
+        assert_eq!(cfg.initial_tab, RightPanelTab::Changes);
+    }
+
+    #[test]
+    fn env_flag_enables_native_titlebar_unless_overridden() {
+        let cfg = LaunchConfig::parse_args(&[], true);
+        assert_eq!(cfg.chrome_mode, WindowChromeMode::Native);
+
+        let override_args = vec!["--custom-titlebar".to_string()];
+        let cfg_custom = LaunchConfig::parse_args(&override_args, true);
+        assert_eq!(cfg_custom.chrome_mode, WindowChromeMode::Custom);
+    }
+}

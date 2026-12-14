@@ -1,0 +1,7 @@
+//! Pure, GPUI-free core logic for Harness Workbench.
+//!
+//! Keeps layout geometry, theme token tables, and future persistence/protocol
+//! logic strictly decoupled from the GPUI presentation layer.
+
+pub mod layout;
+pub mod theme;
