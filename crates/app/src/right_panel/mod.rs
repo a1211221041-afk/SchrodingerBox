@@ -390,8 +390,12 @@ fn render_info_tab(
                     IconName::MemoryStick,
                     "app.exe 私有工作集",
                     MemoryReadings::format_mib(readings.app_private_ws_kib),
-                    if readings.app_private_ws_kib.is_some() {
-                        "桌面与核心同进程".to_string()
+                    if let Some(kib) = readings.app_private_ws_kib {
+                        if kib <= 100 * 1024 {
+                            "桌面与核心同进程 · 符合 ≤100 MiB".to_string()
+                        } else {
+                            "桌面与核心同进程 · 超 100 MiB 目标".to_string()
+                        }
                     } else {
                         "待采样 · 目标 ≤100 MiB".to_string()
                     },
@@ -426,15 +430,43 @@ fn render_info_tab(
                 )
                 .child(
                     div()
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(px(theme.typo.caption_size))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
-                        .child(format!(
-                            "{} · 活跃子进程 {}",
-                            MemoryReadings::format_mib(readings.tree_peak_kib),
-                            readings.active_harness_processes
-                        )),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child(format!(
+                                    "{} · 活跃子进程 {}",
+                                    MemoryReadings::format_mib(readings.tree_peak_kib),
+                                    readings.active_harness_processes
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-refresh-memory-sample")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(theme.r_xs)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme.hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_memory_sample(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::RotateCcw.path())
+                                        .size(px(11.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
                 ),
         )
         // Workspace & Harness context card

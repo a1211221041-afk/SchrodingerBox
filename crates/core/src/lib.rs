@@ -5,4 +5,6 @@
 
 pub mod layout;
 pub mod model;
+pub mod process;
+pub mod replay;
 pub mod theme;

@@ -140,6 +140,12 @@ pub enum TranscriptItem {
         item_id: String,
         card: InteractionCard,
     },
+    /// Concise transcript audit notice (e.g. user manually stopped an active turn, M0-10).
+    SystemNotice {
+        id: String,
+        content: String,
+        timestamp: String,
+    },
 }
 
 impl TranscriptItem {
@@ -184,9 +190,23 @@ impl TranscriptItem {
         }
     }
 
+    pub fn system_notice(
+        id: impl Into<String>,
+        content: impl Into<String>,
+        timestamp: impl Into<String>,
+    ) -> Self {
+        Self::SystemNotice {
+            id: id.into(),
+            content: content.into(),
+            timestamp: timestamp.into(),
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
-            Self::UserMessage { id, .. } | Self::AssistantMessage { id, .. } => id.as_str(),
+            Self::UserMessage { id, .. }
+            | Self::AssistantMessage { id, .. }
+            | Self::SystemNotice { id, .. } => id.as_str(),
             Self::ToolCall(record) => record.id.as_str(),
             Self::Interaction { item_id, .. } => item_id.as_str(),
         }
@@ -203,7 +223,7 @@ impl TranscriptItem {
             Self::UserMessage { content, .. } | Self::AssistantMessage { content, .. } => {
                 Some(content.as_str())
             }
-            Self::ToolCall(_) | Self::Interaction { .. } => None,
+            Self::ToolCall(_) | Self::Interaction { .. } | Self::SystemNotice { .. } => None,
         }
     }
 
@@ -224,7 +244,7 @@ impl TranscriptItem {
             Self::AssistantMessage { blocks, .. } => {
                 blocks.iter().find_map(|b| b.selectable_text(block_id))
             }
-            Self::ToolCall(_) | Self::Interaction { .. } => None,
+            Self::ToolCall(_) | Self::Interaction { .. } | Self::SystemNotice { .. } => None,
         }
     }
 

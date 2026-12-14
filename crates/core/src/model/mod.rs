@@ -3,6 +3,7 @@
 //! and virtualized conversation transcripts.
 
 pub mod cards;
+pub mod composer;
 pub mod transcript;
 
 use std::collections::BTreeMap;
@@ -13,6 +14,10 @@ pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
     InteractionPayload, InteractionResolution, MemoryReadings, QuestionDetail, QuestionOption,
     ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes,
+};
+pub use composer::{
+    ComposerEnterAction, ModelOption, StopTurnOutcome, ThinkingLevel, TurnMetrics,
+    decide_composer_enter_action, format_compact_tokens,
 };
 pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,
@@ -165,6 +170,7 @@ pub struct ThreadSummary {
     pub harness: HarnessKind,
     pub state: ThreadRunState,
     pub updated_label: String,
+    pub turn_metrics: TurnMetrics,
     pub pending_interactions: Vec<PendingInteractionRef>,
     pub transcript: Vec<TranscriptItem>,
     /// Older transcript pages stored oldest-first; `.pop()` yields the page immediately preceding
@@ -269,12 +275,48 @@ pub struct WorkbenchStore {
     pub nav_tab: SidebarNavTab,
     pub filter: SidebarFilter,
     pub memory_readings: MemoryReadings,
+    pub available_models: Vec<ModelOption>,
+    pub selected_model_id: String,
+    pub thinking_level: ThinkingLevel,
     drafts: BTreeMap<Option<String>, String>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
 }
 
 impl WorkbenchStore {
+    /// Constructs a clean blank workbench store (empty state, zero loaded threads, zero Harness
+    /// processes) for measuring cold/blank-state idle memory and starting fresh sessions.
+    pub fn empty_state() -> Self {
+        let available_models = ModelOption::default_catalog();
+        let selected_model_id = available_models
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        let workspaces = vec![WorkspaceProject {
+            id: "ws-workbench".into(),
+            name: "gpui-harness-workbench".into(),
+            path: r"D:\WorkSpace\Everything\gpui-harness-workbench".into(),
+            short_badge: "G".into(),
+            last_active_label: "刚刚".into(),
+        }];
+        Self {
+            active_workspace_id: "ws-workbench".into(),
+            active_thread_id: None,
+            focused_interaction_id: None,
+            nav_tab: SidebarNavTab::Threads,
+            filter: SidebarFilter::default(),
+            memory_readings: MemoryReadings::unmeasured(),
+            available_models,
+            selected_model_id,
+            thinking_level: ThinkingLevel::High,
+            workspaces,
+            threads: Vec::new(),
+            drafts: BTreeMap::new(),
+            next_thread_seq: 1,
+            next_workspace_seq: 1,
+        }
+    }
+
     /// Constructs built-in M0 replay data covering multiple local directories,
     /// multi-turn Markdown transcripts with fenced code blocks & history pages,
     /// running threads with live action summaries, pending approval/question inbox items,
@@ -405,6 +447,11 @@ impl WorkbenchStore {
                     action_summary: "运行 cargo test -p workbench-core 校验工具卡与统一 Diff".into(),
                 },
                 updated_label: "刚刚".into(),
+                turn_metrics: TurnMetrics {
+                    elapsed_secs: Some(14),
+                    context_used_tokens: Some(38_400),
+                    context_window_tokens: Some(200_000),
+                },
                 pending_interactions: Vec::new(),
                 archived_history_pages: vec![
                     vec![
@@ -586,6 +633,11 @@ impl WorkbenchStore {
                 harness: HarnessKind::Codex,
                 state: ThreadRunState::NeedsAttention,
                 updated_label: "3 分钟前".into(),
+                turn_metrics: TurnMetrics {
+                    elapsed_secs: Some(32),
+                    context_used_tokens: Some(24_600),
+                    context_window_tokens: Some(200_000),
+                },
                 pending_interactions: vec![approval_cmd_ref, approval_file_ref],
                 archived_history_pages: Vec::new(),
                 transcript: vec![
@@ -656,6 +708,11 @@ impl WorkbenchStore {
                 harness: HarnessKind::Codex,
                 state: ThreadRunState::Completed,
                 updated_label: "28 分钟前".into(),
+                turn_metrics: TurnMetrics {
+                    elapsed_secs: Some(47),
+                    context_used_tokens: Some(18_200),
+                    context_window_tokens: Some(200_000),
+                },
                 pending_interactions: Vec::new(),
                 archived_history_pages: Vec::new(),
                 transcript: vec![
@@ -681,6 +738,11 @@ impl WorkbenchStore {
                     action_summary: "读取 codex app-server generate-json-schema 导出定义".into(),
                 },
                 updated_label: "14 分钟前".into(),
+                turn_metrics: TurnMetrics {
+                    elapsed_secs: Some(9),
+                    context_used_tokens: Some(11_800),
+                    context_window_tokens: Some(200_000),
+                },
                 pending_interactions: Vec::new(),
                 archived_history_pages: Vec::new(),
                 transcript: vec![
@@ -704,6 +766,7 @@ impl WorkbenchStore {
                 harness: HarnessKind::Pi,
                 state: ThreadRunState::Completed,
                 updated_label: "1 小时前".into(),
+                turn_metrics: TurnMetrics::empty(),
                 pending_interactions: Vec::new(),
                 archived_history_pages: Vec::new(),
                 transcript: vec![TranscriptItem::assistant(
@@ -720,6 +783,11 @@ impl WorkbenchStore {
                 harness: HarnessKind::Agy,
                 state: ThreadRunState::NeedsAttention,
                 updated_label: "2 小时前".into(),
+                turn_metrics: TurnMetrics {
+                    elapsed_secs: Some(23),
+                    context_used_tokens: None,
+                    context_window_tokens: None,
+                },
                 pending_interactions: vec![question_ref],
                 archived_history_pages: Vec::new(),
                 transcript: vec![
@@ -768,6 +836,12 @@ impl WorkbenchStore {
             },
         ];
 
+        let available_models = ModelOption::default_catalog();
+        let selected_model_id = available_models
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+
         Self {
             active_workspace_id: "ws-workbench".into(),
             active_thread_id: Some("thr-m0-layout".into()),
@@ -775,6 +849,9 @@ impl WorkbenchStore {
             nav_tab: SidebarNavTab::Threads,
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
+            available_models,
+            selected_model_id,
+            thinking_level: ThinkingLevel::High,
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -813,6 +890,140 @@ impl WorkbenchStore {
 
     pub fn is_empty_state(&self) -> bool {
         self.active_thread().is_none()
+    }
+
+    pub fn is_active_thread_running(&self) -> bool {
+        self.active_thread().is_some_and(|t| t.state.is_running())
+    }
+
+    pub fn selected_model(&self) -> Option<&ModelOption> {
+        self.available_models
+            .iter()
+            .find(|m| m.id == self.selected_model_id)
+            .or_else(|| self.available_models.first())
+    }
+
+    pub fn select_model(&mut self, model_id: &str) -> bool {
+        if self.available_models.iter().any(|m| m.id == model_id) {
+            self.selected_model_id = model_id.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cycle_model(&mut self) -> Option<&ModelOption> {
+        if self.available_models.is_empty() {
+            return None;
+        }
+        let next_idx = self
+            .available_models
+            .iter()
+            .position(|m| m.id == self.selected_model_id)
+            .map_or(0, |idx| (idx + 1) % self.available_models.len());
+        self.selected_model_id = self.available_models[next_idx].id.clone();
+        self.available_models.get(next_idx)
+    }
+
+    pub fn set_thinking_level(&mut self, level: ThinkingLevel) {
+        self.thinking_level = level;
+    }
+
+    pub fn cycle_thinking_level(&mut self) -> ThinkingLevel {
+        self.thinking_level = self.thinking_level.next();
+        self.thinking_level
+    }
+
+    /// Returns truthful turn metrics for the active thread, or all-`None` in empty state.
+    pub fn active_turn_metrics(&self) -> TurnMetrics {
+        self.active_thread()
+            .map(|t| t.turn_metrics.clone())
+            .unwrap_or_else(TurnMetrics::empty)
+    }
+
+    /// Advances `elapsed_secs` on the active thread iff it is currently running.
+    pub fn tick_active_turn_elapsed(&mut self, delta_secs: u64) -> bool {
+        if delta_secs == 0 {
+            return false;
+        }
+        let Some(thread) = self.active_thread_mut() else {
+            return false;
+        };
+        if !thread.state.is_running() {
+            return false;
+        }
+        let next = thread
+            .turn_metrics
+            .elapsed_secs
+            .unwrap_or(0)
+            .saturating_add(delta_secs);
+        thread.turn_metrics.elapsed_secs = Some(next);
+        true
+    }
+
+    /// Aborts the currently running turn on the active thread, settling any streaming message
+    /// and in-flight tools, transitioning the thread out of `Running`, and appending a permanent
+    /// audit trace entry into the transcript. Returns `None` if no running turn is active.
+    pub fn stop_active_turn(&mut self) -> Option<StopTurnOutcome> {
+        let thread = self.active_thread_mut()?;
+        let had_streaming = thread.transcript.iter().any(|item| {
+            matches!(
+                item,
+                TranscriptItem::AssistantMessage {
+                    is_streaming: true,
+                    ..
+                }
+            )
+        });
+        if !thread.state.is_running() && !had_streaming {
+            return None;
+        }
+
+        let mut stopped_streaming_items = 0usize;
+        let mut interrupted_tool_indices = Vec::new();
+        for (idx, item) in thread.transcript.iter_mut().enumerate() {
+            match item {
+                TranscriptItem::AssistantMessage {
+                    is_streaming: true, ..
+                } => {
+                    item.finish_streaming();
+                    stopped_streaming_items += 1;
+                }
+                TranscriptItem::ToolCall(record) if record.status == ToolStatus::Running => {
+                    record.status = ToolStatus::Failed;
+                    interrupted_tool_indices.push(idx);
+                }
+                _ => {}
+            }
+        }
+
+        thread.state = if thread.has_pending_interactions() {
+            ThreadRunState::NeedsAttention
+        } else {
+            ThreadRunState::Idle
+        };
+        thread.updated_label = "刚刚".into();
+
+        let notice_index = thread.transcript.len();
+        let notice_id = format!("{}-stop-{}", thread.id, notice_index + 1);
+        let elapsed_suffix = thread
+            .turn_metrics
+            .format_elapsed()
+            .map(|e| format!("（运行 {e}）"))
+            .unwrap_or_default();
+        thread.transcript.push(TranscriptItem::system_notice(
+            notice_id.clone(),
+            format!("已手动停止当前回合{elapsed_suffix}，保留已生成内容。"),
+            "刚刚",
+        ));
+
+        Some(StopTurnOutcome {
+            thread_id: thread.id.clone(),
+            notice_index,
+            notice_id,
+            stopped_streaming_items,
+            interrupted_tool_indices,
+        })
     }
 
     /// Finds the virtualized list index of `focused_interaction_id` inside the active thread.
@@ -1283,6 +1494,7 @@ impl WorkbenchStore {
                 thread.state = ThreadRunState::Running {
                     action_summary: "已发送，等待 Harness 响应…".into(),
                 };
+                thread.turn_metrics.elapsed_secs = Some(0);
             }
             self.drafts.remove(&Some(thread_id.clone()));
             return Some(thread_id);
@@ -1291,16 +1503,25 @@ impl WorkbenchStore {
         let thread_id = format!("thr-new-{}", self.next_thread_seq);
         self.next_thread_seq += 1;
         let title = derive_thread_title(content);
+        let harness = self
+            .selected_model()
+            .map(|m| m.harness)
+            .unwrap_or(HarnessKind::Codex);
 
         let new_thread = ThreadSummary {
             id: thread_id.clone(),
             workspace_id: self.active_workspace_id.clone(),
             title,
-            harness: HarnessKind::Codex,
+            harness,
             state: ThreadRunState::Running {
-                action_summary: "已创建会话，准备派发给 Codex…".into(),
+                action_summary: format!("已创建会话，准备派发给 {}…", harness.label()),
             },
             updated_label: "刚刚".into(),
+            turn_metrics: TurnMetrics {
+                elapsed_secs: Some(0),
+                context_used_tokens: None,
+                context_window_tokens: None,
+            },
             pending_interactions: Vec::new(),
             transcript: vec![TranscriptItem::user(
                 format!("{thread_id}-msg-1"),
@@ -1856,5 +2077,52 @@ mod tests {
         assert!(store.memory_readings.harness_subtitle().contains("待采样"));
         assert_eq!(MemoryReadings::format_mib(None), "待采样");
         assert_eq!(MemoryReadings::format_mib(Some(51_200)), "50.0 MiB");
+    }
+
+    #[test]
+    fn model_and_thinking_selection_and_stop_active_turn_write_audit_notice() {
+        let mut store = WorkbenchStore::with_demo_data();
+        assert_eq!(store.selected_model().unwrap().id, "gpt-5.3-codex");
+        assert_eq!(store.thinking_level, ThinkingLevel::High);
+
+        assert!(store.select_model("claude-sonnet-4"));
+        assert_eq!(store.selected_model().unwrap().harness, HarnessKind::Pi);
+        assert!(!store.select_model("non-existent-model"));
+
+        let next_model = store.cycle_model().unwrap().id.clone();
+        assert_eq!(next_model, "gemini-2.5-pro");
+
+        store.set_thinking_level(ThinkingLevel::Low);
+        assert_eq!(store.thinking_level, ThinkingLevel::Low);
+        assert_eq!(store.cycle_thinking_level(), ThinkingLevel::Medium);
+
+        // Active demo thread is running with an active running tool; stopping writes an audit trail.
+        assert!(store.is_active_thread_running());
+        assert!(store.tick_active_turn_elapsed(5));
+        assert_eq!(store.active_turn_metrics().elapsed_secs, Some(19));
+
+        let len_before = store.active_thread().unwrap().transcript.len();
+        let outcome = store.stop_active_turn().expect("running turn stops cleanly");
+        assert_eq!(outcome.thread_id, "thr-m0-layout");
+        assert_eq!(outcome.notice_index, len_before);
+        assert!(!outcome.interrupted_tool_indices.is_empty());
+        assert!(!store.is_active_thread_running());
+        assert_eq!(store.active_thread().unwrap().state, ThreadRunState::Idle);
+        match store.active_thread().unwrap().transcript.last().unwrap() {
+            TranscriptItem::SystemNotice { content, .. } => {
+                assert!(content.contains("已手动停止当前回合"));
+                assert!(content.contains("19s"));
+            }
+            other => panic!("expected SystemNotice audit trail, got {other:?}"),
+        }
+
+        // Calling stop_active_turn again on an idle thread is an idempotent no-op.
+        assert!(store.stop_active_turn().is_none());
+        assert!(!store.tick_active_turn_elapsed(3));
+
+        // Empty state reports truthful all-None turn metrics (never fabricated).
+        let empty = WorkbenchStore::empty_state();
+        assert!(empty.is_empty_state());
+        assert_eq!(empty.active_turn_metrics(), TurnMetrics::empty());
     }
 }

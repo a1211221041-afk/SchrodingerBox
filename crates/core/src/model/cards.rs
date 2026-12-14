@@ -91,7 +91,10 @@ impl UnifiedDiffFile {
 
         for raw_line in raw_diff.lines() {
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("diff --git")
+            if current_hunk.is_none()
+                && (line.starts_with("--- ")
+                    || line.starts_with("+++ ")
+                    || line.starts_with("diff --git"))
             {
                 continue;
             }
@@ -548,6 +551,12 @@ impl MemoryReadings {
         }
     }
 
+    pub fn update_app_private_ws_kib(&mut self, kib: u64) {
+        self.app_private_ws_kib = Some(kib);
+        let total = kib.saturating_add(self.harness_private_ws_kib.unwrap_or(0));
+        self.tree_peak_kib = Some(self.tree_peak_kib.map_or(total, |prev| prev.max(total)));
+    }
+
     pub fn format_mib(kib: Option<u64>) -> String {
         match kib {
             Some(v) => format!("{:.1} MiB", (v as f64) / 1024.0),
@@ -565,7 +574,11 @@ impl MemoryReadings {
 
     pub fn harness_subtitle(&self) -> String {
         if self.active_harness_processes == 0 {
-            "待采样 · 零常驻 Harness".to_string()
+            if self.app_private_ws_kib.is_some() {
+                "零常驻 Harness / MCP".to_string()
+            } else {
+                "待采样 · 零常驻 Harness".to_string()
+            }
         } else {
             format!(
                 "私有工作集 {} · 峰值 {}",
@@ -573,5 +586,68 @@ impl MemoryReadings {
                 Self::format_mib(self.tree_peak_kib)
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_diff_skips_file_headers_before_hunk_but_keeps_triple_dash_and_plus_inside_hunk() {
+        let raw = "\
+diff --git a/queries/init.sql b/queries/init.sql
+--- a/queries/init.sql
++++ b/queries/init.sql
+@@ -1,3 +1,3 @@
+ SELECT 1;
+--- old sql comment
++++ new marker line
+ SELECT 2;";
+
+        let parsed = UnifiedDiffFile::from_unified_diff("queries/init.sql", raw, true);
+        assert_eq!(parsed.hunks.len(), 1);
+        assert_eq!(parsed.additions, 1);
+        assert_eq!(parsed.deletions, 1);
+
+        let lines = &parsed.hunks[0].lines;
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].kind, DiffLineKind::Context);
+        assert_eq!(lines[0].content, "SELECT 1;");
+
+        assert_eq!(lines[1].kind, DiffLineKind::Removed);
+        assert_eq!(lines[1].old_line, Some(2));
+        assert_eq!(lines[1].new_line, None);
+        assert_eq!(lines[1].content, "-- old sql comment");
+
+        assert_eq!(lines[2].kind, DiffLineKind::Added);
+        assert_eq!(lines[2].old_line, None);
+        assert_eq!(lines[2].new_line, Some(2));
+        assert_eq!(lines[2].content, "++ new marker line");
+
+        assert_eq!(lines[3].kind, DiffLineKind::Context);
+        assert_eq!(lines[3].old_line, Some(3));
+        assert_eq!(lines[3].new_line, Some(3));
+        assert_eq!(lines[3].content, "SELECT 2;");
+    }
+
+    #[test]
+    fn memory_readings_tracks_monotonic_peak_and_zero_process_harness_truthfully() {
+        let mut readings = MemoryReadings::unmeasured();
+        assert_eq!(readings.app_private_ws_kib, None);
+        assert_eq!(readings.tree_peak_kib, None);
+        assert_eq!(readings.harness_headline(), "0 进程");
+        assert!(readings.harness_subtitle().contains("待采样"));
+
+        readings.update_app_private_ws_kib(48_128);
+        assert_eq!(readings.app_private_ws_kib, Some(48_128));
+        assert_eq!(readings.tree_peak_kib, Some(48_128));
+        assert_eq!(readings.harness_headline(), "0 进程");
+        assert_eq!(readings.harness_subtitle(), "零常驻 Harness / MCP");
+
+        // Lower sample keeps the monotonic tree peak intact.
+        readings.update_app_private_ws_kib(42_000);
+        assert_eq!(readings.app_private_ws_kib, Some(42_000));
+        assert_eq!(readings.tree_peak_kib, Some(48_128));
     }
 }

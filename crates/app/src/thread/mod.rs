@@ -24,7 +24,10 @@ use workbench_core::model::{
 };
 
 use crate::cards::{render_code_block_card, render_interaction_card, render_tool_call_card};
-use crate::composer::{ComposerCardProps, ComposerPlacement, render_composer_card};
+use crate::composer::{
+    ComposerCardProps, ComposerPlacement, ComposerPopupMenu, format_composer_status_strip,
+    render_composer_card,
+};
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 use crate::thread::selection::{SelectableText, build_styled_text};
@@ -189,6 +192,19 @@ impl TranscriptController {
         self.jump_to_bottom();
     }
 
+    /// Updates virtualized rows after stopping an active turn (remeasures interrupted tools
+    /// and splices the stop audit notice at `notice_index`).
+    pub fn on_turn_stopped(&mut self, notice_index: usize, interrupted_tools: &[usize]) {
+        for &idx in interrupted_tools {
+            self.list_state.remeasure_items(idx..idx + 1);
+        }
+        self.list_state.splice(notice_index..notice_index, 1);
+        if self.scroll_anchor.on_tail_appended() == ScrollCommand::ScrollToBottom {
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
+        }
+    }
+
     /// Snapshots the top visible item ID & pixel offset before prepending older history pages.
     pub fn top_anchor_snapshot(&self, thread: &ThreadSummary) -> Option<(String, f32)> {
         let top = self.list_state.logical_scroll_top();
@@ -337,8 +353,8 @@ pub struct ThreadSheetProps<'a> {
     pub store: &'a WorkbenchStore,
     pub composer: &'a Entity<TextareaState>,
     pub can_send: bool,
-    pub viewport_width: f32,
-    pub viewport_height: f32,
+    pub is_composing: bool,
+    pub open_composer_menu: Option<ComposerPopupMenu>,
     pub list_state: ListState,
     pub transcript_focus: FocusHandle,
     pub show_jump_to_bottom: bool,
@@ -362,21 +378,18 @@ pub fn render_thread_sheet(
         .unwrap_or("未选择工作区");
     let harness_label = active_thread
         .map(|t| t.harness.label())
+        .or_else(|| store.selected_model().map(|m| m.harness.label()))
         .unwrap_or("Codex");
-
-    let status_left = format!(
-        "青碧主题 · {} · 视口 {}×{} DIP",
-        theme.mode.label(),
-        props.viewport_width.round() as i32,
-        props.viewport_height.round() as i32
+    let is_running = active_thread.is_some_and(|t| t.state.is_running());
+    let turn_metrics = store.active_turn_metrics();
+    let state_label = active_thread.map(|t| t.state.label());
+    let (status_left, status_right) = format_composer_status_strip(
+        &turn_metrics,
+        state_label,
+        workspace_name,
+        metrics.right_panel_auto_collapsed,
+        active_thread.is_none(),
     );
-    let status_right = if metrics.right_panel_auto_collapsed {
-        "窄窗模式 · 右栏已自动收起".to_string()
-    } else if active_thread.is_some() {
-        format!("工作区 {workspace_name}")
-    } else {
-        "三栏纸面 · 缝距 8 DIP".to_string()
-    };
 
     div()
         .id("workbench-thread-sheet")
@@ -409,8 +422,10 @@ pub fn render_thread_sheet(
                 store,
                 props.composer,
                 props.can_send,
+                props.is_composing,
+                props.open_composer_menu,
+                &turn_metrics,
                 workspace_name,
-                harness_label,
                 status_left.clone(),
                 status_right.clone(),
                 window,
@@ -448,8 +463,14 @@ pub fn render_thread_sheet(
                                         placement: ComposerPlacement::BottomDock,
                                         textarea: props.composer,
                                         can_send: props.can_send,
+                                        is_running,
+                                        is_composing: props.is_composing,
                                         workspace_name,
-                                        harness_label,
+                                        selected_model: store.selected_model(),
+                                        available_models: &store.available_models,
+                                        thinking_level: store.thinking_level,
+                                        open_menu: props.open_composer_menu,
+                                        turn_metrics: &turn_metrics,
                                         status_left: status_left.clone(),
                                         status_right: status_right.clone(),
                                     },
@@ -647,8 +668,10 @@ fn render_empty_state(
     store: &WorkbenchStore,
     composer: &Entity<TextareaState>,
     can_send: bool,
+    is_composing: bool,
+    open_composer_menu: Option<ComposerPopupMenu>,
+    turn_metrics: &workbench_core::model::TurnMetrics,
     workspace_name: &str,
-    harness_label: &str,
     status_left: String,
     status_right: String,
     window: &Window,
@@ -809,8 +832,14 @@ fn render_empty_state(
                         placement: ComposerPlacement::CenteredEmpty,
                         textarea: composer,
                         can_send,
+                        is_running: false,
+                        is_composing,
                         workspace_name,
-                        harness_label,
+                        selected_model: store.selected_model(),
+                        available_models: &store.available_models,
+                        thinking_level: store.thinking_level,
+                        open_menu: open_composer_menu,
+                        turn_metrics,
                         status_left,
                         status_right,
                     },
@@ -1088,7 +1117,55 @@ fn render_transcript_item(
             render_interaction_card(theme, thread_id, card, is_focused, question_input, shell)
                 .into_any_element()
         }
+        TranscriptItem::SystemNotice {
+            content, timestamp, ..
+        } => render_system_notice(theme, content, timestamp).into_any_element(),
     }
+}
+
+fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(theme.r_md)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .child(
+                    svg()
+                        .path(IconName::CircleAlert.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_faint),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .text_color(theme.text_muted)
+                        .child(content.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme.text_faint)
+                .flex_shrink_0()
+                .child(timestamp.to_string()),
+        )
 }
 
 fn render_user_message(

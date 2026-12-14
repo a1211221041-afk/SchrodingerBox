@@ -1,14 +1,16 @@
 //! Three-column adaptive workbench shell hosting sidebar, center thread sheet
 //! (virtualized transcript + reading anchor + selection/copy), interactive right-panel
-//! left-edge resizer, and right panel sheet.
+//! left-edge resizer, floating composer with IME guard & model/thinking pickers,
+//! real Windows process memory telemetry, and M0 60 token/s streaming benchmark runner.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, Styled, Subscription, Window, div,
+    MouseUpEvent, ParentElement, Render, Styled, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -16,11 +18,16 @@ use workbench_core::layout::{
     LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
 use workbench_core::model::{
-    InteractionPayload, SelectionBlockKey, SidebarNavTab, StreamBatchFlush, TranscriptItem,
-    TranscriptSelection, WorkbenchStore,
+    ComposerEnterAction, InteractionPayload, SelectionBlockKey, SidebarNavTab, StreamBatchFlush,
+    ThinkingLevel, TranscriptItem, TranscriptSelection, WorkbenchStore,
+    decide_composer_enter_action,
 };
+use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
+use workbench_core::replay::{ReplayBenchStats, ReplayScenario, StreamReplayGenerator};
 use workbench_core::theme::ThemeMode;
 
+use crate::AutomationConfig;
+use crate::composer::ComposerPopupMenu;
 use crate::right_panel::{RightPanelRenderProps, render_right_panel};
 use crate::sidebar::{SidebarRenderProps, render_sidebar};
 use crate::theme::{GpuiTheme, apply_theme_mode};
@@ -28,31 +35,43 @@ use crate::thread::{ThreadSheetProps, TranscriptController, render_thread_sheet}
 use crate::window::LaunchConfig;
 
 const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
-const REPLAY_TOKEN_INTERVAL: Duration = Duration::from_millis(16); // ~60 token/s M0 replay cadence
-
-const M0_REPLAY_STREAM_CHUNKS: &[&str] = &[
-    "## 60 token/s 批量流式回放校验\n\n",
-    "当前增量通过 ",
-    "`StreamDeltaBatcher` ",
-    "按 `32ms` 时间窗合并提交，",
-    "在 **AtBottom** 状态下自动贴底；",
-    "若你向上滚动查阅历史，",
-    "阅读锚点会立即切换为 `Detached` ",
-    "并锁定当前位置，",
-    "输入坞上方浮现「回到底部」按钮。\n\n",
-    "```rust\n",
-    "fn verify_batch_invariant(chunks: usize) -> bool {\n",
-    "    // 多行 UTF-8 中文缩进与已有选区在流式追加时保持完整\n",
-    "    chunks > 0\n",
-    "}\n",
-    "```\n\n",
-    "回放完成：历史选区与代码块独立复制均保持稳定。",
-];
+const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 struct TabSlideAnim {
     from: f32,
     to: f32,
     started_at: Instant,
+}
+
+struct ActiveReplayBench {
+    recording: bool,
+    stats: ReplayBenchStats,
+    last_render_at: Option<Instant>,
+    pending_delta_enqueued_at: Option<Instant>,
+    awaiting_paint_for_commit: Option<Instant>,
+    peak_private_ws_bytes: Option<u64>,
+}
+
+impl ActiveReplayBench {
+    fn new(target_tps: u32) -> Self {
+        Self {
+            recording: false,
+            stats: ReplayBenchStats::new(target_tps),
+            last_render_at: None,
+            pending_delta_enqueued_at: None,
+            awaiting_paint_for_commit: None,
+            peak_private_ws_bytes: None,
+        }
+    }
+
+    fn update_peak_memory(&mut self, sample: &ProcessMemorySample) {
+        self.peak_private_ws_bytes = Some(
+            self.peak_private_ws_bytes
+                .map_or(sample.private_working_set_bytes, |prev| {
+                    prev.max(sample.private_working_set_bytes)
+                }),
+        );
+    }
 }
 
 pub struct WorkbenchShell {
@@ -63,25 +82,49 @@ pub struct WorkbenchShell {
     search_input: Entity<InputState>,
     workspace_path_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
+    composer_menu: Option<ComposerPopupMenu>,
     question_inputs: BTreeMap<String, Entity<InputState>>,
     collapsed_diff_files: BTreeSet<String>,
     resizing_right: bool,
     tab_anim: Option<TabSlideAnim>,
+    replay_stream_task: Option<Task<()>>,
+    _memory_poll_task: Option<Task<()>>,
+    bench_state: Option<ActiveReplayBench>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WorkbenchShell {
-    pub fn new(config: &LaunchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: &LaunchConfig,
+        automation: &AutomationConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut layout = LayoutState::new(config.chrome_mode);
         layout.sidebar_open = !config.sidebar_collapsed;
-        layout.right_panel_override = config.right_panel_override;
+        layout.right_panel_override = config
+            .right_panel_override
+            .or_else(|| automation.scenario.default_right_panel_override());
         layout.right_panel_tab = config.initial_tab;
 
-        let store = WorkbenchStore::with_demo_data();
+        let mut store = automation.scenario.build_store();
+        // Sample real Windows Private Working Set on startup (zero subprocesses).
+        if let Ok(sample) = sample_current_process_memory() {
+            store
+                .memory_readings
+                .update_app_private_ws_kib(sample.private_working_set_kib());
+        }
+
         let initial_thread_id = store.active_thread_id.clone();
         let initial_count = store.active_thread().map_or(0, |t| t.transcript.len());
-        let transcript =
+        let mut transcript =
             TranscriptController::new(initial_thread_id, initial_count, cx.weak_entity(), cx);
+        if let (Some(thread), Some(target_id)) = (
+            store.active_thread(),
+            store.focused_interaction_id.as_deref(),
+        ) {
+            transcript.focus_interaction_in_active_thread(thread, target_id);
+        }
 
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -111,9 +154,11 @@ impl WorkbenchShell {
             cx.subscribe_in(
                 &workspace_path_input,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
+                |this, state, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => this.submit_local_workspace(window, cx),
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.submit_local_workspace(window, cx);
+                    }
                     _ => {}
                 },
             ),
@@ -127,11 +172,18 @@ impl WorkbenchShell {
                         this.store.set_draft(active_id.as_deref(), text);
                         cx.notify();
                     }
-                    InputEvent::PressEnter { shift: false, .. } => {
-                        this.submit_composer(window, cx);
+                    InputEvent::PressEnter { shift, .. } => {
+                        let snapshot = state.read(cx);
+                        let action = decide_composer_enter_action(
+                            snapshot.is_composing(),
+                            *shift,
+                            !snapshot.value().trim().is_empty(),
+                        );
+                        if action == ComposerEnterAction::Submit {
+                            this.submit_composer(window, cx);
+                        }
                     }
                     InputEvent::Focus | InputEvent::Blur => cx.notify(),
-                    _ => {}
                 },
             ),
         ];
@@ -174,7 +226,7 @@ impl WorkbenchShell {
                                 );
                                 cx.notify();
                             }
-                            InputEvent::PressEnter { .. } => {
+                            InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
                                 this.submit_question(
                                     thread_id.clone(),
                                     interaction_id.clone(),
@@ -189,7 +241,26 @@ impl WorkbenchShell {
             }
         }
 
-        let shell = Self {
+        let is_one_shot_automation =
+            automation.sample_memory_out.is_some() || automation.replay_bench_out.is_some();
+
+        let memory_poll_task = if is_one_shot_automation {
+            None
+        } else {
+            Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor().timer(MEMORY_POLL_INTERVAL).await;
+                    let alive = weak.update(cx, |this, cx| {
+                        this.refresh_memory_sample_if_changed(cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }))
+        };
+
+        let mut shell = Self {
             theme_mode: config.theme,
             layout,
             store,
@@ -197,16 +268,39 @@ impl WorkbenchShell {
             search_input,
             workspace_path_input,
             composer_textarea,
+            composer_menu: None,
             question_inputs,
             collapsed_diff_files: BTreeSet::new(),
             resizing_right: false,
             tab_anim: None,
+            replay_stream_task: None,
+            _memory_poll_task: memory_poll_task,
+            bench_state: None,
             _subscriptions: subscriptions,
         };
 
-        // Optional M0 60-token/s streaming replay driver (`--replay-stream`) for live QA.
-        if std::env::args().any(|arg| arg == "--replay-stream") {
-            shell.spawn_m0_replay_stream(cx);
+        if let Some(out_path) = automation.replay_bench_out.clone() {
+            shell.spawn_automated_replay_bench(
+                automation.scenario,
+                automation.bench_tokens,
+                automation.bench_tokens_per_sec,
+                automation.settle_ms,
+                out_path,
+                cx,
+            );
+        } else if let Some(out_path) = automation.sample_memory_out.clone() {
+            shell.spawn_automated_memory_sample(
+                automation.scenario,
+                automation.settle_ms,
+                out_path,
+                cx,
+            );
+        } else if automation.replay_stream {
+            shell.spawn_interactive_replay_stream(
+                automation.bench_tokens_per_sec,
+                automation.bench_tokens,
+                cx,
+            );
         }
 
         shell
@@ -228,16 +322,206 @@ impl WorkbenchShell {
         self.question_inputs.get(interaction_id).cloned()
     }
 
-    fn spawn_m0_replay_stream(&self, cx: &mut Context<Self>) {
+    pub fn refresh_memory_sample(&mut self, cx: &mut Context<Self>) {
+        if let Ok(sample) = sample_current_process_memory() {
+            self.store
+                .memory_readings
+                .update_app_private_ws_kib(sample.private_working_set_kib());
+            cx.notify();
+        }
+    }
+
+    fn refresh_memory_sample_if_changed(&mut self, cx: &mut Context<Self>) {
+        if let Ok(sample) = sample_current_process_memory() {
+            let kib = sample.private_working_set_kib();
+            if self.store.memory_readings.app_private_ws_kib != Some(kib) {
+                self.store.memory_readings.update_app_private_ws_kib(kib);
+                cx.notify();
+            }
+        }
+    }
+
+    fn spawn_automated_memory_sample(
+        &mut self,
+        scenario: ReplayScenario,
+        settle_ms: u64,
+        out_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.replay_stream_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(settle_ms))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let sample = sample_current_process_memory()
+                    .expect("failed to sample Windows private working set");
+                this.store
+                    .memory_readings
+                    .update_app_private_ws_kib(sample.private_working_set_kib());
+                let json = format!(
+                    concat!(
+                        "{{\n",
+                        "  \"scenario\": \"{}\",\n",
+                        "  \"settle_ms\": {},\n",
+                        "  \"active_harness_processes\": {},\n",
+                        "  \"thread_count\": {},\n",
+                        "  \"is_empty_state\": {},\n",
+                        "  \"memory\": {}\n",
+                        "}}\n"
+                    ),
+                    scenario.as_str(),
+                    settle_ms,
+                    this.store.memory_readings.active_harness_processes,
+                    this.store.threads.len(),
+                    this.store.is_empty_state(),
+                    indent_json_block(&sample.to_json_object(), 2),
+                );
+                write_json_report(&out_path, &json);
+                cx.quit();
+            });
+        }));
+    }
+
+    fn spawn_automated_replay_bench(
+        &mut self,
+        scenario: ReplayScenario,
+        total_tokens: usize,
+        tokens_per_sec: u32,
+        settle_ms: u64,
+        out_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         let Some(thread_id) = self.store.active_thread_id.clone() else {
             return;
         };
-        let item_id = format!("{thread_id}-replay-stream");
-        cx.spawn(async move |weak, cx| {
-            for chunk in M0_REPLAY_STREAM_CHUNKS {
-                cx.background_executor().timer(REPLAY_TOKEN_INTERVAL).await;
+        let chunks = StreamReplayGenerator::new(tokens_per_sec, total_tokens).generate();
+        let item_id = format!("{thread_id}-bench-60tps");
+        self.bench_state = Some(ActiveReplayBench::new(tokens_per_sec));
+
+        self.replay_stream_task = Some(cx.spawn(async move |weak, cx| {
+            // Allow initial GPUI swapchain + DirectWrite layout to warm up.
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+
+            let memory_before = sample_current_process_memory().ok();
+            let started_at = Instant::now();
+            let started_ok = weak.update(cx, |this, cx| {
+                if let Some(bench) = this.bench_state.as_mut() {
+                    bench.recording = true;
+                    bench.last_render_at = Some(Instant::now());
+                    if let Some(ref sample) = memory_before {
+                        bench.update_peak_memory(sample);
+                    }
+                }
+                cx.notify();
+            });
+            if started_ok.is_err() {
+                return;
+            }
+
+            for chunk in chunks {
+                let target_elapsed = Duration::from_millis(chunk.due_ms);
+                let elapsed = started_at.elapsed();
+                if target_elapsed > elapsed {
+                    cx.background_executor()
+                        .timer(target_elapsed - elapsed)
+                        .await;
+                }
+                let seq = chunk.seq;
                 let updated = weak.update(cx, |this, cx| {
-                    this.enqueue_stream_delta(&thread_id, &item_id, chunk, cx);
+                    if let Some(bench) = this.bench_state.as_mut() {
+                        bench.stats.record_token(chunk.delta.len());
+                        if bench.pending_delta_enqueued_at.is_none() {
+                            bench.pending_delta_enqueued_at = Some(Instant::now());
+                        }
+                        if seq.is_multiple_of(30)
+                            && let Ok(sample) = sample_current_process_memory()
+                        {
+                            bench.update_peak_memory(&sample);
+                            this.store
+                                .memory_readings
+                                .update_app_private_ws_kib(sample.private_working_set_kib());
+                        }
+                    }
+                    this.enqueue_stream_delta(&thread_id, &item_id, &chunk.delta, cx);
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+
+            let stream_duration_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+            let _ = weak.update(cx, |this, cx| {
+                this.finish_stream_item(&thread_id, &item_id, cx);
+                if let Some(bench) = this.bench_state.as_mut() {
+                    bench.stats.finish(stream_duration_ms);
+                    if let Ok(sample) = sample_current_process_memory() {
+                        bench.update_peak_memory(&sample);
+                    }
+                }
+            });
+
+            // Wait for final painted frame + post-stream settle before sampling after-memory.
+            cx.background_executor()
+                .timer(Duration::from_millis(settle_ms.max(250)))
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                let memory_after = sample_current_process_memory().ok();
+                if let Some(ref sample) = memory_after {
+                    this.store
+                        .memory_readings
+                        .update_app_private_ws_kib(sample.private_working_set_kib());
+                }
+                if let Some(mut bench) = this.bench_state.take() {
+                    bench.recording = false;
+                    if let Some(ref sample) = memory_after {
+                        bench.update_peak_memory(sample);
+                    }
+                    let json = bench.stats.to_json_report(
+                        scenario,
+                        memory_before.as_ref(),
+                        bench.peak_private_ws_bytes,
+                        memory_after.as_ref(),
+                    );
+                    write_json_report(&out_path, &json);
+                }
+                cx.quit();
+            });
+        }));
+    }
+
+    fn spawn_interactive_replay_stream(
+        &mut self,
+        tokens_per_sec: u32,
+        total_tokens: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let chunks = StreamReplayGenerator::new(tokens_per_sec, total_tokens).generate();
+        let item_id = format!("{thread_id}-replay-stream");
+        let started_at = Instant::now();
+        self.replay_stream_task = Some(cx.spawn(async move |weak, cx| {
+            let mut last_tick_sec = 0u64;
+            for chunk in chunks {
+                let target_elapsed = Duration::from_millis(chunk.due_ms);
+                let elapsed = started_at.elapsed();
+                if target_elapsed > elapsed {
+                    cx.background_executor()
+                        .timer(target_elapsed - elapsed)
+                        .await;
+                }
+                let now_sec = started_at.elapsed().as_secs();
+                let delta_sec = now_sec.saturating_sub(last_tick_sec);
+                last_tick_sec = now_sec;
+                let updated = weak.update(cx, |this, cx| {
+                    if delta_sec > 0 {
+                        this.store.tick_active_turn_elapsed(delta_sec);
+                    }
+                    this.enqueue_stream_delta(&thread_id, &item_id, &chunk.delta, cx);
                 });
                 if updated.is_err() {
                     return;
@@ -245,9 +529,9 @@ impl WorkbenchShell {
             }
             let _ = weak.update(cx, |this, cx| {
                 this.finish_stream_item(&thread_id, &item_id, cx);
+                this.replay_stream_task = None;
             });
-        })
-        .detach();
+        }));
     }
 
     /// Feeds a high-frequency token delta into `StreamDeltaBatcher` and commits coalesced
@@ -327,6 +611,49 @@ impl WorkbenchShell {
             && self.store.active_thread_id.as_deref() == Some(batch.thread_id.as_str())
         {
             self.transcript.apply_tail_stream_update(result);
+            if let Some(bench) = self.bench_state.as_mut()
+                && bench.recording
+            {
+                bench.stats.record_batch_commit();
+                if let Some(enqueued_at) = bench.pending_delta_enqueued_at.take()
+                    && bench.awaiting_paint_for_commit.is_none()
+                {
+                    bench.awaiting_paint_for_commit = Some(enqueued_at);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_composer_menu(&mut self, menu: ComposerPopupMenu, cx: &mut Context<Self>) {
+        self.composer_menu = if self.composer_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        cx.notify();
+    }
+
+    pub fn select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.store.select_model(&model_id);
+        self.composer_menu = None;
+        cx.notify();
+    }
+
+    pub fn set_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
+        self.store.set_thinking_level(level);
+        self.composer_menu = None;
+        cx.notify();
+    }
+
+    pub fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        // Cancel any active local replay stream before settling the turn in the store.
+        self.replay_stream_task = None;
+        self.flush_pending_stream_deltas(true, cx);
+        if let Some(outcome) = self.store.stop_active_turn() {
+            self.transcript
+                .on_turn_stopped(outcome.notice_index, &outcome.interrupted_tool_indices);
+            cx.notify();
         }
     }
 
@@ -394,6 +721,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.composer_menu = None;
         self.store.start_new_thread(workspace_id.as_deref());
         self.transcript.reset_for_thread(None, None);
         self.layout.set_sidebar_nav(self.store.nav_tab);
@@ -410,6 +738,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.composer_menu = None;
         let prev_thread_id = self.store.active_thread_id.clone();
         if self
             .store
@@ -451,7 +780,13 @@ impl WorkbenchShell {
     }
 
     pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.composer_textarea.read(cx).value().to_string();
+        // State-layer IME protection: never submit while an active IME marked range is composing.
+        let snapshot = self.composer_textarea.read(cx);
+        if snapshot.is_composing() {
+            return;
+        }
+        let raw = snapshot.value().to_string();
+        self.composer_menu = None;
         let prev_thread_id = self.store.active_thread_id.clone();
         if self.store.submit_message(&raw).is_some() {
             let created_or_switched = prev_thread_id != self.store.active_thread_id;
@@ -761,6 +1096,7 @@ impl WorkbenchShell {
             if !self.layout.sidebar_open {
                 self.layout.sidebar_open = true;
             }
+            self.composer_menu = None;
             self.store.set_nav_tab(SidebarNavTab::Threads);
             self.layout.set_sidebar_nav(SidebarNavTab::Threads);
             self.search_input
@@ -786,11 +1122,14 @@ impl WorkbenchShell {
             return;
         }
 
-        if event.keystroke.key.eq_ignore_ascii_case("escape")
-            && !self.is_any_text_input_focused(window, cx)
-            && self.transcript.clear_selection()
-        {
-            cx.notify();
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.composer_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if !self.is_any_text_input_focused(window, cx) && self.transcript.clear_selection() {
+                cx.notify();
+            }
         }
     }
 
@@ -855,6 +1194,30 @@ impl Render for WorkbenchShell {
         self.layout.sync_viewport_width(vw);
         let metrics = self.layout.metrics(vw, vh);
 
+        // Record real GPUI render cadence and delta-to-paint latency when automated bench is active.
+        if let Some(bench) = self.bench_state.as_mut()
+            && bench.recording
+        {
+            let now = Instant::now();
+            if let Some(prev) = bench.last_render_at {
+                bench
+                    .stats
+                    .record_frame_ms(now.duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            bench.last_render_at = Some(now);
+            if let Some(enqueued_at) = bench.awaiting_paint_for_commit.take() {
+                let weak = cx.weak_entity();
+                window.on_next_frame(move |_, cx| {
+                    let latency_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
+                    let _ = weak.update(cx, |this, _| {
+                        if let Some(b) = this.bench_state.as_mut() {
+                            b.stats.record_delta_to_paint_ms(latency_ms);
+                        }
+                    });
+                });
+            }
+        }
+
         // Advance sliding pill animation only while active (zero idle frames)
         let slider_pos = self.current_tab_slider_position();
         if let Some(anim) = &self.tab_anim {
@@ -869,7 +1232,10 @@ impl Render for WorkbenchShell {
         let theme = cx.global::<GpuiTheme>().clone();
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
-        let can_send = !self.composer_textarea.read(cx).value().trim().is_empty();
+        let composer_snapshot = self.composer_textarea.read(cx);
+        let can_send = !composer_snapshot.value().trim().is_empty();
+        let is_composing = composer_snapshot.is_composing();
+        let open_composer_menu = self.composer_menu;
         let store_snapshot = self.store.clone();
         let search_input = self.search_input.clone();
         let workspace_path_input = self.workspace_path_input.clone();
@@ -931,8 +1297,8 @@ impl Render for WorkbenchShell {
                     store: &store_snapshot,
                     composer: &composer_textarea,
                     can_send,
-                    viewport_width: vw,
-                    viewport_height: vh,
+                    is_composing,
+                    open_composer_menu,
                     list_state,
                     transcript_focus,
                     show_jump_to_bottom,
@@ -995,4 +1361,28 @@ impl Render for WorkbenchShell {
                 ))
             })
     }
+}
+
+fn indent_json_block(json: &str, spaces: usize) -> String {
+    let prefix = " ".repeat(spaces);
+    let mut lines = json.lines();
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let mut out = String::from(first);
+    for line in lines {
+        out.push('\n');
+        out.push_str(&prefix);
+        out.push_str(line);
+    }
+    out
+}
+
+fn write_json_report(path: &PathBuf, json: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, json).expect("failed to write JSON telemetry report");
 }
