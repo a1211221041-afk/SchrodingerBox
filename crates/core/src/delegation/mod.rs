@@ -18,7 +18,11 @@
 //!   - manual retry is only possible via [`create_manual_retry_attempt`], requiring explicit
 //!     operator confirmation and a brand-new `request_id`.
 
+pub mod tools;
+
 use std::fmt;
+
+pub use tools::{VerifiedToolCaller, execute_dynamic_tool_call};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};

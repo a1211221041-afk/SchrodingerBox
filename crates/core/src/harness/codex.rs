@@ -130,13 +130,145 @@ pub struct ModelListResult {
     pub next_cursor: Option<String>,
 }
 
+/// Dynamic client-side function tool specification registered via `thread/start` (`M4-03`).
+///
+/// Matches `codex app-server` v2 `DynamicToolSpec` (`{ "type": "function", name, description, inputSchema }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodexDynamicToolSpec {
+    #[serde(rename = "type", default = "default_dynamic_tool_type")]
+    pub tool_type: String,
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+    #[serde(rename = "deferLoading", skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
+}
+
+fn default_dynamic_tool_type() -> String {
+    "function".to_string()
+}
+
+impl CodexDynamicToolSpec {
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+    ) -> Self {
+        Self {
+            tool_type: default_dynamic_tool_type(),
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            defer_loading: None,
+        }
+    }
+}
+
+/// Default native `dynamicTools` registered on every new Codex `thread/start` (`M4-03`).
+///
+/// Caller identity is always bound by the host from the protocol frame's `threadId`;
+/// any caller fields supplied inside `arguments` are ignored.
+pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
+    vec![
+        CodexDynamicToolSpec::function(
+            "delegate_start",
+            "Register a durable, idempotent sub-session delegation request in the workbench. Caller identity is strictly derived from the protocol threadId.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "request_id": {
+                        "type": "string",
+                        "description": "Caller-scoped idempotency key uniquely identifying this delegation attempt."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Task instructions to delegate to the child session."
+                    },
+                    "harness": {
+                        "type": "string",
+                        "enum": ["codex", "pi", "agy"],
+                        "description": "Target harness for the child session (defaults to codex)."
+                    },
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Optional target workspace ID (defaults to the caller thread's workspace)."
+                    },
+                    "target_host_id": {
+                        "type": "string",
+                        "description": "Optional paired remote peer host ID for cross-host delegation."
+                    }
+                },
+                "required": ["request_id", "prompt"],
+                "additionalProperties": false
+            }),
+        ),
+        CodexDynamicToolSpec::function(
+            "delegate_status",
+            "Query the status of a delegation request by delegation_id or caller-scoped request_id, or list delegations created by the current thread.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "delegation_id": {
+                        "type": "string",
+                        "description": "Primary delegation record ID."
+                    },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Caller-scoped idempotency request_id."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of delegation records to return when listing."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        CodexDynamicToolSpec::function(
+            "thread_read",
+            "Read-only access to another workbench thread's latest finalized assistant result or user/assistant messages from SQLite.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Local workbench thread ID to inspect."
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["result", "messages"],
+                        "description": "View mode: 'result' returns the latest committed assistant message; 'messages' returns user/assistant messages."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of messages to return in 'messages' view."
+                    }
+                },
+                "required": ["thread_id"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
 /// Parameters for `thread/start`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadStartRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(rename = "approvalPolicy", skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    #[serde(rename = "dynamicTools", default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_tools: Vec<CodexDynamicToolSpec>,
 }
 
 /// Response returned by `thread/start`.
@@ -716,11 +848,69 @@ pub struct CodexServerRequest {
     pub kind: CodexServerRequestKind,
 }
 
+/// Inbound `item/tool/call` server request routed to host dynamic tool execution (`M4-03`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexDynamicToolCallRequest {
+    pub connection_generation: u64,
+    pub request_id: Value,
+    pub request_key: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub namespace: Option<String>,
+    pub tool: String,
+    pub arguments: Value,
+}
+
+/// One structured output item inside `DynamicToolCallResponse.contentItems`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum CodexDynamicToolOutputItem {
+    #[serde(rename = "inputText")]
+    InputText { text: String },
+}
+
+/// Wire response returned for `item/tool/call` (`DynamicToolCallResponse`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexDynamicToolCallResponse {
+    #[serde(rename = "contentItems")]
+    pub content_items: Vec<CodexDynamicToolOutputItem>,
+    pub success: bool,
+}
+
+impl CodexDynamicToolCallResponse {
+    pub fn ok_text(text: impl Into<String>) -> Self {
+        Self {
+            content_items: vec![CodexDynamicToolOutputItem::InputText { text: text.into() }],
+            success: true,
+        }
+    }
+
+    pub fn ok_json(value: &Value) -> Self {
+        Self::ok_text(serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string()))
+    }
+
+    pub fn err_text(message: impl Into<String>) -> Self {
+        Self {
+            content_items: vec![CodexDynamicToolOutputItem::InputText {
+                text: message.into(),
+            }],
+            success: false,
+        }
+    }
+
+    pub fn err_json(value: &Value) -> Self {
+        Self::err_text(serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string()))
+    }
+}
+
 /// Classification result of any inbound `codex app-server` JSON-RPC `ServerRequest`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodexServerRequestDispatch {
     /// Supported interactive request mapped to an inline approval/question/confirmation card.
     Interactive(Box<CodexServerRequest>),
+    /// Supported native dynamic tool invocation (`item/tool/call`).
+    DynamicToolCall(Box<CodexDynamicToolCallRequest>),
     /// Explicitly unsupported or unknown method; must immediately receive JSON-RPC `-32601`.
     Unsupported {
         method: String,
@@ -1467,11 +1657,30 @@ pub fn classify_codex_server_request(
                 },
             }))
         }
-        "item/tool/call" => CodexServerRequestDispatch::Unsupported {
-            method: method.to_string(),
-            thread_id: str_field(params, "threadId"),
-            reason: "动态客户端工具调用 item/tool/call 暂未受工作台支持".to_string(),
-        },
+        "item/tool/call" => {
+            let thread_id = str_field(params, "threadId").unwrap_or_default();
+            let turn_id = str_field(params, "turnId").unwrap_or_default();
+            let call_id = str_field(params, "callId").unwrap_or_default();
+            let namespace = str_field(params, "namespace");
+            let tool = str_field(params, "tool")
+                .or_else(|| str_field(params, "name"))
+                .unwrap_or_default();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            CodexServerRequestDispatch::DynamicToolCall(Box::new(CodexDynamicToolCallRequest {
+                connection_generation: 0,
+                request_id: request_id.clone(),
+                request_key,
+                thread_id,
+                turn_id,
+                call_id,
+                namespace,
+                tool,
+                arguments,
+            }))
+        }
         "account/chatgptAuthTokens/refresh" => CodexServerRequestDispatch::Unsupported {
             method: method.to_string(),
             thread_id: None,
@@ -1660,6 +1869,8 @@ pub enum CodexEvent {
     },
     /// Interactive server-initiated JSON-RPC request awaiting user action and single reply.
     ServerRequestReceived(Box<CodexServerRequest>),
+    /// Dynamic client tool invocation (`item/tool/call`) awaiting host dispatch and reply (`M4-03`).
+    DynamicToolCallRequested(Box<CodexDynamicToolCallRequest>),
     /// Server-side notification that an outstanding `ServerRequest` was resolved/expired.
     ServerRequestResolved {
         thread_id: String,
@@ -1786,21 +1997,8 @@ impl CodexRpcHandle {
         &self,
         req: &ThreadStartRequest,
     ) -> Result<ThreadStartResult, HarnessError> {
-        let mut params = serde_json::Map::new();
-        if let Some(ref cwd) = req.cwd {
-            params.insert("cwd".to_string(), Value::String(cwd.clone()));
-        }
-        if let Some(ref model) = req.model {
-            params.insert("model".to_string(), Value::String(model.clone()));
-        }
-        if let Some(ref policy) = req.approval_policy {
-            params.insert("approvalPolicy".to_string(), Value::String(policy.clone()));
-        }
-        if let Some(ref sandbox) = req.sandbox {
-            params.insert("sandbox".to_string(), Value::String(sandbox.clone()));
-        }
-
-        let value = self.request("thread/start", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let params = build_thread_start_params(req)?;
+        let value = self.request("thread/start", params, DEFAULT_RPC_TIMEOUT)?;
         let thread_id = value
             .get("thread")
             .and_then(|t| str_field(t, "id"))
@@ -1922,6 +2120,59 @@ impl CodexRpcHandle {
         };
         self.reply_raw_server_request(&raw_id, response)?;
         Ok(true)
+    }
+
+    /// Reliably replies to an inbound `item/tool/call` over the dedicated high-priority reply
+    /// channel, consuming `request_key` atomically so each tool call is answered at most once.
+    pub fn respond_dynamic_tool_call(
+        &self,
+        request_key: &str,
+        response: &CodexDynamicToolCallResponse,
+    ) -> Result<bool, HarnessError> {
+        let payload = serde_json::to_value(response).map_err(|err| {
+            HarnessError::new(format!("serialize dynamic tool call response failed: {err}"))
+        })?;
+        self.reply_server_request(request_key, ServerRequestResponse::Result(payload))
+    }
+
+    /// Non-blocking fast-path variant for `CoreWorker`: attempts immediate enqueue onto the
+    /// high-priority `reply_tx` and returns `Ok(Some(encoded))` if the queue is temporarily full
+    /// so the caller can offload reliable `send_timeout` delivery to a background thread.
+    pub fn try_respond_dynamic_tool_call_or_defer(
+        &self,
+        request_key: &str,
+        response: &CodexDynamicToolCallResponse,
+    ) -> Result<Option<String>, HarnessError> {
+        let Some(raw_id) = self
+            .pending_server_requests
+            .lock()
+            .map_err(|_| HarnessError::new("pending server request map poisoned"))?
+            .remove(request_key)
+        else {
+            return Ok(None);
+        };
+        let payload = serde_json::to_value(response).map_err(|err| {
+            HarnessError::new(format!("serialize dynamic tool call response failed: {err}"))
+        })?;
+        let encoded = encode_server_request_reply(&raw_id, ServerRequestResponse::Result(payload))?;
+        match self.reply_tx.try_send(encoded) {
+            Ok(()) => Ok(None),
+            Err(TrySendError::Full(line)) => Ok(Some(line)),
+            Err(TrySendError::Disconnected(_)) => Err(HarnessError::new(
+                "failed to send dynamic tool call reply: reply channel disconnected",
+            )),
+        }
+    }
+
+    /// Reliably delivers an already-encoded reply frame on the high-priority `reply_tx`.
+    pub fn send_encoded_reply_reliable(&self, encoded: String) -> Result<(), HarnessError> {
+        self.reply_tx
+            .send_timeout(encoded, SERVER_REPLY_SEND_TIMEOUT)
+            .map_err(|err| {
+                HarnessError::new(format!(
+                    "failed to send deferred bidirectional reply: {err}"
+                ))
+            })
     }
 }
 
@@ -2132,6 +2383,7 @@ impl CodexClient {
             .name("codex-stdio-reader".to_string())
             .spawn(move || {
                 run_reader_loop(
+                    connection_generation,
                     reader,
                     reader_pending,
                     reader_pending_srv,
@@ -2321,6 +2573,19 @@ impl CodexClient {
         Ok(true)
     }
 
+    /// Reliably replies to an inbound `item/tool/call` over the dedicated high-priority reply
+    /// channel (`M4-03`).
+    pub fn respond_dynamic_tool_call(
+        &self,
+        request_key: &str,
+        response: &CodexDynamicToolCallResponse,
+    ) -> Result<bool, HarnessError> {
+        let payload = serde_json::to_value(response).map_err(|err| {
+            HarnessError::new(format!("serialize dynamic tool call response failed: {err}"))
+        })?;
+        self.reply_server_request(request_key, ServerRequestResponse::Result(payload))
+    }
+
     /// Removes a pending server request without sending a response (e.g. upon `serverRequest/resolved`).
     pub fn cancel_pending_server_request(&self, request_key: &str) -> bool {
         self.pending_server_requests
@@ -2368,7 +2633,7 @@ impl CodexClient {
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "capabilities": {
-                "experimentalApi": false
+                "experimentalApi": true
             }
         });
         let value = self.request("initialize", params, DEFAULT_RPC_TIMEOUT)?;
@@ -2428,21 +2693,8 @@ impl CodexClient {
         &self,
         req: &ThreadStartRequest,
     ) -> Result<ThreadStartResult, HarnessError> {
-        let mut params = serde_json::Map::new();
-        if let Some(ref cwd) = req.cwd {
-            params.insert("cwd".to_string(), Value::String(cwd.clone()));
-        }
-        if let Some(ref model) = req.model {
-            params.insert("model".to_string(), Value::String(model.clone()));
-        }
-        if let Some(ref policy) = req.approval_policy {
-            params.insert("approvalPolicy".to_string(), Value::String(policy.clone()));
-        }
-        if let Some(ref sandbox) = req.sandbox {
-            params.insert("sandbox".to_string(), Value::String(sandbox.clone()));
-        }
-
-        let value = self.request("thread/start", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let params = build_thread_start_params(req)?;
+        let value = self.request("thread/start", params, DEFAULT_RPC_TIMEOUT)?;
         let thread_id = value
             .get("thread")
             .and_then(|t| str_field(t, "id"))
@@ -2616,6 +2868,11 @@ impl Drop for CodexClient {
     }
 }
 
+fn build_thread_start_params(req: &ThreadStartRequest) -> Result<Value, HarnessError> {
+    serde_json::to_value(req)
+        .map_err(|err| HarnessError::new(format!("serialize thread/start params failed: {err}")))
+}
+
 fn encode_server_request_reply(
     request_id: &Value,
     reply: ServerRequestResponse,
@@ -2648,7 +2905,9 @@ fn encode_server_request_reply(
         .map_err(|e| HarnessError::new(format!("serialize server request reply failed: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_reader_loop<R: Read>(
+    connection_generation: u64,
     reader: R,
     pending: PendingRpcMap,
     pending_server_requests: PendingServerRequestMap,
@@ -2707,6 +2966,43 @@ fn run_reader_loop<R: Read>(
                         map.insert(req.request_key.clone(), req.request_id.clone());
                     }
                     send_event_nonblocking(&event_tx, CodexEvent::ServerRequestReceived(req));
+                }
+                CodexServerRequestDispatch::DynamicToolCall(mut req) => {
+                    req.connection_generation = connection_generation;
+                    let request_key = req.request_key.clone();
+                    let raw_id = req.request_id.clone();
+                    if let Ok(mut map) = pending_server_requests.lock() {
+                        map.insert(request_key.clone(), raw_id.clone());
+                    }
+                    // Deliver critical dynamic tool invocations reliably (never drop via try_send).
+                    // If the consumer is completely stalled past the generous timeout, fail cleanly
+                    // with a structured `success: false` tool reply so the app-server never hangs.
+                    if event_tx
+                        .send_timeout(
+                            CodexEvent::DynamicToolCallRequested(req),
+                            SERVER_REPLY_SEND_TIMEOUT,
+                        )
+                        .is_err()
+                    {
+                        let still_pending = pending_server_requests
+                            .lock()
+                            .ok()
+                            .and_then(|mut map| map.remove(&request_key))
+                            .is_some();
+                        if still_pending {
+                            let fail_resp = CodexDynamicToolCallResponse::err_text(
+                                "workbench event queue unavailable while routing item/tool/call",
+                            );
+                            if let Ok(payload) = serde_json::to_value(&fail_resp)
+                                && let Ok(encoded) = encode_server_request_reply(
+                                    &raw_id,
+                                    ServerRequestResponse::Result(payload),
+                                )
+                            {
+                                send_reply_reliable(&reply_tx, encoded);
+                            }
+                        }
+                    }
                 }
                 CodexServerRequestDispatch::Unsupported {
                     method,
@@ -3648,8 +3944,8 @@ mod tests {
                                 &mut writer,
                                 &json!({
                                     "id": "srv-req-1",
-                                    "method": "item/tool/call",
-                                    "params": { "threadId": "codex-thr-100", "tool": "custom_tool", "callId": "c-1", "turnId": "turn-1", "arguments": {} }
+                                    "method": "account/chatgptAuthTokens/refresh",
+                                    "params": { "reason": "unauthorized" }
                                 }),
                             );
                             send_json_line(
@@ -3768,7 +4064,7 @@ mod tests {
             }
         )));
         assert!(collected.iter().any(|e| matches!(e, CodexEvent::Warning { message, .. } if message == "sandbox warning")));
-        assert!(collected.iter().any(|e| matches!(e, CodexEvent::ServerRequestRejected { method, .. } if method == "item/tool/call")));
+        assert!(collected.iter().any(|e| matches!(e, CodexEvent::ServerRequestRejected { method, .. } if method == "account/chatgptAuthTokens/refresh")));
 
         // Verify fileChange projection marks completed diffs as confirmed for right panel "改动".
         let file_change_item = collected
@@ -3970,11 +4266,11 @@ mod tests {
                         }
                     }
                 }),
-                // 8. item/tool/call (unsupported -> -32601)
+                // 8. item/tool/call (supported dynamic tool call -> DynamicToolCallRequested)
                 json!({
                     "id": 109,
                     "method": "item/tool/call",
-                    "params": { "threadId": "thr-1", "turnId": "turn-1", "callId": "tc-1", "tool": "dyn", "arguments": {} }
+                    "params": { "threadId": "thr-1", "turnId": "turn-1", "callId": "tc-1", "tool": "dyn", "arguments": { "k": "v" } }
                 }),
                 // 9. account/chatgptAuthTokens/refresh (unsupported -> -32601)
                 json!({
@@ -4031,17 +4327,23 @@ mod tests {
         });
 
         let mut received = Vec::new();
+        let mut dynamic_calls = Vec::new();
         let mut rejected_methods = Vec::new();
         let mut saw_server_resolved_113 = false;
 
-        // Collect all 9 interactive requests + 4 rejections + 1 serverRequest/resolved.
-        while received.len() < 9 || rejected_methods.len() < 4 || !saw_server_resolved_113 {
+        // Collect all 9 interactive requests + 1 dynamic tool call + 3 rejections + 1 serverRequest/resolved.
+        while received.len() < 9
+            || dynamic_calls.is_empty()
+            || rejected_methods.len() < 3
+            || !saw_server_resolved_113
+        {
             let ev = client
                 .events()
                 .recv_timeout(Duration::from_secs(3))
                 .expect("expected codex server request event");
             match ev {
                 CodexEvent::ServerRequestReceived(req) => received.push(*req),
+                CodexEvent::DynamicToolCallRequested(req) => dynamic_calls.push(*req),
                 CodexEvent::ServerRequestRejected { method, .. } => rejected_methods.push(method),
                 CodexEvent::ServerRequestResolved { request_key, .. }
                     if request_key == "i:113" =>
@@ -4052,10 +4354,16 @@ mod tests {
             }
         }
 
+        assert_eq!(dynamic_calls.len(), 1);
+        assert_eq!(dynamic_calls[0].tool, "dyn");
+        assert_eq!(dynamic_calls[0].call_id, "tc-1");
+        assert_eq!(
+            dynamic_calls[0].connection_generation,
+            client.connection_generation()
+        );
         assert_eq!(
             rejected_methods,
             vec![
-                "item/tool/call",
                 "account/chatgptAuthTokens/refresh",
                 "attestation/generate",
                 "experimental/neverRegistered"
@@ -4119,12 +4427,25 @@ mod tests {
             assert!(!second, "second reply for {} must be ignored", req.request_key);
         }
 
+        // Answer dynamic tool call 109 once and verify single-reply idempotency.
+        let tool_resp = CodexDynamicToolCallResponse::ok_text("dyn-ok");
+        assert!(
+            client
+                .respond_dynamic_tool_call(&dynamic_calls[0].request_key, &tool_resp)
+                .expect("first dynamic tool reply")
+        );
+        assert!(
+            !client
+                .respond_dynamic_tool_call(&dynamic_calls[0].request_key, &tool_resp)
+                .expect("duplicate dynamic tool reply must be no-op")
+        );
+
         assert_eq!(client.pending_server_request_count(), 0);
         client.shutdown(Duration::from_secs(2)).expect("shutdown");
         server_thread.join().expect("server thread joined");
 
         let recorded = replies.lock().unwrap();
-        // Exactly 8 interactive replies + 4 -32601 error replies = 12 total (never 113, never duplicates).
+        // Exactly 8 interactive replies + 1 dynamic tool reply + 3 -32601 error replies = 12 total.
         assert_eq!(recorded.len(), 12);
 
         let find_reply = |id: Value| -> Value {
@@ -4163,7 +4484,18 @@ mod tests {
         );
         assert_eq!(find_reply(json!(108))["result"]["scope"], "turn");
 
-        for unsupported_id in [json!(109), json!(110), json!(111), json!("unknown-112")] {
+        let dyn_reply = find_reply(json!(109));
+        assert_eq!(dyn_reply["result"]["success"], json!(true));
+        assert_eq!(
+            dyn_reply["result"]["contentItems"][0]["type"],
+            json!("inputText")
+        );
+        assert_eq!(
+            dyn_reply["result"]["contentItems"][0]["text"],
+            json!("dyn-ok")
+        );
+
+        for unsupported_id in [json!(110), json!(111), json!("unknown-112")] {
             let err_reply = find_reply(unsupported_id);
             assert_eq!(
                 err_reply["error"]["code"].as_i64(),
@@ -4442,5 +4774,332 @@ mod tests {
         assert!(client2.connection_generation() > gen1);
         drop(w2);
         let _ = client2.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn m4_03_codex_experimental_api_dynamic_tools_dual_threads_and_cold_resume_pipe_roundtrip() {
+        let saw_experimental_api = Arc::new(Mutex::new(false));
+        let registered_tool_names = Arc::new(Mutex::new(Vec::<String>::new()));
+        let resume_had_dynamic_tools = Arc::new(Mutex::new(false));
+        let recorded_tool_replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+
+        // Generation 1: initialize(experimentalApi=true) + thread/start(dynamicTools) + concurrent item/tool/call.
+        let (c2s_read1, c2s_write1) = std::io::pipe().unwrap();
+        let (s2c_read1, s2c_write1) = std::io::pipe().unwrap();
+        let exp_srv = Arc::clone(&saw_experimental_api);
+        let tools_srv = Arc::clone(&registered_tool_names);
+        let replies_srv1 = Arc::clone(&recorded_tool_replies);
+
+        let srv1 = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read1);
+            let mut w = s2c_write1;
+            let mut line = String::new();
+            let mut thread_seq = 0usize;
+            let mut replies_got = 0usize;
+
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        *exp_srv.lock().unwrap() =
+                            msg["params"]["capabilities"]["experimentalApi"] == json!(true);
+                        send_json_line(
+                            &mut w,
+                            &json!({
+                                "id": msg["id"],
+                                "result": {
+                                    "userAgent": "mock-codex/0.167.0",
+                                    "codexHome": "C:\\mock",
+                                    "platformFamily": "windows",
+                                    "platformOs": "windows"
+                                }
+                            }),
+                        );
+                    }
+                    Some("initialized") => {}
+                    Some("thread/start") => {
+                        thread_seq += 1;
+                        if let Some(arr) = msg["params"]["dynamicTools"].as_array() {
+                            let mut names = tools_srv.lock().unwrap();
+                            if names.is_empty() {
+                                for spec in arr {
+                                    assert_eq!(spec["type"], json!("function"));
+                                    assert!(spec["inputSchema"].is_object());
+                                    names.push(spec["name"].as_str().unwrap().to_string());
+                                }
+                            }
+                        }
+                        send_json_line(
+                            &mut w,
+                            &json!({
+                                "id": msg["id"],
+                                "result": {
+                                    "thread": { "id": format!("native-thr-{thread_seq}") },
+                                    "model": "gpt-6"
+                                }
+                            }),
+                        );
+                        if thread_seq == 2 {
+                            // Emit concurrent item/tool/call frames for both threads.
+                            send_json_line(
+                                &mut w,
+                                &json!({
+                                    "id": "call-req-a",
+                                    "method": "item/tool/call",
+                                    "params": {
+                                        "threadId": "native-thr-1",
+                                        "turnId": "turn-a",
+                                        "callId": "call-a",
+                                        "tool": "delegate_start",
+                                        "arguments": { "request_id": "r-a", "prompt": "task a" }
+                                    }
+                                }),
+                            );
+                            send_json_line(
+                                &mut w,
+                                &json!({
+                                    "id": "call-req-b",
+                                    "method": "item/tool/call",
+                                    "params": {
+                                        "threadId": "native-thr-2",
+                                        "turnId": "turn-b",
+                                        "callId": "call-b",
+                                        "tool": "delegate_status",
+                                        "arguments": { "request_id": "r-b" }
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    None if msg.get("id").is_some() => {
+                        replies_srv1.lock().unwrap().push(msg);
+                        replies_got += 1;
+                        if replies_got >= 2 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut client1 = CodexClient::from_io(s2c_read1, c2s_write1, None);
+        let gen1 = client1.connection_generation();
+        client1.initialize().expect("init gen1");
+        assert!(*saw_experimental_api.lock().unwrap(), "initialize must set experimentalApi=true");
+
+        let req = ThreadStartRequest {
+            cwd: Some(r"D:\repo".into()),
+            dynamic_tools: default_workbench_dynamic_tools(),
+            ..Default::default()
+        };
+        let t1 = client1.thread_start(&req).expect("thread 1 start");
+        let t2 = client1.thread_start(&req).expect("thread 2 start");
+        assert_eq!(t1.thread_id, "native-thr-1");
+        assert_eq!(t2.thread_id, "native-thr-2");
+        assert_eq!(
+            *registered_tool_names.lock().unwrap(),
+            vec!["delegate_start", "delegate_status", "thread_read"]
+        );
+
+        let mut got_calls = Vec::new();
+        while got_calls.len() < 2 {
+            let ev = client1
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("tool call event");
+            if let CodexEvent::DynamicToolCallRequested(call) = ev {
+                assert_eq!(call.connection_generation, gen1);
+                got_calls.push(*call);
+            }
+        }
+        for call in &got_calls {
+            let reply = CodexDynamicToolCallResponse::ok_json(&json!({
+                "thread": call.thread_id,
+                "turn": call.turn_id,
+                "call": call.call_id,
+            }));
+            assert!(
+                client1
+                    .respond_dynamic_tool_call(&call.request_key, &reply)
+                    .expect("reply ok")
+            );
+        }
+
+        srv1.join().expect("srv1 exit");
+        client1.shutdown(Duration::from_secs(2)).expect("shutdown gen1");
+
+        // Generation 2: cold resume WITHOUT re-sending dynamicTools still handles item/tool/call.
+        let (c2s_read2, c2s_write2) = std::io::pipe().unwrap();
+        let (s2c_read2, s2c_write2) = std::io::pipe().unwrap();
+        let resume_tools_srv = Arc::clone(&resume_had_dynamic_tools);
+        let replies_srv2 = Arc::clone(&recorded_tool_replies);
+
+        let srv2 = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read2);
+            let mut w = s2c_write2;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        send_json_line(
+                            &mut w,
+                            &json!({
+                                "id": msg["id"],
+                                "result": {
+                                    "userAgent": "mock-codex/0.167.0",
+                                    "codexHome": "C:\\mock",
+                                    "platformFamily": "windows",
+                                    "platformOs": "windows"
+                                }
+                            }),
+                        );
+                    }
+                    Some("initialized") => {}
+                    Some("thread/resume") => {
+                        *resume_tools_srv.lock().unwrap() =
+                            msg["params"].get("dynamicTools").is_some();
+                        send_json_line(
+                            &mut w,
+                            &json!({
+                                "id": msg["id"],
+                                "result": {
+                                    "thread": { "id": "native-thr-1" },
+                                    "model": "gpt-6"
+                                }
+                            }),
+                        );
+                        send_json_line(
+                            &mut w,
+                            &json!({
+                                "id": "call-req-resumed",
+                                "method": "item/tool/call",
+                                "params": {
+                                    "threadId": "native-thr-1",
+                                    "turnId": "turn-after-resume",
+                                    "callId": "call-after-resume",
+                                    "tool": "thread_read",
+                                    "arguments": { "thread_id": "t1" }
+                                }
+                            }),
+                        );
+                    }
+                    None if msg.get("id").is_some() => {
+                        replies_srv2.lock().unwrap().push(msg);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut client2 = CodexClient::from_io(s2c_read2, c2s_write2, None);
+        let gen2 = client2.connection_generation();
+        assert!(gen2 > gen1);
+        client2.initialize().expect("init gen2");
+        let resumed = client2
+            .thread_resume(&ThreadResumeRequest {
+                thread_id: "native-thr-1".into(),
+                cwd: Some(r"D:\repo".into()),
+                model: None,
+                exclude_turns: true,
+            })
+            .expect("thread_resume ok");
+        assert_eq!(resumed.thread_id, "native-thr-1");
+        assert!(
+            !*resume_had_dynamic_tools.lock().unwrap(),
+            "thread/resume must not re-send dynamicTools"
+        );
+
+        let ev = client2
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .expect("post-resume tool call");
+        match ev {
+            CodexEvent::DynamicToolCallRequested(call) => {
+                assert_eq!(call.connection_generation, gen2);
+                assert_eq!(call.turn_id, "turn-after-resume");
+                assert!(
+                    client2
+                        .respond_dynamic_tool_call(
+                            &call.request_key,
+                            &CodexDynamicToolCallResponse::ok_text("resumed-ok"),
+                        )
+                        .expect("reply post-resume")
+                );
+            }
+            other => panic!("expected DynamicToolCallRequested, got {other:?}"),
+        }
+
+        srv2.join().expect("srv2 exit");
+        client2.shutdown(Duration::from_secs(2)).expect("shutdown gen2");
+
+        let replies = recorded_tool_replies.lock().unwrap();
+        assert_eq!(replies.len(), 3);
+        assert!(replies.iter().all(|r| r["result"]["success"] == json!(true)));
+    }
+
+    #[test]
+    #[ignore = "live local codex.exe experimentalApi + thread/start(dynamicTools) handshake probe"]
+    fn live_codex_m4_03_experimental_api_dynamic_tools_thread_start_probe() {
+        use crate::process::discover_codex_binary_detailed;
+
+        let discovered = discover_codex_binary_detailed(None)
+            .expect("local codex.exe must be discoverable on this Windows host");
+        println!(
+            "[LIVE-M4-03] discovered codex: {} (source={})",
+            discovered.path.display(),
+            discovered.source.as_str()
+        );
+
+        let cfg = CodexLaunchConfig::for_binary(discovered.path);
+        let mut client = CodexClient::spawn(&cfg, None).expect("spawn live codex app-server");
+        let job = client.job().expect("codex Job Object handle");
+
+        let init = client
+            .initialize()
+            .expect("initialize with capabilities.experimentalApi=true must succeed");
+        println!(
+            "[LIVE-M4-03] initialize ok: userAgent={} os={}",
+            init.user_agent, init.platform_os
+        );
+
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        let tools = default_workbench_dynamic_tools();
+        let started = client
+            .thread_start(&ThreadStartRequest {
+                cwd,
+                dynamic_tools: tools.clone(),
+                ..Default::default()
+            })
+            .expect("thread/start with default dynamicTools must succeed on live codex.exe");
+        println!(
+            "[LIVE-M4-03] thread/start ok: native_thread_id={} model={:?} tools={}",
+            started.thread_id,
+            started.model,
+            tools.len()
+        );
+        assert!(
+            !started.thread_id.trim().is_empty(),
+            "live codex.exe must return a non-empty thread.id"
+        );
+
+        client
+            .shutdown(Duration::from_secs(3))
+            .expect("clean shutdown");
+        let survivors = job.alive_pids().expect("query Job alive_pids");
+        println!("[LIVE-M4-03] survivors after shutdown: {survivors:?}");
+        assert!(survivors.is_empty(), "zero surviving codex processes");
     }
 }

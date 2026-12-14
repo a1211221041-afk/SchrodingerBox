@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 use flume::{Receiver, Selector, Sender, TrySendError};
 
 use crate::control::{
-    ControlCall, ControlClient, ControlError, ControlRequest, ControlResponse,
-    DEFAULT_CONTROL_CHANNEL_CAPACITY, EventSubscription, EventSubscriptionRegistry,
+    CodexToolCallBinding, ControlCall, ControlClient, ControlError, ControlRequest,
+    ControlResponse, DEFAULT_CONTROL_CHANNEL_CAPACITY, EventSubscription, EventSubscriptionRegistry,
     PendingTurnLaunch, PendingTurnLaunchGuard, SubscriberFrame,
 };
 use crate::delegation::{
-    DelegationPhase, create_manual_retry_attempt, get_delegation, get_delegation_by_key,
-    list_delegations, mark_accepted, mark_dispatching, mark_terminal,
-    reconcile_in_flight_delegations, register_delegation,
+    DelegationPhase, VerifiedToolCaller, create_manual_retry_attempt, execute_dynamic_tool_call,
+    get_delegation, get_delegation_by_key, list_delegations, mark_accepted, mark_dispatching,
+    mark_terminal, reconcile_in_flight_delegations, register_delegation,
 };
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
@@ -42,9 +42,10 @@ use crate::harness::agy_background::{
     wake_thought_item_id,
 };
 use crate::harness::codex::{
-    CodexClient, CodexEvent, CodexLaunchConfig, CodexRpcHandle, CodexServerRequest,
-    CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest,
-    TurnStartRequest, TurnStartResult,
+    CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse, CodexEvent,
+    CodexLaunchConfig, CodexRpcHandle, CodexServerRequest, CodexThreadItem, CodexThreadStatus,
+    CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest, TurnStartRequest, TurnStartResult,
+    default_workbench_dynamic_tools,
 };
 use crate::harness::pi::{
     PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiLaunchConfig, PiNativeModel,
@@ -1272,6 +1273,11 @@ fn flush_coalesced_drafts(
 }
 
 struct ActiveCodexTurn {
+    /// Connection generation of the `CodexClient` that owns this turn (`M4-03`).
+    connection_generation: u64,
+    /// Monotonic launch ID from [`PendingTurnLaunch`] guarding against `StopTurn` + immediate
+    /// resend `TurnStarted` races (`R-018`).
+    launch_id: u64,
     native_thread_id: String,
     turn_id: String,
     prompt_text: String,
@@ -1533,6 +1539,8 @@ struct CoreWorker {
     native_to_local_thread: HashMap<String, String>,
     attached_native_threads: HashSet<String>,
     active_turns: HashMap<String, ActiveCodexTurn>,
+    cancelled_codex_turns: HashMap<String, HashSet<String>>,
+    codex_cancelled_unconfirmed_launches: HashMap<String, usize>,
     pending_server_requests: HashMap<String, PendingCodexServerRequest>,
     pending_disconnect_checks: HashMap<String, PendingDisconnectCheck>,
     pending_disconnect_retries: HashMap<String, PendingDisconnectCheck>,
@@ -2094,6 +2102,8 @@ impl CoreWorker {
         self.active_background_tasks.clear();
         self.attached_native_threads.clear();
         self.active_turns.clear();
+        self.cancelled_codex_turns.clear();
+        self.codex_cancelled_unconfirmed_launches.clear();
         self.pending_server_requests.clear();
     }
 
@@ -6323,6 +6333,8 @@ impl CoreWorker {
                 self.compacting_threads.clear();
                 self.interrupting_turns.clear();
                 self.active_background_tasks.clear();
+                self.cancelled_codex_turns.clear();
+                self.codex_cancelled_unconfirmed_launches.clear();
 
                 self.emit_reclaim_report(
                     ReclaimPhase::Reclaiming,
@@ -6606,6 +6618,7 @@ impl CoreWorker {
                         .thread_start(&ThreadStartRequest {
                             cwd: cwd_for_rpc,
                             model: model_for_rpc,
+                            dynamic_tools: default_workbench_dynamic_tools(),
                             ..Default::default()
                         })
                         .map(|started| CodexPreparedThread {
@@ -6660,6 +6673,8 @@ impl CoreWorker {
         self.active_turns.insert(
             thread.id.clone(),
             ActiveCodexTurn {
+                connection_generation: launch.connection_generation,
+                launch_id: launch.launch_id,
                 native_thread_id: native_tid.clone(),
                 turn_id: String::new(),
                 prompt_text: content.clone(),
@@ -6830,24 +6845,48 @@ impl CoreWorker {
                     .pending_turn_launches
                     .complete(&thread.id, launch, live_generation)
                 {
+                    if let Some(count) = self
+                        .codex_cancelled_unconfirmed_launches
+                        .get_mut(&thread.id)
+                    {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.codex_cancelled_unconfirmed_launches.remove(&thread.id);
+                        }
+                    }
                     // Cancelled before `turn/start` replied (e.g. `StopTurn` or reconnect):
-                    // interrupt any orphan remote turn on the same generation without mutating state.
+                    // record the cancelled turn_id and interrupt any orphan remote turn on the
+                    // same generation without mutating any newer active turn.
                     if let Ok(turn) = result
                         && launch.connection_generation == live_generation
-                        && let Some(rpc) = self
+                    {
+                        if !turn.turn_id.trim().is_empty() {
+                            self.cancelled_codex_turns
+                                .entry(thread.id.clone())
+                                .or_default()
+                                .insert(turn.turn_id.clone());
+                            if let Some(active) = self.active_turns.get_mut(&thread.id)
+                                && active.launch_id != launch.launch_id
+                                && active.turn_id == turn.turn_id
+                            {
+                                active.turn_id.clear();
+                            }
+                        }
+                        if let Some(rpc) = self
                             .codex_client
                             .as_ref()
                             .and_then(|c| c.rpc_handle().ok())
-                    {
-                        let tid_bg = native_tid;
-                        let turn_id_bg = turn.turn_id;
-                        let handle = thread::Builder::new()
-                            .name("codex-orphan-interrupt".to_string())
-                            .spawn(move || {
-                                let _ = rpc.turn_interrupt(&tid_bg, &turn_id_bg);
-                            })
-                            .expect("failed to spawn codex-orphan-interrupt worker");
-                        self.codex_dispatch_workers.push(handle);
+                        {
+                            let tid_bg = native_tid;
+                            let turn_id_bg = turn.turn_id;
+                            let handle = thread::Builder::new()
+                                .name("codex-orphan-interrupt".to_string())
+                                .spawn(move || {
+                                    let _ = rpc.turn_interrupt(&tid_bg, &turn_id_bg);
+                                })
+                                .expect("failed to spawn codex-orphan-interrupt worker");
+                            self.codex_dispatch_workers.push(handle);
+                        }
                     }
                     return;
                 }
@@ -6855,6 +6894,8 @@ impl CoreWorker {
                 match result {
                     Ok(turn) => {
                         let emit_running = if let Some(active) = self.active_turns.get_mut(&thread.id)
+                            && active.launch_id == launch.launch_id
+                            && active.connection_generation == launch.connection_generation
                             && active.turn_id.is_empty()
                         {
                             active.turn_id = turn.turn_id;
@@ -6882,7 +6923,12 @@ impl CoreWorker {
                         }
                     }
                     Err(err) => {
-                        self.active_turns.remove(&thread.id);
+                        if self.active_turns.get(&thread.id).is_some_and(|active| {
+                            active.launch_id == launch.launch_id
+                                && active.connection_generation == launch.connection_generation
+                        }) {
+                            self.active_turns.remove(&thread.id);
+                        }
                         self.handle_codex_dispatch_error(
                             &thread,
                             &content,
@@ -7050,6 +7096,8 @@ impl CoreWorker {
             affected_threads.insert(pending.local_thread_id.clone());
         }
         self.pending_server_requests.clear();
+        self.cancelled_codex_turns.clear();
+        self.codex_cancelled_unconfirmed_launches.clear();
         let remaining_turns = std::mem::take(&mut self.active_turns);
 
         let suffix = if recent_stderr.is_empty() {
@@ -7487,6 +7535,160 @@ impl CoreWorker {
         }
     }
 
+    fn send_codex_dynamic_tool_reply(
+        &mut self,
+        rpc: &CodexRpcHandle,
+        request_key: &str,
+        response: &CodexDynamicToolCallResponse,
+    ) {
+        self.prune_finished_dispatch_workers();
+        match rpc.try_respond_dynamic_tool_call_or_defer(request_key, response) {
+            Ok(None) => {}
+            Ok(Some(encoded)) => {
+                let rpc_bg = rpc.clone();
+                let handle = thread::Builder::new()
+                    .name("codex-tool-reply".to_string())
+                    .spawn(move || {
+                        let _ = rpc_bg.send_encoded_reply_reliable(encoded);
+                    })
+                    .expect("failed to spawn codex-tool-reply worker");
+                self.codex_dispatch_workers.push(handle);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn handle_codex_dynamic_tool_call(
+        &mut self,
+        req: CodexDynamicToolCallRequest,
+        now: i64,
+    ) {
+        let binding = CodexToolCallBinding::new(
+            req.connection_generation,
+            &req.thread_id,
+            &req.turn_id,
+            &req.call_id,
+        );
+
+        let Some(client) = self.codex_client.as_ref() else {
+            return;
+        };
+        let live_generation = client.connection_generation();
+        if binding.connection_generation != live_generation {
+            // Stale callback from a superseded Codex connection generation: drop silently.
+            return;
+        }
+        let Ok(rpc) = client.rpc_handle() else {
+            return;
+        };
+
+        // Caller identity MUST come solely from protocol wire `threadId`, never from `arguments`.
+        let Some(caller_local_tid) = self.resolve_local_thread_id(&binding.native_thread_id) else {
+            let err_resp = CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": 404,
+                "error": "unknown_caller_thread",
+                "message": "protocol threadId does not map to any known local workbench thread",
+            }));
+            self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &err_resp);
+            return;
+        };
+
+        let is_cancelled_turn = self
+            .cancelled_codex_turns
+            .get(&caller_local_tid)
+            .is_some_and(|turns| turns.contains(&binding.turn_id));
+        let has_unconfirmed_cancel = self
+            .codex_cancelled_unconfirmed_launches
+            .get(&caller_local_tid)
+            .copied()
+            .unwrap_or(0)
+            > 0;
+
+        let valid_live_turn = if is_cancelled_turn || binding.turn_id.trim().is_empty() {
+            false
+        } else if let Some(active) = self.active_turns.get(&caller_local_tid) {
+            if active.connection_generation != live_generation {
+                false
+            } else if active.turn_id.trim().is_empty() {
+                !has_unconfirmed_cancel
+                    && binding.matches_live_turn(live_generation, &active.native_thread_id, None)
+            } else {
+                binding.matches_live_turn(
+                    live_generation,
+                    &active.native_thread_id,
+                    Some(&active.turn_id),
+                )
+            }
+        } else {
+            false
+        };
+
+        if !valid_live_turn {
+            let _ = self.db.append_journal_event(
+                Some(&caller_local_tid),
+                "codex.tool_call.rejected_stale_binding",
+                &serde_json::json!({
+                    "binding": binding,
+                    "tool": req.tool,
+                    "cancelled_turn": is_cancelled_turn,
+                    "has_unconfirmed_cancel": has_unconfirmed_cancel,
+                })
+                .to_string(),
+                now,
+            );
+            let err_resp = CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": 409,
+                "error": "stale_turn_binding",
+                "message": "rejected dynamic tool call from cancelled or inactive turn",
+                "caller_thread_id": caller_local_tid,
+                "turn_id": req.turn_id,
+                "call_id": req.call_id,
+            }));
+            self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &err_resp);
+            return;
+        }
+
+        let Some(caller_meta) = self
+            .db
+            .get_thread_metadata(&caller_local_tid, now)
+            .ok()
+            .flatten()
+        else {
+            let err_resp = CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": 404,
+                "error": "caller_thread_missing",
+                "message": "caller thread metadata missing from SQLite",
+            }));
+            self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &err_resp);
+            return;
+        };
+
+        let caller = VerifiedToolCaller::for_codex(
+            caller_local_tid.clone(),
+            binding.native_thread_id.clone(),
+            caller_meta.workspace_id,
+        );
+        let response =
+            execute_dynamic_tool_call(&mut self.db, &caller, &req.tool, &req.arguments, now);
+
+        let _ = self.db.append_journal_event(
+            Some(&caller_local_tid),
+            "codex.tool_call.handled",
+            &serde_json::json!({
+                "binding": binding,
+                "tool": req.tool,
+                "success": response.success,
+            })
+            .to_string(),
+            now,
+        );
+
+        self.send_codex_dynamic_tool_reply(&rpc, &req.request_key, &response);
+    }
+
     fn handle_codex_event(&mut self, event: CodexEvent) {
         let now = unix_epoch_ms();
         match event {
@@ -7498,6 +7700,36 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if self
+                    .cancelled_codex_turns
+                    .get(&local_tid)
+                    .is_some_and(|turns| turns.contains(&turn_id))
+                {
+                    return;
+                }
+                let has_unconfirmed_cancel = self
+                    .codex_cancelled_unconfirmed_launches
+                    .get(&local_tid)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0;
+                if has_unconfirmed_cancel {
+                    // R-018 race guard: while an aborted `turn/start` RPC reply is still in flight,
+                    // ignore ambiguous `TurnStarted` notifications so an old cancelled turn cannot
+                    // clobber a newly re-submitted turn's `turn_id` before `CodexTurnStarted` confirms it.
+                    let matches_confirmed_active = self.active_turns.get(&local_tid).is_some_and(
+                        |t| !t.turn_id.trim().is_empty() && t.turn_id == turn_id,
+                    );
+                    if !matches_confirmed_active {
+                        return;
+                    }
+                }
+                if let Some(active) = self.active_turns.get(&local_tid)
+                    && !active.turn_id.trim().is_empty()
+                    && active.turn_id != turn_id
+                {
+                    return;
+                }
                 self.codex_hosted_threads.insert(local_tid.clone());
                 self.interrupting_turns.remove(&local_tid);
                 let summary = "Codex 正在执行回合…".to_string();
@@ -7960,6 +8192,20 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                let is_cancelled_turn = self
+                    .cancelled_codex_turns
+                    .get(&local_tid)
+                    .is_some_and(|turns| turns.contains(&turn_id));
+                if let Some(active) = self.active_turns.get(&local_tid) {
+                    let mismatched_turn = !active.turn_id.trim().is_empty()
+                        && !turn_id.trim().is_empty()
+                        && active.turn_id != turn_id;
+                    if is_cancelled_turn || mismatched_turn {
+                        // Stale completion from a previously stopped turn must never clobber a
+                        // newer active turn on the same thread (`R-018`).
+                        return;
+                    }
+                }
                 let finished_turn = self.active_turns.remove(&local_tid);
                 self.compacting_threads.remove(&local_tid);
                 self.interrupting_turns.remove(&local_tid);
@@ -8209,6 +8455,9 @@ impl CoreWorker {
                         });
                     }
                 }
+            }
+            CodexEvent::DynamicToolCallRequested(req) => {
+                self.handle_codex_dynamic_tool_call(*req, now);
             }
             CodexEvent::ServerRequestResolved {
                 thread_id: native_tid,
@@ -8540,6 +8789,19 @@ impl CoreWorker {
             UiCommand::StopTurn { thread_id } => {
                 let active_turn = self.active_turns.remove(&thread_id);
                 let _cancelled_launch = self.pending_turn_launches.cancel(&thread_id);
+                if let Some(ref turn) = active_turn {
+                    if !turn.turn_id.trim().is_empty() {
+                        self.cancelled_codex_turns
+                            .entry(thread_id.clone())
+                            .or_default()
+                            .insert(turn.turn_id.clone());
+                    } else {
+                        *self
+                            .codex_cancelled_unconfirmed_launches
+                            .entry(thread_id.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
                 let active_pi_turn = self.active_pi_turns.remove(&thread_id);
                 // R-014 Note 1: flush in-flight agy streamed thought/text to SQLite BEFORE
                 // removing `active_agy_turns` so partial output before StopTurn is never lost.
@@ -9365,6 +9627,8 @@ fn run_worker_loop(
         native_to_local_thread: HashMap::new(),
         attached_native_threads: HashSet::new(),
         active_turns: HashMap::new(),
+        cancelled_codex_turns: HashMap::new(),
+        codex_cancelled_unconfirmed_launches: HashMap::new(),
         pending_server_requests: HashMap::new(),
         pending_disconnect_checks: HashMap::new(),
         pending_disconnect_retries: HashMap::new(),
@@ -10894,8 +11158,8 @@ mod tests {
                                 &mut w,
                                 serde_json::json!({
                                     "id": 205,
-                                    "method": "item/tool/call",
-                                    "params": { "threadId": "codex-bi-1", "turnId": "turn-1", "callId": "tc", "tool": "dyn", "arguments": {} }
+                                    "method": "account/chatgptAuthTokens/refresh",
+                                    "params": { "reason": "unauthorized" }
                                 }),
                             );
                         } else if msg["id"] == serde_json::json!(204) {
@@ -11194,7 +11458,7 @@ mod tests {
                 CoreEvent::TranscriptItemAppended { item, .. } => {
                     if let TranscriptItem::SystemNotice { content, .. } = item.item
                         && content.contains("-32601")
-                        && content.contains("item/tool/call")
+                        && content.contains("account/chatgptAuthTokens/refresh")
                     {
                         saw_unsupported_notice = true;
                     }
@@ -19609,5 +19873,1165 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_03_concurrent_dual_threads_dynamic_tools_unforgeable_caller_and_thread_read() {
+        use std::io::{BufRead, BufReader, Write};
+
+        use crate::delegation::{DelegationListFilter, DelegationPhase};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui_workbench_m4_03_dual_{}",
+            WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let db_path = dir.join("workbench.sqlite");
+
+        // Pre-seed a finished reference thread in SQLite for `thread_read` verification.
+        let seeded_ref_thread_id = {
+            let mut db = WorkbenchDb::open(&db_path).expect("open db");
+            let now = unix_epoch_ms();
+            let ws = db
+                .open_or_create_project(r"D:\m4-03-dual", now)
+                .expect("project");
+            let ref_thread = db
+                .create_thread(
+                    &ws.id,
+                    "参考历史会话",
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    None,
+                    now,
+                )
+                .expect("create ref thread");
+            db.append_transcript_item(
+                &ref_thread.id,
+                &TranscriptItem::user("u-ref-1", "请总结当前构建状态", "刚刚"),
+                now,
+            )
+            .expect("append user");
+            db.append_transcript_item(
+                &ref_thread.id,
+                &TranscriptItem::assistant(
+                    "a-ref-final",
+                    "构建全绿，137 项单测通过。",
+                    "刚刚",
+                    false,
+                ),
+                now + 1,
+            )
+            .expect("append final assistant");
+            db.append_transcript_item(
+                &ref_thread.id,
+                &TranscriptItem::assistant(
+                    "a-ref-streaming",
+                    "未提交的流式半截文本不应被 result 视图返回",
+                    "刚刚",
+                    true,
+                ),
+                now + 2,
+            )
+            .expect("append streaming assistant");
+            ref_thread.id
+        };
+
+        let dynamic_tools_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let replies_by_id = Arc::new(Mutex::new(HashMap::<String, serde_json::Value>::new()));
+        let (all_replied_tx, all_replied_rx) = flume::bounded::<()>(1);
+        let (both_turns_tx, both_turns_rx) = flume::bounded::<()>(1);
+        let (trigger_calls_tx, trigger_calls_rx) = flume::bounded::<(String, String)>(1);
+
+        let tools_srv = Arc::clone(&dynamic_tools_seen);
+        let replies_srv = Arc::clone(&replies_by_id);
+        let ref_tid_srv = seeded_ref_thread_id.clone();
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let tools = Arc::clone(&tools_srv);
+            let replies = Arc::clone(&replies_srv);
+            let all_tx = all_replied_tx.clone();
+            let both_tx = both_turns_tx.clone();
+            let trigger_rx = trigger_calls_rx.clone();
+            let ref_tid = ref_tid_srv.clone();
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut thread_seq = 0usize;
+                let mut turns_started = 0usize;
+                let mut a_delegation_id: Option<String> = None;
+
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    match msg.get("method").and_then(|v| v.as_str()) {
+                        Some("initialize") => {
+                            assert_eq!(
+                                msg["params"]["capabilities"]["experimentalApi"],
+                                serde_json::json!(true),
+                                "initialize must enable experimentalApi=true"
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "userAgent": "mock-codex/0.167.0",
+                                        "codexHome": "C:\\mock",
+                                        "platformFamily": "windows",
+                                        "platformOs": "windows"
+                                    }
+                                }),
+                            );
+                        }
+                        Some("initialized") => {}
+                        Some("thread/start") => {
+                            thread_seq += 1;
+                            if let Some(arr) = msg["params"]["dynamicTools"].as_array() {
+                                let mut guard = tools.lock().unwrap();
+                                if guard.is_empty() {
+                                    for item in arr {
+                                        if let Some(name) = item["name"].as_str() {
+                                            guard.push(name.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "thread": { "id": format!("native-dual-{thread_seq}") },
+                                        "model": "gpt-6"
+                                    }
+                                }),
+                            );
+                        }
+                        Some("turn/start") => {
+                            turns_started += 1;
+                            let ntid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            let turn_id = if ntid == "native-dual-1" {
+                                "turn-dual-a"
+                            } else {
+                                "turn-dual-b"
+                            };
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "turn": { "id": turn_id, "status": "inProgress", "items": [] }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": {
+                                        "threadId": ntid,
+                                        "turn": { "id": turn_id, "status": "inProgress", "items": [] }
+                                    }
+                                }),
+                            );
+                            if turns_started == 2 {
+                                let _ = both_tx.try_send(());
+                                if let Ok((tid_a, tid_b)) =
+                                    trigger_rx.recv_timeout(Duration::from_secs(5))
+                                {
+                                    // Fire concurrent item/tool/call requests across BOTH threads.
+                                    // Thread A attempts to spoof Thread B's caller identity in `arguments`.
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "id": "dual-call-a-start",
+                                            "method": "item/tool/call",
+                                            "params": {
+                                                "threadId": "native-dual-1",
+                                                "turnId": "turn-dual-a",
+                                                "callId": "call-a-1",
+                                                "tool": "delegate_start",
+                                                "arguments": {
+                                                    "request_id": "shared-req-01",
+                                                    "prompt": "thread A task",
+                                                    "harness": "codex",
+                                                    "caller_thread_id": tid_b,
+                                                    "caller_principal": format!("codex:{tid_b}"),
+                                                    "parent_thread_id": tid_b
+                                                }
+                                            }
+                                        }),
+                                    );
+                                    // Thread B uses the EXACT SAME `request_id` with a different payload:
+                                    // must isolate cleanly under Thread B's caller_principal (zero collision!).
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "id": "dual-call-b-start",
+                                            "method": "item/tool/call",
+                                            "params": {
+                                                "threadId": "native-dual-2",
+                                                "turnId": "turn-dual-b",
+                                                "callId": "call-b-1",
+                                                "tool": "delegate_start",
+                                                "arguments": {
+                                                    "request_id": "shared-req-01",
+                                                    "prompt": "thread B completely different task",
+                                                    "harness": "pi",
+                                                    "caller_thread_id": tid_a
+                                                }
+                                            }
+                                        }),
+                                    );
+                                    // Thread B reads the seeded reference thread's finalized result.
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "id": "dual-call-b-read",
+                                            "method": "item/tool/call",
+                                            "params": {
+                                                "threadId": "native-dual-2",
+                                                "turnId": "turn-dual-b",
+                                                "callId": "call-b-2",
+                                                "tool": "thread_read",
+                                                "arguments": {
+                                                    "thread_id": ref_tid,
+                                                    "view": "result"
+                                                }
+                                            }
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                        None if msg.get("id").is_some() => {
+                            let key = msg["id"].as_str().unwrap_or("").to_string();
+                            if key == "dual-call-a-start"
+                                && let Some(txt) =
+                                    msg["result"]["contentItems"][0]["text"].as_str()
+                                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(txt)
+                                && let Some(del_id) = parsed["delegation"]["id"].as_str()
+                            {
+                                a_delegation_id = Some(del_id.to_string());
+                                // Thread B tries to snoop Thread A's delegation_id -> must get 403!
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": "dual-call-b-snoop",
+                                        "method": "item/tool/call",
+                                        "params": {
+                                            "threadId": "native-dual-2",
+                                            "turnId": "turn-dual-b",
+                                            "callId": "call-b-3",
+                                            "tool": "delegate_status",
+                                            "arguments": { "delegation_id": del_id }
+                                        }
+                                    }),
+                                );
+                            }
+                            let mut map = replies.lock().unwrap();
+                            map.insert(key, msg);
+                            if map.len() >= 4 && a_delegation_id.is_some() {
+                                let _ = all_tx.try_send(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\m4-03-dual".into(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event
+            {
+                break project.id;
+            }
+        };
+
+        // Start Thread A and Thread B concurrently on the single shared Codex process.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "run thread A".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let tid_a = loop {
+            if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event
+            {
+                break thread.id;
+            }
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: None,
+                content: "run thread B".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let tid_b = loop {
+            if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event
+            {
+                break thread.id;
+            }
+        };
+        assert_ne!(tid_a, tid_b);
+
+        both_turns_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("both concurrent turns started");
+        // Wait until both threads record their actual `native_session_id` mapping and reach Running.
+        let mut running_seen = HashSet::new();
+        let mut native_to_local = HashMap::<String, String>::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (running_seen.len() < 2 || native_to_local.len() < 2) && Instant::now() < deadline {
+            if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(100)) {
+                assert!(guard.accept_seq(ev.seq));
+                match ev.event {
+                    CoreEvent::NativeSessionUpdated {
+                        thread_id,
+                        native_session_id: Some(native_id),
+                    } => {
+                        native_to_local.insert(native_id, thread_id);
+                    }
+                    CoreEvent::ThreadStateUpdated {
+                        thread_id,
+                        state: ThreadRunState::Running { .. },
+                        ..
+                    } => {
+                        running_seen.insert(thread_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(running_seen.len(), 2, "both threads must reach Running");
+        let owner_of_native_1 = native_to_local
+            .get("native-dual-1")
+            .cloned()
+            .expect("native-dual-1 mapped");
+        let owner_of_native_2 = native_to_local
+            .get("native-dual-2")
+            .cloned()
+            .expect("native-dual-2 mapped");
+        assert_ne!(owner_of_native_1, owner_of_native_2);
+
+        trigger_calls_tx
+            .send((owner_of_native_1.clone(), owner_of_native_2.clone()))
+            .expect("trigger concurrent tool calls");
+        all_replied_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("all 4 dynamic tool calls must complete without deadlock");
+
+        assert_eq!(
+            *dynamic_tools_seen.lock().unwrap(),
+            vec!["delegate_start", "delegate_status", "thread_read"]
+        );
+
+        let replies = replies_by_id.lock().unwrap();
+        let parse_body = |id: &str| -> (bool, serde_json::Value) {
+            let reply = replies.get(id).expect("missing reply");
+            let success = reply["result"]["success"].as_bool().unwrap();
+            let text = reply["result"]["contentItems"][0]["text"].as_str().unwrap();
+            (success, serde_json::from_str(text).unwrap())
+        };
+
+        // 1. native-dual-1's spoofed caller_thread_id=owner_of_native_2 MUST be ignored; bound strictly to owner_of_native_1!
+        let (ok_a, body_a) = parse_body("dual-call-a-start");
+        assert!(ok_a, "thread A delegate_start must succeed: {body_a}");
+        assert_eq!(
+            body_a["caller_thread_id"],
+            serde_json::json!(owner_of_native_1)
+        );
+        assert_eq!(
+            body_a["caller_principal"],
+            serde_json::json!(format!("codex:{owner_of_native_1}"))
+        );
+        assert_eq!(
+            body_a["delegation"]["parent_thread_id"],
+            serde_json::json!(owner_of_native_1)
+        );
+        assert_eq!(
+            body_a["delegation"]["caller_principal"],
+            serde_json::json!(format!("codex:{owner_of_native_1}"))
+        );
+
+        // 2. native-dual-2's identical request_id isolates cleanly under owner_of_native_2 with zero cross-talk!
+        let (ok_b, body_b) = parse_body("dual-call-b-start");
+        assert!(ok_b, "thread B delegate_start must succeed: {body_b}");
+        assert_eq!(
+            body_b["caller_thread_id"],
+            serde_json::json!(owner_of_native_2)
+        );
+        assert_eq!(
+            body_b["delegation"]["caller_principal"],
+            serde_json::json!(format!("codex:{owner_of_native_2}"))
+        );
+        assert_ne!(body_a["delegation"]["id"], body_b["delegation"]["id"]);
+
+        // 3. Thread B's `thread_read` returns the finalized assistant result, excluding streaming draft.
+        let (ok_read, body_read) = parse_body("dual-call-b-read");
+        assert!(ok_read, "thread_read must succeed: {body_read}");
+        assert_eq!(body_read["thread_id"], serde_json::json!(seeded_ref_thread_id));
+        assert_eq!(
+            body_read["result"]["content"],
+            serde_json::json!("构建全绿，137 项单测通过。")
+        );
+
+        // 4. Thread B snooping Thread A's delegation_id is rejected with 403.
+        let (ok_snoop, body_snoop) = parse_body("dual-call-b-snoop");
+        assert!(!ok_snoop, "cross-thread delegation snoop must fail");
+        assert_eq!(body_snoop["status_code"], serde_json::json!(403));
+
+        // Verify persisted SQLite state via dedicated oneshot ControlClient.
+        let listed = handle
+            .control()
+            .list_delegations(DelegationListFilter::default())
+            .expect("list delegations");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|d| d.phase == DelegationPhase::Registered));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        use crate::delegation::DelegationListFilter;
+
+        let (turn1_inflight_tx, turn1_inflight_rx) = flume::bounded::<()>(1);
+        let (turn2_inflight_tx, turn2_inflight_rx) = flume::bounded::<()>(1);
+        let (release_race_tx, release_race_rx) = flume::bounded::<()>(1);
+        let (tool_replies_done_tx, tool_replies_done_rx) = flume::bounded::<()>(1);
+        let replies_by_id = Arc::new(Mutex::new(HashMap::<String, serde_json::Value>::new()));
+        let replies_srv = Arc::clone(&replies_by_id);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let t1_tx = turn1_inflight_tx.clone();
+            let t2_tx = turn2_inflight_tx.clone();
+            let rel_rx = release_race_rx.clone();
+            let done_tx = tool_replies_done_tx.clone();
+            let replies = Arc::clone(&replies_srv);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut turn_count = 0usize;
+                let mut turn1_rpc_id: Option<serde_json::Value> = None;
+
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    match msg.get("method").and_then(|v| v.as_str()) {
+                        Some("initialize") => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": msg["id"],
+                                "result": {
+                                    "userAgent": "mock-codex/0.167.0",
+                                    "codexHome": "C:\\mock",
+                                    "platformFamily": "windows",
+                                    "platformOs": "windows"
+                                }
+                            }),
+                        ),
+                        Some("initialized") => {}
+                        Some("thread/start") => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": msg["id"],
+                                "result": {
+                                    "thread": { "id": "native-race-1" },
+                                    "model": "gpt-6"
+                                }
+                            }),
+                        ),
+                        Some("turn/start") => {
+                            turn_count += 1;
+                            if turn_count == 1 {
+                                // Hold turn 1 RPC reply so StopTurn + immediate resend happens mid-flight!
+                                turn1_rpc_id = Some(msg["id"].clone());
+                                let _ = t1_tx.try_send(());
+                            } else {
+                                let turn2_rpc_id = msg["id"].clone();
+                                let _ = t2_tx.try_send(());
+                                let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+
+                                // R-018 narrow race: emit late `turn/started` AND late `item/tool/call`
+                                // for the cancelled old turn BEFORE releasing turn 1 & turn 2 RPC replies!
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": {
+                                            "threadId": "native-race-1",
+                                            "turn": { "id": "turn-cancelled-1", "status": "inProgress", "items": [] }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": "stale-tool-before-confirm",
+                                        "method": "item/tool/call",
+                                        "params": {
+                                            "threadId": "native-race-1",
+                                            "turnId": "turn-cancelled-1",
+                                            "callId": "call-old-1",
+                                            "tool": "delegate_start",
+                                            "arguments": { "request_id": "should-never-exist-1", "prompt": "stale" }
+                                        }
+                                    }),
+                                );
+
+                                // Now reply to old turn 1 (cancelled) and new turn 2 (live).
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": turn1_rpc_id.take().unwrap(),
+                                        "result": {
+                                            "turn": { "id": "turn-cancelled-1", "status": "inProgress", "items": [] }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": turn2_rpc_id,
+                                        "result": {
+                                            "turn": { "id": "turn-live-2", "status": "inProgress", "items": [] }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": {
+                                            "threadId": "native-race-1",
+                                            "turn": { "id": "turn-live-2", "status": "inProgress", "items": [] }
+                                        }
+                                    }),
+                                );
+                                // Also emit late `turn/completed` for cancelled turn 1 -> must NOT kill turn-live-2!
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": "native-race-1",
+                                            "turn": { "id": "turn-cancelled-1", "status": "interrupted", "items": [], "durationMs": 5 }
+                                        }
+                                    }),
+                                );
+                                // Emit a second late tool call from cancelled turn 1 AND a legitimate tool call from live turn 2.
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": "stale-tool-after-confirm",
+                                        "method": "item/tool/call",
+                                        "params": {
+                                            "threadId": "native-race-1",
+                                            "turnId": "turn-cancelled-1",
+                                            "callId": "call-old-2",
+                                            "tool": "delegate_start",
+                                            "arguments": { "request_id": "should-never-exist-2", "prompt": "stale 2" }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": "live-tool-turn-2",
+                                        "method": "item/tool/call",
+                                        "params": {
+                                            "threadId": "native-race-1",
+                                            "turnId": "turn-live-2",
+                                            "callId": "call-live-2",
+                                            "tool": "delegate_start",
+                                            "arguments": { "request_id": "valid-turn-2", "prompt": "live task" }
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        Some("turn/interrupt") => {
+                            send(&mut w, serde_json::json!({ "id": msg["id"], "result": {} }));
+                        }
+                        None if msg.get("id").is_some() => {
+                            let key = msg["id"].as_str().unwrap_or("").to_string();
+                            let mut map = replies.lock().unwrap();
+                            map.insert(key, msg);
+                            if map.len() >= 3 {
+                                let _ = done_tx.try_send(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_in_memory_with_factories(
+            CoreRuntimeConfig::default(),
+            Some(factory),
+            None,
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\m4-03-race".into(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event
+            {
+                break project.id;
+            }
+        };
+
+        // 1. Submit Turn 1 and wait until `turn/start` is in flight (unconfirmed).
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "turn 1 to be stopped mid-flight".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let thread_id = loop {
+            if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event
+            {
+                break thread.id;
+            }
+        };
+        turn1_inflight_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 1 in flight");
+
+        // 2. StopTurn while turn 1 is still unconfirmed, then immediately resend Turn 2!
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: thread_id.clone(),
+            })
+            .unwrap();
+        loop {
+            if matches!(wait_event(&handle, &mut guard).event, CoreEvent::TurnStopped { .. }) {
+                break;
+            }
+        }
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id),
+                content: "turn 2 immediate resend".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        turn2_inflight_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 2 in flight");
+
+        // 3. Release the R-018 race sequence and verify all 3 tool call outcomes.
+        release_race_tx.send(()).unwrap();
+        tool_replies_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("all 3 tool calls answered");
+
+        let replies = replies_by_id.lock().unwrap();
+        let stale1 = &replies["stale-tool-before-confirm"];
+        let stale2 = &replies["stale-tool-after-confirm"];
+        let live2 = &replies["live-tool-turn-2"];
+
+        assert_eq!(stale1["result"]["success"], serde_json::json!(false));
+        assert!(
+            stale1["result"]["contentItems"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("stale_turn_binding"),
+            "late pre-confirm tool call from cancelled turn must be rejected"
+        );
+        assert_eq!(stale2["result"]["success"], serde_json::json!(false));
+        assert!(
+            stale2["result"]["contentItems"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("stale_turn_binding"),
+            "late post-confirm tool call from cancelled turn must be rejected"
+        );
+        assert_eq!(
+            live2["result"]["success"],
+            serde_json::json!(true),
+            "legitimate tool call on turn-live-2 must succeed"
+        );
+
+        // SQLite must contain ONLY the legitimate `valid-turn-2` delegation (zero stale side effects).
+        let delegations = handle
+            .control()
+            .list_delegations(DelegationListFilter::default())
+            .expect("list delegations");
+        assert_eq!(delegations.len(), 1);
+        assert_eq!(delegations[0].request_id, "valid-turn-2");
+
+        handle.shutdown();
+
+        // Direct unit check for stale `connection_generation` rejection in `CoreWorker::handle_codex_dynamic_tool_call`.
+        let (c2s_r, c2s_w) = std::io::pipe().unwrap();
+        let (_s2c_r, s2c_w) = std::io::pipe().unwrap();
+        let client_live = CodexClient::from_io(_s2c_r, c2s_w, None);
+        let live_gen = client_live.connection_generation();
+        let stale_gen = live_gen.saturating_sub(1);
+        assert_ne!(stale_gen, live_gen);
+
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let now = unix_epoch_ms();
+        let ws = db.open_or_create_project(r"D:\stale-gen", now).unwrap();
+        let thr = db
+            .create_thread(&ws.id, "gen-test", HarnessKind::Codex, None, None, None, now)
+            .unwrap();
+        db.update_thread_native_session(&thr.id, Some("native-gen-1"), now)
+            .unwrap();
+
+        let (async_tx, async_rx) = flume::bounded(8);
+        let mut worker = CoreWorker {
+            db,
+            seq_gen: SeqGenerator::new(),
+            subscriptions: EventSubscriptionRegistry::new(),
+            shared: Arc::new(SharedChannelState::default()),
+            async_result_tx: async_tx,
+            async_result_rx: async_rx,
+            pending_turn_launches: PendingTurnLaunchGuard::new(),
+            codex_dispatch_workers: Vec::new(),
+            codex_factory: None,
+            codex_client: Some(client_live),
+            pi_factory: None,
+            agy_factory: None,
+            agy_native_reader: Arc::new(FsAgyNativeStateReader::new(None)),
+            agy_idle_reclaim_timeout: None,
+            agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
+            agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
+            agy_clients: HashMap::new(),
+            agy_session_ids: HashMap::new(),
+            agy_config_options: HashMap::new(),
+            agy_available_models: HashMap::new(),
+            agy_current_modes: HashMap::new(),
+            active_agy_turns: HashMap::new(),
+            agy_aborted_prompt_ids: HashMap::new(),
+            pending_agy_interactions: HashMap::new(),
+            agy_lifecycles: HashMap::new(),
+            agy_last_activity_at: HashMap::new(),
+            agy_auto_reclaim_blocked_kinds: HashMap::new(),
+            agy_reclaim_done_rxs: HashMap::new(),
+            agy_reclaim_workers: HashMap::new(),
+            last_agy_resume_latency_ms: None,
+            last_agy_resumed_session_id: None,
+            agy_background_trackers: HashMap::new(),
+            agy_wake_observers: HashMap::new(),
+            agy_last_emitted_bg_status: HashMap::new(),
+            pi_idle_reclaim_timeout: None,
+            pi_clients: HashMap::new(),
+            pi_catalog: Vec::new(),
+            active_pi_turns: HashMap::new(),
+            next_pi_turn_token: 1,
+            pi_aborted_turn_tokens: HashMap::new(),
+            pi_compacting_threads: HashSet::new(),
+            pi_lifecycles: HashMap::new(),
+            pi_last_activity_at: HashMap::new(),
+            pi_auto_reclaim_blocked_kinds: HashMap::new(),
+            pi_reclaim_done_rxs: HashMap::new(),
+            pi_reclaim_workers: HashMap::new(),
+            last_pi_resume_latency_ms: None,
+            last_pi_resumed_session_id: None,
+            pending_pi_interactions: HashMap::new(),
+            codex_lifecycle: ProcessLifecycleQueue::new(),
+            codex_hosted_threads: HashSet::new(),
+            compacting_threads: HashSet::new(),
+            interrupting_turns: HashMap::new(),
+            active_background_tasks: HashMap::new(),
+            reclaim_done_rx: None,
+            reclaim_worker: None,
+            last_resume_latency_ms: None,
+            last_resumed_session_id: None,
+            native_to_local_thread: HashMap::from([("native-gen-1".into(), thr.id.clone())]),
+            attached_native_threads: HashSet::new(),
+            active_turns: HashMap::from([(
+                thr.id.clone(),
+                ActiveCodexTurn {
+                    connection_generation: live_gen,
+                    launch_id: 1,
+                    native_thread_id: "native-gen-1".into(),
+                    turn_id: "turn-1".into(),
+                    prompt_text: "hi".into(),
+                    model_id: None,
+                    thinking_level: None,
+                    started_at: Instant::now(),
+                    last_elapsed_secs: 0,
+                    last_action_summary: String::new(),
+                    turn_metrics: TurnMetrics::empty(),
+                    in_flight_text: HashMap::new(),
+                    in_flight_reasoning: HashMap::new(),
+                    in_flight_tool_output: HashMap::new(),
+                    pending_file_previews: HashMap::new(),
+                    confirmed_file_changes: Vec::new(),
+                },
+            )]),
+            cancelled_codex_turns: HashMap::new(),
+            codex_cancelled_unconfirmed_launches: HashMap::new(),
+            pending_server_requests: HashMap::new(),
+            pending_disconnect_checks: HashMap::new(),
+            pending_disconnect_retries: HashMap::new(),
+            last_completed_turn_ids: HashMap::new(),
+            memory_sampler: ProcessTreeSampler::new(),
+            last_memory_sample_at: Instant::now(),
+            notice_seq: 0,
+        };
+
+        worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(
+            CodexDynamicToolCallRequest {
+                connection_generation: stale_gen,
+                request_id: serde_json::json!("old-gen-call"),
+                request_key: "s:old-gen-call".into(),
+                thread_id: "native-gen-1".into(),
+                turn_id: "turn-1".into(),
+                call_id: "call-old-gen".into(),
+                namespace: None,
+                tool: "delegate_start".into(),
+                arguments: serde_json::json!({
+                    "request_id": "stale-gen-should-drop",
+                    "prompt": "must not persist"
+                }),
+            },
+        )));
+
+        let persisted = list_delegations(&worker.db, &DelegationListFilter::default()).unwrap();
+        assert!(
+            persisted.is_empty(),
+            "stale connection_generation tool call must be dropped with zero DB side effects"
+        );
+
+        drop(s2c_w);
+        worker.shutdown_codex();
+        let mut written = String::new();
+        let mut br = BufReader::new(c2s_r);
+        let _ = br.read_to_string(&mut written);
+        assert!(
+            written.is_empty(),
+            "stale connection_generation callback must not write anything to live connection pipe: {written}"
+        );
+    }
+
+    #[test]
+    fn m4_03_codex_cold_resume_preserves_dynamic_tools_without_resending_specs() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resume_had_dynamic_tools = Arc::new(Mutex::new(false));
+        let post_resume_reply = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let (done_tx, done_rx) = flume::bounded::<()>(1);
+
+        let spawn_f = Arc::clone(&spawn_count);
+        let resume_tools_f = Arc::clone(&resume_had_dynamic_tools);
+        let reply_f = Arc::clone(&post_resume_reply);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let instance = spawn_f.fetch_add(1, Ordering::SeqCst) + 1;
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let resume_tools = Arc::clone(&resume_tools_f);
+            let reply_slot = Arc::clone(&reply_f);
+            let done = done_tx.clone();
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    match msg.get("method").and_then(|v| v.as_str()) {
+                        Some("initialize") => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": msg["id"],
+                                "result": {
+                                    "userAgent": "mock-codex/0.167.0",
+                                    "codexHome": "C:\\mock",
+                                    "platformFamily": "windows",
+                                    "platformOs": "windows"
+                                }
+                            }),
+                        ),
+                        Some("initialized") => {}
+                        Some("thread/start") => {
+                            assert_eq!(instance, 1, "only instance 1 should call thread/start");
+                            assert!(
+                                msg["params"]["dynamicTools"]
+                                    .as_array()
+                                    .is_some_and(|a| a.len() == 3),
+                                "initial thread/start must register default dynamicTools"
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": { "thread": { "id": "native-cold-1" }, "model": "gpt-6" }
+                                }),
+                            );
+                        }
+                        Some("thread/resume") => {
+                            assert_eq!(instance, 2, "instance 2 must cold-resume existing native session");
+                            *resume_tools.lock().unwrap() =
+                                msg["params"].get("dynamicTools").is_some();
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": { "thread": { "id": "native-cold-1" }, "model": "gpt-6" }
+                                }),
+                            );
+                        }
+                        Some("turn/start") => {
+                            let turn_id = format!("turn-inst-{instance}");
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": { "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": {
+                                        "threadId": "native-cold-1",
+                                        "turn": { "id": turn_id, "status": "inProgress", "items": [] }
+                                    }
+                                }),
+                            );
+                            if instance == 1 {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": "call-inst-1",
+                                        "method": "item/tool/call",
+                                        "params": {
+                                            "threadId": "native-cold-1",
+                                            "turnId": "turn-inst-1",
+                                            "callId": "c-inst-1",
+                                            "tool": "delegate_start",
+                                            "arguments": {
+                                                "request_id": "cold-survive-01",
+                                                "prompt": "persisted before restart"
+                                            }
+                                        }
+                                    }),
+                                );
+                            } else {
+                                // After cold resume, model invokes `delegate_status` to read back the delegation!
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": "call-inst-2",
+                                        "method": "item/tool/call",
+                                        "params": {
+                                            "threadId": "native-cold-1",
+                                            "turnId": "turn-inst-2",
+                                            "callId": "c-inst-2",
+                                            "tool": "delegate_status",
+                                            "arguments": { "request_id": "cold-survive-01" }
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        None if msg.get("id") == Some(&serde_json::json!("call-inst-1")) => {
+                            assert_eq!(msg["result"]["success"], serde_json::json!(true));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "native-cold-1",
+                                        "turn": { "id": "turn-inst-1", "status": "completed", "items": [], "durationMs": 20 }
+                                    }
+                                }),
+                            );
+                        }
+                        None if msg.get("id") == Some(&serde_json::json!("call-inst-2")) => {
+                            *reply_slot.lock().unwrap() = Some(msg);
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "native-cold-1",
+                                        "turn": { "id": "turn-inst-2", "status": "completed", "items": [], "durationMs": 20 }
+                                    }
+                                }),
+                            );
+                            let _ = done.try_send(());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_in_memory_with_factories(
+            CoreRuntimeConfig::default(),
+            Some(factory),
+            None,
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\m4-03-cold".into(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event
+            {
+                break project.id;
+            }
+        };
+
+        // Turn 1 on Codex process generation 1: registers tools and runs `delegate_start`.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "turn 1".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let mut local_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+
+        // Reclaim idle Codex process (simulates full process restart).
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Codex,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.phase == ReclaimPhase::Reclaimed
+            {
+                break;
+            }
+        }
+
+        // Turn 2 on Codex process generation 2: cold-resumes without re-sending dynamicTools,
+        // and still handles `item/tool/call` (`delegate_status`) cleanly.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid),
+                content: "turn 2 after cold resume".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("post-resume dynamic tool call must complete");
+
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+        assert!(
+            !*resume_had_dynamic_tools.lock().unwrap(),
+            "thread/resume must not re-send dynamicTools"
+        );
+        let reply = post_resume_reply
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("post-resume reply captured");
+        assert_eq!(reply["result"]["success"], serde_json::json!(true));
+        let body: serde_json::Value =
+            serde_json::from_str(reply["result"]["contentItems"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            body["delegation"]["request_id"],
+            serde_json::json!("cold-survive-01")
+        );
+
+        handle.shutdown();
     }
 }
