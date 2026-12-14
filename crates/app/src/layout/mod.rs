@@ -15,8 +15,10 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use workbench_core::command::{
-    CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, EventSeqGuard, UiCommand,
+    CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    EventSeqGuard, UiCommand,
 };
+use workbench_core::control::SubscriberFrame;
 use workbench_core::layout::{
     LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
@@ -327,17 +329,39 @@ impl WorkbenchShell {
             }))
         };
 
-        // Event-driven async bridge consuming CoreRuntime SequencedEvents with zero idle polling.
+        // Event-driven async bridge consuming an explicit CoreRuntime subscription with zero
+        // idle polling and automatic snapshot resynchronization upon `Lagged` backpressure.
         let core_event_task = core_handle.as_ref().map(|handle| {
-            let rx = handle.clone_receiver();
+            let rx = handle.subscribe_events(DEFAULT_EVENT_CHANNEL_CAPACITY);
             cx.spawn_in(window, async move |weak, cx| {
                 while let Some(first) = rx.recv_async().await {
-                    let mut batch = Vec::with_capacity(8);
-                    batch.push(first);
-                    batch.extend(rx.drain_ready());
+                    let mut frames = Vec::with_capacity(8);
+                    frames.push(first);
+                    frames.extend(rx.drain_ready());
+
+                    let mut batch = Vec::with_capacity(frames.len());
+                    let mut needs_resync = false;
+                    for frame in frames {
+                        match frame {
+                            SubscriberFrame::Event(ev) => batch.push(ev),
+                            SubscriberFrame::Lagged { .. } => {
+                                needs_resync = true;
+                            }
+                        }
+                    }
+                    if needs_resync {
+                        rx.ack_resync();
+                    }
 
                     let alive = weak.update_in(cx, |this, window, cx| {
-                        this.apply_sequenced_event_batch(batch, window, cx);
+                        if !batch.is_empty() {
+                            this.apply_sequenced_event_batch(batch, window, cx);
+                        }
+                        if needs_resync && let Some(ref handle) = this.core_handle {
+                            let _ = handle.try_send(UiCommand::LoadInitialState {
+                                thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+                            });
+                        }
                     });
                     if alive.is_err() {
                         return;

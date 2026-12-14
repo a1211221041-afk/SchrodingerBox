@@ -13,12 +13,12 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use flume::{Receiver, Sender, TrySendError};
+use flume::{Receiver, Selector, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -36,12 +36,18 @@ use crate::theme::ToolCategory;
 
 /// Bounded outbound JSON-RPC line queue capacity.
 pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 256;
+/// Bounded high-priority outbound bidirectional reply queue capacity (tool calls & server requests).
+pub const DEFAULT_REPLY_QUEUE_CAPACITY: usize = 256;
 /// Bounded inbound projected event queue capacity.
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 1024;
 /// Default RPC request timeout.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reliable write timeout for bidirectional server-request / tool-call replies.
+const SERVER_REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Number of recent stderr lines retained for diagnostics without risking pipe deadlock.
 const MAX_STDERR_LINES: usize = 32;
+/// Monotonic process/connection generation counter for Codex clients (`M4-01`).
+static NEXT_CODEX_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Launch specification for a `codex app-server` subprocess (real binary or test fixture).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1680,14 +1686,255 @@ enum WriterCommand {
     Shutdown,
 }
 
+enum WriterInput {
+    Reply(Result<String, flume::RecvError>),
+    Command(Result<WriterCommand, flume::RecvError>),
+}
+
+/// Cloneable, thread-safe RPC handle detached from [`CodexClient`] process ownership.
+///
+/// Allows background I/O tasks to execute `thread/start`, `thread/resume`, `turn/start`,
+/// and reliable bidirectional `ServerRequest` / tool-call replies without blocking the
+/// single-threaded `CoreWorker` event loop (`M4-01`).
+#[derive(Clone)]
+pub struct CodexRpcHandle {
+    connection_generation: u64,
+    writer_tx: Sender<WriterCommand>,
+    reply_tx: Sender<String>,
+    pending: PendingRpcMap,
+    pending_server_requests: PendingServerRequestMap,
+    next_id: Arc<AtomicI64>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl CodexRpcHandle {
+    /// Monotonic generation identifying the underlying `codex app-server` connection instance.
+    pub const fn connection_generation(&self) -> u64 {
+        self.connection_generation
+    }
+
+    pub fn recent_stderr(&self) -> Vec<String> {
+        self.stderr_lines
+            .lock()
+            .map(|guard| guard.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, HarnessError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (resp_tx, resp_rx) = flume::bounded(1);
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| HarnessError::new("pending rpc map poisoned"))?;
+            map.insert(id, resp_tx);
+        }
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let line = serde_json::to_string(&payload)
+            .map_err(|e| HarnessError::new(format!("serialize rpc request failed: {e}")))?;
+
+        if let Err(err) = self
+            .writer_tx
+            .send_timeout(WriterCommand::Line(line), Duration::from_secs(2))
+        {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+            return Err(HarnessError::new(format!(
+                "failed to enqueue rpc request '{method}': {err}"
+            )));
+        }
+
+        match resp_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(flume::RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                Err(HarnessError::new(format!(
+                    "JSON-RPC request '{method}' (id={id}) timed out after {}ms",
+                    timeout.as_millis()
+                )))
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                let stderr = self.recent_stderr();
+                let suffix = if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | stderr: {}", stderr.join(" ; "))
+                };
+                Err(HarnessError::new(format!(
+                    "codex transport closed while awaiting '{method}'{suffix}"
+                )))
+            }
+        }
+    }
+
+    pub fn thread_start(
+        &self,
+        req: &ThreadStartRequest,
+    ) -> Result<ThreadStartResult, HarnessError> {
+        let mut params = serde_json::Map::new();
+        if let Some(ref cwd) = req.cwd {
+            params.insert("cwd".to_string(), Value::String(cwd.clone()));
+        }
+        if let Some(ref model) = req.model {
+            params.insert("model".to_string(), Value::String(model.clone()));
+        }
+        if let Some(ref policy) = req.approval_policy {
+            params.insert("approvalPolicy".to_string(), Value::String(policy.clone()));
+        }
+        if let Some(ref sandbox) = req.sandbox {
+            params.insert("sandbox".to_string(), Value::String(sandbox.clone()));
+        }
+
+        let value = self.request("thread/start", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let thread_id = value
+            .get("thread")
+            .and_then(|t| str_field(t, "id"))
+            .ok_or_else(|| {
+                HarnessError::new(format!("thread/start response missing thread.id: {value}"))
+            })?;
+        Ok(ThreadStartResult {
+            thread_id,
+            model: str_field(&value, "model"),
+            cwd: str_field(&value, "cwd"),
+            reasoning_effort: str_field(&value, "reasoningEffort"),
+            raw: value,
+        })
+    }
+
+    pub fn thread_resume(
+        &self,
+        req: &ThreadResumeRequest,
+    ) -> Result<ThreadResumeResult, HarnessError> {
+        let mut params = serde_json::Map::new();
+        params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
+        params.insert("excludeTurns".to_string(), Value::Bool(req.exclude_turns));
+        if let Some(ref cwd) = req.cwd {
+            params.insert("cwd".to_string(), Value::String(cwd.clone()));
+        }
+        if let Some(ref model) = req.model {
+            params.insert("model".to_string(), Value::String(model.clone()));
+        }
+
+        let value = self.request("thread/resume", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let thread_id = value
+            .get("thread")
+            .and_then(|t| str_field(t, "id"))
+            .unwrap_or_else(|| req.thread_id.clone());
+        Ok(ThreadResumeResult {
+            thread_id,
+            model: str_field(&value, "model"),
+            cwd: str_field(&value, "cwd"),
+            reasoning_effort: str_field(&value, "reasoningEffort"),
+            raw: value,
+        })
+    }
+
+    pub fn turn_start(&self, req: &TurnStartRequest) -> Result<TurnStartResult, HarnessError> {
+        let mut params = serde_json::Map::new();
+        params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
+        params.insert(
+            "input".to_string(),
+            json!([{
+                "type": "text",
+                "text": req.input_text,
+                "text_elements": []
+            }]),
+        );
+        if let Some(ref model) = req.model {
+            params.insert("model".to_string(), Value::String(model.clone()));
+        }
+        if let Some(ref effort) = req.effort {
+            params.insert("effort".to_string(), Value::String(effort.clone()));
+        }
+        if let Some(ref cwd) = req.cwd {
+            params.insert("cwd".to_string(), Value::String(cwd.clone()));
+        }
+
+        let value = self.request("turn/start", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let turn = value.get("turn").unwrap_or(&Value::Null);
+        let turn_id = str_field(turn, "id").ok_or_else(|| {
+            HarnessError::new(format!("turn/start response missing turn.id: {value}"))
+        })?;
+        let status = str_field(turn, "status").unwrap_or_else(|| "inProgress".to_string());
+        Ok(TurnStartResult {
+            turn_id,
+            status,
+            raw: value,
+        })
+    }
+
+    pub fn turn_interrupt(&self, thread_id: &str, turn_id: &str) -> Result<(), HarnessError> {
+        let _ = self.request(
+            "turn/interrupt",
+            json!({
+                "threadId": thread_id,
+                "turnId": turn_id,
+            }),
+            Duration::from_secs(10),
+        )?;
+        Ok(())
+    }
+
+    /// Reliably enqueues a JSON-RPC reply on the dedicated high-priority bidirectional reply
+    /// channel so tool/server-request responses are never silently dropped by `try_send`.
+    pub fn reply_raw_server_request(
+        &self,
+        request_id: &Value,
+        response: ServerRequestResponse,
+    ) -> Result<(), HarnessError> {
+        let encoded = encode_server_request_reply(request_id, response)?;
+        self.reply_tx
+            .send_timeout(encoded, SERVER_REPLY_SEND_TIMEOUT)
+            .map_err(|err| {
+                HarnessError::new(format!(
+                    "failed to send bidirectional server request reply: {err}"
+                ))
+            })
+    }
+
+    pub fn reply_server_request(
+        &self,
+        request_key: &str,
+        response: ServerRequestResponse,
+    ) -> Result<bool, HarnessError> {
+        let Some(raw_id) = self
+            .pending_server_requests
+            .lock()
+            .map_err(|_| HarnessError::new("pending server request map poisoned"))?
+            .remove(request_key)
+        else {
+            return Ok(false);
+        };
+        self.reply_raw_server_request(&raw_id, response)?;
+        Ok(true)
+    }
+}
+
 /// Non-blocking line-delimited JSON-RPC 2.0 stdio client for `codex app-server --stdio`.
 pub struct CodexClient {
+    connection_generation: u64,
     process: Option<ManagedProcessTree>,
     writer_tx: Option<Sender<WriterCommand>>,
+    reply_tx: Option<Sender<String>>,
     event_rx: Receiver<CodexEvent>,
     pending: PendingRpcMap,
     pending_server_requests: PendingServerRequestMap,
-    next_id: AtomicI64,
+    next_id: Arc<AtomicI64>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
     writer_thread: Option<JoinHandle<()>>,
@@ -1776,10 +2023,14 @@ impl CodexClient {
         W: Write + Send + 'static,
         E: Read + Send + 'static,
     {
+        let connection_generation =
+            NEXT_CODEX_CONNECTION_GENERATION.fetch_add(1, Ordering::Relaxed);
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
+        let (reply_tx, reply_rx) = flume::bounded::<String>(DEFAULT_REPLY_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<CodexEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
+        let next_id = Arc::new(AtomicI64::new(1));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_thread = stderr.map(|err_stream| {
@@ -1814,17 +2065,60 @@ impl CodexClient {
             .name("codex-stdio-writer".to_string())
             .spawn(move || {
                 let mut bw = BufWriter::new(writer);
-                while let Ok(cmd) = writer_rx.recv() {
-                    match cmd {
-                        WriterCommand::Line(line) => {
-                            if bw.write_all(line.as_bytes()).is_err()
-                                || bw.write_all(b"\n").is_err()
-                                || bw.flush().is_err()
-                            {
+                let write_line = |bw: &mut BufWriter<W>, line: &str| -> bool {
+                    bw.write_all(line.as_bytes()).is_ok()
+                        && bw.write_all(b"\n").is_ok()
+                        && bw.flush().is_ok()
+                };
+                loop {
+                    // Always drain high-priority bidirectional tool/server replies first so
+                    // inbound `ServerRequest` / `item/tool/call` responses cannot be starved
+                    // by outbound request bursts.
+                    let mut reply_closed = false;
+                    while let Ok(line) = reply_rx.try_recv() {
+                        if !write_line(&mut bw, &line) {
+                            return;
+                        }
+                    }
+                    if reply_rx.is_disconnected() {
+                        reply_closed = true;
+                    }
+
+                    let input = if reply_closed {
+                        WriterInput::Command(writer_rx.recv())
+                    } else {
+                        Selector::new()
+                            .recv(&reply_rx, WriterInput::Reply)
+                            .recv(&writer_rx, WriterInput::Command)
+                            .wait()
+                    };
+
+                    match input {
+                        WriterInput::Reply(Ok(line)) => {
+                            if !write_line(&mut bw, &line) {
                                 break;
                             }
                         }
-                        WriterCommand::Shutdown => break,
+                        WriterInput::Reply(Err(_)) => {
+                            if writer_rx.is_disconnected() {
+                                break;
+                            }
+                        }
+                        WriterInput::Command(Ok(WriterCommand::Line(line))) => {
+                            if !write_line(&mut bw, &line) {
+                                break;
+                            }
+                        }
+                        WriterInput::Command(Ok(WriterCommand::Shutdown))
+                        | WriterInput::Command(Err(_)) => {
+                            // Drain any remaining queued bidirectional replies before exit.
+                            while let Ok(line) = reply_rx.try_recv() {
+                                if !write_line(&mut bw, &line) {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             })
@@ -1832,7 +2126,7 @@ impl CodexClient {
 
         let reader_pending = Arc::clone(&pending);
         let reader_pending_srv = Arc::clone(&pending_server_requests);
-        let reader_writer_tx = writer_tx.clone();
+        let reader_reply_tx = reply_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
             .name("codex-stdio-reader".to_string())
@@ -1841,7 +2135,7 @@ impl CodexClient {
                     reader,
                     reader_pending,
                     reader_pending_srv,
-                    reader_writer_tx,
+                    reader_reply_tx,
                     event_tx,
                     reader_stderr,
                     server_request_handler,
@@ -1850,17 +2144,44 @@ impl CodexClient {
             .expect("failed to spawn codex-stdio-reader thread");
 
         Self {
+            connection_generation,
             process,
             writer_tx: Some(writer_tx),
+            reply_tx: Some(reply_tx),
             event_rx,
             pending,
             pending_server_requests,
-            next_id: AtomicI64::new(1),
+            next_id,
             stderr_lines,
             reader_thread: Some(reader_thread),
             writer_thread: Some(writer_thread),
             stderr_thread,
         }
+    }
+
+    /// Monotonic generation uniquely identifying this `codex app-server` connection instance.
+    pub const fn connection_generation(&self) -> u64 {
+        self.connection_generation
+    }
+
+    /// Returns a cloneable [`CodexRpcHandle`] for non-blocking background RPC & bidirectional
+    /// tool/server-request replies (`M4-01`).
+    pub fn rpc_handle(&self) -> Result<CodexRpcHandle, HarnessError> {
+        let Some(ref writer_tx) = self.writer_tx else {
+            return Err(HarnessError::new("codex stdio client is shut down"));
+        };
+        let Some(ref reply_tx) = self.reply_tx else {
+            return Err(HarnessError::new("codex stdio client reply channel is shut down"));
+        };
+        Ok(CodexRpcHandle {
+            connection_generation: self.connection_generation,
+            writer_tx: writer_tx.clone(),
+            reply_tx: reply_tx.clone(),
+            pending: Arc::clone(&self.pending),
+            pending_server_requests: Arc::clone(&self.pending_server_requests),
+            next_id: Arc::clone(&self.next_id),
+            stderr_lines: Arc::clone(&self.stderr_lines),
+        })
     }
 
     /// Receiver of projected inbound [`CodexEvent`] notifications.
@@ -1970,7 +2291,7 @@ impl CodexClient {
     }
 
     /// Atomically consumes `request_key` from `pending_server_requests` and writes the JSON-RPC
-    /// 2.0 response frame to `codex app-server` strictly once.
+    /// 2.0 response frame to `codex app-server` strictly once over the dedicated reply channel.
     ///
     /// Returns `Ok(true)` if a response was sent, or `Ok(false)` if `request_key` was already
     /// answered, resolved by the server, or cleared.
@@ -1987,11 +2308,11 @@ impl CodexClient {
         else {
             return Ok(false);
         };
-        let Some(ref tx) = self.writer_tx else {
+        let Some(ref tx) = self.reply_tx else {
             return Err(HarnessError::new("codex stdio client is shut down"));
         };
         let encoded = encode_server_request_reply(&raw_id, response)?;
-        tx.send_timeout(WriterCommand::Line(encoded), Duration::from_secs(2))
+        tx.send_timeout(encoded, SERVER_REPLY_SEND_TIMEOUT)
             .map_err(|err| {
                 HarnessError::new(format!(
                     "failed to send server request reply for '{request_key}': {err}"
@@ -2233,6 +2554,9 @@ impl CodexClient {
         // receives stdin EOF promptly, but never block indefinitely on `writer_thread.join()`
         // before tearing down the Job Object (a wedged child that stops reading stdin can
         // block the writer's pipe write).
+        if let Some(tx) = self.reply_tx.take() {
+            drop(tx);
+        }
         if let Some(tx) = self.writer_tx.take() {
             let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(50));
             drop(tx);
@@ -2328,7 +2652,7 @@ fn run_reader_loop<R: Read>(
     reader: R,
     pending: PendingRpcMap,
     pending_server_requests: PendingServerRequestMap,
-    writer_tx: Sender<WriterCommand>,
+    reply_tx: Sender<String>,
     event_tx: Sender<CodexEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     server_request_handler: Option<ServerRequestHandler>,
@@ -2372,7 +2696,7 @@ fn run_reader_loop<R: Read>(
             if let Some(ref handler) = server_request_handler {
                 let reply = handler(&request_id, method_name, &params);
                 if let Ok(encoded) = encode_server_request_reply(&request_id, reply) {
-                    let _ = writer_tx.try_send(WriterCommand::Line(encoded));
+                    send_reply_reliable(&reply_tx, encoded);
                 }
                 continue;
             }
@@ -2404,7 +2728,7 @@ fn run_reader_loop<R: Read>(
                         data: None,
                     };
                     if let Ok(encoded) = encode_server_request_reply(&request_id, reply) {
-                        let _ = writer_tx.try_send(WriterCommand::Line(encoded));
+                        send_reply_reliable(&reply_tx, encoded);
                     }
                 }
             }
@@ -2470,6 +2794,10 @@ fn run_reader_loop<R: Read>(
             recent_stderr,
         },
     );
+}
+
+fn send_reply_reliable(reply_tx: &Sender<String>, encoded: String) {
+    let _ = reply_tx.send_timeout(encoded, SERVER_REPLY_SEND_TIMEOUT);
 }
 
 fn send_event_nonblocking(tx: &Sender<CodexEvent>, event: CodexEvent) {
@@ -3972,5 +4300,147 @@ mod tests {
             alive_after.is_empty(),
             "Job Object must have 0 alive child processes after shutdown, got {alive_after:?}"
         );
+    }
+
+    #[test]
+    fn m4_01_bidirectional_tool_reply_channel_delivers_all_replies_under_outbound_burst() {
+        let total_tool_calls = 32_usize;
+        let total_outbound_requests = 48_usize;
+
+        let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("s2c pipe");
+
+        let tool_replies_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tool_replies_srv = Arc::clone(&tool_replies_seen);
+
+        let server_thread = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut writer = s2c_write;
+            let mut line = String::new();
+            let mut tool_calls_sent = false;
+            let mut outbound_replied = 0usize;
+
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg.get("method").and_then(Value::as_str);
+
+                if method == Some("initialize") {
+                    send_json_line(
+                        &mut writer,
+                        &json!({
+                            "id": msg["id"],
+                            "result": {
+                                "userAgent": "mock-codex/0.167.0",
+                                "codexHome": "C:\\mock",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    );
+                } else if method == Some("model/list") {
+                    if !tool_calls_sent {
+                        tool_calls_sent = true;
+                        for idx in 0..total_tool_calls {
+                            send_json_line(
+                                &mut writer,
+                                &json!({
+                                    "id": format!("tool-call-{idx}"),
+                                    "method": "item/tool/call",
+                                    "params": {
+                                        "threadId": "native-t1",
+                                        "turnId": "turn-1",
+                                        "callId": format!("call-{idx}"),
+                                        "tool": "delegate_status"
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    send_json_line(
+                        &mut writer,
+                        &json!({
+                            "id": msg["id"],
+                            "result": { "data": [], "nextCursor": null }
+                        }),
+                    );
+                    outbound_replied += 1;
+                } else if method.is_none()
+                    && let Some(id_str) = msg.get("id").and_then(Value::as_str)
+                    && id_str.starts_with("tool-call-")
+                {
+                    assert_eq!(msg["result"]["ok"], json!(true));
+                    tool_replies_srv.lock().unwrap().push(id_str.to_string());
+                }
+
+                if outbound_replied >= total_outbound_requests
+                    && tool_replies_srv.lock().unwrap().len() >= total_tool_calls
+                {
+                    break;
+                }
+            }
+        });
+
+        let handler: ServerRequestHandler = Arc::new(|_id, method, params| {
+            if method == "item/tool/call" {
+                ServerRequestResponse::Result(json!({
+                    "ok": true,
+                    "callId": params["callId"],
+                }))
+            } else {
+                ServerRequestResponse::Error {
+                    code: JSONRPC_METHOD_NOT_FOUND,
+                    message: "unsupported".into(),
+                    data: None,
+                }
+            }
+        });
+
+        let mut client = CodexClient::from_io(s2c_read, c2s_write, Some(handler));
+        let gen1 = client.connection_generation();
+        assert!(gen1 >= 1);
+        client.initialize().expect("initialize");
+
+        let rpc = client.rpc_handle().expect("rpc handle");
+        assert_eq!(rpc.connection_generation(), gen1);
+
+        let mut callers = Vec::new();
+        for _ in 0..total_outbound_requests {
+            let rpc_clone = rpc.clone();
+            callers.push(thread::spawn(move || {
+                let _ = rpc_clone
+                    .request("model/list", json!({}), Duration::from_secs(5))
+                    .expect("model/list ok under bidirectional reply burst");
+            }));
+        }
+        for c in callers {
+            c.join().expect("caller thread joined");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tool_replies_seen.lock().unwrap().len() < total_tool_calls
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            tool_replies_seen.lock().unwrap().len(),
+            total_tool_calls,
+            "every bidirectional tool reply must be delivered without silent try_send drop"
+        );
+
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        server_thread.join().expect("server thread exited");
+
+        // Second client instance gets strictly higher connection_generation.
+        let (r2, w2) = std::io::pipe().unwrap();
+        let (_r3, w3) = std::io::pipe().unwrap();
+        let mut client2 = CodexClient::from_io(r2, w3, None);
+        assert!(client2.connection_generation() > gen1);
+        drop(w2);
+        let _ = client2.shutdown(Duration::from_secs(1));
     }
 }

@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -95,6 +95,41 @@ const MIGRATION_003_SQL: &str = r#"
 ALTER TABLE threads ADD COLUMN native_session_file TEXT;
 "#;
 
+const MIGRATION_004_SQL: &str = r#"
+ALTER TABLE threads ADD COLUMN parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL;
+ALTER TABLE threads ADD COLUMN delegation_request_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_threads_parent
+    ON threads (parent_thread_id, updated_at_ms DESC);
+
+ALTER TABLE drafts ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drafts ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS delegation_requests (
+    id TEXT PRIMARY KEY,
+    caller_principal TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    parent_thread_id TEXT,
+    child_thread_id TEXT,
+    target_host_id TEXT,
+    workspace_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    native_acceptance_json TEXT,
+    result_cursor_seq INTEGER,
+    error_message TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (caller_principal, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_requests_phase_updated
+    ON delegation_requests (phase, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_delegation_requests_parent
+    ON delegation_requests (parent_thread_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_delegation_requests_child
+    ON delegation_requests (child_thread_id);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -156,6 +191,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 3;
+    }
+
+    if current < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_004_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![4_i64, "004_delegation_state_machine_and_lineage", now_ms],
+        )?;
+        tx.commit()?;
+        current = 4;
     }
 
     Ok(current)

@@ -86,6 +86,23 @@ pub struct JournalEntry {
     pub created_at_ms: i64,
 }
 
+/// Parent-child lineage metadata persisted on `threads` since SQLite Schema v4 (`M4-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThreadLineage {
+    pub parent_thread_id: Option<String>,
+    pub delegation_request_id: Option<String>,
+}
+
+/// Versioned draft row persisted in `drafts` since SQLite Schema v4 (`M4-02`/`M4-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftRecord {
+    pub draft_key: String,
+    pub text: String,
+    pub version: i64,
+    pub references_json: String,
+    pub updated_at_ms: i64,
+}
+
 /// Action requested against a pending interaction card stored in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InteractionResolveAction {
@@ -176,6 +193,70 @@ impl WorkbenchDb {
 
     pub fn schema_version(&self) -> i64 {
         self.schema_version
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub(crate) fn next_id(prefix: &str, now_ms: i64) -> String {
+        next_unique_id(prefix, now_ms)
+    }
+
+    /// Associates `thread_id` with an optional parent thread and delegation request (`Schema v4`).
+    pub fn set_thread_lineage(
+        &mut self,
+        thread_id: &str,
+        parent_thread_id: Option<&str>,
+        delegation_request_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET parent_thread_id = ?1,
+                 delegation_request_id = ?2,
+                 updated_at_ms = ?3
+             WHERE id = ?4",
+            params![parent_thread_id, delegation_request_id, now_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Reads the persisted parent-child lineage columns for `thread_id` (`Schema v4`).
+    pub fn get_thread_lineage(&self, thread_id: &str) -> Result<Option<ThreadLineage>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT parent_thread_id, delegation_request_id FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| {
+                    Ok(ThreadLineage {
+                        parent_thread_id: row.get(0)?,
+                        delegation_request_id: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists direct child thread IDs ordered by most recently updated first (`idx_threads_parent`).
+    pub fn list_child_thread_ids(&self, parent_thread_id: &str) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id
+             FROM threads
+             WHERE parent_thread_id = ?1
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![parent_thread_id], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
     }
 
     /// Inserts or updates a workspace project record.
@@ -1361,6 +1442,70 @@ impl WorkbenchDb {
             drafts.insert(map_key, text);
         }
         Ok(drafts)
+    }
+
+    /// Saves or clears a versioned draft row (`Schema v4`), ignoring stale writes whose
+    /// `version` is older than the currently persisted row. Returns `true` if applied.
+    pub fn save_draft_versioned(
+        &mut self,
+        thread_id: Option<&str>,
+        text: &str,
+        version: i64,
+        references_json: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let key = thread_id.unwrap_or("");
+        let refs = if references_json.trim().is_empty() {
+            "[]"
+        } else {
+            references_json.trim()
+        };
+        let is_empty_draft = text.is_empty() && refs == "[]";
+        if is_empty_draft {
+            let deleted = self.conn.execute(
+                "DELETE FROM drafts WHERE draft_key = ?1 AND version <= ?2",
+                params![key, version],
+            )?;
+            return Ok(deleted > 0);
+        }
+        let changed = self.conn.execute(
+            "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(draft_key) DO UPDATE SET
+                text = excluded.text,
+                version = excluded.version,
+                references_json = excluded.references_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.version >= drafts.version",
+            params![key, text, version, refs, now_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Loads one versioned draft record (`Schema v4`).
+    pub fn load_draft_record(
+        &self,
+        thread_id: Option<&str>,
+    ) -> Result<Option<DraftRecord>, StoreError> {
+        let key = thread_id.unwrap_or("");
+        self.conn
+            .query_row(
+                "SELECT draft_key, text, version, references_json, updated_at_ms
+                 FROM drafts
+                 WHERE draft_key = ?1",
+                params![key],
+                |row| {
+                    Ok(DraftRecord {
+                        draft_key: row.get(0)?,
+                        text: row.get(1)?,
+                        version: row.get(2)?,
+                        references_json: row.get(3)?,
+                        updated_at_ms: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
     }
 
     /// Appends one incremental event record into `event_journal`.
@@ -2962,11 +3107,11 @@ mod tests {
             .unwrap();
         }
 
-        // Upgrade v2 -> v3 and bind `native_session_id` + `native_session_file`.
+        // Upgrade v2 -> latest and bind `native_session_id` + `native_session_file`.
         let session_file = r"C:\Users\demo\.pi\agent\sessions\pi-sess-01.jsonl";
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v2 to v3");
-            assert_eq!(db.schema_version(), 3);
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v2 to latest");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             assert_eq!(db.get_thread_native_session_file("thr-pi-v2").unwrap(), None);
 
             assert!(
@@ -2988,8 +3133,8 @@ mod tests {
 
         // Cold restart verifies `native_session_id` + `native_session_file` survive reload.
         {
-            let db = WorkbenchDb::open(&db_path).expect("reopen v3 db");
-            assert_eq!(db.schema_version(), 3);
+            let db = WorkbenchDb::open(&db_path).expect("reopen upgraded db");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             let meta = db
                 .get_thread_metadata("thr-pi-v2", t0 + 3000)
                 .unwrap()
@@ -3009,6 +3154,134 @@ mod tests {
                     .map(String::as_str),
                 Some(session_file)
             );
+        }
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn sqlite_migration_v3_to_v4_is_lossless_and_enables_lineage_versioned_drafts_and_delegations()
+    {
+        let db_path = temp_db_path("migrate_v3_v4");
+        let t0 = 1_750_000_000_000_i64;
+
+        // Seed a realistic Schema v3 database prior to migration.
+        {
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1700000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1700000000100);
+                 INSERT INTO schema_migrations VALUES (3, '003_native_session_file', 1700000000200);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0,
+                    native_session_file TEXT
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO projects VALUES ('ws-v3', 'v3-repo', 'D:\\v3-repo', 'V', 1700000000000);
+                 INSERT INTO threads VALUES ('thr-parent', 'ws-v3', 'Parent Thread', 'codex', 'codex-native-1', 'gpt-5', 'high', 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1700000000000, 1700000000500, '[]', 0, NULL);
+                 INSERT INTO drafts VALUES ('thr-parent', 'legacy v3 draft text', 1700000000600);",
+            )
+            .unwrap();
+        }
+
+        // Open with v4 runtime: must migrate losslessly.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v3 to v4");
+            assert_eq!(db.schema_version(), 4);
+
+            // Legacy v3 thread and draft survive with default v4 columns.
+            let parent = db
+                .get_thread_metadata("thr-parent", t0)
+                .unwrap()
+                .expect("v3 parent preserved");
+            assert_eq!(parent.title, "Parent Thread");
+            assert_eq!(parent.native_session_id.as_deref(), Some("codex-native-1"));
+
+            let legacy_draft = db
+                .load_draft_record(Some("thr-parent"))
+                .unwrap()
+                .expect("v3 draft preserved");
+            assert_eq!(legacy_draft.text, "legacy v3 draft text");
+            assert_eq!(legacy_draft.version, 0);
+            assert_eq!(legacy_draft.references_json, "[]");
+
+            // Versioned draft writes reject older versions and accept newer versions.
+            assert!(
+                db.save_draft_versioned(
+                    Some("thr-parent"),
+                    "newer draft v2",
+                    2,
+                    r#"[{"thread_id":"thr-child"}]"#,
+                    t0 + 10,
+                )
+                .unwrap()
+            );
+            assert!(
+                !db.save_draft_versioned(Some("thr-parent"), "stale v1", 1, "[]", t0 + 20)
+                    .unwrap()
+            );
+            let latest = db.load_draft_record(Some("thr-parent")).unwrap().unwrap();
+            assert_eq!(latest.text, "newer draft v2");
+            assert_eq!(latest.version, 2);
+            assert_eq!(latest.references_json, r#"[{"thread_id":"thr-child"}]"#);
+
+            // Legacy v3 save_draft/load_draft remain compatible.
+            db.save_draft(None, "empty-state legacy compat", t0 + 30)
+                .unwrap();
+            assert_eq!(
+                db.load_draft(None).unwrap().as_deref(),
+                Some("empty-state legacy compat")
+            );
+
+            // Parent-child thread lineage and `idx_threads_parent` index work.
+            let child = db
+                .create_thread("ws-v3", "Child Thread", HarnessKind::Codex, None, None, None, t0 + 40)
+                .unwrap();
+            assert!(
+                db.set_thread_lineage(&child.id, Some("thr-parent"), Some("del-1"), t0 + 45)
+                    .unwrap()
+            );
+            let lineage = db.get_thread_lineage(&child.id).unwrap().unwrap();
+            assert_eq!(lineage.parent_thread_id.as_deref(), Some("thr-parent"));
+            assert_eq!(lineage.delegation_request_id.as_deref(), Some("del-1"));
+            assert_eq!(
+                db.list_child_thread_ids("thr-parent").unwrap(),
+                vec![child.id.clone()]
+            );
+
+            // Deleting parent sets `parent_thread_id = NULL` (`ON DELETE SET NULL`) without deleting child.
+            db.conn_mut()
+                .execute("DELETE FROM threads WHERE id = 'thr-parent'", [])
+                .unwrap();
+            let after_parent_delete = db.get_thread_lineage(&child.id).unwrap().unwrap();
+            assert_eq!(after_parent_delete.parent_thread_id, None);
+            assert_eq!(
+                after_parent_delete.delegation_request_id.as_deref(),
+                Some("del-1")
+            );
+
+            // `idx_threads_parent` index exists.
+            let has_idx: bool = db
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_threads_parent')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_idx);
         }
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());

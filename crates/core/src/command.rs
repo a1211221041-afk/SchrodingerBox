@@ -16,6 +16,16 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Selector, Sender, TrySendError};
 
+use crate::control::{
+    ControlCall, ControlClient, ControlError, ControlRequest, ControlResponse,
+    DEFAULT_CONTROL_CHANNEL_CAPACITY, EventSubscription, EventSubscriptionRegistry,
+    PendingTurnLaunch, PendingTurnLaunchGuard, SubscriberFrame,
+};
+use crate::delegation::{
+    DelegationPhase, create_manual_retry_attempt, get_delegation, get_delegation_by_key,
+    list_delegations, mark_accepted, mark_dispatching, mark_terminal,
+    reconcile_in_flight_delegations, register_delegation,
+};
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
     AgyLaunchConfig, AgyModesState, AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate,
@@ -32,8 +42,9 @@ use crate::harness::agy_background::{
     wake_thought_item_id,
 };
 use crate::harness::codex::{
-    CodexClient, CodexEvent, CodexLaunchConfig, CodexServerRequest, CodexThreadItem,
-    CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest, TurnStartRequest,
+    CodexClient, CodexEvent, CodexLaunchConfig, CodexRpcHandle, CodexServerRequest,
+    CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest,
+    TurnStartRequest, TurnStartResult,
 };
 use crate::harness::pi::{
     PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiLaunchConfig, PiNativeModel,
@@ -557,15 +568,6 @@ pub enum CoreEvent {
     ShutdownComplete,
 }
 
-impl CoreEvent {
-    fn is_coalescable_notification(&self) -> bool {
-        matches!(
-            self,
-            Self::DraftSaved { .. } | Self::MemoryTelemetryUpdated(_)
-        )
-    }
-}
-
 /// Core event stamped with a strictly monotonically increasing sequence number (`>= 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SequencedEvent {
@@ -778,34 +780,71 @@ impl CoreCommandSender {
     }
 }
 
-/// Receiver end of the Core -> UI bounded event channel, supporting both non-blocking
-/// polling and zero-polling async consumption inside GPUI `cx.spawn`.
-#[derive(Clone)]
+/// Receiver end of the primary Core -> UI bounded event subscription, backed by
+/// [`EventSubscriptionRegistry`] (non-`Clone` to forbid competing MPMC consumption).
 pub struct CoreEventReceiver {
-    event_rx: Receiver<SequencedEvent>,
+    subscription: EventSubscription<SequencedEvent>,
 }
 
 impl CoreEventReceiver {
     pub fn try_recv(&self) -> Option<SequencedEvent> {
-        self.event_rx.try_recv().ok()
+        loop {
+            match self.subscription.try_recv()? {
+                SubscriberFrame::Event(ev) => return Some(ev),
+                SubscriberFrame::Lagged { .. } => {
+                    // Preserve lagged state for explicit inspection/resync while allowing
+                    // legacy pollers to observe stream continuity.
+                    continue;
+                }
+            }
+        }
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<SequencedEvent> {
-        self.event_rx.recv_timeout(timeout).ok()
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.subscription.recv_timeout(remaining)? {
+                SubscriberFrame::Event(ev) => return Some(ev),
+                SubscriberFrame::Lagged { .. } => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                }
+            }
+        }
     }
 
     /// Suspends asynchronously until the next [`SequencedEvent`] arrives or the core disconnects.
     pub async fn recv_async(&self) -> Option<SequencedEvent> {
-        self.event_rx.recv_async().await.ok()
+        loop {
+            match self.subscription.recv_async().await? {
+                SubscriberFrame::Event(ev) => return Some(ev),
+                SubscriberFrame::Lagged { .. } => continue,
+            }
+        }
     }
 
     /// Drains all immediately available queued events without blocking.
     pub fn drain_ready(&self) -> Vec<SequencedEvent> {
-        let mut batch = Vec::new();
-        while let Ok(ev) = self.event_rx.try_recv() {
-            batch.push(ev);
-        }
-        batch
+        self.subscription
+            .drain_ready()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                SubscriberFrame::Event(ev) => Some(ev),
+                SubscriberFrame::Lagged { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Returns `Some(missed_from_seq)` if this primary receiver fell behind its bounded queue.
+    pub fn lagged_from_seq(&self) -> Option<u64> {
+        self.subscription.lagged_from_seq()
+    }
+
+    /// Resets the lagged flag after snapshot resynchronization.
+    pub fn ack_resync(&self) {
+        self.subscription.ack_resync();
     }
 }
 
@@ -813,6 +852,8 @@ impl CoreEventReceiver {
 pub struct CoreHandle {
     sender: CoreCommandSender,
     receiver: CoreEventReceiver,
+    control: ControlClient,
+    subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -825,8 +866,16 @@ impl CoreHandle {
         &self.receiver
     }
 
-    pub fn clone_receiver(&self) -> CoreEventReceiver {
-        self.receiver.clone()
+    /// Returns a cloneable [`ControlClient`] backed by dedicated `oneshot` (`flume::bounded(1)`)
+    /// request/response envelopes (never multiplexed onto the event stream).
+    pub fn control(&self) -> &ControlClient {
+        &self.control
+    }
+
+    /// Registers a brand-new isolated event subscriber with its own bounded queue and
+    /// `Lagged { missed_from_seq }` snapshot-resync signaling (`M4-01`).
+    pub fn subscribe_events(&self, capacity: usize) -> EventSubscription<SequencedEvent> {
+        self.subscriptions.subscribe(capacity)
     }
 
     pub fn try_send(&self, command: UiCommand) -> Result<SendDisposition, CommandSendError> {
@@ -1050,7 +1099,11 @@ impl CoreRuntime {
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
-        let (ev_tx, ev_rx) = flume::bounded::<SequencedEvent>(ev_cap);
+        let (control_tx, control_rx) =
+            flume::bounded::<ControlCall>(DEFAULT_CONTROL_CHANNEL_CAPACITY);
+        let subscriptions = EventSubscriptionRegistry::<SequencedEvent>::new();
+        let primary_subscription = subscriptions.subscribe(ev_cap);
+        let worker_subscriptions = subscriptions.clone();
         let shared = Arc::new(SharedChannelState::default());
         let worker_shared = Arc::clone(&shared);
 
@@ -1060,7 +1113,8 @@ impl CoreRuntime {
                 run_worker_loop(
                     source,
                     cmd_rx,
-                    ev_tx,
+                    control_rx,
+                    worker_subscriptions,
                     worker_shared,
                     codex_factory,
                     pi_factory,
@@ -1076,7 +1130,11 @@ impl CoreRuntime {
 
         CoreHandle {
             sender: CoreCommandSender::new(cmd_tx, cmd_cap, shared),
-            receiver: CoreEventReceiver { event_rx: ev_rx },
+            receiver: CoreEventReceiver {
+                subscription: primary_subscription,
+            },
+            control: ControlClient::new(control_tx),
+            subscriptions,
             worker: Some(worker),
         }
     }
@@ -1159,36 +1217,27 @@ fn agy_factory_from_mode(mode: &CoreAgyMode) -> Option<AgyClientFactory> {
 
 fn emit_event(
     seq_gen: &SeqGenerator,
-    ev_tx: &Sender<SequencedEvent>,
+    subscriptions: &EventSubscriptionRegistry<SequencedEvent>,
     shared: &SharedChannelState,
     event: CoreEvent,
 ) {
-    let is_coalescable = event.is_coalescable_notification();
     let sequenced = SequencedEvent {
         seq: seq_gen.next_seq(),
         event,
     };
-    match ev_tx.try_send(sequenced) {
-        Ok(()) => {}
-        Err(TrySendError::Full(sequenced)) => {
-            if is_coalescable
-                || ev_tx
-                    .send_timeout(sequenced, Duration::from_millis(50))
-                    .is_err()
-            {
-                shared
-                    .dropped_events_backpressure
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        Err(TrySendError::Disconnected(_)) => {}
+    let stats = subscriptions.publish(sequenced.seq, &sequenced);
+    let missed = stats.newly_lagged.saturating_add(stats.already_lagged);
+    if missed > 0 {
+        shared
+            .dropped_events_backpressure
+            .fetch_add(missed as u64, Ordering::Relaxed);
     }
 }
 
 fn flush_coalesced_drafts(
     db: &mut WorkbenchDb,
     seq_gen: &SeqGenerator,
-    ev_tx: &Sender<SequencedEvent>,
+    subscriptions: &EventSubscriptionRegistry<SequencedEvent>,
     shared: &SharedChannelState,
 ) {
     let pending = shared.take_coalesced_drafts();
@@ -1202,7 +1251,7 @@ fn flush_coalesced_drafts(
         match db.save_draft(opt_tid, &text, now) {
             Ok(()) => emit_event(
                 seq_gen,
-                ev_tx,
+                subscriptions,
                 shared,
                 CoreEvent::DraftSaved {
                     thread_id_or_empty: key,
@@ -1211,7 +1260,7 @@ fn flush_coalesced_drafts(
             ),
             Err(err) => emit_event(
                 seq_gen,
-                ev_tx,
+                subscriptions,
                 shared,
                 CoreEvent::Error {
                     operation: "SaveDraft(coalesced)".into(),
@@ -1367,8 +1416,38 @@ struct AgyEnsureOutcome {
     resume_latency_ms: Option<u64>,
 }
 
+struct CodexPreparedThread {
+    native_tid: String,
+    cold_resume_info: Option<(String, u64)>,
+    newly_started: bool,
+}
+
+enum WorkerAsyncResult {
+    CodexThreadPrepared {
+        thread: ThreadSummary,
+        content: String,
+        effective_model: Option<String>,
+        effective_thinking: Option<ThinkingLevel>,
+        effort: Option<String>,
+        cwd: Option<String>,
+        launch: PendingTurnLaunch,
+        result: Result<CodexPreparedThread, HarnessError>,
+    },
+    CodexTurnStarted {
+        thread: ThreadSummary,
+        native_tid: String,
+        content: String,
+        effective_model: Option<String>,
+        effective_thinking: Option<ThinkingLevel>,
+        launch: PendingTurnLaunch,
+        result: Result<TurnStartResult, HarnessError>,
+    },
+}
+
 enum WorkerInput {
     Command(Result<UiCommand, flume::RecvError>),
+    Control(Result<ControlCall, flume::RecvError>),
+    Async(Result<WorkerAsyncResult, flume::RecvError>),
     Codex(Result<CodexEvent, flume::RecvError>),
     Pi {
         thread_id: String,
@@ -1392,8 +1471,12 @@ enum WorkerInput {
 struct CoreWorker {
     db: WorkbenchDb,
     seq_gen: SeqGenerator,
-    ev_tx: Sender<SequencedEvent>,
+    subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     shared: Arc<SharedChannelState>,
+    async_result_tx: Sender<WorkerAsyncResult>,
+    async_result_rx: Receiver<WorkerAsyncResult>,
+    pending_turn_launches: PendingTurnLaunchGuard,
+    codex_dispatch_workers: Vec<JoinHandle<()>>,
     codex_factory: Option<CodexClientFactory>,
     codex_client: Option<CodexClient>,
     pi_factory: Option<PiClientFactory>,
@@ -1461,7 +1544,7 @@ struct CoreWorker {
 
 impl CoreWorker {
     fn emit(&self, event: CoreEvent) {
-        emit_event(&self.seq_gen, &self.ev_tx, &self.shared, event);
+        emit_event(&self.seq_gen, &self.subscriptions, &self.shared, event);
     }
 
     fn next_notice_id(&mut self, prefix: &str) -> String {
@@ -1471,7 +1554,101 @@ impl CoreWorker {
     }
 
     fn flush_drafts(&mut self) {
-        flush_coalesced_drafts(&mut self.db, &self.seq_gen, &self.ev_tx, &self.shared);
+        flush_coalesced_drafts(&mut self.db, &self.seq_gen, &self.subscriptions, &self.shared);
+    }
+
+    fn prune_finished_dispatch_workers(&mut self) {
+        let mut idx = 0;
+        while idx < self.codex_dispatch_workers.len() {
+            if self.codex_dispatch_workers[idx].is_finished() {
+                let handle = self.codex_dispatch_workers.swap_remove(idx);
+                let _ = handle.join();
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn handle_control_call(&mut self, call: ControlCall) {
+        let now = unix_epoch_ms();
+        let ControlCall { request, reply_tx } = call;
+        let response: Result<ControlResponse, ControlError> = match request {
+            ControlRequest::RegisterDelegation(req) => register_delegation(&mut self.db, &req, now)
+                .map(ControlResponse::DelegationRegistered)
+                .map_err(ControlError::from),
+            ControlRequest::GetDelegation { delegation_id } => {
+                get_delegation(&self.db, &delegation_id)
+                    .map(ControlResponse::Delegation)
+                    .map_err(ControlError::from)
+            }
+            ControlRequest::GetDelegationByKey {
+                caller_principal,
+                request_id,
+            } => get_delegation_by_key(&self.db, &caller_principal, &request_id)
+                .map(ControlResponse::Delegation)
+                .map_err(ControlError::from),
+            ControlRequest::ListDelegations { filter } => list_delegations(&self.db, &filter)
+                .map(ControlResponse::Delegations)
+                .map_err(ControlError::from),
+            ControlRequest::MarkDelegationDispatching {
+                delegation_id,
+                child_thread_id,
+            } => mark_dispatching(&mut self.db, &delegation_id, child_thread_id.as_deref(), now)
+                .map(ControlResponse::DelegationUpdated)
+                .map_err(ControlError::from),
+            ControlRequest::MarkDelegationAccepted {
+                delegation_id,
+                child_thread_id,
+                evidence,
+            } => mark_accepted(
+                &mut self.db,
+                &delegation_id,
+                child_thread_id.as_deref(),
+                &evidence,
+                now,
+            )
+            .map(ControlResponse::DelegationUpdated)
+            .map_err(ControlError::from),
+            ControlRequest::MarkDelegationTerminal {
+                delegation_id,
+                phase,
+                result_cursor_seq,
+                error_message,
+            } => mark_terminal(
+                &mut self.db,
+                &delegation_id,
+                phase,
+                result_cursor_seq,
+                error_message.as_deref(),
+                now,
+            )
+            .map(ControlResponse::DelegationUpdated)
+            .map_err(ControlError::from),
+            ControlRequest::CancelDelegation {
+                delegation_id,
+                reason,
+            } => mark_terminal(
+                &mut self.db,
+                &delegation_id,
+                DelegationPhase::Cancelled,
+                None,
+                reason.as_deref(),
+                now,
+            )
+            .map(ControlResponse::DelegationUpdated)
+            .map_err(ControlError::from),
+            ControlRequest::ReconcileInFlightDelegations { reason } => {
+                reconcile_in_flight_delegations(&mut self.db, &reason, now)
+                    .map(ControlResponse::ReconciledDelegations)
+                    .map_err(ControlError::from)
+            }
+            ControlRequest::CreateManualRetryAttempt(req) => {
+                create_manual_retry_attempt(&mut self.db, &req, now)
+                    .map(ControlResponse::DelegationRegistered)
+                    .map_err(ControlError::from)
+            }
+        };
+        let _ = reply_tx.send(response);
     }
 
     fn sample_and_emit_memory(&mut self) {
@@ -1900,8 +2077,14 @@ impl CoreWorker {
             let _ = handle.join();
         }
         if let Some(mut client) = self.codex_client.take() {
+            let generation = client.connection_generation();
+            self.pending_turn_launches.cancel_generation(generation);
             client.clear_pending_server_requests();
             let _ = client.shutdown(Duration::from_secs(3));
+        }
+        self.pending_turn_launches.clear();
+        for handle in std::mem::take(&mut self.codex_dispatch_workers) {
+            let _ = handle.join();
         }
         self.codex_lifecycle.finish_reclaim();
         self.codex_lifecycle.mark_stopped();
@@ -5161,6 +5344,9 @@ impl CoreWorker {
         for tid in self.active_turns.keys() {
             push_tid(tid);
         }
+        for tid in self.pending_turn_launches.pending_thread_ids() {
+            push_tid(&tid);
+        }
         for tid in &self.compacting_threads {
             push_tid(tid);
         }
@@ -5219,7 +5405,9 @@ impl CoreWorker {
                 thread_title: title,
                 native_session_id,
                 resume_credential_persisted,
-                has_active_turn: self.active_turns.contains_key(&tid) || db_running,
+                has_active_turn: self.active_turns.contains_key(&tid)
+                    || self.pending_turn_launches.has_pending(&tid)
+                    || db_running,
                 is_compacting: self.compacting_threads.contains(&tid),
                 is_interrupting: self.interrupting_turns.contains_key(&tid),
                 pending_interactions,
@@ -6312,6 +6500,7 @@ impl CoreWorker {
         if self.codex_factory.is_none() {
             return;
         }
+        self.prune_finished_dispatch_workers();
         let now = unix_epoch_ms();
         let cwd = self
             .db
@@ -6322,234 +6511,485 @@ impl CoreWorker {
         let effective_thinking = thinking_level.or(thread.thinking_level);
         let effort = codex_reasoning_effort(effective_thinking).map(str::to_string);
 
-        struct CodexTurnDispatch {
-            native_tid: String,
-            turn_id: String,
-            cold_resume_info: Option<(String, u64)>,
+        // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
+        // cross-turn interleaving under concurrent dispatch or rapid retries.
+        if self.pending_turn_launches.has_pending(&thread.id) {
+            self.persist_and_emit_notice(
+                &thread.id,
+                "codex-launch-guard",
+                "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
+                now,
+            );
+            return;
         }
 
-        let mut established_native_tid: Option<String> = thread.native_session_id.clone();
-        let mut turn_start_attempted = false;
-
-        let setup_res: Result<CodexTurnDispatch, HarnessError> = (|| {
-            let existing_native = thread.native_session_id.clone();
-            let already_attached = existing_native
-                .as_ref()
-                .is_some_and(|id| self.attached_native_threads.contains(id));
-
-            let _ = self.ensure_codex_client()?;
-            let mut cold_resume_info: Option<(String, u64)> = None;
-            let native_tid = match existing_native {
-                Some(native_id) if already_attached => native_id,
-                Some(native_id) => {
-                    let client = self.codex_client.as_ref().expect("codex client ready");
-                    let resumed = client.thread_resume(&ThreadResumeRequest {
-                        thread_id: native_id,
-                        cwd: cwd.clone(),
-                        model: effective_model.clone(),
-                        exclude_turns: true,
-                    })?;
-                    let resume_latency_ms = submitted_at.elapsed().as_millis() as u64;
-                    self.attached_native_threads
-                        .insert(resumed.thread_id.clone());
-                    cold_resume_info = Some((resumed.thread_id.clone(), resume_latency_ms));
-                    resumed.thread_id
-                }
-                None => {
-                    let client = self.codex_client.as_ref().expect("codex client ready");
-                    let started = client.thread_start(&ThreadStartRequest {
-                        cwd: cwd.clone(),
-                        model: effective_model.clone(),
-                        ..Default::default()
-                    })?;
-                    let _ = self.db.update_thread_native_session(
-                        &thread.id,
-                        Some(&started.thread_id),
-                        now,
-                    );
-                    let _ = self.db.append_journal_event(
-                        Some(&thread.id),
-                        "codex.thread.started",
-                        &serde_json::json!({ "native_session_id": started.thread_id }).to_string(),
-                        now,
-                    );
-                    self.emit(CoreEvent::NativeSessionUpdated {
-                        thread_id: thread.id.clone(),
-                        native_session_id: Some(started.thread_id.clone()),
-                    });
-                    self.attached_native_threads
-                        .insert(started.thread_id.clone());
-                    started.thread_id
-                }
-            };
-            // R-010: register as hosted only after `thread/start` or `thread/resume` succeeds
-            // so a failed first thread start never leaves an unpersisted thread blocking reclaim.
-            self.codex_hosted_threads.insert(thread.id.clone());
-            established_native_tid = Some(native_tid.clone());
-            turn_start_attempted = true;
-
-            let client = self.codex_client.as_ref().expect("codex client ready");
-            let turn = client.turn_start(&TurnStartRequest {
-                thread_id: native_tid.clone(),
-                input_text: content.to_string(),
-                model: effective_model.clone(),
-                effort,
-                cwd,
-            })?;
-            Ok(CodexTurnDispatch {
-                native_tid,
-                turn_id: turn.turn_id,
-                cold_resume_info,
-            })
-        })();
-
-        match setup_res {
-            Ok(CodexTurnDispatch {
-                native_tid,
-                turn_id,
-                cold_resume_info,
-            }) => {
-                if let Some((resumed_id, latency_ms)) = cold_resume_info {
-                    self.last_resume_latency_ms = Some(latency_ms);
-                    self.last_resumed_session_id = Some(resumed_id.clone());
-                    let _ = self.db.append_journal_event(
-                        Some(&thread.id),
-                        "codex.thread.resumed",
-                        &serde_json::json!({
-                            "native_session_id": resumed_id,
-                            "resume_latency_ms": latency_ms,
-                        })
-                        .to_string(),
-                        now,
-                    );
-                    self.emit_reclaim_report(
-                        ReclaimPhase::Idle,
-                        Vec::new(),
-                        format!("已恢复原会话（冷续耗时 {latency_ms} ms）"),
-                    );
-                }
-                self.interrupting_turns.remove(&thread.id);
-                self.native_to_local_thread
-                    .insert(native_tid.clone(), thread.id.clone());
-                let metrics = TurnMetrics {
-                    elapsed_secs: Some(0),
-                    context_used_tokens: thread.turn_metrics.context_used_tokens,
-                    context_window_tokens: thread.turn_metrics.context_window_tokens,
-                };
-                let initial_summary = "Codex 正在思考与执行…".to_string();
-                self.active_turns.insert(
-                    thread.id.clone(),
-                    ActiveCodexTurn {
-                        native_thread_id: native_tid,
-                        turn_id,
-                        prompt_text: content.to_string(),
-                        model_id: effective_model,
-                        thinking_level: effective_thinking,
-                        started_at: Instant::now(),
-                        last_elapsed_secs: 0,
-                        last_action_summary: initial_summary.clone(),
-                        turn_metrics: metrics.clone(),
-                        in_flight_text: HashMap::new(),
-                        in_flight_reasoning: HashMap::new(),
-                        in_flight_tool_output: HashMap::new(),
-                        pending_file_previews: HashMap::new(),
-                        confirmed_file_changes: Vec::new(),
-                    },
-                );
-                let running = ThreadRunState::Running {
-                    action_summary: initial_summary,
-                };
-                let _ = self
-                    .db
-                    .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
-                self.emit(CoreEvent::ThreadStateUpdated {
-                    thread_id: thread.id.clone(),
-                    state: running,
-                    turn_metrics: metrics,
-                });
-            }
+        let rpc = match self.ensure_codex_client().and_then(CodexClient::rpc_handle) {
+            Ok(rpc) => rpc,
             Err(err) => {
-                let idle = ThreadRunState::Idle;
-                let _ = self.db.update_thread_state_and_metrics(
-                    &thread.id,
-                    &idle,
-                    &thread.turn_metrics,
+                self.handle_codex_dispatch_error(
+                    thread,
+                    content,
+                    effective_model,
+                    effective_thinking,
+                    None,
+                    false,
+                    err,
                     now,
                 );
-                self.emit(CoreEvent::ThreadStateUpdated {
-                    thread_id: thread.id.clone(),
-                    state: idle,
-                    turn_metrics: thread.turn_metrics.clone(),
-                });
-                // M1-09: if stdio disconnected while `turn/start` was in flight, never blindly
-                // auto-resend; record a `PendingDisconnectCheck` so `thread/read` reconciles first.
-                if turn_start_attempted
-                    && is_transport_disconnect_error(&err)
-                    && let Some(native_tid) = established_native_tid
-                {
-                    let check = PendingDisconnectCheck {
-                        thread_id: thread.id.clone(),
-                        native_session_id: native_tid.clone(),
-                        prompt_text: content.to_string(),
-                        expected_turn_id: None,
-                        prior_turn_id: self.last_completed_turn_ids.get(&thread.id).cloned(),
-                        model_id: effective_model,
-                        thinking_level: effective_thinking,
-                        disconnect_reason: err.message.clone(),
-                    };
-                    self.pending_disconnect_checks
-                        .insert(thread.id.clone(), check);
-                    let _ = self.db.append_journal_event(
-                        Some(&thread.id),
-                        "codex.disconnect.check_pending",
-                        &serde_json::json!({
-                            "native_session_id": native_tid,
-                            "expected_turn_id": serde_json::Value::Null,
-                            "reason": err.message,
+                return;
+            }
+        };
+
+        let launch = match self
+            .pending_turn_launches
+            .begin_launch(&thread.id, rpc.connection_generation())
+        {
+            Ok(token) => token,
+            Err(_) => {
+                self.persist_and_emit_notice(
+                    &thread.id,
+                    "codex-launch-guard",
+                    "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
+                    now,
+                );
+                return;
+            }
+        };
+
+        let existing_native = thread.native_session_id.clone();
+        let already_attached = existing_native
+            .as_ref()
+            .is_some_and(|id| self.attached_native_threads.contains(id));
+
+        if already_attached && let Some(native_tid) = existing_native {
+            self.spawn_codex_turn_start(
+                rpc,
+                thread.clone(),
+                native_tid,
+                content.to_string(),
+                effective_model,
+                effective_thinking,
+                effort,
+                cwd,
+                launch,
+            );
+            return;
+        }
+
+        // Non-blocking Phase 1: run `thread/start` or `thread/resume` off the CoreWorker loop
+        // so inbound `item/tool/call`, approvals, and control-plane `oneshot` calls never deadlock.
+        let result_tx = self.async_result_tx.clone();
+        let thread_owned = thread.clone();
+        let content_owned = content.to_string();
+        let model_for_rpc = effective_model.clone();
+        let cwd_for_rpc = cwd.clone();
+        let handle = thread::Builder::new()
+            .name("codex-thread-prepare".to_string())
+            .spawn(move || {
+                let res = match existing_native {
+                    Some(native_id) => rpc
+                        .thread_resume(&ThreadResumeRequest {
+                            thread_id: native_id,
+                            cwd: cwd_for_rpc,
+                            model: model_for_rpc,
+                            exclude_turns: true,
                         })
-                        .to_string(),
-                        now,
-                    );
-                    self.persist_and_emit_notice(
-                        &thread.id,
-                        "codex-disconnect-check",
-                        format!(
-                            "Codex 在派发回合途中连接断开（{}），未自动重发；请点击「核对并恢复」查询原生记录确认是否已受理。",
-                            err.message
-                        ),
-                        now,
-                    );
-                    self.emit(CoreEvent::DisconnectCheckPending {
-                        thread_id: thread.id.clone(),
-                        native_session_id: native_tid,
-                        prompt_text: content.to_string(),
-                        expected_turn_id: None,
-                        reason: err.message,
-                    });
-                    self.shutdown_codex();
-                    self.sample_and_emit_memory();
+                        .map(|resumed| {
+                            let latency_ms = submitted_at.elapsed().as_millis() as u64;
+                            CodexPreparedThread {
+                                native_tid: resumed.thread_id.clone(),
+                                cold_resume_info: Some((resumed.thread_id, latency_ms)),
+                                newly_started: false,
+                            }
+                        }),
+                    None => rpc
+                        .thread_start(&ThreadStartRequest {
+                            cwd: cwd_for_rpc,
+                            model: model_for_rpc,
+                            ..Default::default()
+                        })
+                        .map(|started| CodexPreparedThread {
+                            native_tid: started.thread_id,
+                            cold_resume_info: None,
+                            newly_started: true,
+                        }),
+                };
+                let _ = result_tx.send(WorkerAsyncResult::CodexThreadPrepared {
+                    thread: thread_owned,
+                    content: content_owned,
+                    effective_model,
+                    effective_thinking,
+                    effort,
+                    cwd,
+                    launch,
+                    result: res,
+                });
+            })
+            .expect("failed to spawn codex-thread-prepare worker");
+        self.codex_dispatch_workers.push(handle);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_codex_turn_start(
+        &mut self,
+        rpc: CodexRpcHandle,
+        thread: ThreadSummary,
+        native_tid: String,
+        content: String,
+        effective_model: Option<String>,
+        effective_thinking: Option<ThinkingLevel>,
+        effort: Option<String>,
+        cwd: Option<String>,
+        launch: PendingTurnLaunch,
+    ) {
+        self.codex_hosted_threads.insert(thread.id.clone());
+        self.interrupting_turns.remove(&thread.id);
+        self.native_to_local_thread
+            .insert(native_tid.clone(), thread.id.clone());
+
+        let metrics = TurnMetrics {
+            elapsed_secs: Some(0),
+            context_used_tokens: thread.turn_metrics.context_used_tokens,
+            context_window_tokens: thread.turn_metrics.context_window_tokens,
+        };
+        let initial_summary = "Codex 正在思考与执行…".to_string();
+        // Pre-register `active_turns` BEFORE `turn/start` returns so early `turn/started` /
+        // streaming notifications emitted by the reader thread immediately map to this turn.
+        // Defer emitting `ThreadStateUpdated(Running)` until `turn_id` is confirmed by either
+        // `CodexTurnStarted` or `CodexEvent::TurnStarted`.
+        self.active_turns.insert(
+            thread.id.clone(),
+            ActiveCodexTurn {
+                native_thread_id: native_tid.clone(),
+                turn_id: String::new(),
+                prompt_text: content.clone(),
+                model_id: effective_model.clone(),
+                thinking_level: effective_thinking,
+                started_at: Instant::now(),
+                last_elapsed_secs: 0,
+                last_action_summary: initial_summary,
+                turn_metrics: metrics,
+                in_flight_text: HashMap::new(),
+                in_flight_reasoning: HashMap::new(),
+                in_flight_tool_output: HashMap::new(),
+                pending_file_previews: HashMap::new(),
+                confirmed_file_changes: Vec::new(),
+            },
+        );
+
+        let result_tx = self.async_result_tx.clone();
+        let req = TurnStartRequest {
+            thread_id: native_tid.clone(),
+            input_text: content.clone(),
+            model: effective_model.clone(),
+            effort,
+            cwd,
+        };
+        let handle = thread::Builder::new()
+            .name("codex-turn-start".to_string())
+            .spawn(move || {
+                let res = rpc.turn_start(&req);
+                let _ = result_tx.send(WorkerAsyncResult::CodexTurnStarted {
+                    thread,
+                    native_tid,
+                    content,
+                    effective_model,
+                    effective_thinking,
+                    launch,
+                    result: res,
+                });
+            })
+            .expect("failed to spawn codex-turn-start worker");
+        self.codex_dispatch_workers.push(handle);
+    }
+
+    fn handle_worker_async_result(&mut self, result: WorkerAsyncResult, now: i64) {
+        self.prune_finished_dispatch_workers();
+        let live_generation = self
+            .codex_client
+            .as_ref()
+            .map(CodexClient::connection_generation)
+            .unwrap_or(0);
+
+        match result {
+            WorkerAsyncResult::CodexThreadPrepared {
+                thread,
+                content,
+                effective_model,
+                effective_thinking,
+                effort,
+                cwd,
+                launch,
+                result,
+            } => {
+                if !self
+                    .pending_turn_launches
+                    .is_current(&thread.id, launch, live_generation)
+                {
+                    // Stale callback from a cancelled launch or superseded Codex process generation.
                     return;
                 }
-                let notice = TranscriptItem::system_notice(
-                    self.next_notice_id("codex-err"),
-                    format!("Codex 启动/派发失败：{}", err.message),
-                    "刚刚",
-                );
-                if let Ok(item_seq) = self.db.append_transcript_item(&thread.id, &notice, now) {
-                    self.emit(CoreEvent::TranscriptItemAppended {
-                        thread_id: thread.id.clone(),
-                        item: SequencedTranscriptItem {
-                            item_seq,
-                            item: notice,
-                        },
-                    });
+                match result {
+                    Ok(prepared) => {
+                        if prepared.newly_started {
+                            let _ = self.db.update_thread_native_session(
+                                &thread.id,
+                                Some(&prepared.native_tid),
+                                now,
+                            );
+                            let _ = self.db.append_journal_event(
+                                Some(&thread.id),
+                                "codex.thread.started",
+                                &serde_json::json!({ "native_session_id": prepared.native_tid })
+                                    .to_string(),
+                                now,
+                            );
+                            self.emit(CoreEvent::NativeSessionUpdated {
+                                thread_id: thread.id.clone(),
+                                native_session_id: Some(prepared.native_tid.clone()),
+                            });
+                        }
+                        self.attached_native_threads
+                            .insert(prepared.native_tid.clone());
+                        if let Some((resumed_id, latency_ms)) = prepared.cold_resume_info {
+                            self.last_resume_latency_ms = Some(latency_ms);
+                            self.last_resumed_session_id = Some(resumed_id.clone());
+                            let _ = self.db.append_journal_event(
+                                Some(&thread.id),
+                                "codex.thread.resumed",
+                                &serde_json::json!({
+                                    "native_session_id": resumed_id,
+                                    "resume_latency_ms": latency_ms,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.emit_reclaim_report(
+                                ReclaimPhase::Idle,
+                                Vec::new(),
+                                format!("已恢复原会话（冷续耗时 {latency_ms} ms）"),
+                            );
+                        }
+                        let Some(rpc) = self
+                            .codex_client
+                            .as_ref()
+                            .and_then(|c| c.rpc_handle().ok())
+                        else {
+                            self.pending_turn_launches
+                                .complete(&thread.id, launch, live_generation);
+                            self.handle_codex_dispatch_error(
+                                &thread,
+                                &content,
+                                effective_model,
+                                effective_thinking,
+                                Some(prepared.native_tid),
+                                false,
+                                HarnessError::new("codex stdio client is shut down"),
+                                now,
+                            );
+                            return;
+                        };
+                        self.spawn_codex_turn_start(
+                            rpc,
+                            thread,
+                            prepared.native_tid,
+                            content,
+                            effective_model,
+                            effective_thinking,
+                            effort,
+                            cwd,
+                            launch,
+                        );
+                    }
+                    Err(err) => {
+                        self.pending_turn_launches
+                            .complete(&thread.id, launch, live_generation);
+                        self.handle_codex_dispatch_error(
+                            &thread,
+                            &content,
+                            effective_model,
+                            effective_thinking,
+                            thread.native_session_id.clone(),
+                            false,
+                            err,
+                            now,
+                        );
+                    }
                 }
-                self.emit(CoreEvent::Error {
-                    operation: "CodexSubmitPrompt".into(),
-                    message: err.message,
-                });
+            }
+            WorkerAsyncResult::CodexTurnStarted {
+                thread,
+                native_tid,
+                content,
+                effective_model,
+                effective_thinking,
+                launch,
+                result,
+            } => {
+                if !self
+                    .pending_turn_launches
+                    .complete(&thread.id, launch, live_generation)
+                {
+                    // Cancelled before `turn/start` replied (e.g. `StopTurn` or reconnect):
+                    // interrupt any orphan remote turn on the same generation without mutating state.
+                    if let Ok(turn) = result
+                        && launch.connection_generation == live_generation
+                        && let Some(rpc) = self
+                            .codex_client
+                            .as_ref()
+                            .and_then(|c| c.rpc_handle().ok())
+                    {
+                        let tid_bg = native_tid;
+                        let turn_id_bg = turn.turn_id;
+                        let handle = thread::Builder::new()
+                            .name("codex-orphan-interrupt".to_string())
+                            .spawn(move || {
+                                let _ = rpc.turn_interrupt(&tid_bg, &turn_id_bg);
+                            })
+                            .expect("failed to spawn codex-orphan-interrupt worker");
+                        self.codex_dispatch_workers.push(handle);
+                    }
+                    return;
+                }
+
+                match result {
+                    Ok(turn) => {
+                        let emit_running = if let Some(active) = self.active_turns.get_mut(&thread.id)
+                            && active.turn_id.is_empty()
+                        {
+                            active.turn_id = turn.turn_id;
+                            Some((
+                                ThreadRunState::Running {
+                                    action_summary: active.last_action_summary.clone(),
+                                },
+                                active.turn_metrics.clone(),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((running, metrics)) = emit_running {
+                            let _ = self.db.update_thread_state_and_metrics(
+                                &thread.id,
+                                &running,
+                                &metrics,
+                                now,
+                            );
+                            self.emit(CoreEvent::ThreadStateUpdated {
+                                thread_id: thread.id.clone(),
+                                state: running,
+                                turn_metrics: metrics,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.active_turns.remove(&thread.id);
+                        self.handle_codex_dispatch_error(
+                            &thread,
+                            &content,
+                            effective_model,
+                            effective_thinking,
+                            Some(native_tid),
+                            true,
+                            err,
+                            now,
+                        );
+                    }
+                }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_codex_dispatch_error(
+        &mut self,
+        thread: &ThreadSummary,
+        content: &str,
+        effective_model: Option<String>,
+        effective_thinking: Option<ThinkingLevel>,
+        established_native_tid: Option<String>,
+        turn_start_attempted: bool,
+        err: HarnessError,
+        now: i64,
+    ) {
+        let idle = ThreadRunState::Idle;
+        let _ = self.db.update_thread_state_and_metrics(
+            &thread.id,
+            &idle,
+            &thread.turn_metrics,
+            now,
+        );
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: thread.id.clone(),
+            state: idle,
+            turn_metrics: thread.turn_metrics.clone(),
+        });
+        // M1-09: if stdio disconnected while `turn/start` was in flight, never blindly
+        // auto-resend; record a `PendingDisconnectCheck` so `thread/read` reconciles first.
+        if turn_start_attempted
+            && is_transport_disconnect_error(&err)
+            && let Some(native_tid) = established_native_tid
+        {
+            let check = PendingDisconnectCheck {
+                thread_id: thread.id.clone(),
+                native_session_id: native_tid.clone(),
+                prompt_text: content.to_string(),
+                expected_turn_id: None,
+                prior_turn_id: self.last_completed_turn_ids.get(&thread.id).cloned(),
+                model_id: effective_model,
+                thinking_level: effective_thinking,
+                disconnect_reason: err.message.clone(),
+            };
+            self.pending_disconnect_checks
+                .insert(thread.id.clone(), check);
+            let _ = self.db.append_journal_event(
+                Some(&thread.id),
+                "codex.disconnect.check_pending",
+                &serde_json::json!({
+                    "native_session_id": native_tid,
+                    "expected_turn_id": serde_json::Value::Null,
+                    "reason": err.message,
+                })
+                .to_string(),
+                now,
+            );
+            self.persist_and_emit_notice(
+                &thread.id,
+                "codex-disconnect-check",
+                format!(
+                    "Codex 在派发回合途中连接断开（{}），未自动重发；请点击「核对并恢复」查询原生记录确认是否已受理。",
+                    err.message
+                ),
+                now,
+            );
+            self.emit(CoreEvent::DisconnectCheckPending {
+                thread_id: thread.id.clone(),
+                native_session_id: native_tid,
+                prompt_text: content.to_string(),
+                expected_turn_id: None,
+                reason: err.message,
+            });
+            self.shutdown_codex();
+            self.sample_and_emit_memory();
+            return;
+        }
+        let notice = TranscriptItem::system_notice(
+            self.next_notice_id("codex-err"),
+            format!("Codex 启动/派发失败：{}", err.message),
+            "刚刚",
+        );
+        if let Ok(item_seq) = self.db.append_transcript_item(&thread.id, &notice, now) {
+            self.emit(CoreEvent::TranscriptItemAppended {
+                thread_id: thread.id.clone(),
+                item: SequencedTranscriptItem {
+                    item_seq,
+                    item: notice,
+                },
+            });
+        }
+        self.emit(CoreEvent::Error {
+            operation: "CodexSubmitPrompt".into(),
+            message: err.message,
+        });
     }
 
     fn resolve_local_thread_id(&mut self, native_thread_id: &str) -> Option<String> {
@@ -6603,6 +7043,9 @@ impl CoreWorker {
 
     fn handle_codex_disconnect(&mut self, reason: String, recent_stderr: Vec<String>, now: i64) {
         let mut affected_threads: HashSet<String> = self.active_turns.keys().cloned().collect();
+        for tid in self.pending_turn_launches.clear() {
+            affected_threads.insert(tid);
+        }
         for pending in self.pending_server_requests.values() {
             affected_threads.insert(pending.local_thread_id.clone());
         }
@@ -8096,6 +8539,7 @@ impl CoreWorker {
             }
             UiCommand::StopTurn { thread_id } => {
                 let active_turn = self.active_turns.remove(&thread_id);
+                let _cancelled_launch = self.pending_turn_launches.cancel(&thread_id);
                 let active_pi_turn = self.active_pi_turns.remove(&thread_id);
                 // R-014 Note 1: flush in-flight agy streamed thought/text to SQLite BEFORE
                 // removing `active_agy_turns` so partial output before StopTurn is never lost.
@@ -8213,6 +8657,7 @@ impl CoreWorker {
                     }
                 }
                 if let Some(ref turn) = active_turn
+                    && !turn.turn_id.trim().is_empty()
                     && let Some(ref client) = self.codex_client
                     && client
                         .turn_interrupt(&turn.native_thread_id, &turn.turn_id)
@@ -8815,7 +9260,8 @@ fn is_transport_disconnect_error(err: &HarnessError) -> bool {
 fn run_worker_loop(
     source: DbSource,
     cmd_rx: Receiver<UiCommand>,
-    ev_tx: Sender<SequencedEvent>,
+    control_rx: Receiver<ControlCall>,
+    subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     shared: Arc<SharedChannelState>,
     codex_factory: Option<CodexClientFactory>,
     pi_factory: Option<PiClientFactory>,
@@ -8831,12 +9277,12 @@ fn run_worker_loop(
         DbSource::File(ref path) => WorkbenchDb::open(path),
         DbSource::InMemory => WorkbenchDb::open_in_memory(),
     };
-    let db = match db_res {
+    let mut db = match db_res {
         Ok(db) => db,
         Err(err) => {
             emit_event(
                 &seq_gen,
-                &ev_tx,
+                &subscriptions,
                 &shared,
                 CoreEvent::Error {
                     operation: "OpenDatabase".into(),
@@ -8847,11 +9293,25 @@ fn run_worker_loop(
         }
     };
 
+    // M4-02 crash/restart reconciliation: any delegation stuck in `Dispatching` without
+    // persisted native acceptance evidence is atomically marked `UnknownDispatch` and NEVER auto-retried.
+    let _ = reconcile_in_flight_delegations(
+        &mut db,
+        "核心运行时重启，派发中委派缺少原生受理证据，已标为 UnknownDispatch（未自动重跑）",
+        unix_epoch_ms(),
+    );
+
+    let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(64);
+
     let mut worker = CoreWorker {
         db,
         seq_gen,
-        ev_tx,
+        subscriptions,
         shared,
+        async_result_tx,
+        async_result_rx,
+        pending_turn_launches: PendingTurnLaunchGuard::new(),
+        codex_dispatch_workers: Vec::new(),
         codex_factory,
         codex_client: None,
         pi_factory,
@@ -8921,12 +9381,16 @@ fn run_worker_loop(
             && worker.agy_clients.is_empty()
             && worker.pi_reclaim_done_rxs.is_empty()
             && worker.agy_reclaim_done_rxs.is_empty()
+            && worker.pending_turn_launches.is_empty()
         {
             // Zero-polling idle wait when no Harness process has been lazily started.
-            match cmd_rx.recv() {
-                Ok(cmd) => Some(WorkerInput::Command(Ok(cmd))),
-                Err(err) => Some(WorkerInput::Command(Err(err))),
-            }
+            Some(
+                Selector::new()
+                    .recv(&cmd_rx, WorkerInput::Command)
+                    .recv(&control_rx, WorkerInput::Control)
+                    .recv(&worker.async_result_rx, WorkerInput::Async)
+                    .wait(),
+            )
         } else {
             let codex_rx = worker
                 .codex_client
@@ -8990,7 +9454,10 @@ fn run_worker_loop(
                 }
             }
 
-            let mut selector = Selector::new().recv(&cmd_rx, WorkerInput::Command);
+            let mut selector = Selector::new()
+                .recv(&cmd_rx, WorkerInput::Command)
+                .recv(&control_rx, WorkerInput::Control)
+                .recv(&worker.async_result_rx, WorkerInput::Async);
             if let Some(ref reclaim_rx) = worker.reclaim_done_rx {
                 selector = selector.recv(reclaim_rx, WorkerInput::ReclaimDone);
             }
@@ -9042,6 +9509,14 @@ fn run_worker_loop(
                 worker.handle_command(cmd);
                 worker.flush_drafts();
             }
+            Some(WorkerInput::Control(Ok(call))) => {
+                worker.handle_control_call(call);
+            }
+            Some(WorkerInput::Control(Err(_))) => {}
+            Some(WorkerInput::Async(Ok(async_res))) => {
+                worker.handle_worker_async_result(async_res, unix_epoch_ms());
+            }
+            Some(WorkerInput::Async(Err(_))) => {}
             Some(WorkerInput::Codex(Ok(ev))) => {
                 worker.handle_codex_event(ev);
             }
@@ -18480,6 +18955,659 @@ mod tests {
         );
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_01_explicit_event_subscriptions_isolate_consumers_and_resync_after_lag() {
+        let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+        let fast_sub = handle.subscribe_events(64);
+        let slow_sub = handle.subscribe_events(2);
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\m4-sub-demo".into(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            match fast_sub
+                .recv_timeout(Duration::from_secs(2))
+                .expect("fast_sub WorkspaceOpened")
+            {
+                SubscriberFrame::Event(SequencedEvent {
+                    event: CoreEvent::WorkspaceOpened { project, .. },
+                    ..
+                }) => break project.id,
+                _ => continue,
+            }
+        };
+
+        // Emit 5 more events without draining `slow_sub` (capacity = 2) -> forces Lagged on slow_sub.
+        for idx in 0..5 {
+            handle
+                .try_send(UiCommand::CreateThread {
+                    workspace_id: ws_id.clone(),
+                    title: format!("Sub Thread {idx}"),
+                    harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
+                    native_session_id: None,
+                })
+                .unwrap();
+        }
+
+        // Fast subscriber receives all 5 ThreadCreated events without competition from primary or slow_sub.
+        let mut fast_created = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fast_created < 5 && Instant::now() < deadline {
+            if let Some(SubscriberFrame::Event(SequencedEvent {
+                event: CoreEvent::ThreadCreated { .. },
+                ..
+            })) = fast_sub.recv_timeout(Duration::from_millis(200))
+            {
+                fast_created += 1;
+            }
+        }
+        assert_eq!(fast_created, 5);
+        assert_eq!(fast_sub.lagged_from_seq(), None);
+
+        // Primary receiver ALSO receives its own isolated copy (not stolen by fast_sub).
+        let mut primary_created = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while primary_created < 5 && Instant::now() < deadline {
+            if let Some(SequencedEvent {
+                event: CoreEvent::ThreadCreated { .. },
+                ..
+            }) = handle.recv_event_timeout(Duration::from_millis(200))
+            {
+                primary_created += 1;
+            }
+        }
+        assert_eq!(primary_created, 5);
+
+        // Slow subscriber observed Lagged marker and recovers cleanly after snapshot resync (`ack_resync`).
+        let slow_frames = slow_sub.drain_ready();
+        let missed_from_seq = slow_frames
+            .iter()
+            .find_map(|f| match f {
+                SubscriberFrame::Lagged { missed_from_seq } => Some(*missed_from_seq),
+                _ => None,
+            })
+            .expect("slow subscriber must receive SubscriberFrame::Lagged");
+        assert!(missed_from_seq >= 3);
+        assert_eq!(slow_sub.lagged_from_seq(), Some(missed_from_seq));
+
+        slow_sub.ack_resync();
+        assert_eq!(slow_sub.lagged_from_seq(), None);
+
+        handle
+            .try_send(UiCommand::SaveDraft {
+                thread_id_or_empty: String::new(),
+                text: "after-resync".into(),
+            })
+            .unwrap();
+        let recovered = slow_sub
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow subscriber must resume events after ack_resync");
+        assert!(matches!(
+            recovered,
+            SubscriberFrame::Event(SequencedEvent {
+                event: CoreEvent::DraftSaved { .. },
+                ..
+            })
+        ));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn m4_01_concurrent_codex_dispatch_and_item_tool_call_callback_zero_deadlock() {
+        use std::io::{BufRead, BufReader, Write};
+        use crate::delegation::{
+            DelegationPhase, NativeAcceptanceEvidence, RegisterDelegationRequest,
+            compute_payload_hash,
+        };
+        use crate::harness::{ServerRequestHandler, ServerRequestResponse};
+
+        // Shared slot holding the `ControlClient` so the `item/tool/call` callback fired
+        // while `CoreWorker` has a `turn/start` in flight can invoke `CoreWorker` over `oneshot`.
+        let control_slot: Arc<Mutex<Option<ControlClient>>> = Arc::new(Mutex::new(None));
+        let control_for_handler = Arc::clone(&control_slot);
+        let server_saw_tool_reply = Arc::new(AtomicBool::new(false));
+        let server_saw_tool_reply_srv = Arc::clone(&server_saw_tool_reply);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+            let (s2c_read, s2c_write) = std::io::pipe().expect("s2c pipe");
+            let control_in_cb = Arc::clone(&control_for_handler);
+            let saw_reply_flag = Arc::clone(&server_saw_tool_reply_srv);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut held_turn_start_id: Option<serde_json::Value> = None;
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    w.write_all(s.as_bytes()).unwrap();
+                    w.write_all(b"\n").unwrap();
+                    w.flush().unwrap();
+                };
+
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg.get("method").and_then(|v| v.as_str());
+
+                    match method {
+                        Some("initialize") => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "userAgent": "mock-codex/0.167.0",
+                                        "codexHome": "C:\\mock",
+                                        "platformFamily": "windows",
+                                        "platformOs": "windows"
+                                    }
+                                }),
+                            );
+                        }
+                        Some("thread/start") => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "thread": { "id": "codex-native-A" },
+                                        "model": "gpt-6",
+                                        "cwd": msg["params"]["cwd"]
+                                    }
+                                }),
+                            );
+                        }
+                        Some("turn/start") => {
+                            // Deliberately HOLD the `turn/start` reply until the client answers our
+                            // concurrent `item/tool/call` (which calls back into CoreWorker via oneshot!).
+                            // In a synchronous CoreWorker this would 100% deadlock.
+                            held_turn_start_id = Some(msg["id"].clone());
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": "tool-call-deadlock-probe",
+                                    "method": "item/tool/call",
+                                    "params": {
+                                        "threadId": "codex-native-B",
+                                        "turnId": "turn-B-1",
+                                        "callId": "call-B-1",
+                                        "tool": "delegate_register",
+                                        "arguments": { "request_id": "req-from-tool-cb" }
+                                    }
+                                }),
+                            );
+                        }
+                        None if msg.get("id").and_then(|v| v.as_str())
+                            == Some("tool-call-deadlock-probe") =>
+                        {
+                            assert_eq!(msg["result"]["status"], serde_json::json!("accepted"));
+                            saw_reply_flag.store(true, Ordering::Release);
+                            if let Some(turn_req_id) = held_turn_start_id.take() {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": turn_req_id,
+                                        "result": {
+                                            "turn": { "id": "turn-A-1", "status": "inProgress", "items": [] }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": {
+                                            "threadId": "codex-native-A",
+                                            "turn": { "id": "turn-A-1", "status": "inProgress", "items": [] }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": "codex-native-A",
+                                            "turn": { "id": "turn-A-1", "status": "completed", "items": [] },
+                                            "durationMs": 50
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let handler: ServerRequestHandler = Arc::new(move |_id, method, params| {
+                if method == "item/tool/call" {
+                    let control = control_in_cb
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("control client installed");
+                    let req_id = params["arguments"]["request_id"]
+                        .as_str()
+                        .unwrap_or("req-cb")
+                        .to_string();
+                    let reg = control
+                        .register_delegation(RegisterDelegationRequest {
+                            caller_principal: "codex:codex-native-B".into(),
+                            request_id: req_id,
+                            payload_hash: compute_payload_hash("subtask-from-tool-call"),
+                            parent_thread_id: None,
+                            target_host_id: None,
+                            workspace_id: "ws-cb".into(),
+                            harness: HarnessKind::Codex,
+                        })
+                        .expect("register delegation via oneshot while turn/start is in flight");
+                    let del_id = reg.record().id.clone();
+                    control
+                        .mark_delegation_dispatching(&del_id, None)
+                        .expect("mark dispatching");
+                    control
+                        .mark_delegation_accepted(
+                            &del_id,
+                            None,
+                            NativeAcceptanceEvidence::Codex {
+                                native_thread_id: "codex-native-child".into(),
+                                turn_id: "turn-child-1".into(),
+                                connection_generation: Some(1),
+                            },
+                        )
+                        .expect("mark accepted");
+                    ServerRequestResponse::Result(serde_json::json!({
+                        "status": "accepted",
+                        "delegationId": del_id
+                    }))
+                } else {
+                    ServerRequestResponse::Error {
+                        code: -32601,
+                        message: "unsupported".into(),
+                        data: None,
+                    }
+                }
+            });
+
+            Ok(CodexClient::from_io(s2c_read, c2s_write, Some(handler)))
+        });
+
+        let handle = CoreRuntime::spawn_in_memory_with_factories(
+            CoreRuntimeConfig::default(),
+            Some(factory),
+            None,
+        );
+        *control_slot.lock().unwrap() = Some(handle.control().clone());
+
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\m4-deadlock-test".into(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event
+            {
+                break project.id;
+            }
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: None,
+                content: "trigger concurrent turn/start + item/tool/call".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_completed = false;
+        while Instant::now() < deadline {
+            if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(100)) {
+                assert!(guard.accept_seq(ev.seq));
+                if matches!(
+                    ev.event,
+                    CoreEvent::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        ..
+                    }
+                ) {
+                    saw_completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_completed,
+            "turn/start must complete without deadlock while item/tool/call executes CoreWorker oneshot RPC"
+        );
+        assert!(server_saw_tool_reply.load(Ordering::Acquire));
+
+        let persisted = handle
+            .control()
+            .get_delegation_by_key("codex:codex-native-B", "req-from-tool-cb")
+            .unwrap()
+            .expect("delegation registered during tool callback must be persisted");
+        assert_eq!(persisted.phase, DelegationPhase::Accepted);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn m4_01_pending_turn_launch_guard_blocks_concurrent_relaunch_and_cancels_late_turn_on_stop() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let turn_start_count = Arc::new(AtomicU64::new(0));
+        let turn_interrupt_count = Arc::new(AtomicU64::new(0));
+        let (release_tx, release_rx) = flume::bounded::<()>(1);
+        let (turn_start_seen_tx, turn_start_seen_rx) = flume::bounded::<()>(1);
+
+        let ts_count_srv = Arc::clone(&turn_start_count);
+        let ti_count_srv = Arc::clone(&turn_interrupt_count);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().expect("c2s pipe");
+            let (s2c_read, s2c_write) = std::io::pipe().expect("s2c pipe");
+            let ts_count = Arc::clone(&ts_count_srv);
+            let ti_count = Arc::clone(&ti_count_srv);
+            let release_rx = release_rx.clone();
+            let seen_tx = turn_start_seen_tx.clone();
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    w.write_all(s.as_bytes()).unwrap();
+                    w.write_all(b"\n").unwrap();
+                    w.flush().unwrap();
+                };
+
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    match msg.get("method").and_then(|v| v.as_str()) {
+                        Some("initialize") => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "userAgent": "mock-codex/0.167.0",
+                                        "codexHome": "C:\\mock",
+                                        "platformFamily": "windows",
+                                        "platformOs": "windows"
+                                    }
+                                }),
+                            );
+                        }
+                        Some("thread/start") => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "thread": { "id": "codex-guard-native" },
+                                        "model": "gpt-6",
+                                        "cwd": msg["params"]["cwd"]
+                                    }
+                                }),
+                            );
+                        }
+                        Some("turn/start") => {
+                            ts_count.fetch_add(1, Ordering::SeqCst);
+                            let _ = seen_tx.try_send(());
+                            // Wait until the test sends duplicate SubmitPrompt + StopTurn.
+                            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": msg["id"],
+                                    "result": {
+                                        "turn": { "id": "late-turn-1", "status": "inProgress", "items": [] }
+                                    }
+                                }),
+                            );
+                        }
+                        Some("turn/interrupt") => {
+                            ti_count.fetch_add(1, Ordering::SeqCst);
+                            send(&mut w, serde_json::json!({ "id": msg["id"], "result": {} }));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_in_memory_with_factories(
+            CoreRuntimeConfig::default(),
+            Some(factory),
+            None,
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\m4-guard-test".into(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event
+            {
+                break project.id;
+            }
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "first prompt".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let thread_id = loop {
+            if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event
+            {
+                break thread.id;
+            }
+        };
+
+        // Wait until the first `turn/start` is genuinely in flight on the mock server.
+        turn_start_seen_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first turn/start must reach mock server");
+
+        // Second concurrent SubmitPrompt on the SAME thread must be blocked by PendingTurnLaunchGuard.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "concurrent duplicate prompt".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut saw_guard_notice = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(100)) {
+                assert!(guard.accept_seq(ev.seq));
+                if let CoreEvent::TranscriptItemAppended { item, .. } = ev.event
+                    && let TranscriptItem::SystemNotice { content, .. } = item.item
+                    && content.contains("防串轮")
+                {
+                    saw_guard_notice = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_guard_notice, "PendingTurnLaunchGuard must reject concurrent second turn launch");
+        assert_eq!(
+            turn_start_count.load(Ordering::SeqCst),
+            1,
+            "mock Codex must only receive 1 turn/start"
+        );
+
+        // Cancel via StopTurn before releasing the late `turn/start` reply -> orphan interrupt sent.
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: thread_id.clone(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(100)) {
+                assert!(guard.accept_seq(ev.seq));
+                if matches!(ev.event, CoreEvent::TurnStopped { .. }) {
+                    break;
+                }
+            }
+        }
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while turn_interrupt_count.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            turn_interrupt_count.load(Ordering::SeqCst),
+            1,
+            "cancelled late turn/start must trigger orphan turn/interrupt"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn m4_02_control_oneshot_delegation_lifecycle_and_restart_unknown_dispatch_reconciliation() {
+        use crate::delegation::{
+            DelegationError, DelegationListFilter, DelegationPhase, ManualRetryRequest,
+            RegisterDelegationRequest, compute_payload_hash,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui_workbench_m4_02_ctrl_{}",
+            WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let db_path = dir.join("workbench.sqlite");
+
+        // Session 1: register via oneshot ControlClient, verify 409 conflict, leave in Dispatching.
+        let dispatching_id = {
+            let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+            let ctrl = handle.control();
+
+            let req = RegisterDelegationRequest {
+                caller_principal: "agy:thr-root".into(),
+                request_id: "req-restart-01".into(),
+                payload_hash: compute_payload_hash("verify-crash-recovery"),
+                parent_thread_id: None,
+                target_host_id: None,
+                workspace_id: "ws-local".into(),
+                harness: HarnessKind::Agy,
+            };
+            let first = ctrl.register_delegation(req.clone()).expect("register ok");
+            assert!(!first.is_deduplicated());
+            let dup = ctrl.register_delegation(req).expect("dedup ok");
+            assert!(dup.is_deduplicated());
+            assert_eq!(dup.record().id, first.record().id);
+
+            let conflict = ctrl
+                .register_delegation(RegisterDelegationRequest {
+                    caller_principal: "agy:thr-root".into(),
+                    request_id: "req-restart-01".into(),
+                    payload_hash: compute_payload_hash("mutated-payload"),
+                    parent_thread_id: None,
+                    target_host_id: None,
+                    workspace_id: "ws-local".into(),
+                    harness: HarnessKind::Agy,
+                })
+                .expect_err("payload mismatch must return 409");
+            assert_eq!(conflict.status_code(), 409);
+            assert!(matches!(
+                conflict,
+                ControlError::Delegation(DelegationError::IdempotencyConflict { .. })
+            ));
+
+            let del_id = first.record().id.clone();
+            let disp = ctrl
+                .mark_delegation_dispatching(&del_id, None)
+                .expect("mark dispatching");
+            assert_eq!(disp.phase, DelegationPhase::Dispatching);
+
+            // Simulate process exit / crash while stuck in Dispatching without native acceptance evidence.
+            handle.shutdown();
+            del_id
+        };
+
+        // Session 2: cold restart must automatically reconcile in-flight Dispatching -> UnknownDispatch
+        // and NEVER auto-retry; only explicit operator-confirmed manual retry creates a new attempt.
+        {
+            let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+            let ctrl = handle.control();
+
+            let rec = ctrl
+                .get_delegation(&dispatching_id)
+                .unwrap()
+                .expect("record exists after restart");
+            assert_eq!(rec.phase, DelegationPhase::UnknownDispatch);
+
+            // Attempt to re-dispatch UnknownDispatch directly must be rejected (409).
+            let err = ctrl
+                .mark_delegation_dispatching(&dispatching_id, None)
+                .expect_err("UnknownDispatch must never auto-redispatch");
+            assert_eq!(err.status_code(), 409);
+
+            // Explicit operator-confirmed manual retry with a new request_id creates a fresh attempt.
+            let retry = ctrl
+                .create_manual_retry_attempt(ManualRetryRequest {
+                    source_delegation_id: dispatching_id.clone(),
+                    new_request_id: "req-restart-01-manual-2".into(),
+                    confirmed_by_operator: true,
+                    override_payload_hash: None,
+                })
+                .expect("explicit manual retry succeeds");
+            assert!(!retry.is_deduplicated());
+            assert_eq!(retry.record().phase, DelegationPhase::Registered);
+
+            let cancelled = ctrl
+                .cancel_delegation(&retry.record().id, Some("operator aborted retry".into()))
+                .expect("cancel retry ok");
+            assert_eq!(cancelled.phase, DelegationPhase::Cancelled);
+
+            let listed = ctrl
+                .list_delegations(DelegationListFilter::default())
+                .expect("list delegations");
+            assert_eq!(listed.len(), 2);
+
+            handle.shutdown();
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
