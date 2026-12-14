@@ -23,10 +23,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flume::{Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,10 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_SESSION_HEADER_BYTES: usize = 64 * 1024;
 /// Number of recent stderr lines retained for diagnostics without risking pipe deadlock.
 const MAX_STDERR_LINES: usize = 32;
+
+/// Process-wide monotonic sequence ensuring fallback Pi message IDs never collide across
+/// concurrent `PiClient` instances or cold restarts within the same millisecond.
+static PI_MESSAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Launch specification for a `pi --mode rpc` subprocess (real CLI or test fixture).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,15 +501,25 @@ pub struct PiExtensionUiRequest {
 }
 
 impl PiExtensionUiRequest {
-    /// Deterministic workbench `InteractionCard.id` corresponding to this Pi UI request.
+    /// Default workbench `InteractionCard.id` derived from this Pi UI request's peer `id`.
     pub fn interaction_id(&self) -> String {
         format!("pi-ui-{}", self.id)
     }
 
     /// Projects this Pi `extension_ui_request` onto the unified workbench [`InteractionCard`]
-    /// and left-sidebar [`PendingInteractionRef`].
+    /// and left-sidebar [`PendingInteractionRef`] using the default peer-derived ID.
     pub fn to_interaction_card(&self) -> (InteractionCard, PendingInteractionRef) {
-        let interaction_id = self.interaction_id();
+        self.to_interaction_card_with_id(self.interaction_id())
+    }
+
+    /// Projects this Pi `extension_ui_request` onto the unified workbench [`InteractionCard`]
+    /// and left-sidebar [`PendingInteractionRef`] using an explicit locally unique `interaction_id`
+    /// (preventing SQLite `UNIQUE(thread_id, item_id)` collisions when a peer reuses `req.id`
+    /// across turns or restarts while preserving `self.id` for `extension_ui_response` write-back).
+    pub fn to_interaction_card_with_id(
+        &self,
+        interaction_id: String,
+    ) -> (InteractionCard, PendingInteractionRef) {
         match &self.method {
             PiExtensionUiMethod::Confirm { message } => {
                 let title = if self.title.trim().is_empty() {
@@ -1557,7 +1571,6 @@ fn run_reader_loop<R: Read>(
 
 #[derive(Default)]
 struct ReaderProjectionState {
-    message_seq: u64,
     active_message_id: Option<String>,
     tool_args_by_id: HashMap<String, Value>,
     tool_names_by_id: HashMap<String, String>,
@@ -1569,8 +1582,12 @@ impl ReaderProjectionState {
             self.active_message_id = Some(id.clone());
             return id;
         }
-        self.message_seq += 1;
-        let id = format!("pi-msg-{}", self.message_seq);
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let seq = PI_MESSAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("pi-msg-{epoch_ms:x}-{seq}");
         self.active_message_id = Some(id.clone());
         id
     }
@@ -2287,7 +2304,94 @@ async function runScenario(message) {
   appendEntry({ type: 'message', id: userEntryId, parentId: leafId, message: { role: 'user', content: message } });
 
   writeFrame({ type: 'agent_start' });
+
+  if (message.includes('NO_MSG_ID')) {
+    writeFrame({ type: 'message_start', message: { role: 'assistant' } });
+    const think = '思考:' + message;
+    const reply = '回复:' + message;
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'thinking_delta', delta: think },
+    });
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'thinking_end', content: think },
+    });
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: reply },
+    });
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_end', content: reply },
+    });
+    writeFrame({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [
+          { type: 'thinking', thinking: think },
+          { type: 'text', text: reply },
+        ],
+      },
+    });
+    appendEntry({
+      type: 'message',
+      id: 'ent-a-' + (entries.length + 1),
+      parentId: leafId,
+      message: { role: 'assistant', content: [{ type: 'text', text: reply }] },
+    });
+    isStreaming = false;
+    writeFrame({
+      type: 'agent_end',
+      messages: [
+        {
+          role: 'assistant',
+          stopReason: 'stop',
+          content: [
+            { type: 'thinking', thinking: think },
+            { type: 'text', text: reply },
+          ],
+        },
+      ],
+    });
+    return;
+  }
+
   writeFrame({ type: 'message_start', message: { role: 'assistant', id: 'asst-' + Date.now() } });
+
+  if (message.includes('REPEAT_UI_ID')) {
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-1',
+      method: 'confirm',
+      title: '固定对端 ID 确认',
+      message: '请确认 ' + message,
+    });
+    const r = await waitForUiResponse('ui-1');
+    const reply = `UI确认(${message}): confirmed=${r.confirmed}`;
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: reply },
+    });
+    writeFrame({
+      type: 'message_end',
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: reply }] },
+    });
+    appendEntry({
+      type: 'message',
+      id: 'ent-a-' + (entries.length + 1),
+      parentId: leafId,
+      message: { role: 'assistant', content: [{ type: 'text', text: reply }] },
+    });
+    isStreaming = false;
+    writeFrame({
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: reply }] }],
+    });
+    return;
+  }
 
   if (message.includes('CRASH_ON_UI')) {
     writeFrame({

@@ -50,6 +50,7 @@ pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
 /// Default bounded capacity for Core -> UI sequenced events.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 1024;
 const ACTIVE_MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+static WORKER_UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Factory used by [`CoreRuntime`] to lazily create a [`CodexClient`] on first demand.
 pub type CodexClientFactory = Arc<dyn Fn() -> Result<CodexClient, HarnessError> + Send + Sync>;
@@ -1075,7 +1076,8 @@ impl CoreWorker {
 
     fn next_notice_id(&mut self, prefix: &str) -> String {
         self.notice_seq = self.notice_seq.saturating_add(1);
-        format!("{prefix}-{:x}-{}", unix_epoch_ms(), self.notice_seq)
+        let global_seq = WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{:x}-{global_seq}", unix_epoch_ms())
     }
 
     fn flush_drafts(&mut self) {
@@ -1994,8 +1996,9 @@ impl CoreWorker {
                 self.persist_and_emit_notice(&local_tid, "pi-compaction", text, now);
             }
             PiEvent::ExtensionUiRequest(req) => {
-                let (card, pending_ref) = req.to_interaction_card();
-                let interaction_id = card.id.clone();
+                let interaction_id = self.next_notice_id("pi-ui");
+                let (card, pending_ref) =
+                    req.to_interaction_card_with_id(interaction_id.clone());
                 let item = TranscriptItem::interaction(format!("int-{interaction_id}"), card);
                 match self
                     .db
@@ -10283,6 +10286,353 @@ mod tests {
         );
 
         handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r012_pi_cold_restart_missing_message_id_preserves_prior_assistant_and_thinking_cards() {
+        use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-r012-missing-msgid-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-r012");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+        let pi_dir = dir.join("pi-state");
+
+        let make_factory = |pi_dir: PathBuf, ws: PathBuf| -> PiClientFactory {
+            Arc::new(move |req: &PiSessionLaunchRequest| {
+                let (cfg, _) = create_fake_pi_launch_config(
+                    &pi_dir,
+                    req.cwd.as_deref().unwrap_or(&ws),
+                    req.session_file.as_deref(),
+                    false,
+                );
+                PiClient::spawn(&cfg)
+            })
+        };
+
+        // Turn 1: `message_start` omits `id`/`responseId`, producing fallback assistant & thinking IDs.
+        let (ws_id, thread_id) = {
+            let handle = CoreRuntime::spawn_file_with_factories(
+                db_path.clone(),
+                CoreRuntimeConfig::default(),
+                None,
+                Some(make_factory(pi_dir.clone(), workspace.clone())),
+            );
+            let mut guard = EventSeqGuard::new();
+
+            handle
+                .try_send(UiCommand::OpenWorkspace {
+                    path: workspace.to_string_lossy().into_owned(),
+                })
+                .unwrap();
+            let ws_id = match wait_event(&handle, &mut guard).event {
+                CoreEvent::WorkspaceOpened { project, .. } => project.id,
+                other => panic!("expected WorkspaceOpened, got {other:?}"),
+            };
+
+            handle
+                .try_send(UiCommand::SubmitPrompt {
+                    workspace_id: ws_id.clone(),
+                    thread_id: None,
+                    content: "NO_MSG_ID 第1轮消息".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: Some("anthropic/claude-sonnet-4".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                })
+                .unwrap();
+
+            let mut tid = String::new();
+            loop {
+                match wait_event(&handle, &mut guard).event {
+                    CoreEvent::PromptSubmitted { thread, .. } => tid = thread.id,
+                    CoreEvent::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        ..
+                    } => break,
+                    _ => {}
+                }
+            }
+            handle.shutdown();
+            (ws_id, tid)
+        };
+
+        // Turn 2 after full cold restart: `message_start` again omits `id`/`responseId`;
+        // SQLite MUST preserve BOTH turn 1 and turn 2 assistant replies & thinking cards.
+        {
+            let handle = CoreRuntime::spawn_file_with_factories(
+                db_path.clone(),
+                CoreRuntimeConfig::default(),
+                None,
+                Some(make_factory(pi_dir.clone(), workspace.clone())),
+            );
+            let mut guard = EventSeqGuard::new();
+
+            handle
+                .try_send(UiCommand::SubmitPrompt {
+                    workspace_id: ws_id,
+                    thread_id: Some(thread_id.clone()),
+                    content: "NO_MSG_ID 第2轮消息".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: None,
+                    thinking_level: None,
+                })
+                .unwrap();
+
+            loop {
+                if let CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } = wait_event(&handle, &mut guard).event
+                {
+                    break;
+                }
+            }
+            handle.shutdown();
+        }
+
+        let db = WorkbenchDb::open(&db_path).expect("reopen sqlite db");
+        let tail = db.load_transcript_tail(&thread_id, 40).expect("load tail");
+
+        let assistant_msgs: Vec<(String, String)> = tail
+            .items
+            .iter()
+            .filter_map(|s| match &s.item {
+                TranscriptItem::AssistantMessage { id, content, .. } => {
+                    Some((id.clone(), content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_msgs.len(),
+            2,
+            "turn 2 must not overwrite turn 1 assistant message in SQLite: {assistant_msgs:?}"
+        );
+        assert_ne!(assistant_msgs[0].0, assistant_msgs[1].0);
+        assert!(assistant_msgs.iter().any(|(_, c)| c.contains("回复:NO_MSG_ID 第1轮消息")));
+        assert!(assistant_msgs.iter().any(|(_, c)| c.contains("回复:NO_MSG_ID 第2轮消息")));
+
+        let thinking_cards: Vec<(String, String)> = tail
+            .items
+            .iter()
+            .filter_map(|s| match &s.item {
+                TranscriptItem::ToolCall(rec) if rec.tool_name == "reasoning" => {
+                    let detail = match &rec.payload {
+                        ToolPayload::Text { detail } => detail.clone(),
+                        _ => String::new(),
+                    };
+                    Some((rec.id.clone(), detail))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thinking_cards.len(),
+            2,
+            "turn 2 must not overwrite turn 1 thinking card in SQLite: {thinking_cards:?}"
+        );
+        assert_ne!(thinking_cards[0].0, thinking_cards[1].0);
+        assert!(thinking_cards.iter().any(|(_, d)| d.contains("思考:NO_MSG_ID 第1轮消息")));
+        assert!(thinking_cards.iter().any(|(_, d)| d.contains("思考:NO_MSG_ID 第2轮消息")));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r012_pi_reused_peer_extension_ui_request_id_survives_multi_turn_and_cold_restart() {
+        use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-r012-reuse-uiid-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-r012-ui");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+        let pi_dir = dir.join("pi-state");
+
+        let make_factory = |pi_dir: PathBuf, ws: PathBuf| -> PiClientFactory {
+            Arc::new(move |req: &PiSessionLaunchRequest| {
+                let (cfg, _) = create_fake_pi_launch_config(
+                    &pi_dir,
+                    req.cwd.as_deref().unwrap_or(&ws),
+                    req.session_file.as_deref(),
+                    false,
+                );
+                PiClient::spawn(&cfg)
+            })
+        };
+
+        let mut seen_local_iids = Vec::new();
+        let (ws_id, thread_id) = {
+            let handle = CoreRuntime::spawn_file_with_factories(
+                db_path.clone(),
+                CoreRuntimeConfig::default(),
+                None,
+                Some(make_factory(pi_dir.clone(), workspace.clone())),
+            );
+            let mut guard = EventSeqGuard::new();
+
+            handle
+                .try_send(UiCommand::OpenWorkspace {
+                    path: workspace.to_string_lossy().into_owned(),
+                })
+                .unwrap();
+            let ws_id = match wait_event(&handle, &mut guard).event {
+                CoreEvent::WorkspaceOpened { project, .. } => project.id,
+                other => panic!("expected WorkspaceOpened, got {other:?}"),
+            };
+
+            let mut tid = String::new();
+            for (turn_label, approve) in [("REPEAT_UI_ID turn1", true), ("REPEAT_UI_ID turn2", false)]
+            {
+                handle
+                    .try_send(UiCommand::SubmitPrompt {
+                        workspace_id: ws_id.clone(),
+                        thread_id: (!tid.is_empty()).then(|| tid.clone()),
+                        content: turn_label.into(),
+                        harness: HarnessKind::Pi,
+                        model_id: Some("anthropic/claude-sonnet-4".into()),
+                        thinking_level: Some(ThinkingLevel::High),
+                    })
+                    .unwrap();
+
+                let mut reply = String::new();
+                loop {
+                    match wait_event(&handle, &mut guard).event {
+                        CoreEvent::PromptSubmitted { thread, .. } => tid = thread.id,
+                        CoreEvent::InteractionRequested { item, .. } => {
+                            let iid = item.item.interaction_id().unwrap().to_string();
+                            seen_local_iids.push(iid.clone());
+                            handle
+                                .try_send(UiCommand::ResolveApproval {
+                                    thread_id: tid.clone(),
+                                    interaction_id: iid,
+                                    approved: approve,
+                                    note: None,
+                                })
+                                .unwrap();
+                        }
+                        CoreEvent::TranscriptItemUpserted { item, .. } => {
+                            if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                                reply = content;
+                            }
+                        }
+                        CoreEvent::Error { operation, message } => {
+                            panic!("unexpected CoreEvent::Error({operation}): {message}");
+                        }
+                        CoreEvent::ThreadStateUpdated {
+                            state: ThreadRunState::Completed,
+                            ..
+                        } => break,
+                        _ => {}
+                    }
+                }
+                assert!(
+                    reply.contains(&format!("confirmed={approve}")),
+                    "expected confirmed={approve} for {turn_label}, got: {reply}"
+                );
+            }
+
+            handle.shutdown();
+            (ws_id, tid)
+        };
+
+        // Turn 3 after cold restart on SAME SQLite DB, again reusing peer `req.id == "ui-1"`.
+        {
+            let handle = CoreRuntime::spawn_file_with_factories(
+                db_path.clone(),
+                CoreRuntimeConfig::default(),
+                None,
+                Some(make_factory(pi_dir.clone(), workspace.clone())),
+            );
+            let mut guard = EventSeqGuard::new();
+
+            handle
+                .try_send(UiCommand::SubmitPrompt {
+                    workspace_id: ws_id,
+                    thread_id: Some(thread_id.clone()),
+                    content: "REPEAT_UI_ID turn3".into(),
+                    harness: HarnessKind::Pi,
+                    model_id: None,
+                    thinking_level: None,
+                })
+                .unwrap();
+
+            let mut reply = String::new();
+            loop {
+                match wait_event(&handle, &mut guard).event {
+                    CoreEvent::InteractionRequested { item, .. } => {
+                        let iid = item.item.interaction_id().unwrap().to_string();
+                        seen_local_iids.push(iid.clone());
+                        handle
+                            .try_send(UiCommand::ResolveApproval {
+                                thread_id: thread_id.clone(),
+                                interaction_id: iid,
+                                approved: true,
+                                note: None,
+                            })
+                            .unwrap();
+                    }
+                    CoreEvent::TranscriptItemUpserted { item, .. } => {
+                        if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                            reply = content;
+                        }
+                    }
+                    CoreEvent::Error { operation, message } => {
+                        panic!("unexpected CoreEvent::Error({operation}): {message}");
+                    }
+                    CoreEvent::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        ..
+                    } => break,
+                    _ => {}
+                }
+            }
+            assert!(reply.contains("confirmed=true"), "got: {reply}");
+            handle.shutdown();
+        }
+
+        // Verify all 3 local interaction IDs are unique, persisted in SQLite, and wire responses
+        // echoed the original peer id `"ui-1"` with decisions [true, false, true].
+        let unique_iids: HashSet<&String> = seen_local_iids.iter().collect();
+        assert_eq!(seen_local_iids.len(), 3);
+        assert_eq!(unique_iids.len(), 3);
+
+        let db = WorkbenchDb::open(&db_path).expect("reopen sqlite db");
+        let tail = db.load_transcript_tail(&thread_id, 40).expect("load tail");
+        let persisted_interactions: Vec<String> = tail
+            .items
+            .iter()
+            .filter_map(|s| match &s.item {
+                TranscriptItem::Interaction { card, .. } => Some(card.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(persisted_interactions, seen_local_iids);
+
+        let wire_log = std::fs::read_to_string(pi_dir.join("wire-log.jsonl")).unwrap();
+        let responses: Vec<serde_json::Value> = wire_log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"].as_str() == Some("extension_ui_response"))
+            .collect();
+        assert_eq!(responses.len(), 3);
+        assert!(responses.iter().all(|v| v["id"].as_str() == Some("ui-1")));
+        let confirmed_flags: Vec<Option<bool>> = responses
+            .iter()
+            .map(|v| v["confirmed"].as_bool())
+            .collect();
+        assert_eq!(confirmed_flags, vec![Some(true), Some(false), Some(true)]);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

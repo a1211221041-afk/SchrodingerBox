@@ -1301,12 +1301,21 @@ impl WorkbenchStore {
         preferred_thinking: Option<ThinkingLevel>,
     ) {
         if let Some(model_id) = preferred_model_id
-            && self
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let belongs_to_other_harness = self
                 .available_models
                 .iter()
-                .any(|m| m.id == model_id && m.harness == harness)
-        {
-            self.selected_model_id = model_id.to_string();
+                .find(|m| m.id == model_id)
+                .is_some_and(|m| m.harness != harness);
+            if !belongs_to_other_harness {
+                self.selected_model_id = model_id.to_string();
+            } else if let Some(first_for_harness) =
+                self.available_models.iter().find(|m| m.harness == harness)
+            {
+                self.selected_model_id = first_for_harness.id.clone();
+            }
         } else {
             let current_matches_harness = self
                 .available_models
@@ -3688,5 +3697,22 @@ mod tests {
             Some(0)
         );
         assert_eq!(store.workspaces[0].id, "ws-codex-lab");
+    }
+
+    #[test]
+    fn ensure_composer_matches_harness_preserves_custom_saved_model_before_live_sync() {
+        let mut store = WorkbenchStore::empty_for_persistence();
+        // Custom persisted Pi model not present in initial `default_catalog()` MUST be preserved.
+        store.ensure_composer_matches_harness(
+            HarnessKind::Pi,
+            Some("openai/gpt-5.3-codex"),
+            Some(ThinkingLevel::Max),
+        );
+        assert_eq!(store.selected_model_id, "openai/gpt-5.3-codex");
+        assert_eq!(store.thinking_level, ThinkingLevel::Max);
+
+        // A model explicitly belonging to a DIFFERENT harness still falls back to a Pi model.
+        store.ensure_composer_matches_harness(HarnessKind::Pi, Some("gpt-5.3-codex"), None);
+        assert_eq!(store.selected_model_id, "claude-sonnet-4");
     }
 }
