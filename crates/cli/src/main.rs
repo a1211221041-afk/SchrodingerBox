@@ -1,0 +1,948 @@
+//! Lightweight `console` subsystem CLI (`workbench-cli.exe`) for Pi / agy session control
+//! over the local Windows Named Pipe bridge (`M4-04` & `M4-05`).
+//!
+//! Strictly zero GPUI / GUI / SQLite dependencies: speaks newline-delimited JSON directly to
+//! `CoreRuntime`'s current-user-SID Named Pipe using the session bearer token injected via
+//! `WORKBENCH_CONTROL_PIPE` and `WORKBENCH_SESSION_TOKEN`, and arms a Windows kernel-handle
+//! `WaitForSingleObject` parent-exit watchdog whenever `--watch-parent-pid` or
+//! `WORKBENCH_PARENT_PID` is present.
+
+use std::fmt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+const ENV_CONTROL_PIPE: &str = "WORKBENCH_CONTROL_PIPE";
+const ENV_SESSION_TOKEN: &str = "WORKBENCH_SESSION_TOKEN";
+const ENV_PARENT_PID: &str = "WORKBENCH_PARENT_PID";
+
+const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const EXIT_OK: u8 = 0;
+const EXIT_ERROR: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const EXIT_AUTH: u8 = 3;
+const EXIT_NOT_FOUND_OR_CONFLICT: u8 = 4;
+
+static AUTO_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Json,
+    Compact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Command {
+        command_name: &'static str,
+        request_id: Option<String>,
+        args: Map<String, Value>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedInvocation {
+    pipe: Option<String>,
+    token: Option<String>,
+    format: OutputFormat,
+    watch_parent_pid: Option<u32>,
+    timeout_ms: u64,
+    action: CliAction,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PipeRequestFrame {
+    token: String,
+    command: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    args: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PipeResponseFrame {
+    ok: bool,
+    status_code: u16,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliError {
+    exit_code: u8,
+    message: String,
+}
+
+impl CliError {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_USAGE,
+            message: message.into(),
+        }
+    }
+
+    fn runtime(exit_code: u8, message: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&raw_args) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("workbench-cli error: {err}");
+            ExitCode::from(err.exit_code)
+        }
+    }
+}
+
+fn run(raw_args: &[String]) -> Result<u8, CliError> {
+    let parsed = parse_args(raw_args)?;
+
+    match parsed.action {
+        CliAction::Help => {
+            print_usage();
+            Ok(EXIT_OK)
+        }
+        CliAction::Version => {
+            println!("workbench-cli {}", env!("CARGO_PKG_VERSION"));
+            Ok(EXIT_OK)
+        }
+        CliAction::Command {
+            command_name,
+            request_id,
+            args,
+        } => {
+            // M4-05: Arm kernel-handle parent exit watchdog before any blocking Named Pipe I/O.
+            let watch_pid = parsed.watch_parent_pid.or_else(env_parent_pid);
+            if let Some(pid) = watch_pid
+                && pid != 0
+                && pid != std::process::id()
+            {
+                arm_parent_exit_watchdog(pid)?;
+            }
+
+            let pipe_name = parsed
+                .pipe
+                .or_else(|| non_empty_env(ENV_CONTROL_PIPE))
+                .ok_or_else(|| {
+                    CliError::usage(format!(
+                        "missing control pipe name (pass --pipe or set {ENV_CONTROL_PIPE})"
+                    ))
+                })?;
+            let token = parsed
+                .token
+                .or_else(|| non_empty_env(ENV_SESSION_TOKEN))
+                .unwrap_or_default();
+
+            let req = PipeRequestFrame {
+                token,
+                command: command_name,
+                request_id,
+                args: Value::Object(args),
+            };
+            let encoded = serde_json::to_string(&req)
+                .map_err(|err| CliError::runtime(EXIT_ERROR, format!("serialize request: {err}")))?;
+            let raw_reply = send_pipe_line(
+                &pipe_name,
+                &encoded,
+                Duration::from_millis(parsed.timeout_ms),
+            )?;
+            let resp: PipeResponseFrame = serde_json::from_str(raw_reply.trim()).map_err(|err| {
+                CliError::runtime(
+                    EXIT_ERROR,
+                    format!("invalid JSON response from control pipe: {err}"),
+                )
+            })?;
+
+            emit_response(&resp, parsed.format)?;
+            if resp.ok {
+                Ok(EXIT_OK)
+            } else {
+                if let Some(msg) = resp.message.as_deref() {
+                    eprintln!("status {}: {msg}", resp.status_code);
+                } else if let Some(err) = resp.error.as_deref() {
+                    eprintln!("status {}: {err}", resp.status_code);
+                }
+                Ok(exit_code_for_status(resp.status_code))
+            }
+        }
+    }
+}
+
+fn exit_code_for_status(status_code: u16) -> u8 {
+    match status_code {
+        401 | 403 => EXIT_AUTH,
+        404 | 409 => EXIT_NOT_FOUND_OR_CONFLICT,
+        400 => EXIT_USAGE,
+        _ => EXIT_ERROR,
+    }
+}
+
+fn emit_response(resp: &PipeResponseFrame, format: OutputFormat) -> Result<(), CliError> {
+    let payload = if resp.ok {
+        resp.data.clone().unwrap_or_else(|| json!({ "ok": true }))
+    } else {
+        json!({
+            "ok": false,
+            "status_code": resp.status_code,
+            "error": resp.error,
+            "message": resp.message,
+            "data": resp.data,
+        })
+    };
+    let rendered = match format {
+        OutputFormat::Json => serde_json::to_string_pretty(&payload),
+        OutputFormat::Compact => serde_json::to_string(&payload),
+    }
+    .map_err(|err| CliError::runtime(EXIT_ERROR, format!("format JSON output: {err}")))?;
+    println!("{rendered}");
+    Ok(())
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_parent_pid() -> Option<u32> {
+    non_empty_env(ENV_PARENT_PID).and_then(|s| s.parse::<u32>().ok())
+}
+
+fn generate_default_request_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = AUTO_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("cli-{}-{ms:x}-{seq}", std::process::id())
+}
+
+fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
+    let mut pipe: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut format = OutputFormat::Json;
+    let mut watch_parent_pid: Option<u32> = None;
+    let mut timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
+    let mut positional: Vec<String> = Vec::new();
+    let mut flags: Vec<(String, Option<String>)> = Vec::new();
+
+    if raw_args.is_empty() {
+        return Ok(ParsedInvocation {
+            pipe,
+            token,
+            format,
+            watch_parent_pid,
+            timeout_ms,
+            action: CliAction::Help,
+        });
+    }
+
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                return Ok(ParsedInvocation {
+                    pipe,
+                    token,
+                    format,
+                    watch_parent_pid,
+                    timeout_ms,
+                    action: CliAction::Help,
+                });
+            }
+            "-V" | "--version" => {
+                return Ok(ParsedInvocation {
+                    pipe,
+                    token,
+                    format,
+                    watch_parent_pid,
+                    timeout_ms,
+                    action: CliAction::Version,
+                });
+            }
+            "--pipe" => {
+                let val = next_flag_value(raw_args, &mut i, "--pipe")?;
+                pipe = Some(val);
+            }
+            "--token" => {
+                let val = next_flag_value(raw_args, &mut i, "--token")?;
+                token = Some(val);
+            }
+            "--format" => {
+                let val = next_flag_value(raw_args, &mut i, "--format")?;
+                format = match val.trim().to_ascii_lowercase().as_str() {
+                    "json" => OutputFormat::Json,
+                    "compact" => OutputFormat::Compact,
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unsupported --format '{other}' (expected 'json' or 'compact')"
+                        )));
+                    }
+                };
+            }
+            "--watch-parent-pid" => {
+                let val = next_flag_value(raw_args, &mut i, "--watch-parent-pid")?;
+                let pid = val.trim().parse::<u32>().map_err(|err| {
+                    CliError::usage(format!("invalid --watch-parent-pid '{val}': {err}"))
+                })?;
+                watch_parent_pid = Some(pid);
+            }
+            "--timeout-ms" => {
+                let val = next_flag_value(raw_args, &mut i, "--timeout-ms")?;
+                let ms = val.trim().parse::<u64>().map_err(|err| {
+                    CliError::usage(format!("invalid --timeout-ms '{val}': {err}"))
+                })?;
+                timeout_ms = ms.clamp(100, 120_000);
+            }
+            other if other.starts_with("--") => {
+                if let Some((k, v)) = other.split_once('=') {
+                    flags.push((k.to_string(), Some(v.to_string())));
+                } else {
+                    let val = next_flag_value(raw_args, &mut i, other)?;
+                    flags.push((other.to_string(), Some(val)));
+                }
+            }
+            _ => positional.push(arg.to_string()),
+        }
+        i += 1;
+    }
+
+    if positional.len() < 2 {
+        return Err(CliError::usage(
+            "expected subcommand: delegate start | thread read | thread send | thread status | thread cancel",
+        ));
+    }
+
+    let group = positional[0].as_str();
+    let verb = positional[1].as_str();
+    let mut args_map = Map::new();
+    let mut top_request_id: Option<String> = None;
+
+    match (group, verb) {
+        ("delegate", "start") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--prompt" => {
+                        args_map.insert("prompt".into(), Value::String(val));
+                    }
+                    "--request-id" => {
+                        top_request_id = Some(val.clone());
+                        args_map.insert("request_id".into(), Value::String(val));
+                    }
+                    "--harness" => {
+                        args_map.insert("harness".into(), Value::String(val));
+                    }
+                    "--workspace-id" => {
+                        args_map.insert("workspace_id".into(), Value::String(val));
+                    }
+                    "--target-host-id" => {
+                        args_map.insert("target_host_id".into(), Value::String(val));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'delegate start'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("prompt") {
+                return Err(CliError::usage(
+                    "'delegate start' requires --prompt <text>",
+                ));
+            }
+            if !args_map.contains_key("request_id") {
+                let generated = generate_default_request_id();
+                top_request_id = Some(generated.clone());
+                args_map.insert("request_id".into(), Value::String(generated));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                action: CliAction::Command {
+                    command_name: "delegate_start",
+                    request_id: top_request_id,
+                    args: args_map,
+                },
+            })
+        }
+        ("thread", "read") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--thread-id" => {
+                        args_map.insert("thread_id".into(), Value::String(val));
+                    }
+                    "--view" => {
+                        args_map.insert("view".into(), Value::String(val));
+                    }
+                    "--limit" => {
+                        let n = val.trim().parse::<u64>().map_err(|err| {
+                            CliError::usage(format!("invalid --limit '{val}': {err}"))
+                        })?;
+                        args_map.insert("limit".into(), Value::Number(n.into()));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'thread read'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("thread_id") {
+                return Err(CliError::usage("'thread read' requires --thread-id <id>"));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                action: CliAction::Command {
+                    command_name: "thread_read",
+                    request_id: None,
+                    args: args_map,
+                },
+            })
+        }
+        ("thread", "send") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--thread-id" => {
+                        args_map.insert("thread_id".into(), Value::String(val));
+                    }
+                    "--message" | "--prompt" => {
+                        args_map.insert("message".into(), Value::String(val));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'thread send'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("thread_id") || !args_map.contains_key("message") {
+                return Err(CliError::usage(
+                    "'thread send' requires --thread-id <id> and --message <text>",
+                ));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                action: CliAction::Command {
+                    command_name: "thread_send",
+                    request_id: None,
+                    args: args_map,
+                },
+            })
+        }
+        ("thread", "status") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--delegation-id" => {
+                        args_map.insert("delegation_id".into(), Value::String(val));
+                    }
+                    "--request-id" => {
+                        top_request_id = Some(val.clone());
+                        args_map.insert("request_id".into(), Value::String(val));
+                    }
+                    "--thread-id" => {
+                        args_map.insert("thread_id".into(), Value::String(val));
+                    }
+                    "--limit" => {
+                        let n = val.trim().parse::<u64>().map_err(|err| {
+                            CliError::usage(format!("invalid --limit '{val}': {err}"))
+                        })?;
+                        args_map.insert("limit".into(), Value::Number(n.into()));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'thread status'"
+                        )));
+                    }
+                }
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                action: CliAction::Command {
+                    command_name: "thread_status",
+                    request_id: top_request_id,
+                    args: args_map,
+                },
+            })
+        }
+        ("thread", "cancel") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--delegation-id" => {
+                        args_map.insert("delegation_id".into(), Value::String(val));
+                    }
+                    "--request-id" => {
+                        top_request_id = Some(val.clone());
+                        args_map.insert("request_id".into(), Value::String(val));
+                    }
+                    "--thread-id" => {
+                        args_map.insert("thread_id".into(), Value::String(val));
+                    }
+                    "--reason" => {
+                        args_map.insert("reason".into(), Value::String(val));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'thread cancel'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("delegation_id")
+                && !args_map.contains_key("request_id")
+                && !args_map.contains_key("thread_id")
+            {
+                return Err(CliError::usage(
+                    "'thread cancel' requires --delegation-id <id>, --request-id <id>, or --thread-id <id>",
+                ));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                action: CliAction::Command {
+                    command_name: "thread_cancel",
+                    request_id: top_request_id,
+                    args: args_map,
+                },
+            })
+        }
+        (g, v) => Err(CliError::usage(format!(
+            "unknown subcommand '{g} {v}' (expected delegate start | thread read | thread send | thread status | thread cancel)"
+        ))),
+    }
+}
+
+fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<String, CliError> {
+    let Some(val) = raw_args.get(*idx + 1) else {
+        return Err(CliError::usage(format!("flag '{flag}' requires a value")));
+    };
+    *idx += 1;
+    Ok(val.clone())
+}
+
+fn print_usage() {
+    println!(
+        concat!(
+            "workbench-cli — local Named Pipe control CLI for GPUI Harness Workbench\n\n",
+            "USAGE:\n",
+            "  workbench-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
+            "GLOBAL OPTIONS:\n",
+            "  --pipe <name>            Windows Named Pipe path (default: $WORKBENCH_CONTROL_PIPE)\n",
+            "  --token <hex>            Session bearer token (default: $WORKBENCH_SESSION_TOKEN)\n",
+            "  --format <json|compact>  Output format (default: json)\n",
+            "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $WORKBENCH_PARENT_PID)\n",
+            "  --timeout-ms <ms>        Pipe connect timeout in ms (default: 5000)\n",
+            "  -h, --help               Show this help\n",
+            "  -V, --version            Show version\n\n",
+            "SUBCOMMANDS:\n",
+            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--workspace-id <id>] [--target-host-id <id>]\n",
+            "  thread read    --thread-id <id> [--view result|messages] [--limit <n>]\n",
+            "  thread send    --thread-id <id> --message <text>\n",
+            "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
+            "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--reason <text>]\n"
+        )
+    );
+}
+
+fn arm_parent_exit_watchdog(parent_pid: u32) -> Result<(), CliError> {
+    #[cfg(windows)]
+    {
+        windows_native::spawn_parent_exit_watchdog(parent_pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parent_pid;
+        Ok(())
+    }
+}
+
+fn send_pipe_line(pipe_name: &str, line: &str, timeout: Duration) -> Result<String, CliError> {
+    #[cfg(windows)]
+    {
+        windows_native::roundtrip_pipe_line(pipe_name, line, timeout)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_name, line, timeout);
+        Err(CliError::runtime(
+            EXIT_ERROR,
+            "workbench-cli Named Pipe transport is only supported on Windows",
+        ))
+    }
+}
+
+#[cfg(windows)]
+mod windows_native {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
+
+    use super::{CliError, EXIT_ERROR};
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_ANONYMOUS: u32 = 0;
+
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    struct OwnedHandle(*mut c_void);
+    unsafe impl Send for OwnedHandle {}
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    pub(super) fn spawn_parent_exit_watchdog(parent_pid: u32) -> Result<(), CliError> {
+        let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+        if raw.is_null() {
+            // Parent already exited before CLI started — exit immediately with zero orphan residue.
+            std::process::exit(1);
+        }
+        let handle = OwnedHandle(raw);
+        let initial = unsafe { WaitForSingleObject(handle.0, 0) };
+        if initial == WAIT_OBJECT_0 {
+            std::process::exit(1);
+        }
+        std::thread::Builder::new()
+            .name("cli-parent-watchdog".to_string())
+            .spawn(move || {
+                let _keep = handle;
+                let _ = unsafe { WaitForSingleObject(_keep.0, INFINITE) };
+                std::process::exit(1);
+            })
+            .map_err(|err| {
+                CliError::runtime(EXIT_ERROR, format!("spawn parent exit watchdog: {err}"))
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn roundtrip_pipe_line(
+        pipe_name: &str,
+        line: &str,
+        connect_timeout: Duration,
+    ) -> Result<String, CliError> {
+        let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let deadline = Instant::now() + connect_timeout;
+
+        let handle = loop {
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                    null_mut(),
+                )
+            };
+            if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
+                break OwnedHandle(raw);
+            }
+            let err = unsafe { GetLastError() };
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(CliError::runtime(
+                    EXIT_ERROR,
+                    format!("failed to connect to control pipe '{pipe_name}' (Win32 error {err})"),
+                ));
+            }
+            if err == ERROR_PIPE_BUSY {
+                let wait_ms =
+                    u32::try_from((deadline - now).as_millis()).unwrap_or(1000).clamp(1, 500);
+                unsafe {
+                    let _ = WaitNamedPipeW(wide.as_ptr(), wait_ms);
+                }
+            } else if err == ERROR_FILE_NOT_FOUND {
+                std::thread::sleep(Duration::from_millis(15));
+            } else {
+                return Err(CliError::runtime(
+                    EXIT_ERROR,
+                    format!("CreateFileW('{pipe_name}') failed with Win32 error {err}"),
+                ));
+            }
+        };
+
+        let mut payload = line.as_bytes().to_vec();
+        if !payload.ends_with(b"\n") {
+            payload.push(b'\n');
+        }
+        let mut remaining: &[u8] = &payload;
+        while !remaining.is_empty() {
+            let mut written: u32 = 0;
+            let len = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
+            let ok = unsafe {
+                WriteFile(
+                    handle.0,
+                    remaining.as_ptr().cast(),
+                    len,
+                    &mut written,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(CliError::runtime(
+                    EXIT_ERROR,
+                    format!("WriteFile(control pipe) failed with Win32 error {err}"),
+                ));
+            }
+            remaining = &remaining[written as usize..];
+        }
+
+        let mut response = Vec::with_capacity(512);
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut read_n: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    handle.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut read_n,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE {
+                    break;
+                }
+                return Err(CliError::runtime(
+                    EXIT_ERROR,
+                    format!("ReadFile(control pipe) failed with Win32 error {err}"),
+                ));
+            }
+            if read_n == 0 {
+                break;
+            }
+            let slice = &buf[..read_n as usize];
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                response.extend_from_slice(&slice[..pos]);
+                break;
+            }
+            response.extend_from_slice(slice);
+        }
+
+        String::from_utf8(response)
+            .map_err(|err| CliError::runtime(EXIT_ERROR, format!("invalid UTF-8 reply: {err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parses_all_five_subcommands_and_global_flags() {
+        let parsed = parse_args(&to_args(&[
+            "--format",
+            "compact",
+            "--watch-parent-pid",
+            "1234",
+            "delegate",
+            "start",
+            "--request-id",
+            "req-1",
+            "--prompt",
+            "run tests",
+            "--harness",
+            "pi",
+        ]))
+        .expect("parse delegate start");
+        assert_eq!(parsed.format, OutputFormat::Compact);
+        assert_eq!(parsed.watch_parent_pid, Some(1234));
+        match parsed.action {
+            CliAction::Command {
+                command_name,
+                request_id,
+                args,
+            } => {
+                assert_eq!(command_name, "delegate_start");
+                assert_eq!(request_id.as_deref(), Some("req-1"));
+                assert_eq!(args["prompt"], json!("run tests"));
+                assert_eq!(args["harness"], json!("pi"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let read = parse_args(&to_args(&[
+            "thread",
+            "read",
+            "--thread-id",
+            "thr-1",
+            "--view",
+            "messages",
+            "--limit",
+            "15",
+        ]))
+        .expect("parse thread read");
+        assert!(matches!(
+            read.action,
+            CliAction::Command {
+                command_name: "thread_read",
+                ..
+            }
+        ));
+
+        let send = parse_args(&to_args(&[
+            "thread",
+            "send",
+            "--thread-id",
+            "thr-2",
+            "--message",
+            "follow up",
+        ]))
+        .expect("parse thread send");
+        assert!(matches!(
+            send.action,
+            CliAction::Command {
+                command_name: "thread_send",
+                ..
+            }
+        ));
+
+        let status = parse_args(&to_args(&[
+            "thread",
+            "status",
+            "--delegation-id",
+            "del-1",
+        ]))
+        .expect("parse thread status");
+        assert!(matches!(
+            status.action,
+            CliAction::Command {
+                command_name: "thread_status",
+                ..
+            }
+        ));
+
+        let cancel = parse_args(&to_args(&[
+            "thread",
+            "cancel",
+            "--delegation-id",
+            "del-1",
+            "--reason",
+            "operator cancelled",
+        ]))
+        .expect("parse thread cancel");
+        assert!(matches!(
+            cancel.action,
+            CliAction::Command {
+                command_name: "thread_cancel",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_rejects_missing_required_arguments_with_usage_exit_code() {
+        let err = parse_args(&to_args(&["delegate", "start"])).unwrap_err();
+        assert_eq!(err.exit_code, EXIT_USAGE);
+        let err = parse_args(&to_args(&["thread", "cancel"])).unwrap_err();
+        assert_eq!(err.exit_code, EXIT_USAGE);
+        let err = parse_args(&to_args(&["--format", "yaml", "thread", "status"])).unwrap_err();
+        assert_eq!(err.exit_code, EXIT_USAGE);
+    }
+}

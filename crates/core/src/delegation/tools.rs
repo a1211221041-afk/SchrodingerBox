@@ -49,6 +49,21 @@ impl VerifiedToolCaller {
             caller_principal,
         }
     }
+
+    /// Constructs a verified caller identity from a validated Named Pipe session bearer token
+    /// (`M4-04`), never trusting any client-supplied caller identifier.
+    pub fn for_session(
+        thread_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        caller_principal: impl Into<String>,
+    ) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            native_thread_id: String::new(),
+            workspace_id: workspace_id.into(),
+            caller_principal: caller_principal.into(),
+        }
+    }
 }
 
 /// Dispatches a validated dynamic tool call against the local SQLite delegation & transcript store.

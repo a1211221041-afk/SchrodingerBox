@@ -8,32 +8,84 @@
 
 pub mod dispatch;
 pub mod oneshot;
+pub mod pipe;
 pub mod subscription;
 
 use std::fmt;
 use std::time::Duration;
 
 use flume::{Sender, TrySendError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::delegation::{
     DelegationError, DelegationListFilter, DelegationPhase, DelegationRecord, ManualRetryRequest,
     NativeAcceptanceEvidence, RegisterDelegationOutcome, RegisterDelegationRequest,
 };
+use crate::model::HarnessKind;
 
-pub use dispatch::{CodexToolCallBinding, PendingTurnLaunch, PendingTurnLaunchConflict, PendingTurnLaunchGuard};
+pub use dispatch::{
+    CodexToolCallBinding, PendingTurnLaunch, PendingTurnLaunchConflict, PendingTurnLaunchGuard,
+};
 pub use oneshot::{
     ControlEnvelope, ControlOneshotReceiver, ControlOneshotRecvError, ControlOneshotSender,
     control_oneshot,
 };
-pub use subscription::{EventSubscription, EventSubscriptionRegistry, PublishStats, SubscriberFrame, SubscriberId};
+pub use pipe::{
+    ENV_WORKBENCH_CLI_PATH, ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN,
+    NamedPipeControlServer, PipeControlError, PipeControlRequest, PipeControlResponse,
+    SessionCredential, SessionCredentialRegistry, TokenAuthError, discover_workbench_cli_binary,
+    generate_random_bearer_token_hex, handle_pipe_request_line, next_control_pipe_name,
+    send_pipe_control_request, send_raw_pipe_line,
+};
+pub use subscription::{
+    EventSubscription, EventSubscriptionRegistry, PublishStats, SubscriberFrame, SubscriberId,
+};
 
 /// Default bounded capacity for the dedicated control-plane request channel.
 pub const DEFAULT_CONTROL_CHANNEL_CAPACITY: usize = 128;
 /// Default timeout for synchronous [`ControlClient`] calls.
 pub const DEFAULT_CONTROL_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Control-plane commands exposed to authenticated local Named Pipe CLI sessions (`M4-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionControlCommand {
+    DelegateStart,
+    ThreadRead,
+    ThreadSend,
+    ThreadStatus,
+    ThreadCancel,
+}
+
+/// Structured reply returned by `CoreWorker` for [`ControlRequest::ExecuteSessionTool`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionToolReply {
+    pub ok: bool,
+    pub status_code: u16,
+    pub body: Value,
+}
+
+impl SessionToolReply {
+    pub fn ok(body: Value) -> Self {
+        Self {
+            ok: true,
+            status_code: 200,
+            body,
+        }
+    }
+
+    pub fn err(status_code: u16, body: Value) -> Self {
+        Self {
+            ok: false,
+            status_code,
+            body,
+        }
+    }
+}
+
 /// Typed request sent to `CoreWorker` over the dedicated control channel with a `oneshot` reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlRequest {
     RegisterDelegation(RegisterDelegationRequest),
     GetDelegation {
@@ -69,16 +121,25 @@ pub enum ControlRequest {
         reason: String,
     },
     CreateManualRetryAttempt(ManualRetryRequest),
+    /// Verified Pi / agy CLI Named Pipe control call (caller identity resolved solely from token).
+    ExecuteSessionTool {
+        caller_thread_id: String,
+        harness: HarnessKind,
+        caller_principal: String,
+        command: SessionControlCommand,
+        arguments: Value,
+    },
 }
 
 /// Typed reply returned strictly over the caller's dedicated `oneshot` channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlResponse {
     DelegationRegistered(RegisterDelegationOutcome),
     Delegation(Option<DelegationRecord>),
     DelegationUpdated(DelegationRecord),
     Delegations(Vec<DelegationRecord>),
     ReconciledDelegations(Vec<DelegationRecord>),
+    SessionToolResult(SessionToolReply),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

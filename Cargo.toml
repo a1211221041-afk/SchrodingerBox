@@ -2,6 +2,7 @@
 members = [
     "crates/core",
     "crates/app",
+    "crates/cli",
 ]
 resolver = "2"
 

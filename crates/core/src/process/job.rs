@@ -178,6 +178,19 @@ impl ManagedProcessTree {
         self.root_pid
     }
 
+    /// Duplicates the root child's Win32 process kernel handle with
+    /// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` so lifecycle watchdogs can wait on the
+    /// exact kernel object without PID-reuse races.
+    #[cfg(windows)]
+    pub(crate) fn duplicate_root_wait_handle(&self) -> Result<*mut std::ffi::c_void, JobError> {
+        use std::os::windows::io::AsRawHandle as _;
+        let child = self
+            .child
+            .as_ref()
+            .ok_or_else(|| JobError::new("root child handle already reaped"))?;
+        windows_impl::duplicate_process_wait_handle(child.as_raw_handle())
+    }
+
     /// Takes ownership of the child's piped stdio streams (each `Some` if configured as piped).
     pub fn take_stdio(&mut self) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
         match self.child.as_mut() {
@@ -317,8 +330,46 @@ mod windows_impl {
             lp_return_length: *mut u32,
         ) -> i32;
         fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn DuplicateHandle(
+            h_source_process_handle: *mut c_void,
+            h_source_handle: *mut c_void,
+            h_target_process_handle: *mut c_void,
+            lp_target_handle: *mut *mut c_void,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    pub(super) fn duplicate_process_wait_handle(
+        source: *mut c_void,
+    ) -> Result<*mut c_void, JobError> {
+        let mut duplicated: *mut c_void = null_mut();
+        let current = unsafe { GetCurrentProcess() };
+        let ok = unsafe {
+            DuplicateHandle(
+                current,
+                source,
+                current,
+                &mut duplicated,
+                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+            )
+        };
+        if ok == 0 || duplicated.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(JobError::new(format!(
+                "DuplicateHandle(root child process) failed with Win32 error {err}"
+            )));
+        }
+        Ok(duplicated)
     }
 
     pub(super) struct WinJobHandle {

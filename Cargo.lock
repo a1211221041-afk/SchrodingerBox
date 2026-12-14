@@ -7440,6 +7440,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "workbench-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "workbench-core",
+]
+
+[[package]]
 name = "workbench-core"
 version = "0.1.0"
 dependencies = [

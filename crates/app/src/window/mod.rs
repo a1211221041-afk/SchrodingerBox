@@ -7,6 +7,7 @@ use gpui::{
 };
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{RightPanelTab, WINDOW_CONTROL_SIZE, WindowChromeMode};
+use workbench_core::process::LifecycleMode;
 use workbench_core::theme::ThemeMode;
 
 use crate::theme::GpuiTheme;
@@ -21,6 +22,8 @@ pub struct LaunchConfig {
     pub initial_tab: RightPanelTab,
     pub sidebar_collapsed: bool,
     pub right_panel_override: Option<bool>,
+    pub lifecycle_mode: LifecycleMode,
+    pub watch_parent_pid: Option<u32>,
 }
 
 impl Default for LaunchConfig {
@@ -33,6 +36,8 @@ impl Default for LaunchConfig {
             initial_tab: RightPanelTab::Info,
             sidebar_collapsed: false,
             right_panel_override: None,
+            lifecycle_mode: LifecycleMode::DesktopCoupled,
+            watch_parent_pid: None,
         }
     }
 }
@@ -105,6 +110,24 @@ impl LaunchConfig {
                 }
                 "--right-open" => {
                     cfg.right_panel_override = Some(true);
+                }
+                "--lifecycle-mode" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(mode) = LifecycleMode::from_cli_str(val) {
+                            cfg.lifecycle_mode = mode;
+                        }
+                        i += 1;
+                    }
+                }
+                "--watch-parent-pid" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(pid) = val.parse::<u32>()
+                            && pid > 0
+                        {
+                            cfg.watch_parent_pid = Some(pid);
+                        }
+                        i += 1;
+                    }
                 }
                 _ => {}
             }

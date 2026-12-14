@@ -110,6 +110,26 @@ impl AgyLaunchConfig {
         }
         self
     }
+
+    /// Inserts or replaces an environment variable passed to the spawned `agy acp --stdio` process.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let value = value.into();
+        if let Some((_, existing)) = self.env.iter_mut().find(|(k, _)| *k == key) {
+            *existing = value;
+        } else {
+            self.env.push((key, value));
+        }
+        self
+    }
+
+    /// Merges multiple environment variables into this agy launch configuration.
+    pub fn with_env_vars(mut self, vars: &[(String, String)]) -> Self {
+        for (k, v) in vars {
+            self = self.with_env(k.clone(), v.clone());
+        }
+        self
+    }
 }
 
 /// Parsed response from ACP `initialize`.

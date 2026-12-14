@@ -15,6 +15,9 @@ use std::path::PathBuf;
 use gpui::AppContext as _;
 use gpui_component::Root;
 use gpui_kit_assets::icon_assets;
+use workbench_core::process::{
+    LifecycleMode, ParentWatchTarget, arm_parent_exit_watchdog_from_env, spawn_parent_exit_watchdog,
+};
 use workbench_core::replay::{
     DEFAULT_BENCH_TOKEN_COUNT, DEFAULT_REPLAY_TOKENS_PER_SEC, DEFAULT_STRESS_ITEMS_PER_THREAD,
     DEFAULT_STRESS_THREAD_COUNT, ReplayScenario, generate_stress_sqlite_db,
@@ -305,6 +308,16 @@ icon_assets!(
 fn main() {
     let config = LaunchConfig::from_env_and_args();
     let automation = AutomationConfig::from_args();
+
+    // M4-05: In default DesktopCoupled mode, obey any explicit `--watch-parent-pid` or
+    // `WORKBENCH_PARENT_PID` kernel-handle coupling so killing a supervising parent exits immediately.
+    if config.lifecycle_mode == LifecycleMode::DesktopCoupled {
+        if let Some(parent_pid) = config.watch_parent_pid {
+            let _ = spawn_parent_exit_watchdog(ParentWatchTarget::Pid(parent_pid), 1);
+        } else {
+            let _ = arm_parent_exit_watchdog_from_env(1);
+        }
+    }
 
     if automation.stress_generate || automation.stress_generate_only {
         let db_path = automation
