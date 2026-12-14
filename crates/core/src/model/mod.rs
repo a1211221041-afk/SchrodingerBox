@@ -21,7 +21,7 @@ pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
     InteractionPayload, InteractionResolution, MemoryReadings, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload,
-    ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes,
+    ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes, merge_confirmed_diff_files,
 };
 pub use composer::{
     ComposerEnterAction, ModelOption, StopTurnOutcome, ThinkingLevel, TurnMetrics,
@@ -267,6 +267,14 @@ pub struct ThreadSummary {
     pub has_older_history: bool,
     /// True when this thread's tail transcript is currently resident in memory.
     pub transcript_loaded: bool,
+    /// Confirmed turn-level unified file changes projected from Harness (`turn/diff/updated` /
+    /// completed `item/fileChange`) and persisted in SQLite for the right-panel "改动" tab.
+    #[serde(default)]
+    pub turn_changes: Vec<UnifiedDiffFile>,
+    /// True when new confirmed changes arrived while the user was not viewing the expanded
+    /// right-panel "改动" tab for this thread.
+    #[serde(default)]
+    pub has_unread_changes: bool,
 }
 
 impl ThreadSummary {
@@ -319,6 +327,7 @@ impl ThreadSummary {
                 .iter()
                 .map(|page| count_items(page))
                 .sum::<usize>()
+            + self.turn_changes.len()
     }
 
     /// Releases resident transcript rows, archived pages, and embedded Diff/output buffers,
@@ -335,6 +344,8 @@ impl ThreadSummary {
         self.transcript.shrink_to_fit();
         self.archived_history_pages.clear();
         self.archived_history_pages.shrink_to_fit();
+        self.turn_changes.clear();
+        self.turn_changes.shrink_to_fit();
         self.earliest_loaded_seq = None;
         self.transcript_loaded = false;
         self.has_older_history = self.total_transcript_items > 0;
@@ -345,10 +356,19 @@ impl ThreadSummary {
         find_interaction_item_index(&self.transcript, interaction_id)
     }
 
-    /// Aggregates confirmed file diffs produced by succeeded tool calls in this thread.
+    /// Aggregates confirmed file diffs produced by confirmed turn snapshots (`turn_changes`)
+    /// or succeeded tool calls in this thread.
     ///
     /// Never includes unconfirmed previews (pending approvals) or running/failed edits.
     pub fn confirmed_file_changes(&self) -> Vec<UnifiedDiffFile> {
+        if !self.turn_changes.is_empty() {
+            return self
+                .turn_changes
+                .iter()
+                .filter(|file| file.confirmed)
+                .cloned()
+                .collect();
+        }
         let tools = self.transcript.iter().filter_map(|item| match item {
             TranscriptItem::ToolCall(record) => Some(record),
             _ => None,
@@ -831,6 +851,8 @@ impl WorkbenchStore {
                 earliest_loaded_seq: None,
                 has_older_history: false,
                 transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
             },
             ThreadSummary {
                 id: "thr-approval-exec".into(),
@@ -914,6 +936,8 @@ impl WorkbenchStore {
                 earliest_loaded_seq: None,
                 has_older_history: false,
                 transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
             },
             ThreadSummary {
                 id: "thr-completed-tokens".into(),
@@ -950,6 +974,8 @@ impl WorkbenchStore {
                 earliest_loaded_seq: None,
                 has_older_history: false,
                 transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
             },
             ThreadSummary {
                 id: "thr-codex-rpc".into(),
@@ -988,6 +1014,8 @@ impl WorkbenchStore {
                 earliest_loaded_seq: None,
                 has_older_history: false,
                 transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
             },
             ThreadSummary {
                 id: "thr-codex-job".into(),
@@ -1013,6 +1041,8 @@ impl WorkbenchStore {
                 earliest_loaded_seq: None,
                 has_older_history: false,
                 transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
             },
             ThreadSummary {
                 id: "thr-ime-dpi".into(),
@@ -1079,6 +1109,8 @@ impl WorkbenchStore {
                 earliest_loaded_seq: None,
                 has_older_history: false,
                 transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
             },
         ];
 
@@ -1549,6 +1581,7 @@ impl WorkbenchStore {
                 existing.turn_metrics = summary.turn_metrics;
                 existing.pending_interactions = summary.pending_interactions;
                 existing.total_transcript_items = summary.total_transcript_items;
+                existing.has_unread_changes = summary.has_unread_changes;
                 if !keep_loaded {
                     existing.has_older_history = summary.has_older_history;
                 }
@@ -1775,6 +1808,7 @@ impl WorkbenchStore {
         thread.state = updated_thread.state;
         thread.updated_label = updated_thread.updated_label;
         thread.updated_at_ms = updated_thread.updated_at_ms;
+        thread.pending_interactions = updated_thread.pending_interactions;
         thread.total_transcript_items = updated_thread.total_transcript_items;
         let notice_index = thread.transcript.len();
         if thread
@@ -1819,6 +1853,76 @@ impl WorkbenchStore {
             self.focused_interaction_id = None;
         }
         row_idx
+    }
+
+    /// Applies a newly pushed bidirectional interaction request (approval/question/elicitation/permissions)
+    /// persisted by `CoreRuntime`, updating inbox pending counts and appending/upserting the card.
+    pub fn apply_interaction_requested(
+        &mut self,
+        updated_thread: ThreadSummary,
+        seq_item: SequencedTranscriptItem,
+    ) -> Option<StreamApplyResult> {
+        let thread_id = updated_thread.id.clone();
+        if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            existing.state = updated_thread.state;
+            existing.updated_label = updated_thread.updated_label;
+            existing.updated_at_ms = updated_thread.updated_at_ms;
+            existing.pending_interactions = updated_thread.pending_interactions;
+            existing.total_transcript_items = existing
+                .total_transcript_items
+                .max(updated_thread.total_transcript_items);
+        } else {
+            self.threads.insert(0, updated_thread);
+        }
+        self.apply_transcript_item_upserted(&thread_id, seq_item)
+    }
+
+    /// Applies confirmed turn-level unified file changes pushed from `CoreRuntime` (`M1-06`).
+    ///
+    /// Strictly filters out unconfirmed diffs. Sets `has_unread_changes = true` when new confirmed
+    /// changes arrive while the user is not viewing the expanded right-panel "改动" tab for `thread_id`.
+    /// Returns `true` if `has_unread_changes` or cached `turn_changes` changed.
+    pub fn apply_turn_changes_updated(
+        &mut self,
+        thread_id: &str,
+        changes: Vec<UnifiedDiffFile>,
+        viewing_changes_tab: bool,
+    ) -> bool {
+        let confirmed: Vec<UnifiedDiffFile> = changes
+            .into_iter()
+            .filter(|f| f.confirmed && !f.path.trim().is_empty())
+            .collect();
+        let is_active = self.active_thread_id.as_deref() == Some(thread_id);
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+
+        let content_changed = thread.turn_changes != confirmed;
+        if thread.transcript_loaded || is_active {
+            thread.turn_changes = confirmed.clone();
+        }
+        let should_mark_unread = !confirmed.is_empty() && !(is_active && viewing_changes_tab);
+        let prev_unread = thread.has_unread_changes;
+        if should_mark_unread && (content_changed || !thread.transcript_loaded) {
+            thread.has_unread_changes = true;
+        } else if is_active && viewing_changes_tab {
+            thread.has_unread_changes = false;
+        }
+        thread.updated_label = "刚刚".into();
+        content_changed || thread.has_unread_changes != prev_unread
+    }
+
+    /// Clears the unread-changes indicator dot for `thread_id`. Returns `true` if it was previously set.
+    pub fn mark_thread_changes_read(&mut self, thread_id: &str) -> bool {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        if thread.has_unread_changes {
+            thread.has_unread_changes = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Updates a thread's saved model/thinking config after confirmation from `CoreRuntime`.
@@ -2125,6 +2229,9 @@ impl WorkbenchStore {
             return None;
         }
         let thread = self.threads.iter_mut().find(|t| t.id == batch.thread_id)?;
+        if !thread.transcript_loaded {
+            return None;
+        }
         if let Some(index) = thread
             .transcript
             .iter()
@@ -2450,6 +2557,8 @@ impl WorkbenchStore {
             earliest_loaded_seq: None,
             has_older_history: false,
             transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
         };
 
         self.threads.insert(0, new_thread);
@@ -3131,5 +3240,79 @@ mod tests {
                 .iter()
                 .all(|t| t.transcript.is_empty() && !t.transcript_loaded)
         );
+    }
+
+    #[test]
+    fn r008_apply_stream_batch_skips_unloaded_thread_cache() {
+        let mut store = WorkbenchStore::with_demo_data();
+        store.persistence_backed = true;
+        assert!(store.select_thread("thr-completed-tokens", None));
+        let evicted = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-m0-layout")
+            .unwrap();
+        assert!(!evicted.transcript_loaded);
+        assert!(evicted.transcript.is_empty());
+
+        let batch = StreamBatchFlush {
+            thread_id: "thr-m0-layout".into(),
+            item_id: "late-msg-1".into(),
+            delta: "orphan stream chunk".into(),
+            merged_chunks: 1,
+        };
+        assert!(store.apply_stream_batch(&batch).is_none());
+        let after = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-m0-layout")
+            .unwrap();
+        assert!(after.transcript.is_empty());
+        assert!(!after.transcript_loaded);
+    }
+
+    #[test]
+    fn turn_changes_projection_tracks_unread_dot_and_clears_on_view() {
+        let mut store = WorkbenchStore::with_demo_data();
+        assert!(store.select_thread("thr-completed-tokens", None));
+        let tid = "thr-completed-tokens";
+        assert!(!store.active_thread().unwrap().has_unread_changes);
+        assert!(store.active_thread().unwrap().confirmed_file_changes().is_empty());
+
+        // Unconfirmed diffs must never enter confirmed_file_changes or light up the unread dot.
+        let unconfirmed = UnifiedDiffFile::from_unified_diff(
+            "src/unconfirmed.rs",
+            "@@ -1,1 +1,2 @@\n a\n+b",
+            false,
+        );
+        store.apply_turn_changes_updated(tid, vec![unconfirmed], false);
+        assert!(store.active_thread().unwrap().confirmed_file_changes().is_empty());
+        assert!(!store.active_thread().unwrap().has_unread_changes);
+
+        // Confirmed diffs while not viewing the right-panel "改动" tab light up the unread dot.
+        let confirmed = UnifiedDiffFile::from_unified_diff(
+            "src/real_change.rs",
+            "@@ -1,1 +1,3 @@\n fn f() {}\n+fn g() {}\n+fn h() {}",
+            true,
+        );
+        assert!(store.apply_turn_changes_updated(tid, vec![confirmed], false));
+        assert!(store.active_thread().unwrap().has_unread_changes);
+        assert_eq!(store.active_thread().unwrap().confirmed_file_changes().len(), 1);
+        assert_eq!(store.active_thread().unwrap().confirmed_diff_totals(), (1, 2, 0));
+
+        // Switching to the "改动" tab clears the unread dot idempotently.
+        assert!(store.mark_thread_changes_read(tid));
+        assert!(!store.active_thread().unwrap().has_unread_changes);
+        assert!(!store.mark_thread_changes_read(tid));
+
+        // Subsequent confirmed update while actively viewing the "改动" tab keeps unread cleared.
+        let confirmed_v2 = UnifiedDiffFile::from_unified_diff(
+            "src/real_change.rs",
+            "@@ -1,1 +1,2 @@\n fn f() {}\n+fn z() {}",
+            true,
+        );
+        assert!(store.apply_turn_changes_updated(tid, vec![confirmed_v2], true));
+        assert!(!store.active_thread().unwrap().has_unread_changes);
+        assert_eq!(store.active_thread().unwrap().confirmed_diff_totals(), (1, 1, 0));
     }
 }

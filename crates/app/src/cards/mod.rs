@@ -822,7 +822,9 @@ pub fn render_interaction_card(
             IconName::CircleAlert,
             theme.accent_ink,
             theme.brand.opacity(0.16),
-            if detail.multi_select {
+            if detail.options.is_empty() {
+                "待提问 · 输入"
+            } else if detail.multi_select {
                 "待提问 · 多选"
             } else {
                 "待提问 · 单选"
@@ -1071,7 +1073,7 @@ fn render_approval_body(
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.brand_fg)
-                                    .child("批准"),
+                                    .child(detail.target.confirm_label()),
                             ),
                     )
                     .child(
@@ -1112,7 +1114,7 @@ fn render_approval_body(
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.bad)
-                                    .child("拒绝"),
+                                    .child(detail.target.reject_label()),
                             ),
                     ),
             )
@@ -1156,109 +1158,111 @@ fn render_question_body(
                 .child(detail.prompt.clone()),
         )
         // Selectable single-select / multi-select option rows
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .children(detail.options.iter().map(|opt| {
-                    let is_selected = detail.draft_selected.iter().any(|id| id == &opt.id);
-                    let opt_shell = shell.clone();
-                    let opt_thread = thread_id.to_string();
-                    let opt_card = card.id.clone();
-                    let opt_id = opt.id.clone();
+        .when(!detail.options.is_empty(), |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(detail.options.iter().map(|opt| {
+                        let is_selected = detail.draft_selected.iter().any(|id| id == &opt.id);
+                        let opt_shell = shell.clone();
+                        let opt_thread = thread_id.to_string();
+                        let opt_card = card.id.clone();
+                        let opt_id = opt.id.clone();
 
-                    let marker_icon = match (detail.multi_select, is_selected) {
-                        (false, true) => IconName::CircleDot,
-                        (false, false) => IconName::Circle,
-                        (true, true) => IconName::SquareCheck,
-                        (true, false) => IconName::Square,
-                    };
+                        let marker_icon = match (detail.multi_select, is_selected) {
+                            (false, true) => IconName::CircleDot,
+                            (false, false) => IconName::Circle,
+                            (true, true) => IconName::SquareCheck,
+                            (true, false) => IconName::Square,
+                        };
 
-                    div()
-                        .id(SharedString::from(format!("q-opt-{}-{}", card.id, opt.id)))
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(theme.r_md)
-                        .bg(if is_selected {
-                            theme.accent_soft
-                        } else {
-                            theme.panel
-                        })
-                        .border_1()
-                        .border_color(if is_selected {
-                            theme.brand.opacity(0.6)
-                        } else {
-                            theme.line
-                        })
-                        .when(pending, |row| {
-                            row.cursor_pointer()
-                                .hover(|s| {
-                                    if is_selected {
-                                        s.bg(theme.accent_soft)
-                                    } else {
-                                        s.bg(theme.hover)
-                                    }
-                                })
-                                .on_click(move |_, _window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = opt_shell.update(cx, |this, cx| {
-                                        this.toggle_question_option(
-                                            opt_thread.clone(),
-                                            opt_card.clone(),
-                                            opt_id.clone(),
-                                            cx,
-                                        );
-                                    });
-                                })
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(8.))
-                        .child(
-                            svg()
-                                .path(marker_icon.path())
-                                .size(px(14.))
-                                .mt(px(2.))
-                                .flex_shrink_0()
-                                .text_color(if is_selected {
-                                    theme.accent_ink
-                                } else {
-                                    theme.text_faint
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .font_weight(if is_selected {
-                                            gpui::FontWeight::SEMIBOLD
+                        div()
+                            .id(SharedString::from(format!("q-opt-{}-{}", card.id, opt.id)))
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(theme.r_md)
+                            .bg(if is_selected {
+                                theme.accent_soft
+                            } else {
+                                theme.panel
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme.brand.opacity(0.6)
+                            } else {
+                                theme.line
+                            })
+                            .when(pending, |row| {
+                                row.cursor_pointer()
+                                    .hover(|s| {
+                                        if is_selected {
+                                            s.bg(theme.accent_soft)
                                         } else {
-                                            gpui::FontWeight::MEDIUM
-                                        })
-                                        .text_color(theme.text)
-                                        .child(opt.label.clone()),
-                                )
-                                .when_some(opt.description.as_deref(), |col, desc| {
-                                    col.child(
+                                            s.bg(theme.hover)
+                                        }
+                                    })
+                                    .on_click(move |_, _window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = opt_shell.update(cx, |this, cx| {
+                                            this.toggle_question_option(
+                                                opt_thread.clone(),
+                                                opt_card.clone(),
+                                                opt_id.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(
+                                svg()
+                                    .path(marker_icon.path())
+                                    .size(px(14.))
+                                    .mt(px(2.))
+                                    .flex_shrink_0()
+                                    .text_color(if is_selected {
+                                        theme.accent_ink
+                                    } else {
+                                        theme.text_faint
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
                                         div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(theme.text_faint)
-                                            .child(desc.to_string()),
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(if is_selected {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(theme.text)
+                                            .child(opt.label.clone()),
                                     )
-                                }),
-                        )
-                })),
-        )
+                                    .when_some(opt.description.as_deref(), |col, desc| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(theme.text_faint)
+                                                .child(desc.to_string()),
+                                        )
+                                    }),
+                            )
+                    })),
+            )
+        })
         // Optional free-text custom input while pending
         .when(pending && detail.allow_free_text, |col| {
             col.when_some(question_input, |c, input_entity| {

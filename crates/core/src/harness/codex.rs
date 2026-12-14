@@ -26,7 +26,9 @@ use crate::harness::{
     HarnessError, JSONRPC_METHOD_NOT_FOUND, ServerRequestHandler, ServerRequestResponse,
 };
 use crate::model::{
-    HarnessKind, ModelOption, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
+    ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
+    InteractionResolution, ModelOption, PendingInteractionKind, PendingInteractionRef,
+    QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
     UnifiedDiffFile,
 };
 use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_codex_binary};
@@ -618,6 +620,944 @@ impl CodexThreadItem {
     }
 }
 
+/// Single selectable option inside a Codex `item/tool/requestUserInput` question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexUserInputOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// Single structured question inside a Codex `item/tool/requestUserInput` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexUserInputQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub is_other: bool,
+    pub is_secret: bool,
+    pub options: Vec<CodexUserInputOption>,
+}
+
+/// Canonical string key for a JSON-RPC `RequestId` (`int64 | string`) preventing number/string collisions.
+pub fn request_id_key(id: &Value) -> String {
+    if let Some(n) = id.as_i64() {
+        format!("i:{n}")
+    } else if let Some(u) = id.as_u64() {
+        format!("i:{u}")
+    } else if let Some(s) = id.as_str() {
+        format!("s:{s}")
+    } else {
+        format!("v:{id}")
+    }
+}
+
+/// All interactive bidirectional `ServerRequest` variants supported by `codex-cli 0.177.0` (`M1-05`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodexServerRequestKind {
+    CommandExecutionApproval {
+        legacy: bool,
+        turn_id: Option<String>,
+        item_id: String,
+        approval_id: Option<String>,
+        command: Option<String>,
+        cwd: Option<String>,
+        reason: Option<String>,
+    },
+    FileChangeApproval {
+        legacy: bool,
+        turn_id: Option<String>,
+        item_id: String,
+        reason: Option<String>,
+        grant_root: Option<String>,
+        preview_files: Vec<UnifiedDiffFile>,
+    },
+    ToolRequestUserInput {
+        turn_id: String,
+        item_id: String,
+        is_blocking: bool,
+        questions: Vec<CodexUserInputQuestion>,
+    },
+    McpServerElicitation {
+        turn_id: Option<String>,
+        server_name: String,
+        mode: String,
+        message: String,
+        url: Option<String>,
+        elicitation_id: Option<String>,
+        requested_schema: Option<Value>,
+        meta_reason: Option<String>,
+    },
+    PermissionsApproval {
+        turn_id: String,
+        item_id: String,
+        cwd: String,
+        reason: Option<String>,
+        permissions: Value,
+    },
+}
+
+/// Parsed interactive Codex `ServerRequest` queued for user action and single-response reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexServerRequest {
+    pub request_id: Value,
+    pub request_key: String,
+    pub method: String,
+    pub thread_id: String,
+    pub kind: CodexServerRequestKind,
+}
+
+/// Classification result of any inbound `codex app-server` JSON-RPC `ServerRequest`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodexServerRequestDispatch {
+    /// Supported interactive request mapped to an inline approval/question/confirmation card.
+    Interactive(Box<CodexServerRequest>),
+    /// Explicitly unsupported or unknown method; must immediately receive JSON-RPC `-32601`.
+    Unsupported {
+        method: String,
+        thread_id: Option<String>,
+        reason: String,
+    },
+}
+
+impl CodexServerRequest {
+    /// Associated turn ID if the protocol method carries one.
+    pub fn turn_id(&self) -> Option<&str> {
+        match &self.kind {
+            CodexServerRequestKind::CommandExecutionApproval { turn_id, .. }
+            | CodexServerRequestKind::FileChangeApproval { turn_id, .. }
+            | CodexServerRequestKind::McpServerElicitation { turn_id, .. } => turn_id.as_deref(),
+            CodexServerRequestKind::ToolRequestUserInput { turn_id, .. }
+            | CodexServerRequestKind::PermissionsApproval { turn_id, .. } => Some(turn_id.as_str()),
+        }
+    }
+
+    /// Associated tool/item ID if the protocol method carries one.
+    pub fn item_id(&self) -> Option<&str> {
+        match &self.kind {
+            CodexServerRequestKind::CommandExecutionApproval { item_id, .. }
+            | CodexServerRequestKind::FileChangeApproval { item_id, .. }
+            | CodexServerRequestKind::ToolRequestUserInput { item_id, .. }
+            | CodexServerRequestKind::PermissionsApproval { item_id, .. } => Some(item_id.as_str()),
+            CodexServerRequestKind::McpServerElicitation { .. } => None,
+        }
+    }
+
+    /// Builds an inline [`InteractionCard`] and matching [`PendingInteractionRef`] for the UI/SQLite.
+    pub fn to_interaction_card(
+        &self,
+        interaction_id: String,
+        fallback_preview_files: Vec<UnifiedDiffFile>,
+    ) -> (InteractionCard, PendingInteractionRef) {
+        match &self.kind {
+            CodexServerRequestKind::CommandExecutionApproval {
+                item_id,
+                command,
+                cwd,
+                reason,
+                ..
+            } => {
+                let cmd_display = command
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("执行受限命令");
+                let summary = format!("批准执行 {cmd_display}");
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: (!item_id.is_empty()).then(|| item_id.clone()),
+                    title: "执行命令审批".to_string(),
+                    summary: summary.clone(),
+                    payload: InteractionPayload::Approval(ApprovalDetail {
+                        target: ApprovalTargetKind::Command,
+                        command: command.clone(),
+                        cwd: cwd.clone(),
+                        diff_files: Vec::new(),
+                        reason: reason.clone(),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Approval,
+                    summary,
+                };
+                (card, pending)
+            }
+            CodexServerRequestKind::FileChangeApproval {
+                item_id,
+                reason,
+                grant_root,
+                preview_files,
+                ..
+            } => {
+                let mut diff_files = if !preview_files.is_empty() {
+                    preview_files.clone()
+                } else {
+                    fallback_preview_files
+                };
+                for file in &mut diff_files {
+                    // Pending approval previews must never be marked confirmed.
+                    file.confirmed = false;
+                }
+                let summary = match diff_files.as_slice() {
+                    [] => match grant_root.as_deref() {
+                        Some(root) if !root.trim().is_empty() => {
+                            format!("批准写入目录 {root}")
+                        }
+                        _ => "批准应用文件改动".to_string(),
+                    },
+                    [single] => format!("批准修改 {}", single.path),
+                    [first, rest @ ..] => {
+                        format!("批准修改 {} 等 {} 个文件", first.path, rest.len() + 1)
+                    }
+                };
+                let composed_reason = match (reason.as_deref(), grant_root.as_deref()) {
+                    (Some(r), Some(root)) if !r.trim().is_empty() && !root.trim().is_empty() => {
+                        Some(format!("{r}（申请写入范围：{root}）"))
+                    }
+                    (Some(r), _) if !r.trim().is_empty() => Some(r.to_string()),
+                    (_, Some(root)) if !root.trim().is_empty() => {
+                        Some(format!("申请写入目录范围：{root}"))
+                    }
+                    _ => None,
+                };
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: (!item_id.is_empty()).then(|| item_id.clone()),
+                    title: "文件改动审批".to_string(),
+                    summary: summary.clone(),
+                    payload: InteractionPayload::Approval(ApprovalDetail {
+                        target: ApprovalTargetKind::FileChange,
+                        command: None,
+                        cwd: grant_root.clone(),
+                        diff_files,
+                        reason: composed_reason,
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Approval,
+                    summary,
+                };
+                (card, pending)
+            }
+            CodexServerRequestKind::ToolRequestUserInput {
+                item_id, questions, ..
+            } => {
+                let (title, prompt, multi_select, options, allow_free_text) =
+                    if let [single] = questions.as_slice() {
+                        let title = if single.header.trim().is_empty() {
+                            "需要你回答问题".to_string()
+                        } else {
+                            single.header.clone()
+                        };
+                        let options: Vec<QuestionOption> = single
+                            .options
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, opt)| QuestionOption {
+                                id: format!("opt-{idx}"),
+                                label: opt.label.clone(),
+                                description: (!opt.description.trim().is_empty())
+                                    .then(|| opt.description.clone()),
+                            })
+                            .collect();
+                        let allow_free_text = single.is_other || options.is_empty();
+                        (title, single.question.clone(), false, options, allow_free_text)
+                    } else {
+                        let title = questions
+                            .first()
+                            .map(|q| q.header.clone())
+                            .filter(|h| !h.trim().is_empty())
+                            .unwrap_or_else(|| "需要你确认多项信息".to_string());
+                        let prompt = questions
+                            .iter()
+                            .enumerate()
+                            .map(|(qi, q)| format!("{}. [{}] {}", qi + 1, q.header, q.question))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let mut options = Vec::new();
+                        for (qi, q) in questions.iter().enumerate() {
+                            for (oi, opt) in q.options.iter().enumerate() {
+                                options.push(QuestionOption {
+                                    id: format!("q{qi}-opt-{oi}"),
+                                    label: format!("[{}] {}", q.header, opt.label),
+                                    description: (!opt.description.trim().is_empty())
+                                        .then(|| opt.description.clone()),
+                                });
+                            }
+                        }
+                        let allow_free_text =
+                            questions.iter().any(|q| q.is_other || q.options.is_empty())
+                                || options.is_empty();
+                        (title, prompt, true, options, allow_free_text)
+                    };
+
+                let summary = if prompt.trim().is_empty() {
+                    title.clone()
+                } else {
+                    prompt.lines().next().unwrap_or(&title).trim().to_string()
+                };
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: (!item_id.is_empty()).then(|| item_id.clone()),
+                    title,
+                    summary: summary.clone(),
+                    payload: InteractionPayload::Question(QuestionDetail {
+                        prompt,
+                        multi_select,
+                        options,
+                        allow_free_text,
+                        free_text_placeholder: Some(if questions.iter().any(|q| q.is_secret) {
+                            "输入补充回答…".to_string()
+                        } else {
+                            "输入自定义回答或补充说明…".to_string()
+                        }),
+                        draft_selected: Vec::new(),
+                        draft_free_text: String::new(),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Question,
+                    summary,
+                };
+                (card, pending)
+            }
+            CodexServerRequestKind::McpServerElicitation {
+                server_name,
+                mode,
+                message,
+                url,
+                meta_reason,
+                ..
+            } => {
+                let mut reason_parts = Vec::new();
+                if !message.trim().is_empty() {
+                    reason_parts.push(message.trim().to_string());
+                }
+                if let Some(r) = meta_reason.as_deref()
+                    && !r.trim().is_empty()
+                    && r.trim() != message.trim()
+                {
+                    reason_parts.push(r.trim().to_string());
+                }
+                if let Some(u) = url.as_deref()
+                    && !u.trim().is_empty()
+                {
+                    reason_parts.push(format!("链接：{u}"));
+                }
+                reason_parts.push(format!("MCP 服务：{server_name}（模式：{mode}）"));
+
+                let title = format!("MCP 确认 · {server_name}");
+                let summary = if !message.trim().is_empty() {
+                    message.trim().to_string()
+                } else {
+                    format!("确认 MCP 服务 {server_name} 的请求")
+                };
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: None,
+                    title,
+                    summary: summary.clone(),
+                    payload: InteractionPayload::Approval(ApprovalDetail {
+                        target: ApprovalTargetKind::Elicitation,
+                        command: None,
+                        cwd: None,
+                        diff_files: Vec::new(),
+                        reason: Some(reason_parts.join("\n")),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Approval,
+                    summary,
+                };
+                (card, pending)
+            }
+            CodexServerRequestKind::PermissionsApproval {
+                item_id,
+                cwd,
+                reason,
+                permissions,
+                ..
+            } => {
+                let perm_summary = summarize_permission_profile(permissions);
+                let mut reason_parts = Vec::new();
+                if let Some(r) = reason.as_deref()
+                    && !r.trim().is_empty()
+                {
+                    reason_parts.push(r.trim().to_string());
+                }
+                if !perm_summary.is_empty() {
+                    reason_parts.push(format!("申请权限：{perm_summary}"));
+                }
+                if !cwd.trim().is_empty() {
+                    reason_parts.push(format!("工作目录：{cwd}"));
+                }
+                let summary = if !perm_summary.is_empty() {
+                    format!("授予权限：{perm_summary}")
+                } else {
+                    "确认附加沙箱权限请求".to_string()
+                };
+                let card = InteractionCard {
+                    id: interaction_id.clone(),
+                    related_tool_id: (!item_id.is_empty()).then(|| item_id.clone()),
+                    title: "附加权限确认".to_string(),
+                    summary: summary.clone(),
+                    payload: InteractionPayload::Approval(ApprovalDetail {
+                        target: ApprovalTargetKind::Permissions,
+                        command: None,
+                        cwd: (!cwd.trim().is_empty()).then(|| cwd.clone()),
+                        diff_files: Vec::new(),
+                        reason: (!reason_parts.is_empty()).then(|| reason_parts.join("\n")),
+                    }),
+                    resolution: None,
+                };
+                let pending = PendingInteractionRef {
+                    id: interaction_id,
+                    kind: PendingInteractionKind::Approval,
+                    summary,
+                };
+                (card, pending)
+            }
+        }
+    }
+
+    /// Builds the exact `codex-cli 0.177.0` JSON-RPC response payload for `resolution`.
+    pub fn build_response(&self, resolution: &InteractionResolution) -> ServerRequestResponse {
+        match &self.kind {
+            CodexServerRequestKind::CommandExecutionApproval { legacy, .. } => {
+                if *legacy {
+                    match resolution {
+                        InteractionResolution::Approved { .. } => {
+                            ServerRequestResponse::Result(json!({ "decision": "approved" }))
+                        }
+                        InteractionResolution::Rejected { note } => {
+                            let rejection = note
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("用户拒绝执行命令");
+                            ServerRequestResponse::Result(json!({
+                                "decision": { "denied": { "rejection": rejection } }
+                            }))
+                        }
+                        InteractionResolution::Cancelled
+                        | InteractionResolution::Settled { .. }
+                        | InteractionResolution::Submitted { .. } => {
+                            ServerRequestResponse::Result(json!({ "decision": "abort" }))
+                        }
+                    }
+                } else {
+                    let decision = match resolution {
+                        InteractionResolution::Approved { .. } => "accept",
+                        InteractionResolution::Rejected { .. } => "decline",
+                        InteractionResolution::Cancelled
+                        | InteractionResolution::Settled { .. }
+                        | InteractionResolution::Submitted { .. } => "cancel",
+                    };
+                    ServerRequestResponse::Result(json!({ "decision": decision }))
+                }
+            }
+            CodexServerRequestKind::FileChangeApproval { legacy, .. } => {
+                if *legacy {
+                    match resolution {
+                        InteractionResolution::Approved { .. } => {
+                            ServerRequestResponse::Result(json!({ "decision": "approved" }))
+                        }
+                        InteractionResolution::Rejected { note } => {
+                            let rejection = note
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("用户拒绝应用文件补丁");
+                            ServerRequestResponse::Result(json!({
+                                "decision": { "denied": { "rejection": rejection } }
+                            }))
+                        }
+                        InteractionResolution::Cancelled
+                        | InteractionResolution::Settled { .. }
+                        | InteractionResolution::Submitted { .. } => {
+                            ServerRequestResponse::Result(json!({ "decision": "abort" }))
+                        }
+                    }
+                } else {
+                    let decision = match resolution {
+                        InteractionResolution::Approved { .. } => "accept",
+                        InteractionResolution::Rejected { .. } => "decline",
+                        InteractionResolution::Cancelled
+                        | InteractionResolution::Settled { .. }
+                        | InteractionResolution::Submitted { .. } => "cancel",
+                    };
+                    ServerRequestResponse::Result(json!({ "decision": decision }))
+                }
+            }
+            CodexServerRequestKind::ToolRequestUserInput { questions, .. } => match resolution {
+                InteractionResolution::Submitted {
+                    selected_options,
+                    free_text,
+                } => {
+                    let mut answers_map = serde_json::Map::new();
+                    let trimmed_free = free_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    if let [single] = questions.as_slice() {
+                        let mut values: Vec<String> = selected_options
+                            .iter()
+                            .map(|opt_id| {
+                                opt_id
+                                    .strip_prefix("opt-")
+                                    .and_then(|n| n.parse::<usize>().ok())
+                                    .and_then(|idx| single.options.get(idx))
+                                    .map(|o| o.label.clone())
+                                    .unwrap_or_else(|| opt_id.clone())
+                            })
+                            .collect();
+                        if let Some(text) = trimmed_free {
+                            values.push(text.to_string());
+                        }
+                        answers_map.insert(single.id.clone(), json!({ "answers": values }));
+                    } else {
+                        let mut per_question: Vec<Vec<String>> = vec![Vec::new(); questions.len()];
+                        for opt_id in selected_options {
+                            if let Some((q_part, o_part)) = opt_id.split_once("-opt-")
+                                && let Some(qi) =
+                                    q_part.strip_prefix('q').and_then(|n| n.parse::<usize>().ok())
+                                && let Ok(oi) = o_part.parse::<usize>()
+                                && let Some(q) = questions.get(qi)
+                                && let Some(opt) = q.options.get(oi)
+                            {
+                                per_question[qi].push(opt.label.clone());
+                            }
+                        }
+                        if let Some(text) = trimmed_free {
+                            let target_qi = questions
+                                .iter()
+                                .position(|q| q.is_other || q.options.is_empty())
+                                .unwrap_or_else(|| questions.len().saturating_sub(1));
+                            if let Some(bucket) = per_question.get_mut(target_qi) {
+                                bucket.push(text.to_string());
+                            }
+                        }
+                        for (q, vals) in questions.iter().zip(per_question) {
+                            answers_map.insert(q.id.clone(), json!({ "answers": vals }));
+                        }
+                    }
+
+                    ServerRequestResponse::Result(json!({ "answers": answers_map }))
+                }
+                InteractionResolution::Cancelled
+                | InteractionResolution::Settled { .. }
+                | InteractionResolution::Rejected { .. }
+                | InteractionResolution::Approved { .. } => {
+                    ServerRequestResponse::Result(json!({ "answers": {} }))
+                }
+            },
+            CodexServerRequestKind::McpServerElicitation {
+                mode,
+                requested_schema,
+                ..
+            } => match resolution {
+                InteractionResolution::Approved { .. } => {
+                    if mode == "url" {
+                        ServerRequestResponse::Result(json!({ "action": "accept" }))
+                    } else {
+                        let content =
+                            extract_elicitation_default_content(requested_schema.as_ref());
+                        ServerRequestResponse::Result(json!({
+                            "action": "accept",
+                            "content": content,
+                        }))
+                    }
+                }
+                InteractionResolution::Rejected { .. } => {
+                    ServerRequestResponse::Result(json!({ "action": "decline" }))
+                }
+                InteractionResolution::Cancelled
+                | InteractionResolution::Settled { .. }
+                | InteractionResolution::Submitted { .. } => {
+                    ServerRequestResponse::Result(json!({ "action": "cancel" }))
+                }
+            },
+            CodexServerRequestKind::PermissionsApproval { permissions, .. } => match resolution {
+                InteractionResolution::Approved { .. } => {
+                    let granted = if permissions.is_object() {
+                        permissions.clone()
+                    } else {
+                        json!({})
+                    };
+                    ServerRequestResponse::Result(json!({
+                        "permissions": granted,
+                        "scope": "turn",
+                    }))
+                }
+                InteractionResolution::Rejected { .. }
+                | InteractionResolution::Cancelled
+                | InteractionResolution::Settled { .. }
+                | InteractionResolution::Submitted { .. } => ServerRequestResponse::Result(json!({
+                    "permissions": {},
+                    "scope": "turn",
+                })),
+            },
+        }
+    }
+
+    /// Builds the protocol-valid cancellation response sent when a turn is aborted while waiting.
+    pub fn build_cancel_response(&self, reason: &str) -> ServerRequestResponse {
+        self.build_response(&InteractionResolution::Settled {
+            reason: reason.to_string(),
+        })
+    }
+}
+
+/// Parses and classifies any inbound `codex app-server` JSON-RPC `ServerRequest` against the
+/// `codex-cli 0.177.0` 10-method registry.
+pub fn classify_codex_server_request(
+    request_id: &Value,
+    method: &str,
+    params: &Value,
+) -> CodexServerRequestDispatch {
+    let request_key = request_id_key(request_id);
+    match method {
+        "item/commandExecution/requestApproval" => {
+            let thread_id = str_field(params, "threadId").unwrap_or_default();
+            let turn_id = str_field(params, "turnId");
+            let item_id = str_field(params, "itemId").unwrap_or_default();
+            let approval_id = str_field(params, "approvalId");
+            let command = str_field(params, "command").or_else(|| {
+                params
+                    .get("commandActions")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|a| str_field(a, "command"))
+            });
+            let cwd = str_field(params, "cwd");
+            let reason = str_field(params, "reason").or_else(|| {
+                params
+                    .get("networkApprovalContext")
+                    .and_then(|ctx| str_field(ctx, "host"))
+                    .map(|host| format!("请求访问网络主机：{host}"))
+            });
+            CodexServerRequestDispatch::Interactive(Box::new(CodexServerRequest {
+                request_id: request_id.clone(),
+                request_key,
+                method: method.to_string(),
+                thread_id,
+                kind: CodexServerRequestKind::CommandExecutionApproval {
+                    legacy: false,
+                    turn_id,
+                    item_id,
+                    approval_id,
+                    command,
+                    cwd,
+                    reason,
+                },
+            }))
+        }
+        "execCommandApproval" => {
+            let thread_id = str_field(params, "conversationId")
+                .or_else(|| str_field(params, "threadId"))
+                .unwrap_or_default();
+            let item_id = str_field(params, "callId")
+                .or_else(|| str_field(params, "itemId"))
+                .unwrap_or_default();
+            let approval_id = str_field(params, "approvalId");
+            let command = params.get("command").and_then(|v| {
+                v.as_str().map(str::to_string).or_else(|| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+            });
+            let cwd = str_field(params, "cwd");
+            let reason = str_field(params, "reason");
+            CodexServerRequestDispatch::Interactive(Box::new(CodexServerRequest {
+                request_id: request_id.clone(),
+                request_key,
+                method: method.to_string(),
+                thread_id,
+                kind: CodexServerRequestKind::CommandExecutionApproval {
+                    legacy: true,
+                    turn_id: None,
+                    item_id,
+                    approval_id,
+                    command,
+                    cwd,
+                    reason,
+                },
+            }))
+        }
+        "item/fileChange/requestApproval" => {
+            let thread_id = str_field(params, "threadId").unwrap_or_default();
+            let turn_id = str_field(params, "turnId");
+            let item_id = str_field(params, "itemId").unwrap_or_default();
+            let reason = str_field(params, "reason");
+            let grant_root = str_field(params, "grantRoot");
+            let preview_files = parse_legacy_file_change_map(params.get("fileChanges"));
+            CodexServerRequestDispatch::Interactive(Box::new(CodexServerRequest {
+                request_id: request_id.clone(),
+                request_key,
+                method: method.to_string(),
+                thread_id,
+                kind: CodexServerRequestKind::FileChangeApproval {
+                    legacy: false,
+                    turn_id,
+                    item_id,
+                    reason,
+                    grant_root,
+                    preview_files,
+                },
+            }))
+        }
+        "applyPatchApproval" => {
+            let thread_id = str_field(params, "conversationId")
+                .or_else(|| str_field(params, "threadId"))
+                .unwrap_or_default();
+            let item_id = str_field(params, "callId")
+                .or_else(|| str_field(params, "itemId"))
+                .unwrap_or_default();
+            let reason = str_field(params, "reason");
+            let grant_root = str_field(params, "grantRoot");
+            let preview_files = parse_legacy_file_change_map(params.get("fileChanges"));
+            CodexServerRequestDispatch::Interactive(Box::new(CodexServerRequest {
+                request_id: request_id.clone(),
+                request_key,
+                method: method.to_string(),
+                thread_id,
+                kind: CodexServerRequestKind::FileChangeApproval {
+                    legacy: true,
+                    turn_id: None,
+                    item_id,
+                    reason,
+                    grant_root,
+                    preview_files,
+                },
+            }))
+        }
+        "item/tool/requestUserInput" => {
+            let thread_id = str_field(params, "threadId").unwrap_or_default();
+            let turn_id = str_field(params, "turnId").unwrap_or_default();
+            let item_id = str_field(params, "itemId").unwrap_or_default();
+            let is_blocking = params
+                .get("isBlocking")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let questions = params
+                .get("questions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|q| {
+                            let id = str_field(q, "id")?;
+                            let header = str_field(q, "header").unwrap_or_default();
+                            let question = str_field(q, "question").unwrap_or_default();
+                            let is_other = q
+                                .get("isOther")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let is_secret = q
+                                .get("isSecret")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let options = q
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .map(|opts| {
+                                    opts.iter()
+                                        .filter_map(|o| {
+                                            let label = str_field(o, "label")?;
+                                            let description =
+                                                str_field(o, "description").unwrap_or_default();
+                                            Some(CodexUserInputOption { label, description })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            Some(CodexUserInputQuestion {
+                                id,
+                                header,
+                                question,
+                                is_other,
+                                is_secret,
+                                options,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            CodexServerRequestDispatch::Interactive(Box::new(CodexServerRequest {
+                request_id: request_id.clone(),
+                request_key,
+                method: method.to_string(),
+                thread_id,
+                kind: CodexServerRequestKind::ToolRequestUserInput {
+                    turn_id,
+                    item_id,
+                    is_blocking,
+                    questions,
+                },
+            }))
+        }
+        "mcpServer/elicitation/request" => {
+            let thread_id = str_field(params, "threadId").unwrap_or_default();
+            let turn_id = str_field(params, "turnId");
+            let server_name =
+                str_field(params, "serverName").unwrap_or_else(|| "mcp-server".to_string());
+            let mode = str_field(params, "mode").unwrap_or_else(|| "form".to_string());
+            let message = str_field(params, "message").unwrap_or_default();
+            let url = str_field(params, "url");
+            let elicitation_id = str_field(params, "elicitationId");
+            let requested_schema = params.get("requestedSchema").cloned();
+            let meta_reason = params.get("_meta").and_then(|m| str_field(m, "reason"));
+            CodexServerRequestDispatch::Interactive(Box::new(CodexServerRequest {
+                request_id: request_id.clone(),
+                request_key,
+                method: method.to_string(),
+                thread_id,
+                kind: CodexServerRequestKind::McpServerElicitation {
+                    turn_id,
+                    server_name,
+                    mode,
+                    message,
+                    url,
+                    elicitation_id,
+                    requested_schema,
+                    meta_reason,
+                },
+            }))
+        }
+        "item/permissions/requestApproval" => {
+            let thread_id = str_field(params, "threadId").unwrap_or_default();
+            let turn_id = str_field(params, "turnId").unwrap_or_default();
+            let item_id = str_field(params, "itemId").unwrap_or_default();
+            let cwd = str_field(params, "cwd").unwrap_or_default();
+            let reason = str_field(params, "reason");
+            let permissions = params
+                .get("permissions")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            CodexServerRequestDispatch::Interactive(Box::new(CodexServerRequest {
+                request_id: request_id.clone(),
+                request_key,
+                method: method.to_string(),
+                thread_id,
+                kind: CodexServerRequestKind::PermissionsApproval {
+                    turn_id,
+                    item_id,
+                    cwd,
+                    reason,
+                    permissions,
+                },
+            }))
+        }
+        "item/tool/call" => CodexServerRequestDispatch::Unsupported {
+            method: method.to_string(),
+            thread_id: str_field(params, "threadId"),
+            reason: "动态客户端工具调用 item/tool/call 暂未受工作台支持".to_string(),
+        },
+        "account/chatgptAuthTokens/refresh" => CodexServerRequestDispatch::Unsupported {
+            method: method.to_string(),
+            thread_id: None,
+            reason: "外部 ChatGPT 令牌刷新 account/chatgptAuthTokens/refresh 暂未受工作台支持"
+                .to_string(),
+        },
+        "attestation/generate" => CodexServerRequestDispatch::Unsupported {
+            method: method.to_string(),
+            thread_id: None,
+            reason: "上游证明生成 attestation/generate 暂未受工作台支持".to_string(),
+        },
+        other => CodexServerRequestDispatch::Unsupported {
+            method: other.to_string(),
+            thread_id: str_field(params, "threadId")
+                .or_else(|| str_field(params, "conversationId")),
+            reason: format!("未知的服务端请求方法 '{other}' 未在当前协议版本登记"),
+        },
+    }
+}
+
+fn parse_legacy_file_change_map(value: Option<&Value>) -> Vec<UnifiedDiffFile> {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for (path, change) in obj {
+        let change_type = str_field(change, "type").unwrap_or_default();
+        let file = match change_type.as_str() {
+            "update" => {
+                let diff = str_field(change, "unified_diff")
+                    .or_else(|| str_field(change, "diff"))
+                    .unwrap_or_default();
+                UnifiedDiffFile::from_unified_diff(path.clone(), &diff, false)
+            }
+            "add" => {
+                let content = str_field(change, "content").unwrap_or_default();
+                UnifiedDiffFile::from_whole_file_change(path.clone(), &content, true, false)
+            }
+            "delete" => {
+                let content = str_field(change, "content").unwrap_or_default();
+                UnifiedDiffFile::from_whole_file_change(path.clone(), &content, false, false)
+            }
+            _ => continue,
+        };
+        files.push(file);
+    }
+    files
+}
+
+fn extract_elicitation_default_content(schema: Option<&Value>) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(props) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    {
+        for (key, prop) in props {
+            if let Some(default_val) = prop.get("default").filter(|v| !v.is_null()) {
+                out.insert(key.clone(), default_val.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn summarize_permission_profile(profile: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(fs) = profile.get("fileSystem").filter(|v| v.is_object()) {
+        if let Some(read) = fs.get("read").and_then(Value::as_array)
+            && !read.is_empty()
+        {
+            let paths: Vec<&str> = read.iter().filter_map(Value::as_str).collect();
+            if !paths.is_empty() {
+                parts.push(format!("读取 {}", paths.join(", ")));
+            }
+        }
+        if let Some(write) = fs.get("write").and_then(Value::as_array)
+            && !write.is_empty()
+        {
+            let paths: Vec<&str> = write.iter().filter_map(Value::as_str).collect();
+            if !paths.is_empty() {
+                parts.push(format!("写入 {}", paths.join(", ")));
+            }
+        }
+        if let Some(entries) = fs.get("entries").and_then(Value::as_array)
+            && !entries.is_empty()
+        {
+            parts.push(format!("文件系统条目 {} 项", entries.len()));
+        }
+    }
+    if let Some(net) = profile.get("network").filter(|v| v.is_object())
+        && net.get("enabled").and_then(Value::as_bool) == Some(true)
+    {
+        parts.push("网络访问".to_string());
+    }
+    parts.join("；")
+}
+
 /// Typed inbound notifications & transport lifecycle events emitted by [`CodexClient`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodexEvent {
@@ -675,6 +1615,12 @@ pub enum CodexEvent {
         item_id: String,
         delta: String,
     },
+    FileChangePatchUpdated {
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
+        changes: Vec<CodexFileChange>,
+    },
     TurnDiffUpdated {
         thread_id: String,
         turn_id: String,
@@ -701,8 +1647,17 @@ pub enum CodexEvent {
         thread_id: Option<String>,
         message: String,
     },
+    /// Interactive server-initiated JSON-RPC request awaiting user action and single reply.
+    ServerRequestReceived(Box<CodexServerRequest>),
+    /// Server-side notification that an outstanding `ServerRequest` was resolved/expired.
+    ServerRequestResolved {
+        thread_id: String,
+        request_id: Value,
+        request_key: String,
+    },
     ServerRequestRejected {
         request_id: Value,
+        thread_id: Option<String>,
         method: String,
         reason: String,
     },
@@ -713,6 +1668,7 @@ pub enum CodexEvent {
 }
 
 type PendingRpcMap = Arc<Mutex<HashMap<i64, Sender<Result<Value, HarnessError>>>>>;
+type PendingServerRequestMap = Arc<Mutex<HashMap<String, Value>>>;
 
 enum WriterCommand {
     Line(String),
@@ -725,6 +1681,7 @@ pub struct CodexClient {
     writer_tx: Option<Sender<WriterCommand>>,
     event_rx: Receiver<CodexEvent>,
     pending: PendingRpcMap,
+    pending_server_requests: PendingServerRequestMap,
     next_id: AtomicI64,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -795,6 +1752,7 @@ impl CodexClient {
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<CodexEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_thread = stderr.map(|err_stream| {
@@ -846,6 +1804,7 @@ impl CodexClient {
             .expect("failed to spawn codex-stdio-writer thread");
 
         let reader_pending = Arc::clone(&pending);
+        let reader_pending_srv = Arc::clone(&pending_server_requests);
         let reader_writer_tx = writer_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
@@ -854,6 +1813,7 @@ impl CodexClient {
                 run_reader_loop(
                     reader,
                     reader_pending,
+                    reader_pending_srv,
                     reader_writer_tx,
                     event_tx,
                     reader_stderr,
@@ -867,6 +1827,7 @@ impl CodexClient {
             writer_tx: Some(writer_tx),
             event_rx,
             pending,
+            pending_server_requests,
             next_id: AtomicI64::new(1),
             stderr_lines,
             reader_thread: Some(reader_thread),
@@ -979,6 +1940,60 @@ impl CodexClient {
                 )))
             }
         }
+    }
+
+    /// Atomically consumes `request_key` from `pending_server_requests` and writes the JSON-RPC
+    /// 2.0 response frame to `codex app-server` strictly once.
+    ///
+    /// Returns `Ok(true)` if a response was sent, or `Ok(false)` if `request_key` was already
+    /// answered, resolved by the server, or cleared.
+    pub fn reply_server_request(
+        &self,
+        request_key: &str,
+        response: ServerRequestResponse,
+    ) -> Result<bool, HarnessError> {
+        let Some(raw_id) = self
+            .pending_server_requests
+            .lock()
+            .map_err(|_| HarnessError::new("pending server request map poisoned"))?
+            .remove(request_key)
+        else {
+            return Ok(false);
+        };
+        let Some(ref tx) = self.writer_tx else {
+            return Err(HarnessError::new("codex stdio client is shut down"));
+        };
+        let encoded = encode_server_request_reply(&raw_id, response)?;
+        tx.send_timeout(WriterCommand::Line(encoded), Duration::from_secs(2))
+            .map_err(|err| {
+                HarnessError::new(format!(
+                    "failed to send server request reply for '{request_key}': {err}"
+                ))
+            })?;
+        Ok(true)
+    }
+
+    /// Removes a pending server request without sending a response (e.g. upon `serverRequest/resolved`).
+    pub fn cancel_pending_server_request(&self, request_key: &str) -> bool {
+        self.pending_server_requests
+            .lock()
+            .map(|mut map| map.remove(request_key).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Clears all pending server-request slots (used on transport disconnect/shutdown).
+    pub fn clear_pending_server_requests(&self) {
+        if let Ok(mut map) = self.pending_server_requests.lock() {
+            map.clear();
+        }
+    }
+
+    /// Number of currently unanswered server-initiated requests tracked by this client.
+    pub fn pending_server_request_count(&self) -> usize {
+        self.pending_server_requests
+            .lock()
+            .map(|map| map.len())
+            .unwrap_or(0)
     }
 
     /// Sends a JSON-RPC 2.0 notification (no `id`, expects no response).
@@ -1227,9 +2242,42 @@ impl Drop for CodexClient {
     }
 }
 
+fn encode_server_request_reply(
+    request_id: &Value,
+    reply: ServerRequestResponse,
+) -> Result<String, HarnessError> {
+    let wire_reply = match reply {
+        ServerRequestResponse::Result(result) => json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": result,
+        }),
+        ServerRequestResponse::Error {
+            code,
+            message,
+            data,
+        } => {
+            let mut err_obj = serde_json::Map::new();
+            err_obj.insert("code".to_string(), Value::from(code));
+            err_obj.insert("message".to_string(), Value::String(message));
+            if let Some(d) = data {
+                err_obj.insert("data".to_string(), d);
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": Value::Object(err_obj),
+            })
+        }
+    };
+    serde_json::to_string(&wire_reply)
+        .map_err(|e| HarnessError::new(format!("serialize server request reply failed: {e}")))
+}
+
 fn run_reader_loop<R: Read>(
     reader: R,
     pending: PendingRpcMap,
+    pending_server_requests: PendingServerRequestMap,
     writer_tx: Sender<WriterCommand>,
     event_tx: Sender<CodexEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
@@ -1271,52 +2319,44 @@ fn run_reader_loop<R: Read>(
             // Bidirectional ServerRequest from codex app-server.
             let request_id = obj["id"].clone();
             let params = obj.get("params").cloned().unwrap_or(Value::Null);
-            let reply = if let Some(ref handler) = server_request_handler {
-                handler(&request_id, method_name, &params)
-            } else {
-                let reason = format!(
-                    "server request '{method_name}' is not supported by this workbench version"
-                );
-                send_event_nonblocking(
-                    &event_tx,
-                    CodexEvent::ServerRequestRejected {
-                        request_id: request_id.clone(),
-                        method: method_name.to_string(),
-                        reason: reason.clone(),
-                    },
-                );
-                ServerRequestResponse::Error {
-                    code: JSONRPC_METHOD_NOT_FOUND,
-                    message: reason,
-                    data: None,
+            if let Some(ref handler) = server_request_handler {
+                let reply = handler(&request_id, method_name, &params);
+                if let Ok(encoded) = encode_server_request_reply(&request_id, reply) {
+                    let _ = writer_tx.try_send(WriterCommand::Line(encoded));
                 }
-            };
-            let wire_reply = match reply {
-                ServerRequestResponse::Result(result) => json!({
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": result,
-                }),
-                ServerRequestResponse::Error {
-                    code,
-                    message,
-                    data,
-                } => {
-                    let mut err_obj = serde_json::Map::new();
-                    err_obj.insert("code".to_string(), Value::from(code));
-                    err_obj.insert("message".to_string(), Value::String(message));
-                    if let Some(d) = data {
-                        err_obj.insert("data".to_string(), d);
+                continue;
+            }
+
+            match classify_codex_server_request(&request_id, method_name, &params) {
+                CodexServerRequestDispatch::Interactive(req) => {
+                    if let Ok(mut map) = pending_server_requests.lock() {
+                        map.insert(req.request_key.clone(), req.request_id.clone());
                     }
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "error": Value::Object(err_obj),
-                    })
+                    send_event_nonblocking(&event_tx, CodexEvent::ServerRequestReceived(req));
                 }
-            };
-            if let Ok(encoded) = serde_json::to_string(&wire_reply) {
-                let _ = writer_tx.try_send(WriterCommand::Line(encoded));
+                CodexServerRequestDispatch::Unsupported {
+                    method,
+                    thread_id,
+                    reason,
+                } => {
+                    send_event_nonblocking(
+                        &event_tx,
+                        CodexEvent::ServerRequestRejected {
+                            request_id: request_id.clone(),
+                            thread_id,
+                            method,
+                            reason: reason.clone(),
+                        },
+                    );
+                    let reply = ServerRequestResponse::Error {
+                        code: JSONRPC_METHOD_NOT_FOUND,
+                        message: reason,
+                        data: None,
+                    };
+                    if let Ok(encoded) = encode_server_request_reply(&request_id, reply) {
+                        let _ = writer_tx.try_send(WriterCommand::Line(encoded));
+                    }
+                }
             }
             continue;
         }
@@ -1346,12 +2386,19 @@ fn run_reader_loop<R: Read>(
         if let Some(method_name) = method {
             let params = obj.get("params").unwrap_or(&Value::Null);
             if let Some(event) = parse_codex_notification(method_name, params) {
+                if let CodexEvent::ServerRequestResolved {
+                    ref request_key, ..
+                } = event
+                    && let Ok(mut map) = pending_server_requests.lock()
+                {
+                    map.remove(request_key);
+                }
                 send_event_nonblocking(&event_tx, event);
             }
         }
     }
 
-    // Fail any in-flight callers immediately when transport terminates.
+    // Fail any in-flight callers immediately when transport terminates and clear pending server requests.
     let recent_stderr = stderr_lines
         .lock()
         .map(|g| g.iter().cloned().collect::<Vec<_>>())
@@ -1362,6 +2409,9 @@ fn run_reader_loop<R: Read>(
                 "codex stdio closed: {close_reason}"
             ))));
         }
+    }
+    if let Ok(mut map) = pending_server_requests.lock() {
+        map.clear();
     }
     send_event_nonblocking(
         &event_tx,
@@ -1477,11 +2527,30 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
             item_id: str_field(params, "itemId")?,
             delta: str_field(params, "delta").unwrap_or_default(),
         }),
+        "item/fileChange/patchUpdated" => Some(CodexEvent::FileChangePatchUpdated {
+            thread_id: str_field(params, "threadId")?,
+            turn_id: str_field(params, "turnId").unwrap_or_default(),
+            item_id: str_field(params, "itemId")?,
+            changes: parse_file_change_entries(params.get("changes")),
+        }),
         "turn/diff/updated" => Some(CodexEvent::TurnDiffUpdated {
             thread_id: str_field(params, "threadId")?,
             turn_id: str_field(params, "turnId").unwrap_or_default(),
             diff: str_field(params, "diff").unwrap_or_default(),
         }),
+        "serverRequest/resolved" => {
+            let thread_id = str_field(params, "threadId")?;
+            let request_id = params.get("requestId")?.clone();
+            if request_id.is_null() {
+                return None;
+            }
+            let request_key = request_id_key(&request_id);
+            Some(CodexEvent::ServerRequestResolved {
+                thread_id,
+                request_id,
+                request_key,
+            })
+        }
         "thread/tokenUsage/updated" => {
             let thread_id = str_field(params, "threadId")?;
             let turn_id = str_field(params, "turnId").unwrap_or_default();
@@ -1641,27 +2710,7 @@ fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
                 .and_then(|v| u64::try_from(v).ok()),
         }),
         "fileChange" => {
-            let changes = val
-                .get("changes")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|entry| {
-                            let path = str_field(entry, "path")?;
-                            let diff = str_field(entry, "diff").unwrap_or_default();
-                            let kind = entry
-                                .get("kind")
-                                .and_then(|k| {
-                                    k.as_str()
-                                        .map(str::to_string)
-                                        .or_else(|| str_field(k, "type"))
-                                })
-                                .unwrap_or_else(|| "update".to_string());
-                            Some(CodexFileChange { path, kind, diff })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let changes = parse_file_change_entries(val.get("changes"));
             Some(CodexThreadItem::FileChange {
                 id,
                 status: parse_wire_tool_status(str_field(val, "status").as_deref()),
@@ -1740,6 +2789,29 @@ fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
             })
         }
     }
+}
+
+fn parse_file_change_entries(value: Option<&Value>) -> Vec<CodexFileChange> {
+    value
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let path = str_field(entry, "path")?;
+                    let diff = str_field(entry, "diff").unwrap_or_default();
+                    let kind = entry
+                        .get("kind")
+                        .and_then(|k| {
+                            k.as_str()
+                                .map(str::to_string)
+                                .or_else(|| str_field(k, "type"))
+                        })
+                        .unwrap_or_else(|| "update".to_string());
+                    Some(CodexFileChange { path, kind, diff })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_wire_tool_status(raw: Option<&str>) -> ToolStatus {
@@ -2170,8 +3242,8 @@ mod tests {
                                 &mut writer,
                                 &json!({
                                     "id": "srv-req-1",
-                                    "method": "item/commandExecution/requestApproval",
-                                    "params": { "threadId": "codex-thr-100" }
+                                    "method": "item/tool/call",
+                                    "params": { "threadId": "codex-thr-100", "tool": "custom_tool", "callId": "c-1", "turnId": "turn-1", "arguments": {} }
                                 }),
                             );
                             send_json_line(
@@ -2290,7 +3362,7 @@ mod tests {
             }
         )));
         assert!(collected.iter().any(|e| matches!(e, CodexEvent::Warning { message, .. } if message == "sandbox warning")));
-        assert!(collected.iter().any(|e| matches!(e, CodexEvent::ServerRequestRejected { method, .. } if method == "item/commandExecution/requestApproval")));
+        assert!(collected.iter().any(|e| matches!(e, CodexEvent::ServerRequestRejected { method, .. } if method == "item/tool/call")));
 
         // Verify fileChange projection marks completed diffs as confirmed for right panel "改动".
         let file_change_item = collected
@@ -2349,6 +3421,359 @@ mod tests {
 
         client.shutdown(Duration::from_secs(2)).expect("shutdown");
         server_thread.join().expect("mock server exited cleanly");
+    }
+
+    #[test]
+    fn codex_all_ten_server_requests_reply_once_and_reject_unsupported_with_32601() {
+        let replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let replies_srv = Arc::clone(&replies);
+
+        let (mut client, server_thread) = spawn_mock_codex_pipe_server(move |reader, mut writer| {
+            let mut br = BufReader::new(reader);
+            let mut line = String::new();
+
+            // Send all 10 codex-cli 0.177.0 ServerRequests + 1 unknown method + 1 serverRequest/resolved.
+            let outbound = vec![
+                // 1. item/commandExecution/requestApproval
+                json!({
+                    "id": 101,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "itemId": "cmd-1",
+                        "command": "cargo test --workspace",
+                        "cwd": r"D:\repo",
+                        "reason": "运行单测",
+                        "startedAtMs": 1000
+                    }
+                }),
+                // 2. execCommandApproval (legacy)
+                json!({
+                    "id": "legacy-exec-1",
+                    "method": "execCommandApproval",
+                    "params": {
+                        "conversationId": "thr-1",
+                        "callId": "call-exec-1",
+                        "command": ["rm", "-rf", "tmp"],
+                        "cwd": r"D:\repo",
+                        "parsedCmd": [],
+                        "reason": "清理临时目录"
+                    }
+                }),
+                // 3. item/fileChange/requestApproval
+                json!({
+                    "id": 103,
+                    "method": "item/fileChange/requestApproval",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "itemId": "fc-1",
+                        "reason": "允许写入 src/main.rs",
+                        "grantRoot": r"D:\repo",
+                        "startedAtMs": 1010
+                    }
+                }),
+                // 4. applyPatchApproval (legacy)
+                json!({
+                    "id": "legacy-patch-1",
+                    "method": "applyPatchApproval",
+                    "params": {
+                        "conversationId": "thr-1",
+                        "callId": "call-patch-1",
+                        "fileChanges": {
+                            "src/a.rs": { "type": "update", "unified_diff": "@@ -1,1 +1,2 @@\n a\n+b" },
+                            "src/new.rs": { "type": "add", "content": "pub fn added() {}\n" },
+                            "src/old.rs": { "type": "delete", "content": "pub fn removed() {}\n" }
+                        },
+                        "reason": "应用补丁"
+                    }
+                }),
+                // 5. item/tool/requestUserInput (submitted)
+                json!({
+                    "id": 105,
+                    "method": "item/tool/requestUserInput",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "itemId": "q-1",
+                        "isBlocking": true,
+                        "questions": [{
+                            "id": "strategy",
+                            "header": "策略选择",
+                            "question": "选择合并策略",
+                            "isOther": true,
+                            "isSecret": false,
+                            "options": [
+                                { "label": "Rebase", "description": "保持线性历史" },
+                                { "label": "Merge", "description": "保留合并提交" }
+                            ]
+                        }]
+                    }
+                }),
+                // 5b. item/tool/requestUserInput (cancelled)
+                json!({
+                    "id": 106,
+                    "method": "item/tool/requestUserInput",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "itemId": "q-2",
+                        "isBlocking": true,
+                        "questions": [{
+                            "id": "note",
+                            "header": "备注",
+                            "question": "补充说明",
+                            "isOther": true,
+                            "isSecret": false,
+                            "options": null
+                        }]
+                    }
+                }),
+                // 6. mcpServer/elicitation/request (form)
+                json!({
+                    "id": 107,
+                    "method": "mcpServer/elicitation/request",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "serverName": "github-mcp",
+                        "mode": "form",
+                        "message": "允许创建 PR 吗？",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {
+                                "draft": { "type": "boolean", "default": true }
+                            }
+                        }
+                    }
+                }),
+                // 7. item/permissions/requestApproval
+                json!({
+                    "id": 108,
+                    "method": "item/permissions/requestApproval",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "itemId": "perm-1",
+                        "cwd": r"D:\repo",
+                        "reason": "需要联网拉取依赖",
+                        "startedAtMs": 1020,
+                        "permissions": {
+                            "network": { "enabled": true }
+                        }
+                    }
+                }),
+                // 8. item/tool/call (unsupported -> -32601)
+                json!({
+                    "id": 109,
+                    "method": "item/tool/call",
+                    "params": { "threadId": "thr-1", "turnId": "turn-1", "callId": "tc-1", "tool": "dyn", "arguments": {} }
+                }),
+                // 9. account/chatgptAuthTokens/refresh (unsupported -> -32601)
+                json!({
+                    "id": 110,
+                    "method": "account/chatgptAuthTokens/refresh",
+                    "params": { "reason": "unauthorized" }
+                }),
+                // 10. attestation/generate (unsupported -> -32601)
+                json!({
+                    "id": 111,
+                    "method": "attestation/generate",
+                    "params": {}
+                }),
+                // 11. Unknown method (unsupported -> -32601)
+                json!({
+                    "id": "unknown-112",
+                    "method": "experimental/neverRegistered",
+                    "params": { "threadId": "thr-1" }
+                }),
+                // 12. Extra interactive request that server resolves before client answers
+                json!({
+                    "id": 113,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "itemId": "cmd-expired",
+                        "command": "echo stale",
+                        "startedAtMs": 1030
+                    }
+                }),
+            ];
+            for msg in &outbound {
+                send_json_line(&mut writer, msg);
+            }
+            send_json_line(
+                &mut writer,
+                &json!({
+                    "method": "serverRequest/resolved",
+                    "params": { "threadId": "thr-1", "requestId": 113 }
+                }),
+            );
+
+            // Read every response sent back by client until pipe closes.
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                    replies_srv.lock().unwrap().push(val);
+                }
+            }
+        });
+
+        let mut received = Vec::new();
+        let mut rejected_methods = Vec::new();
+        let mut saw_server_resolved_113 = false;
+
+        // Collect all 9 interactive requests + 4 rejections + 1 serverRequest/resolved.
+        while received.len() < 9 || rejected_methods.len() < 4 || !saw_server_resolved_113 {
+            let ev = client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("expected codex server request event");
+            match ev {
+                CodexEvent::ServerRequestReceived(req) => received.push(*req),
+                CodexEvent::ServerRequestRejected { method, .. } => rejected_methods.push(method),
+                CodexEvent::ServerRequestResolved { request_key, .. }
+                    if request_key == "i:113" =>
+                {
+                    saw_server_resolved_113 = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            rejected_methods,
+            vec![
+                "item/tool/call",
+                "account/chatgptAuthTokens/refresh",
+                "attestation/generate",
+                "experimental/neverRegistered"
+            ]
+        );
+
+        // Verify legacy applyPatchApproval previews are strictly unconfirmed.
+        let legacy_patch = received
+            .iter()
+            .find(|r| r.method == "applyPatchApproval")
+            .expect("applyPatchApproval");
+        let (patch_card, _) = legacy_patch.to_interaction_card("int-patch".into(), Vec::new());
+        match patch_card.payload {
+            InteractionPayload::Approval(detail) => {
+                assert_eq!(detail.target, ApprovalTargetKind::FileChange);
+                assert_eq!(detail.diff_files.len(), 3);
+                assert!(detail.diff_files.iter().all(|f| !f.confirmed));
+            }
+            other => panic!("expected Approval payload, got {other:?}"),
+        }
+
+        // Answer each of the 8 active interactive requests, verifying single-reply idempotency.
+        for req in &received {
+            let res = match req.request_key.as_str() {
+                "i:101" => InteractionResolution::Approved { note: None },
+                "s:legacy-exec-1" => InteractionResolution::Rejected {
+                    note: Some("禁止删除目录".into()),
+                },
+                "i:103" => InteractionResolution::Rejected { note: None },
+                "s:legacy-patch-1" => InteractionResolution::Approved { note: None },
+                "i:105" => InteractionResolution::Submitted {
+                    selected_options: vec!["opt-0".into()],
+                    free_text: Some("保持 squash 清晰".into()),
+                },
+                "i:106" => InteractionResolution::Cancelled,
+                "i:107" => InteractionResolution::Approved { note: None },
+                "i:108" => InteractionResolution::Approved { note: None },
+                "i:113" => {
+                    // Already cleared by serverRequest/resolved -> must NOT send any reply!
+                    let sent = client
+                        .reply_server_request(
+                            &req.request_key,
+                            req.build_response(&InteractionResolution::Approved { note: None }),
+                        )
+                        .expect("reply 113");
+                    assert!(!sent, "serverRequest/resolved must prevent duplicate reply");
+                    continue;
+                }
+                other => panic!("unexpected request_key {other}"),
+            };
+
+            let first = client
+                .reply_server_request(&req.request_key, req.build_response(&res))
+                .expect("first reply");
+            assert!(first, "first reply for {} must send", req.request_key);
+
+            // Second attempt for the exact same request_key must be a strict no-op.
+            let second = client
+                .reply_server_request(&req.request_key, req.build_response(&res))
+                .expect("second reply");
+            assert!(!second, "second reply for {} must be ignored", req.request_key);
+        }
+
+        assert_eq!(client.pending_server_request_count(), 0);
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        server_thread.join().expect("server thread joined");
+
+        let recorded = replies.lock().unwrap();
+        // Exactly 8 interactive replies + 4 -32601 error replies = 12 total (never 113, never duplicates).
+        assert_eq!(recorded.len(), 12);
+
+        let find_reply = |id: Value| -> Value {
+            let matches: Vec<Value> = recorded
+                .iter()
+                .filter(|m| m.get("id") == Some(&id))
+                .cloned()
+                .collect();
+            assert_eq!(matches.len(), 1, "expected strictly one reply for id={id}");
+            matches.into_iter().next().unwrap()
+        };
+
+        assert_eq!(find_reply(json!(101))["result"]["decision"], "accept");
+        assert_eq!(
+            find_reply(json!("legacy-exec-1"))["result"]["decision"]["denied"]["rejection"],
+            "禁止删除目录"
+        );
+        assert_eq!(find_reply(json!(103))["result"]["decision"], "decline");
+        assert_eq!(
+            find_reply(json!("legacy-patch-1"))["result"]["decision"],
+            "approved"
+        );
+        assert_eq!(
+            find_reply(json!(105))["result"]["answers"]["strategy"]["answers"],
+            json!(["Rebase", "保持 squash 清晰"])
+        );
+        assert_eq!(find_reply(json!(106))["result"]["answers"], json!({}));
+        assert_eq!(find_reply(json!(107))["result"]["action"], "accept");
+        assert_eq!(
+            find_reply(json!(107))["result"]["content"],
+            json!({ "draft": true })
+        );
+        assert_eq!(
+            find_reply(json!(108))["result"]["permissions"]["network"]["enabled"],
+            json!(true)
+        );
+        assert_eq!(find_reply(json!(108))["result"]["scope"], "turn");
+
+        for unsupported_id in [json!(109), json!(110), json!(111), json!("unknown-112")] {
+            let err_reply = find_reply(unsupported_id);
+            assert_eq!(
+                err_reply["error"]["code"].as_i64(),
+                Some(JSONRPC_METHOD_NOT_FOUND)
+            );
+            assert!(
+                !err_reply["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty()
+            );
+        }
+        assert!(
+            recorded.iter().all(|m| m.get("id") != Some(&json!(113))),
+            "resolved request 113 must never receive a reply"
+        );
     }
 
     /// Real local `codex.exe app-server --stdio` handshake, model/list, Job Object private

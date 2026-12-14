@@ -100,6 +100,7 @@ pub struct WorkbenchShell {
     composer_menu: Option<ComposerPopupMenu>,
     question_inputs: BTreeMap<String, Entity<InputState>>,
     collapsed_diff_files: BTreeSet<String>,
+    last_right_panel_visible: bool,
     resizing_right: bool,
     tab_anim: Option<TabSlideAnim>,
     replay_stream_task: Option<Task<()>>,
@@ -302,6 +303,7 @@ impl WorkbenchShell {
             })
         });
 
+        let last_right_panel_visible = layout.right_panel_override.unwrap_or(true);
         let mut shell = Self {
             theme_mode: config.theme,
             layout,
@@ -321,6 +323,7 @@ impl WorkbenchShell {
             composer_menu: None,
             question_inputs,
             collapsed_diff_files: BTreeSet::new(),
+            last_right_panel_visible,
             resizing_right: false,
             tab_anim: None,
             replay_stream_task: None,
@@ -468,6 +471,26 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    fn is_viewing_changes_tab(&self, viewport_width: Option<f32>) -> bool {
+        let right_visible = match viewport_width {
+            Some(vw) => self.layout.metrics(vw, 900.0).right_panel_visible,
+            None => self.last_right_panel_visible,
+        };
+        right_visible && self.layout.right_panel_tab == RightPanelTab::Changes
+    }
+
+    fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>) {
+        if !self.is_viewing_changes_tab(viewport_width) {
+            return;
+        }
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if self.store.mark_thread_changes_read(&tid) {
+            self.dispatch_core_command(UiCommand::MarkChangesRead { thread_id: tid });
+        }
+    }
+
     fn ensure_question_inputs_for_active_thread(
         &mut self,
         window: &mut Window,
@@ -570,6 +593,9 @@ impl WorkbenchShell {
                 self.transcript
                     .reset_for_thread(self.store.active_thread(), None);
                 self.ensure_question_inputs_for_active_thread(window, cx);
+                self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                    window.viewport_size().width,
+                )));
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -587,6 +613,9 @@ impl WorkbenchShell {
                     self.store.focused_interaction_id.as_deref(),
                 );
                 self.ensure_question_inputs_for_active_thread(window, cx);
+                self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                    window.viewport_size().width,
+                )));
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -684,6 +713,23 @@ impl WorkbenchShell {
                 }
                 true
             }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } => {
+                let tid = updated_thread.id.clone();
+                let is_active = self.store.active_thread_id.as_deref() == Some(tid.as_str());
+                if let Some(res) = self.store.apply_interaction_requested(updated_thread, item)
+                    && is_active
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                if is_active {
+                    // R-005: dynamically provision & subscribe InputState for newly pushed question cards.
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                true
+            }
             CoreEvent::InteractionResolved {
                 updated_thread,
                 interaction_id,
@@ -701,16 +747,32 @@ impl WorkbenchShell {
                 }
                 true
             }
+            CoreEvent::TurnChangesUpdated { thread_id, changes } => {
+                let vw = f32::from(window.viewport_size().width);
+                let viewing_changes = self.is_viewing_changes_tab(Some(vw));
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                self.store
+                    .apply_turn_changes_updated(&thread_id, changes, viewing_changes);
+                if is_active && viewing_changes {
+                    self.dispatch_core_command(UiCommand::MarkChangesRead { thread_id });
+                }
+                true
+            }
             CoreEvent::TranscriptItemAppended { thread_id, item } => {
+                let is_interaction = matches!(item.item, TranscriptItem::Interaction { .. });
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
                 if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
                     thread.total_transcript_items = thread.total_transcript_items.saturating_add(1);
                     if thread.transcript_loaded {
                         let new_idx = thread.transcript.len();
                         thread.transcript.push(item.item);
-                        if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                        if is_active {
                             self.transcript.on_user_message_appended(new_idx);
                         }
                     }
+                }
+                if is_interaction && is_active {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 true
             }
@@ -748,13 +810,18 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::TranscriptItemUpserted { thread_id, item } => {
+                let is_interaction = matches!(item.item, TranscriptItem::Interaction { .. });
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
                 if matches!(item.item, TranscriptItem::AssistantMessage { .. }) {
                     self.flush_pending_stream_deltas(true, cx);
                 }
                 if let Some(res) = self.store.apply_transcript_item_upserted(&thread_id, item)
-                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                    && is_active
                 {
                     self.transcript.apply_tail_stream_update(res);
+                }
+                if is_interaction && is_active {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 true
             }
@@ -1191,11 +1258,14 @@ impl WorkbenchShell {
     pub fn toggle_right_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vw = f32::from(window.viewport_size().width);
         self.layout.toggle_right_panel(vw);
+        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
+        self.clear_active_unread_changes_if_viewing(Some(vw));
         cx.notify();
     }
 
     pub fn close_right_panel(&mut self, cx: &mut Context<Self>) {
         self.layout.close_right_panel();
+        self.last_right_panel_visible = false;
         cx.notify();
     }
 
@@ -1290,6 +1360,11 @@ impl WorkbenchShell {
                         thread_id,
                         tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
                     });
+                } else {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                    self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                        window.viewport_size().width,
+                    )));
                 }
             }
             self.sync_composer_from_store_draft(window, cx);
@@ -1696,10 +1771,12 @@ impl WorkbenchShell {
     pub fn select_right_tab(
         &mut self,
         tab: RightPanelTab,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let vw = f32::from(window.viewport_size().width);
         if self.layout.right_panel_tab == tab {
+            self.clear_active_unread_changes_if_viewing(Some(vw));
             return;
         }
         let current_pos = self.current_tab_slider_position();
@@ -1709,6 +1786,7 @@ impl WorkbenchShell {
             to: tab.index() as f32,
             started_at: Instant::now(),
         });
+        self.clear_active_unread_changes_if_viewing(Some(vw));
         cx.notify();
     }
 
@@ -1835,6 +1913,7 @@ impl Render for WorkbenchShell {
 
         self.layout.sync_viewport_width(vw);
         let metrics = self.layout.metrics(vw, vh);
+        self.last_right_panel_visible = metrics.right_panel_visible;
 
         // Record real GPUI render cadence and delta-to-paint latency when automated bench is active.
         if let Some(bench) = self.bench_state.as_mut()

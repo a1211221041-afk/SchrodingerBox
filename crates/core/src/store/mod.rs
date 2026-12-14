@@ -98,6 +98,10 @@ pub enum InteractionResolveAction {
         free_text: Option<String>,
     },
     CancelQuestion,
+    /// Automatically settles any pending interaction (approval or question) with an audit reason.
+    Settle {
+        reason: String,
+    },
 }
 
 /// Current Unix epoch time in milliseconds.
@@ -295,6 +299,8 @@ impl WorkbenchDb {
             now_ms
         };
         let thinking_code = thread.thinking_level.map(ThinkingLevel::code);
+        let turn_changes_json = serde_json::to_string(&thread.turn_changes)?;
+        let has_unread_changes = if thread.has_unread_changes { 1_i64 } else { 0_i64 };
 
         self.conn.execute(
             "INSERT INTO threads (
@@ -302,13 +308,15 @@ impl WorkbenchDb {
                 model_id, thinking_level, status_kind, status_summary,
                 pending_interactions_json, pending_count,
                 elapsed_secs, context_used_tokens, context_window_tokens,
-                created_at_ms, updated_at_ms
+                created_at_ms, updated_at_ms,
+                turn_changes_json, has_unread_changes
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11,
                 ?12, ?13, ?14,
-                ?15, ?16
+                ?15, ?16,
+                ?17, ?18
              )
              ON CONFLICT(id) DO UPDATE SET
                 project_id = excluded.project_id,
@@ -324,7 +332,12 @@ impl WorkbenchDb {
                 elapsed_secs = excluded.elapsed_secs,
                 context_used_tokens = excluded.context_used_tokens,
                 context_window_tokens = excluded.context_window_tokens,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms,
+                turn_changes_json = CASE
+                    WHEN excluded.turn_changes_json != '[]' THEN excluded.turn_changes_json
+                    ELSE threads.turn_changes_json
+                END,
+                has_unread_changes = excluded.has_unread_changes",
             params![
                 thread.id,
                 thread.workspace_id,
@@ -342,6 +355,8 @@ impl WorkbenchDb {
                 thread.turn_metrics.context_window_tokens.map(|v| v as i64),
                 updated_at_ms,
                 updated_at_ms,
+                turn_changes_json,
+                has_unread_changes,
             ],
         )?;
         Ok(())
@@ -384,6 +399,8 @@ impl WorkbenchDb {
             earliest_loaded_seq: None,
             has_older_history: false,
             transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
         };
         self.upsert_thread(&thread, now_ms)?;
         Ok(thread)
@@ -402,7 +419,8 @@ impl WorkbenchDb {
                     t.model_id, t.thinking_level, t.status_kind, t.status_summary,
                     t.pending_interactions_json, t.elapsed_secs,
                     t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                    (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                    (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                    t.has_unread_changes
                  FROM threads t
                  WHERE t.id = ?1",
                 params![thread_id],
@@ -410,6 +428,88 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Finds a local thread ID by its persisted `native_session_id`.
+    pub fn find_thread_id_by_native_session(
+        &self,
+        native_session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id FROM threads WHERE native_session_id = ?1 ORDER BY updated_at_ms DESC LIMIT 1",
+                params![native_session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Loads confirmed turn-level file changes persisted for `thread_id` (on-demand; excluded from
+    /// cold-start/sidebar listings to keep memory bounded).
+    pub fn load_thread_turn_changes(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<UnifiedDiffFile>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT turn_changes_json FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = json else {
+            return Ok(Vec::new());
+        };
+        let parsed: Vec<UnifiedDiffFile> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(parsed
+            .into_iter()
+            .filter(|f| f.confirmed && !f.path.trim().is_empty())
+            .collect())
+    }
+
+    /// Persists confirmed turn-level file changes for `thread_id` and optionally updates `has_unread_changes`.
+    pub fn update_thread_turn_changes(
+        &mut self,
+        thread_id: &str,
+        changes: &[UnifiedDiffFile],
+        unread_flag: Option<bool>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let confirmed: Vec<UnifiedDiffFile> = changes
+            .iter()
+            .filter(|f| f.confirmed && !f.path.trim().is_empty())
+            .cloned()
+            .collect();
+        let json = serde_json::to_string(&confirmed)?;
+        let rows = match unread_flag {
+            Some(unread) => self.conn.execute(
+                "UPDATE threads
+                 SET turn_changes_json = ?1,
+                     has_unread_changes = ?2,
+                     updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![json, if unread { 1_i64 } else { 0_i64 }, now_ms, thread_id],
+            )?,
+            None => self.conn.execute(
+                "UPDATE threads
+                 SET turn_changes_json = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![json, now_ms, thread_id],
+            )?,
+        };
+        Ok(rows > 0)
+    }
+
+    /// Marks `thread_id`'s confirmed changes as read (`has_unread_changes = 0`).
+    pub fn mark_thread_changes_read(&mut self, thread_id: &str) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads SET has_unread_changes = 0 WHERE id = ?1 AND has_unread_changes != 0",
+            params![thread_id],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Persists per-thread `model_id` and `thinking_level` overrides.
@@ -556,7 +656,8 @@ impl WorkbenchDb {
                         t.model_id, t.thinking_level, t.status_kind, t.status_summary,
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                        t.has_unread_changes
                      FROM threads t
                      ORDER BY t.updated_at_ms DESC, t.id ASC
                      LIMIT ?1 OFFSET ?2",
@@ -574,7 +675,8 @@ impl WorkbenchDb {
                         t.model_id, t.thinking_level, t.status_kind, t.status_summary,
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                        t.has_unread_changes
                      FROM threads t
                      WHERE t.pending_count > 0
                      ORDER BY t.updated_at_ms DESC, t.id ASC
@@ -593,7 +695,8 @@ impl WorkbenchDb {
                         t.model_id, t.thinking_level, t.status_kind, t.status_summary,
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                        t.has_unread_changes
                      FROM threads t
                      WHERE t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
                      ORDER BY t.updated_at_ms DESC, t.id ASC
@@ -613,7 +716,8 @@ impl WorkbenchDb {
                         t.model_id, t.thinking_level, t.status_kind, t.status_summary,
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                        t.has_unread_changes
                      FROM threads t
                      WHERE t.pending_count > 0 AND t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
                      ORDER BY t.updated_at_ms DESC, t.id ASC
@@ -1345,6 +1449,17 @@ impl WorkbenchDb {
         thread_id: &str,
         now_ms: i64,
     ) -> Result<Option<(ThreadSummary, StopTurnOutcome, SequencedTranscriptItem)>, StoreError> {
+        self.stop_turn_with_force(thread_id, false, now_ms)
+    }
+
+    /// Stops an active running turn (or force-finalizes a turn that was paused on pending
+    /// interactions just settled by `CoreRuntime`), settling any running tools/streaming items.
+    pub fn stop_turn_with_force(
+        &mut self,
+        thread_id: &str,
+        force: bool,
+        now_ms: i64,
+    ) -> Result<Option<(ThreadSummary, StopTurnOutcome, SequencedTranscriptItem)>, StoreError> {
         let Some(meta) = self.get_thread_metadata(thread_id, now_ms)? else {
             return Ok(None);
         };
@@ -1358,7 +1473,7 @@ impl WorkbenchDb {
                 }
             )
         });
-        if !meta.state.is_running() && !had_streaming {
+        if !force && !meta.state.is_running() && !had_streaming {
             return Ok(None);
         }
 
@@ -1451,6 +1566,183 @@ impl WorkbenchDb {
                 item: notice_item,
             },
         )))
+    }
+
+    /// Persists a newly received blocking interaction card (approval, question, elicitation, or
+    /// permission grant) in SQLite, registers it in `pending_interactions_json`, sets the thread
+    /// state to `NeedsAttention`, and appends an audit journal entry.
+    pub fn record_pending_interaction(
+        &mut self,
+        thread_id: &str,
+        item: &TranscriptItem,
+        pending_ref: PendingInteractionRef,
+        now_ms: i64,
+    ) -> Result<Option<(ThreadSummary, SequencedTranscriptItem)>, StoreError> {
+        let Some(mut meta) = self.get_thread_metadata(thread_id, now_ms)? else {
+            return Ok(None);
+        };
+
+        let tx = self.conn.transaction()?;
+        let item_seq = insert_transcript_item_in_tx(&tx, thread_id, item, now_ms)?;
+        if !meta.pending_interactions.iter().any(|p| p.id == pending_ref.id) {
+            meta.pending_interactions.push(pending_ref.clone());
+        }
+        meta.state = ThreadRunState::NeedsAttention;
+
+        let (status_kind, status_summary) = encode_thread_run_state(&meta.state);
+        let pending_json = serde_json::to_string(&meta.pending_interactions)?;
+        let pending_count = meta.pending_interactions.len() as i64;
+        let journal_payload = serde_json::json!({
+            "interaction_id": pending_ref.id,
+            "kind": pending_ref.kind,
+            "item_seq": item_seq,
+        })
+        .to_string();
+
+        tx.execute(
+            "UPDATE threads
+             SET status_kind = ?1,
+                 status_summary = ?2,
+                 pending_interactions_json = ?3,
+                 pending_count = ?4,
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                status_kind,
+                status_summary,
+                pending_json,
+                pending_count,
+                now_ms,
+                thread_id,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, 'interaction.requested', ?2, ?3)",
+            params![thread_id, journal_payload, now_ms],
+        )?;
+        tx.commit()?;
+
+        let updated_thread = self
+            .get_thread_metadata(thread_id, now_ms)?
+            .ok_or_else(|| StoreError::NotFound(thread_id.to_string()))?;
+        Ok(Some((
+            updated_thread,
+            SequencedTranscriptItem {
+                item_seq,
+                item: item.clone(),
+            },
+        )))
+    }
+
+    /// Marks every still-`Running` tool call card in `thread_id` as `Failed` (used when a turn
+    /// fails, is interrupted, or the Codex transport closes unexpectedly).
+    pub fn fail_running_tool_calls(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<SequencedTranscriptItem>, StoreError> {
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT item_seq, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_kind = 'tool_call'
+                 ORDER BY item_seq ASC",
+            )?;
+            let mapped = stmt.query_map(params![thread_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut updated = Vec::new();
+        for (item_seq, json) in rows {
+            let Ok(mut item) = serde_json::from_str::<TranscriptItem>(&json) else {
+                continue;
+            };
+            if let TranscriptItem::ToolCall(ref mut rec) = item
+                && rec.status == ToolStatus::Running
+            {
+                rec.status = ToolStatus::Failed;
+                updated.push(SequencedTranscriptItem { item_seq, item });
+            }
+        }
+
+        if updated.is_empty() {
+            return Ok(updated);
+        }
+
+        let tx = self.conn.transaction()?;
+        for seq_item in &updated {
+            let json = serde_json::to_string(&seq_item.item)?;
+            tx.execute(
+                "UPDATE transcript_items SET payload_json = ?1
+                 WHERE thread_id = ?2 AND item_seq = ?3",
+                params![json, thread_id, seq_item.item_seq],
+            )?;
+        }
+        tx.execute(
+            "UPDATE threads SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically settles every unresolved pending interaction in `thread_id` with `reason`,
+    /// zeroing `pending_interactions_json` / `pending_count` and returning each settled item
+    /// together with the updated thread snapshot.
+    pub fn settle_all_pending_interactions(
+        &mut self,
+        thread_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<(ThreadSummary, String, InteractionResolution)>, StoreError> {
+        let Some(meta) = self.get_thread_metadata(thread_id, now_ms)? else {
+            return Ok(Vec::new());
+        };
+        let pending_ids: Vec<String> = meta
+            .pending_interactions
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let mut results = Vec::new();
+        for interaction_id in pending_ids {
+            if let Some((updated_thread, resolution)) = self.resolve_interaction(
+                thread_id,
+                &interaction_id,
+                InteractionResolveAction::Settle {
+                    reason: reason.to_string(),
+                },
+                now_ms,
+            )? {
+                results.push((updated_thread, interaction_id, resolution));
+            }
+        }
+        // If any stale pending_interactions entry had no matching transcript row, clear it cleanly.
+        if let Some(after) = self.get_thread_metadata(thread_id, now_ms)?
+            && !after.pending_interactions.is_empty()
+        {
+            let next_status = if after.state == ThreadRunState::NeedsAttention {
+                "idle"
+            } else {
+                encode_thread_run_state(&after.state).0
+            };
+            self.conn.execute(
+                "UPDATE threads
+                 SET status_kind = ?1,
+                     pending_interactions_json = '[]',
+                     pending_count = 0,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![next_status, now_ms, thread_id],
+            )?;
+        }
+        Ok(results)
     }
 
     /// Resolves a pending approval or structured question card strictly once in SQLite,
@@ -1560,6 +1852,11 @@ impl WorkbenchDb {
                         InteractionResolveAction::CancelQuestion,
                     ) => {
                         let res = InteractionResolution::Cancelled;
+                        card.resolution = Some(res.clone());
+                        res
+                    }
+                    (_, InteractionResolveAction::Settle { reason }) => {
+                        let res = InteractionResolution::Settled { reason };
                         card.resolution = Some(res.clone());
                         res
                     }
@@ -1841,6 +2138,7 @@ fn parse_thread_summary_row(
     let context_window_tokens: Option<i64> = row.get(12)?;
     let updated_at_ms: i64 = row.get(13)?;
     let total_items = row.get::<_, i64>(14)?.max(0) as usize;
+    let has_unread_changes = row.get::<_, i64>(15)? != 0;
 
     let pending_interactions: Vec<PendingInteractionRef> =
         serde_json::from_str(&pending_json).unwrap_or_default();
@@ -1868,6 +2166,8 @@ fn parse_thread_summary_row(
         earliest_loaded_seq: None,
         has_older_history: total_items > 0,
         transcript_loaded: false,
+        turn_changes: Vec::new(),
+        has_unread_changes,
     })
 }
 
@@ -2284,5 +2584,66 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0], "+pub const LINE_10: usize = 10;");
         assert_eq!(lines[4], "+pub const LINE_14: usize = 14;");
+    }
+
+    #[test]
+    fn sqlite_migration_v1_to_v2_preserves_threads_and_persists_turn_changes_and_unread_flag() {
+        let db_path = temp_db_path("v1-to-v2");
+        let t0 = 1_700_000_000_000_i64;
+
+        // Seed a v1-only SQLite database without the v2 columns.
+        {
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1700000000000);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO projects VALUES ('ws-1', 'demo', 'D:\\demo', 'D', 1700000000000);
+                 INSERT INTO threads VALUES ('thr-v1', 'ws-1', '旧版线程', 'codex', 'nat-1', NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1700000000000, 1700000000000);",
+            )
+            .unwrap();
+        }
+
+        // Opening via WorkbenchDb upgrades cleanly to schema v2 without losing existing rows.
+        let mut db = WorkbenchDb::open(&db_path).expect("upgrade v1 to v2");
+        assert_eq!(db.schema_version(), 2);
+        let meta = db
+            .get_thread_metadata("thr-v1", t0 + 1000)
+            .unwrap()
+            .expect("existing v1 thread survived");
+        assert_eq!(meta.title, "旧版线程");
+        assert!(!meta.has_unread_changes);
+        assert!(db.load_thread_turn_changes("thr-v1").unwrap().is_empty());
+
+        let diff = UnifiedDiffFile::from_unified_diff("src/v2.rs", "@@ -1,1 +1,2 @@\n a\n+b", true);
+        assert!(
+            db.update_thread_turn_changes("thr-v1", &[diff], Some(true), t0 + 2000)
+                .unwrap()
+        );
+        let after = db.get_thread_metadata("thr-v1", t0 + 2000).unwrap().unwrap();
+        assert!(after.has_unread_changes);
+        assert_eq!(db.load_thread_turn_changes("thr-v1").unwrap().len(), 1);
+        assert!(db.mark_thread_changes_read("thr-v1").unwrap());
+        assert!(
+            !db.get_thread_metadata("thr-v1", t0 + 3000)
+                .unwrap()
+                .unwrap()
+                .has_unread_changes
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }
 }

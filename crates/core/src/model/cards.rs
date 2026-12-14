@@ -270,6 +270,98 @@ impl UnifiedDiffFile {
         }
     }
 
+    /// Parses a multi-file unified diff payload (such as Codex `turn/diff/updated`) into
+    /// structured per-file entries, strictly retaining only files with a confirmed path and diff body.
+    pub fn parse_multi_file_unified_diff(raw_diff: &str, confirmed: bool) -> Vec<Self> {
+        let trimmed = raw_diff.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+
+        let mut sections: Vec<Vec<&str>> = Vec::new();
+        let mut current: Vec<&str> = Vec::new();
+        let mut in_hunk = false;
+
+        for raw_line in raw_diff.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.starts_with("diff --git ") {
+                if !current.is_empty() {
+                    sections.push(std::mem::take(&mut current));
+                }
+                in_hunk = false;
+                current.push(line);
+                continue;
+            }
+            if !in_hunk
+                && line.starts_with("--- ")
+                && !current.is_empty()
+                && current.iter().any(|l| l.starts_with("@@ "))
+            {
+                sections.push(std::mem::take(&mut current));
+                in_hunk = false;
+            }
+            if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+            current.push(line);
+        }
+        if !current.is_empty() {
+            sections.push(current);
+        }
+
+        let mut files = Vec::new();
+        for section in sections {
+            let Some(path) = extract_confirmed_diff_path(&section) else {
+                continue;
+            };
+            let body_lines: Vec<&str> = section
+                .into_iter()
+                .filter(|line| {
+                    !line.starts_with("index ")
+                        && !line.starts_with("new file mode ")
+                        && !line.starts_with("deleted file mode ")
+                        && !line.starts_with("old mode ")
+                        && !line.starts_with("new mode ")
+                        && !line.starts_with("similarity index ")
+                        && !line.starts_with("rename from ")
+                        && !line.starts_with("rename to ")
+                        && !line.starts_with("Binary files ")
+                })
+                .collect();
+            let section_text = body_lines.join("\n");
+            let parsed = Self::from_unified_diff(path, &section_text, confirmed);
+            if !parsed.hunks.is_empty() || parsed.additions > 0 || parsed.deletions > 0 {
+                files.push(parsed);
+            }
+        }
+        files
+    }
+
+    /// Synthesizes a single-file unified diff for whole-file additions or deletions
+    /// (used by legacy `applyPatchApproval` `add` / `delete` file-change previews).
+    pub fn from_whole_file_change(
+        path: impl Into<String>,
+        content: &str,
+        is_add: bool,
+        confirmed: bool,
+    ) -> Self {
+        let lines: Vec<&str> = content.lines().collect();
+        let count = lines.len();
+        let header = if is_add {
+            format!("@@ -0,0 +1,{count} @@")
+        } else {
+            format!("@@ -1,{count} +0,0 @@")
+        };
+        let mut raw = String::with_capacity(content.len() + header.len() + count * 2 + 2);
+        raw.push_str(&header);
+        for line in lines {
+            raw.push('\n');
+            raw.push(if is_add { '+' } else { '-' });
+            raw.push_str(line);
+        }
+        Self::from_unified_diff(path, &raw, confirmed)
+    }
+
     pub fn stats_label(&self) -> String {
         format!("+{} -{}", self.additions, self.deletions)
     }
@@ -280,6 +372,66 @@ impl UnifiedDiffFile {
             .lines
             .iter()
             .find_map(|line| line.new_line.or(line.old_line))
+    }
+}
+
+fn extract_confirmed_diff_path(section: &[&str]) -> Option<String> {
+    let mut git_old: Option<String> = None;
+    let mut git_new: Option<String> = None;
+    let mut minus_path: Option<String> = None;
+    let mut plus_path: Option<String> = None;
+
+    for &line in section {
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ")
+            && let Some((a, b)) = parse_diff_git_paths(rest)
+        {
+            git_old = normalize_diff_header_path(a);
+            git_new = normalize_diff_header_path(b);
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            plus_path = normalize_diff_header_path(rest);
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            minus_path = normalize_diff_header_path(rest);
+        }
+    }
+
+    plus_path.or(git_new).or(minus_path).or(git_old)
+}
+
+fn parse_diff_git_paths(rest: &str) -> Option<(&str, &str)> {
+    let rest = rest.trim();
+    if let Some(b_idx) = rest.rfind(" \"b/") {
+        return Some((&rest[..b_idx], &rest[b_idx + 1..]));
+    }
+    if let Some(b_idx) = rest.rfind(" b/") {
+        return Some((&rest[..b_idx], &rest[b_idx + 1..]));
+    }
+    let mut parts = rest.split_whitespace();
+    let a = parts.next()?;
+    let b = parts.next()?;
+    Some((a, b))
+}
+
+fn normalize_diff_header_path(raw: &str) -> Option<String> {
+    let without_tab = raw.split('\t').next().unwrap_or(raw).trim();
+    let unquoted = without_tab
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(without_tab);
+    if unquoted.is_empty() || unquoted == "/dev/null" {
+        return None;
+    }
+    let stripped = unquoted
+        .strip_prefix("a/")
+        .or_else(|| unquoted.strip_prefix("b/"))
+        .unwrap_or(unquoted)
+        .trim();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
     }
 }
 
@@ -464,11 +616,41 @@ pub fn aggregate_confirmed_file_changes<'a>(
         .collect()
 }
 
+/// Merges confirmed [`UnifiedDiffFile`] slices by file path while strictly dropping unconfirmed entries.
+pub fn merge_confirmed_diff_files(
+    existing: &[UnifiedDiffFile],
+    incoming: &[UnifiedDiffFile],
+) -> Vec<UnifiedDiffFile> {
+    let mut ordered_paths: Vec<String> = Vec::new();
+    let mut by_path: BTreeMap<String, UnifiedDiffFile> = BTreeMap::new();
+
+    for file in existing.iter().chain(incoming.iter()) {
+        if !file.confirmed || file.path.trim().is_empty() {
+            continue;
+        }
+        if let Some(prev) = by_path.get_mut(&file.path) {
+            prev.hunks.extend(file.hunks.iter().cloned());
+            prev.additions += file.additions;
+            prev.deletions += file.deletions;
+        } else {
+            ordered_paths.push(file.path.clone());
+            by_path.insert(file.path.clone(), file.clone());
+        }
+    }
+
+    ordered_paths
+        .into_iter()
+        .filter_map(|path| by_path.remove(&path))
+        .collect()
+}
+
 /// Target kind of an inline approval card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalTargetKind {
     Command,
     FileChange,
+    Elicitation,
+    Permissions,
 }
 
 impl ApprovalTargetKind {
@@ -476,6 +658,22 @@ impl ApprovalTargetKind {
         match self {
             Self::Command => "命令审批",
             Self::FileChange => "文件改动审批",
+            Self::Elicitation => "MCP 确认请求",
+            Self::Permissions => "权限授予请求",
+        }
+    }
+
+    pub const fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Command | Self::FileChange => "批准",
+            Self::Elicitation | Self::Permissions => "确认",
+        }
+    }
+
+    pub const fn reject_label(self) -> &'static str {
+        match self {
+            Self::Command | Self::FileChange => "拒绝",
+            Self::Elicitation | Self::Permissions => "取消",
         }
     }
 }
@@ -544,6 +742,10 @@ pub enum InteractionResolution {
         free_text: Option<String>,
     },
     Cancelled,
+    /// Automatically settled due to turn cancellation, server resolution, or transport disconnect.
+    Settled {
+        reason: String,
+    },
 }
 
 impl InteractionResolution {
@@ -553,6 +755,7 @@ impl InteractionResolution {
             Self::Rejected { .. } => "已拒绝",
             Self::Submitted { .. } => "已提交",
             Self::Cancelled => "已取消",
+            Self::Settled { .. } => "已结清",
         }
     }
 
@@ -572,6 +775,14 @@ impl InteractionResolution {
             }
             Self::Rejected { .. } => "已拒绝".to_string(),
             Self::Cancelled => "已取消".to_string(),
+            Self::Settled { reason } => {
+                let trimmed = reason.trim();
+                if trimmed.is_empty() {
+                    "已自动结清".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }
             Self::Submitted {
                 selected_options,
                 free_text,
@@ -898,5 +1109,49 @@ diff --git a/queries/init.sql b/queries/init.sql
         assert_eq!(readings.tree_peak_kib, Some(42 * 1024));
         assert_eq!(readings.harness_headline(), "0 进程");
         assert_eq!(readings.harness_subtitle(), "零常驻 Harness / MCP");
+    }
+
+    #[test]
+    fn parse_multi_file_unified_diff_extracts_only_confirmed_paths_and_stats() {
+        let raw = concat!(
+            "diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/crates/core/src/lib.rs\n",
+            "+++ b/crates/core/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " pub mod model;\n",
+            "-pub mod legacy;\n",
+            "+pub mod harness;\n",
+            "+pub mod store;\n",
+            "diff --git \"a/docs/new file.md\" \"b/docs/new file.md\"\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ \"b/docs/new file.md\"\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+# Title\n",
+            "+Body\n",
+            "diff --git a/old.txt b/old.txt\n",
+            "deleted file mode 100644\n",
+            "--- a/old.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-obsolete\n",
+        );
+
+        let files = UnifiedDiffFile::parse_multi_file_unified_diff(raw, true);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].path, "crates/core/src/lib.rs");
+        assert_eq!((files[0].additions, files[0].deletions), (2, 1));
+        assert!(files[0].confirmed);
+
+        assert_eq!(files[1].path, "docs/new file.md");
+        assert_eq!((files[1].additions, files[1].deletions), (2, 0));
+
+        assert_eq!(files[2].path, "old.txt");
+        assert_eq!((files[2].additions, files[2].deletions), (0, 1));
+
+        // Fragment without any confirmed file path header must be discarded strictly.
+        let unconfirmed_fragment = "@@ -1,1 +1,1 @@\n-old\n+new\n";
+        assert!(UnifiedDiffFile::parse_multi_file_unified_diff(unconfirmed_fragment, true).is_empty());
     }
 }

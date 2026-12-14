@@ -17,16 +17,18 @@ use std::time::{Duration, Instant};
 use flume::{Receiver, Selector, Sender, TrySendError};
 
 use crate::harness::codex::{
-    CodexClient, CodexEvent, CodexLaunchConfig, CodexThreadStatus, CodexTurnStatus,
-    ThreadResumeRequest, ThreadStartRequest, TurnStartRequest,
+    CodexClient, CodexEvent, CodexLaunchConfig, CodexServerRequest, CodexThreadItem,
+    CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest, TurnStartRequest,
 };
 use crate::harness::{HarnessError, codex_reasoning_effort};
 use crate::model::{
     HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem, StopTurnOutcome,
-    ThinkingLevel, ThreadRunState, ThreadSearchPage, ThreadSummary, TranscriptItem, TranscriptPage,
-    TurnMetrics, WorkspaceProject,
+    ThinkingLevel, ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload,
+    ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    merge_confirmed_diff_files,
 };
+use crate::theme::ToolCategory;
 use crate::process::{ProcessTreeSampler, ProcessTreeTelemetry};
 use crate::store::{InteractionResolveAction, WorkbenchDb, unix_epoch_ms};
 
@@ -170,6 +172,10 @@ pub enum UiCommand {
         kind: PayloadBlobKind,
         content: String,
     },
+    /// Clears the unread-changes badge for `thread_id` in SQLite once viewed on the right "改动" tab.
+    MarkChangesRead {
+        thread_id: String,
+    },
     /// Lazily initializes `harness` (if needed) and fetches its live model catalog (`model/list`).
     RefreshModels {
         harness: HarnessKind,
@@ -199,6 +205,7 @@ impl UiCommand {
             Self::CancelQuestion { .. } => "CancelQuestion",
             Self::AppendTranscriptItem { .. } => "AppendTranscriptItem",
             Self::PutPayloadBlob { .. } => "PutPayloadBlob",
+            Self::MarkChangesRead { .. } => "MarkChangesRead",
             Self::RefreshModels { .. } => "RefreshModels",
             Self::SampleMemoryTelemetry => "SampleMemoryTelemetry",
             Self::Shutdown => "Shutdown",
@@ -249,10 +256,20 @@ pub enum CoreEvent {
         outcome: StopTurnOutcome,
         notice_item: SequencedTranscriptItem,
     },
+    InteractionRequested {
+        updated_thread: ThreadSummary,
+        item: SequencedTranscriptItem,
+    },
     InteractionResolved {
         updated_thread: ThreadSummary,
         interaction_id: String,
         resolution: InteractionResolution,
+    },
+    /// Confirmed turn-level unified file changes projected from Codex (`turn/diff/updated` or
+    /// succeeded `item/fileChange`) and persisted in SQLite for the right-panel "改动" tab.
+    TurnChangesUpdated {
+        thread_id: String,
+        changes: Vec<UnifiedDiffFile>,
     },
     TranscriptItemAppended {
         thread_id: String,
@@ -787,6 +804,14 @@ struct ActiveCodexTurn {
     in_flight_text: HashMap<String, String>,
     in_flight_reasoning: HashMap<String, String>,
     in_flight_tool_output: HashMap<String, String>,
+    pending_file_previews: HashMap<String, Vec<UnifiedDiffFile>>,
+    confirmed_file_changes: Vec<UnifiedDiffFile>,
+}
+
+struct PendingCodexServerRequest {
+    request_key: String,
+    local_thread_id: String,
+    request: CodexServerRequest,
 }
 
 enum WorkerInput {
@@ -804,6 +829,7 @@ struct CoreWorker {
     native_to_local_thread: HashMap<String, String>,
     attached_native_threads: HashSet<String>,
     active_turns: HashMap<String, ActiveCodexTurn>,
+    pending_server_requests: HashMap<String, PendingCodexServerRequest>,
     memory_sampler: ProcessTreeSampler,
     last_memory_sample_at: Instant,
     notice_seq: u64,
@@ -854,9 +880,11 @@ impl CoreWorker {
 
     fn shutdown_codex(&mut self) {
         if let Some(mut client) = self.codex_client.take() {
+            client.clear_pending_server_requests();
             let _ = client.shutdown(Duration::from_secs(3));
             self.attached_native_threads.clear();
             self.active_turns.clear();
+            self.pending_server_requests.clear();
         }
     }
 
@@ -984,6 +1012,8 @@ impl CoreWorker {
                         in_flight_text: HashMap::new(),
                         in_flight_reasoning: HashMap::new(),
                         in_flight_tool_output: HashMap::new(),
+                        pending_file_previews: HashMap::new(),
+                        confirmed_file_changes: Vec::new(),
                     },
                 );
                 let running = ThreadRunState::Running {
@@ -1033,8 +1063,154 @@ impl CoreWorker {
         }
     }
 
-    fn resolve_local_thread_id(&self, native_thread_id: &str) -> Option<String> {
-        self.native_to_local_thread.get(native_thread_id).cloned()
+    fn resolve_local_thread_id(&mut self, native_thread_id: &str) -> Option<String> {
+        if let Some(local) = self.native_to_local_thread.get(native_thread_id) {
+            return Some(local.clone());
+        }
+        if native_thread_id.is_empty() {
+            return None;
+        }
+        if let Ok(Some(local)) = self.db.find_thread_id_by_native_session(native_thread_id) {
+            self.native_to_local_thread
+                .insert(native_thread_id.to_string(), local.clone());
+            return Some(local);
+        }
+        None
+    }
+
+    fn settle_thread_pending_interactions(
+        &mut self,
+        local_tid: &str,
+        reason: &str,
+        now: i64,
+    ) -> Vec<String> {
+        let mut settled_ids = Vec::new();
+        if let Ok(settled) = self
+            .db
+            .settle_all_pending_interactions(local_tid, reason, now)
+        {
+            for (updated_thread, interaction_id, resolution) in settled {
+                settled_ids.push(interaction_id.clone());
+                self.emit(CoreEvent::InteractionResolved {
+                    updated_thread,
+                    interaction_id,
+                    resolution,
+                });
+            }
+        }
+        settled_ids
+    }
+
+    fn settle_running_tools_for_thread(&mut self, local_tid: &str, now: i64) {
+        if let Ok(updated_tools) = self.db.fail_running_tool_calls(local_tid, now) {
+            for seq_item in updated_tools {
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_string(),
+                    item: seq_item,
+                });
+            }
+        }
+    }
+
+    fn handle_codex_disconnect(&mut self, reason: String, recent_stderr: Vec<String>, now: i64) {
+        let mut affected_threads: HashSet<String> = self.active_turns.keys().cloned().collect();
+        for pending in self.pending_server_requests.values() {
+            affected_threads.insert(pending.local_thread_id.clone());
+        }
+        self.pending_server_requests.clear();
+        let remaining_turns = std::mem::take(&mut self.active_turns);
+
+        let suffix = if recent_stderr.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", recent_stderr.join(" ; "))
+        };
+
+        for local_tid in affected_threads {
+            let settled_ids =
+                self.settle_thread_pending_interactions(&local_tid, "已随进程断开结清", now);
+            self.settle_running_tools_for_thread(&local_tid, now);
+            let metrics = remaining_turns
+                .get(&local_tid)
+                .map(|t| t.turn_metrics.clone())
+                .or_else(|| {
+                    self.db
+                        .get_thread_metadata(&local_tid, now)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.turn_metrics)
+                })
+                .unwrap_or_else(TurnMetrics::empty);
+            let _ = self.db.update_thread_state_and_metrics(
+                &local_tid,
+                &ThreadRunState::Idle,
+                &metrics,
+                now,
+            );
+            self.emit(CoreEvent::ThreadStateUpdated {
+                thread_id: local_tid.clone(),
+                state: ThreadRunState::Idle,
+                turn_metrics: metrics,
+            });
+            let settled_note = if settled_ids.is_empty() {
+                String::new()
+            } else {
+                format!("，已自动结清 {} 项挂起交互", settled_ids.len())
+            };
+            self.persist_and_emit_notice(
+                &local_tid,
+                "codex-disconnected",
+                format!("Codex 连接已关闭：{reason}{suffix}{settled_note}"),
+                now,
+            );
+        }
+        self.shutdown_codex();
+        self.sample_and_emit_memory();
+    }
+
+    fn handle_resolve_interaction_command(
+        &mut self,
+        op: &str,
+        thread_id: String,
+        interaction_id: String,
+        action: InteractionResolveAction,
+        now: i64,
+    ) {
+        match self
+            .db
+            .resolve_interaction(&thread_id, &interaction_id, action, now)
+        {
+            Ok(Some((updated_thread, resolution))) => {
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
+                    && let Some(ref client) = self.codex_client
+                {
+                    let reply = pending.request.build_response(&resolution);
+                    if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: format!("写回 Codex 双向请求响应失败：{}", err.message),
+                        });
+                    }
+                }
+                self.emit(CoreEvent::InteractionResolved {
+                    updated_thread,
+                    interaction_id,
+                    resolution,
+                });
+            }
+            Ok(None) => {
+                // Already resolved or settled; ensure no stale pending slot remains and never send twice.
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
+                    && let Some(ref client) = self.codex_client
+                {
+                    client.cancel_pending_server_request(&pending.request_key);
+                }
+            }
+            Err(err) => self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message: err.to_string(),
+            }),
+        }
     }
 
     fn persist_and_emit_notice(&mut self, local_tid: &str, prefix: &str, text: String, now: i64) {
@@ -1066,6 +1242,8 @@ impl CoreWorker {
                     turn.started_at = Instant::now();
                     turn.last_elapsed_secs = 0;
                     turn.turn_metrics.elapsed_secs = Some(0);
+                    turn.pending_file_previews.clear();
+                    turn.confirmed_file_changes.clear();
                     turn.turn_metrics.clone()
                 } else {
                     TurnMetrics {
@@ -1099,6 +1277,21 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if let CodexThreadItem::FileChange {
+                    ref id,
+                    ref changes,
+                    ..
+                } = item
+                    && !changes.is_empty()
+                    && let Some(turn) = self.active_turns.get_mut(&local_tid)
+                {
+                    let previews: Vec<UnifiedDiffFile> = changes
+                        .iter()
+                        .filter(|c| !c.path.trim().is_empty())
+                        .map(|c| UnifiedDiffFile::from_unified_diff(c.path.clone(), &c.diff, false))
+                        .collect();
+                    turn.pending_file_previews.insert(id.clone(), previews);
+                }
                 if let Some(summary) = item.running_action_summary() {
                     let metrics = self
                         .active_turns
@@ -1222,6 +1415,58 @@ impl CoreWorker {
                     delta,
                 });
             }
+            CodexEvent::FileChangePatchUpdated {
+                thread_id: native_tid,
+                item_id,
+                changes,
+                ..
+            } => {
+                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                    return;
+                };
+                // Patch updates before item completion are unconfirmed previews only: update the
+                // in-progress tool card & approval preview cache, never the right-panel "改动" tab.
+                let previews: Vec<UnifiedDiffFile> = changes
+                    .iter()
+                    .filter(|c| !c.path.trim().is_empty())
+                    .map(|c| UnifiedDiffFile::from_unified_diff(c.path.clone(), &c.diff, false))
+                    .collect();
+                if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                    turn.pending_file_previews
+                        .insert(item_id.clone(), previews.clone());
+                }
+                if !previews.is_empty() {
+                    let summary = match previews.as_slice() {
+                        [single] => format!("修改 {}", single.path),
+                        [first, rest @ ..] => {
+                            format!("修改 {} 等 {} 个文件", first.path, rest.len() + 1)
+                        }
+                        [] => "文件改动".to_string(),
+                    };
+                    let tool_item = TranscriptItem::tool_call(ToolCallRecord {
+                        id: item_id,
+                        category: ToolCategory::Edit,
+                        tool_name: "edit".to_string(),
+                        summary,
+                        status: ToolStatus::Running,
+                        line_count: None,
+                        duration_ms: None,
+                        payload: ToolPayload::Diff { files: previews },
+                        expanded: false,
+                    });
+                    if let Ok((seq_item, blob_meta)) =
+                        self.db.upsert_transcript_item(&local_tid, &tool_item, now)
+                    {
+                        if let Some(meta) = blob_meta {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid,
+                            item: seq_item,
+                        });
+                    }
+                }
+            }
             CodexEvent::ItemCompleted {
                 thread_id: native_tid,
                 item,
@@ -1232,11 +1477,27 @@ impl CoreWorker {
                 };
                 let item_id = item.id().to_string();
                 let accumulated = self.active_turns.get_mut(&local_tid).and_then(|turn| {
+                    turn.pending_file_previews.remove(&item_id);
                     turn.in_flight_text
                         .remove(&item_id)
                         .or_else(|| turn.in_flight_reasoning.remove(&item_id))
                         .or_else(|| turn.in_flight_tool_output.remove(&item_id))
                 });
+                let confirmed_from_item: Option<Vec<UnifiedDiffFile>> = match &item {
+                    CodexThreadItem::FileChange {
+                        status, changes, ..
+                    } if *status == ToolStatus::Succeeded || *status == ToolStatus::Running => {
+                        let parsed: Vec<UnifiedDiffFile> = changes
+                            .iter()
+                            .filter(|c| !c.path.trim().is_empty())
+                            .map(|c| {
+                                UnifiedDiffFile::from_unified_diff(c.path.clone(), &c.diff, true)
+                            })
+                            .collect();
+                        (!parsed.is_empty()).then_some(parsed)
+                    }
+                    _ => None,
+                };
                 if let Some(t_item) = item.to_transcript_item(true, accumulated.as_deref())
                     && let Ok((seq_item, blob_meta)) =
                         self.db.upsert_transcript_item(&local_tid, &t_item, now)
@@ -1255,9 +1516,35 @@ impl CoreWorker {
                         self.emit(CoreEvent::PayloadBlobStored { meta });
                     }
                     self.emit(CoreEvent::TranscriptItemUpserted {
-                        thread_id: local_tid,
+                        thread_id: local_tid.clone(),
                         item: seq_item,
                     });
+                }
+                if let Some(confirmed_files) = confirmed_from_item {
+                    let merged = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                        let next =
+                            merge_confirmed_diff_files(&turn.confirmed_file_changes, &confirmed_files);
+                        turn.confirmed_file_changes = next.clone();
+                        next
+                    } else {
+                        let existing = self
+                            .db
+                            .load_thread_turn_changes(&local_tid)
+                            .unwrap_or_default();
+                        merge_confirmed_diff_files(&existing, &confirmed_files)
+                    };
+                    if !merged.is_empty() {
+                        let _ = self.db.update_thread_turn_changes(
+                            &local_tid,
+                            &merged,
+                            Some(true),
+                            now,
+                        );
+                        self.emit(CoreEvent::TurnChangesUpdated {
+                            thread_id: local_tid,
+                            changes: merged,
+                        });
+                    }
                 }
             }
             CodexEvent::TokenUsageUpdated {
@@ -1397,10 +1684,66 @@ impl CoreWorker {
                     }
                 }
 
-                let final_state = match status {
-                    CodexTurnStatus::Completed => ThreadRunState::Completed,
-                    CodexTurnStatus::Interrupted | CodexTurnStatus::Failed => ThreadRunState::Idle,
-                    CodexTurnStatus::InProgress => ThreadRunState::Idle,
+                // R-008: on Failed/Interrupted turns, settle any lingering ToolStatus::Running cards
+                // and clear pending ServerRequests bound to this terminated turn_id.
+                if matches!(
+                    status,
+                    CodexTurnStatus::Failed | CodexTurnStatus::Interrupted
+                ) {
+                    self.settle_running_tools_for_thread(&local_tid, now);
+                    let turn_pending_ids: Vec<(String, String)> = self
+                        .pending_server_requests
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.local_thread_id == local_tid
+                                && p.request.turn_id() == Some(turn_id.as_str())
+                        })
+                        .map(|(iid, p)| (iid.clone(), p.request_key.clone()))
+                        .collect();
+                    let settle_reason = if status == CodexTurnStatus::Interrupted {
+                        "已随回合取消结清"
+                    } else {
+                        "已随回合失败结清"
+                    };
+                    for (interaction_id, request_key) in turn_pending_ids {
+                        self.pending_server_requests.remove(&interaction_id);
+                        if let Some(ref client) = self.codex_client {
+                            client.cancel_pending_server_request(&request_key);
+                        }
+                        if let Ok(Some((updated_thread, resolution))) = self.db.resolve_interaction(
+                            &local_tid,
+                            &interaction_id,
+                            InteractionResolveAction::Settle {
+                                reason: settle_reason.to_string(),
+                            },
+                            now,
+                        ) {
+                            self.emit(CoreEvent::InteractionResolved {
+                                updated_thread,
+                                interaction_id,
+                                resolution,
+                            });
+                        }
+                    }
+                }
+
+                // R-008: preserve NeedsAttention if any unresolved pending interactions remain.
+                let has_pending_interactions = self
+                    .db
+                    .get_thread_metadata(&local_tid, now)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|meta| meta.has_pending_interactions());
+                let final_state = if has_pending_interactions {
+                    ThreadRunState::NeedsAttention
+                } else {
+                    match status {
+                        CodexTurnStatus::Completed => ThreadRunState::Completed,
+                        CodexTurnStatus::Interrupted | CodexTurnStatus::Failed => {
+                            ThreadRunState::Idle
+                        }
+                        CodexTurnStatus::InProgress => ThreadRunState::Idle,
+                    }
                 };
                 let _ = self.db.update_thread_state_and_metrics(
                     &local_tid,
@@ -1481,50 +1824,183 @@ impl CoreWorker {
                     );
                 }
             }
-            CodexEvent::ServerRequestRejected { method, reason, .. } => {
-                let target_threads: Vec<String> = self.active_turns.keys().cloned().collect();
-                for local_tid in target_threads {
+            CodexEvent::ServerRequestReceived(req) => {
+                let Some(local_tid) = self.resolve_local_thread_id(&req.thread_id) else {
+                    if let Some(ref client) = self.codex_client {
+                        let _ = client.reply_server_request(
+                            &req.request_key,
+                            req.build_cancel_response("未找到对应的本地会话"),
+                        );
+                    }
+                    return;
+                };
+                let fallback_previews = req
+                    .item_id()
+                    .and_then(|iid| {
+                        self.active_turns
+                            .get(&local_tid)
+                            .and_then(|t| t.pending_file_previews.get(iid))
+                            .cloned()
+                    })
+                    .unwrap_or_default();
+                let interaction_id = self.next_notice_id("srvreq");
+                let (card, pending_ref) =
+                    req.to_interaction_card(interaction_id.clone(), fallback_previews);
+                let transcript_item =
+                    TranscriptItem::interaction(format!("item-{interaction_id}"), card);
+                match self.db.record_pending_interaction(
+                    &local_tid,
+                    &transcript_item,
+                    pending_ref,
+                    now,
+                ) {
+                    Ok(Some((updated_thread, seq_item))) => {
+                        self.pending_server_requests.insert(
+                            interaction_id,
+                            PendingCodexServerRequest {
+                                request_key: req.request_key.clone(),
+                                local_thread_id: local_tid,
+                                request: *req,
+                            },
+                        );
+                        self.emit(CoreEvent::InteractionRequested {
+                            updated_thread,
+                            item: seq_item,
+                        });
+                    }
+                    Ok(None) => {
+                        if let Some(ref client) = self.codex_client {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                req.build_cancel_response("目标会话不存在"),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ref client) = self.codex_client {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                req.build_cancel_response("持久化交互卡失败"),
+                            );
+                        }
+                        self.emit(CoreEvent::Error {
+                            operation: "ServerRequestReceived".into(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            CodexEvent::ServerRequestResolved {
+                thread_id: native_tid,
+                request_key,
+                ..
+            } => {
+                if let Some(ref client) = self.codex_client {
+                    client.cancel_pending_server_request(&request_key);
+                }
+                let matched_id = self
+                    .pending_server_requests
+                    .iter()
+                    .find(|(_, p)| p.request_key == request_key)
+                    .map(|(iid, _)| iid.clone());
+                if let Some(interaction_id) = matched_id
+                    && let Some(pending) = self.pending_server_requests.remove(&interaction_id)
+                {
+                    if let Ok(Some((updated_thread, resolution))) = self.db.resolve_interaction(
+                        &pending.local_thread_id,
+                        &interaction_id,
+                        InteractionResolveAction::Settle {
+                            reason: "服务端已结清该请求".to_string(),
+                        },
+                        now,
+                    ) {
+                        self.emit(CoreEvent::InteractionResolved {
+                            updated_thread,
+                            interaction_id,
+                            resolution,
+                        });
+                    }
+                } else if let Some(_local_tid) = self.resolve_local_thread_id(&native_tid) {
+                    // Already resolved locally; idempotent no-op.
+                }
+            }
+            CodexEvent::ServerRequestRejected {
+                thread_id,
+                method,
+                reason,
+                ..
+            } => {
+                let notice_text =
+                    format!("暂未支持的服务端请求 `{method}`（已返回 -32601）：{reason}");
+                let mut target_threads: Vec<String> = Vec::new();
+                if let Some(ref ntid) = thread_id
+                    && let Some(local_tid) = self.resolve_local_thread_id(ntid)
+                {
+                    target_threads.push(local_tid);
+                }
+                if target_threads.is_empty() {
+                    target_threads = self.active_turns.keys().cloned().collect();
+                }
+                for local_tid in &target_threads {
                     self.persist_and_emit_notice(
-                        &local_tid,
+                        local_tid,
                         "codex-srvreq-unsupported",
-                        format!("暂未支持的服务端请求 `{method}`（已返回 -32601）：{reason}"),
+                        notice_text.clone(),
                         now,
                     );
                 }
+                if target_threads.is_empty() {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("ServerRequest({method})"),
+                        message: notice_text,
+                    });
+                }
             }
-            CodexEvent::TurnDiffUpdated { .. } => {}
+            CodexEvent::TurnDiffUpdated {
+                thread_id: native_tid,
+                diff,
+                ..
+            } => {
+                let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
+                    return;
+                };
+                let parsed = UnifiedDiffFile::parse_multi_file_unified_diff(&diff, true);
+                let is_explicit_clear = diff.trim().is_empty();
+                if parsed.is_empty() && !is_explicit_clear {
+                    // Never project diffs whose paths/hunks cannot be confirmed from the event.
+                    return;
+                }
+                let changed = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                    let diff_changed = turn.confirmed_file_changes != parsed;
+                    turn.confirmed_file_changes = parsed.clone();
+                    diff_changed
+                } else {
+                    true
+                };
+                if changed || !parsed.is_empty() {
+                    let _ = self.db.update_thread_turn_changes(
+                        &local_tid,
+                        &parsed,
+                        Some(!parsed.is_empty()),
+                        now,
+                    );
+                    let _ = self.db.append_journal_event(
+                        Some(&local_tid),
+                        "codex.turn.diff_updated",
+                        &serde_json::json!({ "file_count": parsed.len() }).to_string(),
+                        now,
+                    );
+                    self.emit(CoreEvent::TurnChangesUpdated {
+                        thread_id: local_tid,
+                        changes: parsed,
+                    });
+                }
+            }
             CodexEvent::TransportClosed {
                 reason,
                 recent_stderr,
             } => {
-                let remaining: Vec<(String, ActiveCodexTurn)> =
-                    self.active_turns.drain().collect();
-                for (local_tid, turn) in remaining {
-                    let _ = self.db.update_thread_state_and_metrics(
-                        &local_tid,
-                        &ThreadRunState::Idle,
-                        &turn.turn_metrics,
-                        now,
-                    );
-                    self.emit(CoreEvent::ThreadStateUpdated {
-                        thread_id: local_tid.clone(),
-                        state: ThreadRunState::Idle,
-                        turn_metrics: turn.turn_metrics,
-                    });
-                    let suffix = if recent_stderr.is_empty() {
-                        String::new()
-                    } else {
-                        format!("（{}）", recent_stderr.join(" ; "))
-                    };
-                    self.persist_and_emit_notice(
-                        &local_tid,
-                        "codex-disconnected",
-                        format!("Codex 连接已关闭：{reason}{suffix}"),
-                        now,
-                    );
-                }
-                self.shutdown_codex();
-                self.sample_and_emit_memory();
+                self.handle_codex_disconnect(reason, recent_stderr, now);
             }
         }
     }
@@ -1575,12 +2051,32 @@ impl CoreWorker {
                 return;
             }
             UiCommand::StopTurn { thread_id } => {
-                if let Some(turn) = self.active_turns.remove(&thread_id)
+                let active_turn = self.active_turns.remove(&thread_id);
+                let pending_ids: Vec<String> = self
+                    .pending_server_requests
+                    .iter()
+                    .filter(|(_, p)| p.local_thread_id == thread_id)
+                    .map(|(iid, _)| iid.clone())
+                    .collect();
+                for interaction_id in &pending_ids {
+                    if let Some(pending) = self.pending_server_requests.remove(interaction_id)
+                        && let Some(ref client) = self.codex_client
+                    {
+                        let _ = client.reply_server_request(
+                            &pending.request_key,
+                            pending.request.build_cancel_response("已随回合取消结清"),
+                        );
+                    }
+                }
+                if let Some(ref turn) = active_turn
                     && let Some(ref client) = self.codex_client
                 {
                     let _ = client.turn_interrupt(&turn.native_thread_id, &turn.turn_id);
                 }
-                match self.db.stop_turn(&thread_id, now) {
+                let settled =
+                    self.settle_thread_pending_interactions(&thread_id, "已随回合取消结清", now);
+                let force_stop = active_turn.is_some() || !settled.is_empty();
+                match self.db.stop_turn_with_force(&thread_id, force_stop, now) {
                     Ok(Some((updated_thread, outcome, notice_item))) => {
                         self.emit(CoreEvent::TurnStopped {
                             updated_thread,
@@ -1593,6 +2089,61 @@ impl CoreWorker {
                         operation: op.to_string(),
                         message: err.to_string(),
                     }),
+                }
+                return;
+            }
+            UiCommand::ResolveApproval {
+                thread_id,
+                interaction_id,
+                approved,
+                note,
+            } => {
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::Approval { approved, note },
+                    now,
+                );
+                return;
+            }
+            UiCommand::ResolveQuestion {
+                thread_id,
+                interaction_id,
+                selected_options,
+                free_text,
+            } => {
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::Question {
+                        selected_options,
+                        free_text,
+                    },
+                    now,
+                );
+                return;
+            }
+            UiCommand::CancelQuestion {
+                thread_id,
+                interaction_id,
+            } => {
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::CancelQuestion,
+                    now,
+                );
+                return;
+            }
+            UiCommand::MarkChangesRead { thread_id } => {
+                if let Err(err) = self.db.mark_thread_changes_read(&thread_id) {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: err.to_string(),
+                    });
                 }
                 return;
             }
@@ -1666,11 +2217,12 @@ impl CoreWorker {
                 thread_id,
                 tail_limit,
             } => match self.db.get_thread_metadata(&thread_id, now) {
-                Ok(Some(thread)) => self
+                Ok(Some(mut thread)) => self
                     .db
                     .load_transcript_tail(&thread_id, tail_limit)
                     .and_then(|tail_page| {
                         let draft = self.db.load_draft(Some(&thread_id))?;
+                        thread.turn_changes = self.db.load_thread_turn_changes(&thread_id)?;
                         Ok(Some(CoreEvent::ThreadSelected {
                             thread,
                             tail_page,
@@ -1762,76 +2314,6 @@ impl CoreWorker {
                     }
                 })
                 .map_err(|e| e.to_string()),
-            UiCommand::ResolveApproval {
-                thread_id,
-                interaction_id,
-                approved,
-                note,
-            } => self
-                .db
-                .resolve_interaction(
-                    &thread_id,
-                    &interaction_id,
-                    InteractionResolveAction::Approval { approved, note },
-                    now,
-                )
-                .map(|opt| {
-                    opt.map(
-                        |(updated_thread, resolution)| CoreEvent::InteractionResolved {
-                            updated_thread,
-                            interaction_id,
-                            resolution,
-                        },
-                    )
-                })
-                .map_err(|e| e.to_string()),
-            UiCommand::ResolveQuestion {
-                thread_id,
-                interaction_id,
-                selected_options,
-                free_text,
-            } => self
-                .db
-                .resolve_interaction(
-                    &thread_id,
-                    &interaction_id,
-                    InteractionResolveAction::Question {
-                        selected_options,
-                        free_text,
-                    },
-                    now,
-                )
-                .map(|opt| {
-                    opt.map(
-                        |(updated_thread, resolution)| CoreEvent::InteractionResolved {
-                            updated_thread,
-                            interaction_id,
-                            resolution,
-                        },
-                    )
-                })
-                .map_err(|e| e.to_string()),
-            UiCommand::CancelQuestion {
-                thread_id,
-                interaction_id,
-            } => self
-                .db
-                .resolve_interaction(
-                    &thread_id,
-                    &interaction_id,
-                    InteractionResolveAction::CancelQuestion,
-                    now,
-                )
-                .map(|opt| {
-                    opt.map(
-                        |(updated_thread, resolution)| CoreEvent::InteractionResolved {
-                            updated_thread,
-                            interaction_id,
-                            resolution,
-                        },
-                    )
-                })
-                .map_err(|e| e.to_string()),
             UiCommand::AppendTranscriptItem { thread_id, item } => self
                 .db
                 .append_transcript_item(&thread_id, &item, now)
@@ -1857,6 +2339,10 @@ impl CoreWorker {
                 .map_err(|e| e.to_string()),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::StopTurn { .. }
+            | UiCommand::ResolveApproval { .. }
+            | UiCommand::ResolveQuestion { .. }
+            | UiCommand::CancelQuestion { .. }
+            | UiCommand::MarkChangesRead { .. }
             | UiCommand::RefreshModels { .. }
             | UiCommand::SampleMemoryTelemetry
             | UiCommand::Shutdown => Ok(None),
@@ -1911,6 +2397,7 @@ fn run_worker_loop(
         native_to_local_thread: HashMap::new(),
         attached_native_threads: HashSet::new(),
         active_turns: HashMap::new(),
+        pending_server_requests: HashMap::new(),
         memory_sampler: ProcessTreeSampler::new(),
         last_memory_sample_at: Instant::now(),
         notice_seq: 0,
@@ -1948,7 +2435,11 @@ fn run_worker_loop(
                 worker.handle_codex_event(ev);
             }
             Some(WorkerInput::Codex(Err(_))) => {
-                worker.shutdown_codex();
+                worker.handle_codex_disconnect(
+                    "Codex 事件通道意外断开".to_string(),
+                    Vec::new(),
+                    unix_epoch_ms(),
+                );
             }
             None => {}
         }
@@ -3063,6 +3554,901 @@ mod tests {
                 }
             }
             assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+
+            handle.shutdown();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m1_05_bidirectional_requests_single_reply_auto_settle_and_r008_guards() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m1-05-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let server_replies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let replies_clone = Arc::clone(&server_replies);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let replies_srv = Arc::clone(&replies_clone);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    if msg.get("method").is_none() && msg.get("id").is_some() {
+                        replies_srv.lock().unwrap().push(msg.clone());
+                        // Trigger next phase once previous bidirectional request is answered.
+                        if msg["id"] == serde_json::json!(201) {
+                            // 2. Request user input
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 202,
+                                    "method": "item/tool/requestUserInput",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turnId": "turn-1",
+                                        "itemId": "q-bi-1",
+                                        "isBlocking": true,
+                                        "questions": [{
+                                            "id": "choice",
+                                            "header": "确认分支",
+                                            "question": "选择目标分支",
+                                            "isOther": true,
+                                            "isSecret": false,
+                                            "options": [
+                                                { "label": "main", "description": "主分支" },
+                                                { "label": "dev", "description": "开发分支" }
+                                            ]
+                                        }]
+                                    }
+                                }),
+                            );
+                        } else if msg["id"] == serde_json::json!(202) {
+                            // 3. Cancel-question + fileChange preview approval + elicitation + permissions + unsupported -32601
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 210,
+                                    "method": "item/tool/requestUserInput",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turnId": "turn-1",
+                                        "itemId": "q-cancel-1",
+                                        "isBlocking": true,
+                                        "questions": [{
+                                            "id": "optional_note",
+                                            "header": "可选说明",
+                                            "question": "是否附带说明",
+                                            "isOther": true,
+                                            "isSecret": false,
+                                            "options": null
+                                        }]
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/fileChange/patchUpdated",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turnId": "turn-1",
+                                        "itemId": "fc-bi-1",
+                                        "changes": [{
+                                            "path": "src/pending_patch.rs",
+                                            "kind": { "type": "update" },
+                                            "diff": "@@ -1,1 +1,2 @@\n fn a() {}\n+fn pending() {}"
+                                        }]
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 211,
+                                    "method": "item/fileChange/requestApproval",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turnId": "turn-1",
+                                        "itemId": "fc-bi-1",
+                                        "reason": "确认修改 src/pending_patch.rs",
+                                        "startedAtMs": 1995
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 203,
+                                    "method": "mcpServer/elicitation/request",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "serverName": "docs-mcp",
+                                        "mode": "url",
+                                        "message": "打开 OAuth 授权链接",
+                                        "url": "https://example.local/auth",
+                                        "elicitationId": "el-1"
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 204,
+                                    "method": "item/permissions/requestApproval",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turnId": "turn-1",
+                                        "itemId": "perm-bi-1",
+                                        "cwd": r"D:\Projects\bi",
+                                        "reason": "请求写权限",
+                                        "startedAtMs": 2000,
+                                        "permissions": { "network": { "enabled": true } }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 205,
+                                    "method": "item/tool/call",
+                                    "params": { "threadId": "codex-bi-1", "turnId": "turn-1", "callId": "tc", "tool": "dyn", "arguments": {} }
+                                }),
+                            );
+                        } else if msg["id"] == serde_json::json!(204) {
+                            // 4. Issue a request that server resolves remotely, plus a running tool
+                            // + a turnless elicitation, then fail turn-1 to test R-008!
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 206,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turnId": "turn-1",
+                                        "itemId": "cmd-srv-resolved",
+                                        "command": "echo auto-resolved",
+                                        "startedAtMs": 2010
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "serverRequest/resolved",
+                                    "params": { "threadId": "codex-bi-1", "requestId": 206 }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/started",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turnId": "turn-1",
+                                        "item": {
+                                            "id": "cmd-lingering",
+                                            "type": "commandExecution",
+                                            "command": "cargo clippy",
+                                            "status": "inProgress"
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 207,
+                                    "method": "mcpServer/elicitation/request",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "serverName": "keep-attention-mcp",
+                                        "mode": "form",
+                                        "message": "跨回合保留的待处理确认",
+                                        "requestedSchema": { "type": "object", "properties": {} }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-bi-1",
+                                        "turn": {
+                                            "id": "turn-1",
+                                            "status": "failed",
+                                            "items": [],
+                                            "error": { "message": "simulated failure" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        continue;
+                    }
+
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-bi-1" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            let text = msg["params"]["input"][0]["text"].as_str().unwrap_or("");
+                            if text.contains("turn-1") {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "turn-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": { "threadId": "codex-bi-1", "turn": { "id": "turn-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                // 1. Command approval
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": 201,
+                                        "method": "item/commandExecution/requestApproval",
+                                        "params": {
+                                            "threadId": "codex-bi-1",
+                                            "turnId": "turn-1",
+                                            "itemId": "cmd-bi-1",
+                                            "command": "cargo test",
+                                            "cwd": r"D:\Projects\bi",
+                                            "startedAtMs": 1990
+                                        }
+                                    }),
+                                );
+                            } else if text.contains("disconnect-turn") {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "turn-3", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": { "threadId": "codex-bi-1", "turn": { "id": "turn-3", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": 209,
+                                        "method": "item/fileChange/requestApproval",
+                                        "params": {
+                                            "threadId": "codex-bi-1",
+                                            "turnId": "turn-3",
+                                            "itemId": "fc-crash",
+                                            "reason": "进程即将异常退出",
+                                            "startedAtMs": 3000
+                                        }
+                                    }),
+                                );
+                                // Brief pause so client receives 209 before abrupt EOF crash.
+                                thread::sleep(Duration::from_millis(80));
+                                break;
+                            }
+                        }
+                        "turn/interrupt" => {
+                            send(&mut w, serde_json::json!({ "id": id.unwrap(), "result": {} }));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\bi".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "run turn-1 bidirectional flow".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut local_tid = String::new();
+        let mut cmd_req_id = String::new();
+        let mut q_req_id = String::new();
+        let mut q_cancel_req_id = String::new();
+        let mut fc_req_id = String::new();
+        let mut elicit_req_id = String::new();
+        let mut perm_req_id = String::new();
+        let mut saw_unsupported_notice = false;
+        let mut saw_server_settled = false;
+        let mut saw_lingering_tool_failed = false;
+        let mut saw_needs_attention_preserved = false;
+
+        // Wait for req 201 (command approval).
+        while cmd_req_id.is_empty() {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::InteractionRequested {
+                    updated_thread,
+                    item,
+                } => {
+                    assert_eq!(updated_thread.state, ThreadRunState::NeedsAttention);
+                    assert_eq!(updated_thread.pending_interactions.len(), 1);
+                    cmd_req_id = item.item.interaction_id().unwrap().to_string();
+                }
+                _ => {}
+            }
+        }
+
+        // Approve 201 twice -> strictly single reply!
+        for _ in 0..2 {
+            handle
+                .try_send(UiCommand::ResolveApproval {
+                    thread_id: local_tid.clone(),
+                    interaction_id: cmd_req_id.clone(),
+                    approved: true,
+                    note: None,
+                })
+                .unwrap();
+        }
+
+        // Wait for req 202 (structured question).
+        while q_req_id.is_empty() {
+            if let CoreEvent::InteractionRequested { item, .. } = wait_event(&handle, &mut guard).event
+            {
+                q_req_id = item.item.interaction_id().unwrap().to_string();
+            }
+        }
+        handle
+            .try_send(UiCommand::ResolveQuestion {
+                thread_id: local_tid.clone(),
+                interaction_id: q_req_id.clone(),
+                selected_options: vec!["opt-0".into()],
+                free_text: Some("立即合入".into()),
+            })
+            .unwrap();
+
+        // Wait for req 210 (cancelable question), req 211 (fileChange approval with attached unconfirmed preview),
+        // req 203 (elicitation), req 204 (permissions), and -32601 notice.
+        while q_cancel_req_id.is_empty()
+            || fc_req_id.is_empty()
+            || elicit_req_id.is_empty()
+            || perm_req_id.is_empty()
+            || !saw_unsupported_notice
+        {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InteractionRequested { item, .. } => {
+                    let iid = item.item.interaction_id().unwrap().to_string();
+                    if let TranscriptItem::Interaction { card, .. } = &item.item {
+                        match &card.payload {
+                            crate::model::InteractionPayload::Question(_) => {
+                                q_cancel_req_id = iid;
+                            }
+                            crate::model::InteractionPayload::Approval(detail) => {
+                                match detail.target {
+                                    crate::model::ApprovalTargetKind::FileChange => {
+                                        assert_eq!(detail.diff_files.len(), 1);
+                                        assert_eq!(detail.diff_files[0].path, "src/pending_patch.rs");
+                                        assert!(
+                                            !detail.diff_files[0].confirmed,
+                                            "approval preview must stay unconfirmed"
+                                        );
+                                        fc_req_id = iid;
+                                    }
+                                    crate::model::ApprovalTargetKind::Elicitation => {
+                                        elicit_req_id = iid;
+                                    }
+                                    crate::model::ApprovalTargetKind::Permissions => {
+                                        perm_req_id = iid;
+                                    }
+                                    crate::model::ApprovalTargetKind::Command => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                CoreEvent::TranscriptItemAppended { item, .. } => {
+                    if let TranscriptItem::SystemNotice { content, .. } = item.item
+                        && content.contains("-32601")
+                        && content.contains("item/tool/call")
+                    {
+                        saw_unsupported_notice = true;
+                    }
+                }
+                CoreEvent::TurnChangesUpdated { .. } => {
+                    panic!("unconfirmed patchUpdated preview must never emit TurnChangesUpdated");
+                }
+                _ => {}
+            }
+        }
+
+        // Cancel question (210), decline fileChange (211), confirm elicitation (203), reject permissions (204).
+        handle
+            .try_send(UiCommand::CancelQuestion {
+                thread_id: local_tid.clone(),
+                interaction_id: q_cancel_req_id,
+            })
+            .unwrap();
+        handle
+            .try_send(UiCommand::ResolveApproval {
+                thread_id: local_tid.clone(),
+                interaction_id: fc_req_id,
+                approved: false,
+                note: None,
+            })
+            .unwrap();
+        handle
+            .try_send(UiCommand::ResolveApproval {
+                thread_id: local_tid.clone(),
+                interaction_id: elicit_req_id,
+                approved: true,
+                note: None,
+            })
+            .unwrap();
+        handle
+            .try_send(UiCommand::ResolveApproval {
+                thread_id: local_tid.clone(),
+                interaction_id: perm_req_id,
+                approved: false,
+                note: None,
+            })
+            .unwrap();
+
+        // Wait for serverRequest/resolved (206), lingering tool failure (R-008), and
+        // TurnCompleted(Failed) preserving NeedsAttention because 207 is still pending (R-008).
+        while !(saw_server_settled && saw_lingering_tool_failed && saw_needs_attention_preserved) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InteractionResolved { resolution, .. } => {
+                    if matches!(resolution, InteractionResolution::Settled { ref reason } if reason.contains("服务端已结清"))
+                    {
+                        saw_server_settled = true;
+                    }
+                }
+                CoreEvent::TranscriptItemUpserted { item, .. } => {
+                    if let TranscriptItem::ToolCall(rec) = item.item
+                        && rec.id == "cmd-lingering"
+                        && rec.status == ToolStatus::Failed
+                    {
+                        saw_lingering_tool_failed = true;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::NeedsAttention,
+                    ..
+                } if saw_lingering_tool_failed => {
+                    saw_needs_attention_preserved = true;
+                }
+                _ => {}
+            }
+        }
+
+        // Now StopTurn while 207 is pending -> auto-settles 207 with "已随回合取消结清" and zeroes inbox!
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        let mut saw_stop_settled = false;
+        let mut saw_turn_stopped = false;
+        while !(saw_stop_settled && saw_turn_stopped) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InteractionResolved {
+                    updated_thread,
+                    resolution,
+                    ..
+                } => {
+                    if matches!(resolution, InteractionResolution::Settled { ref reason } if reason.contains("已随回合取消结清"))
+                    {
+                        assert!(updated_thread.pending_interactions.is_empty());
+                        saw_stop_settled = true;
+                    }
+                }
+                CoreEvent::TurnStopped { updated_thread, .. } => {
+                    assert_eq!(updated_thread.state, ThreadRunState::Idle);
+                    assert!(updated_thread.pending_interactions.is_empty());
+                    saw_turn_stopped = true;
+                }
+                _ => {}
+            }
+        }
+
+        // Finally start a turn whose Codex subprocess abruptly disconnects while 209 is pending.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid.clone()),
+                content: "disconnect-turn crash test".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut saw_disconnect_settled = false;
+        let mut saw_disconnect_idle = false;
+        while !(saw_disconnect_settled && saw_disconnect_idle) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InteractionResolved {
+                    updated_thread,
+                    resolution,
+                    ..
+                } => {
+                    if matches!(resolution, InteractionResolution::Settled { ref reason } if reason.contains("已随进程断开结清"))
+                    {
+                        assert!(updated_thread.pending_interactions.is_empty());
+                        saw_disconnect_settled = true;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Idle,
+                    ..
+                } if saw_disconnect_settled => {
+                    saw_disconnect_idle = true;
+                }
+                _ => {}
+            }
+        }
+
+        handle.shutdown();
+
+        // Verify exact wire replies written back to codex app-server (strictly single-reply per ID).
+        let wire = server_replies.lock().unwrap();
+        let count_for = |id: i64| wire.iter().filter(|m| m["id"] == serde_json::json!(id)).count();
+        assert_eq!(count_for(201), 1, "command approval must be answered strictly once");
+        assert_eq!(count_for(202), 1);
+        assert_eq!(count_for(210), 1);
+        assert_eq!(count_for(211), 1);
+        assert_eq!(count_for(203), 1);
+        assert_eq!(count_for(204), 1);
+        assert_eq!(count_for(205), 1);
+        assert_eq!(count_for(206), 0, "server-resolved 206 must not be replied to");
+        assert_eq!(count_for(207), 1, "StopTurn must send cancel reply for pending 207");
+
+        let reply_for = |id: i64| {
+            wire.iter()
+                .find(|m| m["id"] == serde_json::json!(id))
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(reply_for(201)["result"]["decision"], "accept");
+        assert_eq!(
+            reply_for(202)["result"]["answers"]["choice"]["answers"],
+            serde_json::json!(["main", "立即合入"])
+        );
+        assert_eq!(reply_for(210)["result"]["answers"], serde_json::json!({}));
+        assert_eq!(reply_for(211)["result"]["decision"], "decline");
+        assert_eq!(reply_for(203)["result"]["action"], "accept");
+        assert_eq!(reply_for(204)["result"]["permissions"], serde_json::json!({}));
+        assert_eq!(reply_for(205)["error"]["code"], serde_json::json!(-32601));
+        assert_eq!(reply_for(207)["result"]["action"], "cancel");
+
+        // Reopen SQLite from disk and verify zero pending interactions survive after disconnect.
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let meta = db
+            .get_thread_metadata(&local_tid, unix_epoch_ms())
+            .unwrap()
+            .expect("thread persisted");
+        assert!(meta.pending_interactions.is_empty());
+        assert_eq!(meta.state, ThreadRunState::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m1_06_projects_confirmed_file_changes_and_persists_unread_flag() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m1-06-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let factory: CodexClientFactory = Arc::new(|| {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-diff-1" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-diff-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": { "threadId": "codex-diff-1", "turn": { "id": "turn-diff-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            // 1. Unconfirmed patchUpdated preview -> must NOT trigger TurnChangesUpdated!
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/fileChange/patchUpdated",
+                                    "params": {
+                                        "threadId": "codex-diff-1",
+                                        "turnId": "turn-diff-1",
+                                        "itemId": "fc-preview",
+                                        "changes": [{
+                                            "path": "src/preview_only.rs",
+                                            "kind": { "type": "update" },
+                                            "diff": "@@ -1,1 +1,2 @@\n a\n+preview"
+                                        }]
+                                    }
+                                }),
+                            );
+                            // 2. Failed fileChange item -> must NOT enter right-panel confirmed changes!
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/completed",
+                                    "params": {
+                                        "threadId": "codex-diff-1",
+                                        "turnId": "turn-diff-1",
+                                        "item": {
+                                            "id": "fc-preview",
+                                            "type": "fileChange",
+                                            "status": "declined",
+                                            "changes": [{
+                                                "path": "src/preview_only.rs",
+                                                "kind": { "type": "update" },
+                                                "diff": "@@ -1,1 +1,2 @@\n a\n+preview"
+                                            }]
+                                        }
+                                    }
+                                }),
+                            );
+                            // 3. Confirmed completed fileChange item -> projects to TurnChangesUpdated!
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/completed",
+                                    "params": {
+                                        "threadId": "codex-diff-1",
+                                        "turnId": "turn-diff-1",
+                                        "item": {
+                                            "id": "fc-ok",
+                                            "type": "fileChange",
+                                            "status": "completed",
+                                            "changes": [{
+                                                "path": "src/alpha.rs",
+                                                "kind": { "type": "update" },
+                                                "diff": "@@ -1,1 +1,2 @@\n pub fn alpha() {}\n+pub fn alpha_v2() {}"
+                                            }]
+                                        }
+                                    }
+                                }),
+                            );
+                            // 4. Authoritative multi-file turn/diff/updated snapshot!
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/diff/updated",
+                                    "params": {
+                                        "threadId": "codex-diff-1",
+                                        "turnId": "turn-diff-1",
+                                        "diff": "diff --git a/src/alpha.rs b/src/alpha.rs\n--- a/src/alpha.rs\n+++ b/src/alpha.rs\n@@ -1,1 +1,2 @@\n pub fn alpha() {}\n+pub fn alpha_v2() {}\ndiff --git a/src/beta.rs b/src/beta.rs\n--- /dev/null\n+++ b/src/beta.rs\n@@ -0,0 +1,2 @@\n+pub fn beta() {}\n+pub fn beta_two() {}\n"
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-diff-1",
+                                        "turn": { "id": "turn-diff-1", "status": "completed", "items": [], "durationMs": 500 }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let local_tid = {
+            let handle = CoreRuntime::spawn_file_with_codex_factory(
+                db_path.clone(),
+                CoreRuntimeConfig::default(),
+                factory,
+            );
+            let mut guard = EventSeqGuard::new();
+
+            handle
+                .try_send(UiCommand::OpenWorkspace {
+                    path: r"D:\Projects\diff-lab".into(),
+                })
+                .unwrap();
+            let ws_id = match wait_event(&handle, &mut guard).event {
+                CoreEvent::WorkspaceOpened { project, .. } => project.id,
+                other => panic!("expected WorkspaceOpened, got {other:?}"),
+            };
+
+            handle
+                .try_send(UiCommand::SubmitPrompt {
+                    workspace_id: ws_id,
+                    thread_id: None,
+                    content: "apply confirmed edits".into(),
+                    harness: HarnessKind::Codex,
+                    model_id: Some("gpt-6-luna".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                })
+                .unwrap();
+
+            let mut tid = String::new();
+            let mut change_events: Vec<Vec<UnifiedDiffFile>> = Vec::new();
+            loop {
+                match wait_event(&handle, &mut guard).event {
+                    CoreEvent::PromptSubmitted { thread, .. } => tid = thread.id,
+                    CoreEvent::TurnChangesUpdated { changes, .. } => change_events.push(changes),
+                    CoreEvent::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        ..
+                    } => break,
+                    _ => {}
+                }
+            }
+
+            // Strictly 2 TurnChangesUpdated events (completed fc-ok + turn/diff/updated), zero previews/declined!
+            assert_eq!(change_events.len(), 2);
+            assert!(
+                change_events
+                    .iter()
+                    .flatten()
+                    .all(|f| f.path != "src/preview_only.rs" && f.confirmed)
+            );
+            let latest = change_events.last().unwrap();
+            assert_eq!(latest.len(), 2);
+            assert_eq!(latest[0].path, "src/alpha.rs");
+            assert_eq!((latest[0].additions, latest[0].deletions), (1, 0));
+            assert_eq!(latest[1].path, "src/beta.rs");
+            assert_eq!((latest[1].additions, latest[1].deletions), (2, 0));
+
+            handle.shutdown();
+            tid
+        };
+
+        // Reopen SQLite in fresh CoreRuntime: verify confirmed turn_changes & has_unread_changes persist,
+        // and MarkChangesRead clears the unread flag persistently.
+        {
+            let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+            let mut guard = EventSeqGuard::new();
+
+            handle
+                .try_send(UiCommand::SelectThread {
+                    thread_id: local_tid.clone(),
+                    tail_limit: 40,
+                })
+                .unwrap();
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ThreadSelected { thread, .. } => {
+                    assert!(thread.has_unread_changes);
+                    assert_eq!(thread.turn_changes.len(), 2);
+                    assert_eq!(thread.confirmed_diff_totals(), (2, 3, 0));
+                }
+                other => panic!("expected ThreadSelected, got {other:?}"),
+            }
+
+            handle
+                .try_send(UiCommand::MarkChangesRead {
+                    thread_id: local_tid.clone(),
+                })
+                .unwrap();
+            handle
+                .try_send(UiCommand::SelectThread {
+                    thread_id: local_tid.clone(),
+                    tail_limit: 40,
+                })
+                .unwrap();
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ThreadSelected { thread, .. } => {
+                    assert!(!thread.has_unread_changes);
+                    assert_eq!(thread.turn_changes.len(), 2);
+                }
+                other => panic!("expected ThreadSelected after MarkChangesRead, got {other:?}"),
+            }
 
             handle.shutdown();
         }

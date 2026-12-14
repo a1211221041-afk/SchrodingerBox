@@ -56,6 +56,7 @@ pub fn render_right_panel(
     let dpi_pct = (window.scale_factor() * 100.0).round() as i32;
     let active_thread = props.store.active_thread();
     let confirmed_file_count = active_thread.map_or(0, |t| t.confirmed_file_changes().len());
+    let has_unread_changes = active_thread.is_some_and(|t| t.has_unread_changes);
 
     div()
         .id("workbench-right-panel")
@@ -119,6 +120,7 @@ pub fn render_right_panel(
                             RightPanelTab::Info,
                             active_tab == RightPanelTab::Info,
                             None,
+                            false,
                             theme,
                             cx,
                         ))
@@ -128,6 +130,7 @@ pub fn render_right_panel(
                             RightPanelTab::Changes,
                             active_tab == RightPanelTab::Changes,
                             (confirmed_file_count > 0).then_some(confirmed_file_count),
+                            has_unread_changes,
                             theme,
                             cx,
                         )),
@@ -197,12 +200,14 @@ pub fn render_right_panel(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tab_button(
     id: &'static str,
     icon: IconName,
     tab: RightPanelTab,
     selected: bool,
     badge_count: Option<usize>,
+    unread_dot: bool,
     theme: &GpuiTheme,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -260,6 +265,20 @@ fn tab_button(
                             .text_color(theme.accent_ink)
                             .child(count.to_string()),
                     ),
+            )
+        })
+        // Teal unread-changes dot in the top-right corner of the "改动" tab (`M1-06`).
+        .when(unread_dot, |row| {
+            row.child(
+                div()
+                    .id("right-changes-unread-dot")
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(4.))
+                    .w(px(7.))
+                    .h(px(7.))
+                    .rounded_full()
+                    .bg(theme.brand),
             )
         })
 }
