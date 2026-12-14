@@ -20,12 +20,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::delegation::DelegationPhase;
 use crate::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, InitialStoreSnapshot, InteractionPayload,
-    InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
-    PendingInteractionRef, SequencedTranscriptItem, StopTurnOutcome, ThinkingLevel,
-    ThreadRunState, ThreadSearchPage, ThreadSummary, ToolPayload, ToolStatus, TranscriptItem,
-    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, snap_to_char_boundary,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind, InitialStoreSnapshot,
+    InteractionPayload, InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
+    PayloadSliceRange, PendingInteractionRef, SequencedTranscriptItem, StopTurnOutcome,
+    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary,
+    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
+    WorkspaceProject, snap_to_char_boundary,
 };
 
 /// Maximum inline byte budget for tool command output / text / diff previews inside `transcript_items`.
@@ -399,14 +401,16 @@ impl WorkbenchDb {
                 pending_interactions_json, pending_count,
                 elapsed_secs, context_used_tokens, context_window_tokens,
                 created_at_ms, updated_at_ms,
-                turn_changes_json, has_unread_changes
+                turn_changes_json, has_unread_changes,
+                parent_thread_id, delegation_request_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11,
                 ?12, ?13, ?14,
                 ?15, ?16,
-                ?17, ?18
+                ?17, ?18,
+                ?19, ?20
              )
              ON CONFLICT(id) DO UPDATE SET
                 project_id = excluded.project_id,
@@ -427,7 +431,9 @@ impl WorkbenchDb {
                     WHEN excluded.turn_changes_json != '[]' THEN excluded.turn_changes_json
                     ELSE threads.turn_changes_json
                 END,
-                has_unread_changes = excluded.has_unread_changes",
+                has_unread_changes = excluded.has_unread_changes,
+                parent_thread_id = COALESCE(excluded.parent_thread_id, threads.parent_thread_id),
+                delegation_request_id = COALESCE(excluded.delegation_request_id, threads.delegation_request_id)",
             params![
                 thread.id,
                 thread.workspace_id,
@@ -447,6 +453,8 @@ impl WorkbenchDb {
                 updated_at_ms,
                 turn_changes_json,
                 has_unread_changes,
+                thread.parent_thread_id,
+                thread.delegation_request_id,
             ],
         )?;
         Ok(())
@@ -491,6 +499,9 @@ impl WorkbenchDb {
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
         };
         self.upsert_thread(&thread, now_ms)?;
         let _ = self.touch_project(workspace_id, now_ms);
@@ -532,7 +543,16 @@ impl WorkbenchDb {
                     t.pending_interactions_json, t.elapsed_secs,
                     t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
                     (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                    t.has_unread_changes
+                    t.has_unread_changes,
+                    t.parent_thread_id,
+                    t.delegation_request_id,
+                    (SELECT dr.phase
+                     FROM delegation_requests dr
+                     WHERE (t.delegation_request_id IS NOT NULL
+                            AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
+                        OR dr.child_thread_id = t.id
+                     ORDER BY dr.updated_at_ms DESC
+                     LIMIT 1)
                  FROM threads t
                  WHERE t.id = ?1",
                 params![thread_id],
@@ -862,7 +882,16 @@ impl WorkbenchDb {
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
                         (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes
+                        t.has_unread_changes,
+                        t.parent_thread_id,
+                        t.delegation_request_id,
+                        (SELECT dr.phase
+                         FROM delegation_requests dr
+                         WHERE (t.delegation_request_id IS NOT NULL
+                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
+                            OR dr.child_thread_id = t.id
+                         ORDER BY dr.updated_at_ms DESC
+                         LIMIT 1)
                      FROM threads t
                      ORDER BY t.updated_at_ms DESC, t.id ASC
                      LIMIT ?1 OFFSET ?2",
@@ -881,7 +910,16 @@ impl WorkbenchDb {
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
                         (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes
+                        t.has_unread_changes,
+                        t.parent_thread_id,
+                        t.delegation_request_id,
+                        (SELECT dr.phase
+                         FROM delegation_requests dr
+                         WHERE (t.delegation_request_id IS NOT NULL
+                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
+                            OR dr.child_thread_id = t.id
+                         ORDER BY dr.updated_at_ms DESC
+                         LIMIT 1)
                      FROM threads t
                      WHERE t.pending_count > 0
                      ORDER BY t.updated_at_ms DESC, t.id ASC
@@ -901,7 +939,16 @@ impl WorkbenchDb {
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
                         (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes
+                        t.has_unread_changes,
+                        t.parent_thread_id,
+                        t.delegation_request_id,
+                        (SELECT dr.phase
+                         FROM delegation_requests dr
+                         WHERE (t.delegation_request_id IS NOT NULL
+                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
+                            OR dr.child_thread_id = t.id
+                         ORDER BY dr.updated_at_ms DESC
+                         LIMIT 1)
                      FROM threads t
                      WHERE t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
                      ORDER BY t.updated_at_ms DESC, t.id ASC
@@ -922,7 +969,16 @@ impl WorkbenchDb {
                         t.pending_interactions_json, t.elapsed_secs,
                         t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
                         (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes
+                        t.has_unread_changes,
+                        t.parent_thread_id,
+                        t.delegation_request_id,
+                        (SELECT dr.phase
+                         FROM delegation_requests dr
+                         WHERE (t.delegation_request_id IS NOT NULL
+                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
+                            OR dr.child_thread_id = t.id
+                         ORDER BY dr.updated_at_ms DESC
+                         LIMIT 1)
                      FROM threads t
                      WHERE t.pending_count > 0 AND t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
                      ORDER BY t.updated_at_ms DESC, t.id ASC
@@ -1390,44 +1446,37 @@ impl WorkbenchDb {
         }
     }
 
-    /// Saves or clears a draft for `thread_id` (`None` maps to empty-state key `""`).
-    pub fn save_draft(
-        &mut self,
-        thread_id: Option<&str>,
-        text: &str,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        let key = thread_id.unwrap_or("");
-        if text.is_empty() {
-            self.conn
-                .execute("DELETE FROM drafts WHERE draft_key = ?1", params![key])?;
-        } else {
-            self.conn.execute(
-                "INSERT INTO drafts (draft_key, text, updated_at_ms)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(draft_key) DO UPDATE SET
-                    text = excluded.text,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![key, text, now_ms],
-            )?;
-        }
-        Ok(())
+    /// Saves or clears a versioned [`DraftPayload`] (`Schema v4`, `M4-06`).
+    ///
+    /// Strictly enforces `WHERE excluded.version >= drafts.version` (or `version <= ?2` on empty
+    /// delete), silently ignoring stale older versions. Returns `true` if applied.
+    pub fn save_draft(&mut self, payload: &DraftPayload, now_ms: i64) -> Result<bool, StoreError> {
+        let refs_json = serde_json::to_string(&payload.references)?;
+        self.save_draft_versioned(
+            payload.thread_id(),
+            &payload.text,
+            payload.version as i64,
+            &refs_json,
+            now_ms,
+        )
     }
 
-    /// Loads one draft by `thread_id` (`None` = empty-state draft).
-    pub fn load_draft(&self, thread_id: Option<&str>) -> Result<Option<String>, StoreError> {
-        let key = thread_id.unwrap_or("");
-        self.conn
-            .query_row(
-                "SELECT text FROM drafts WHERE draft_key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from)
+    /// Loads one versioned [`DraftPayload`] by `thread_id` (`None` = empty-state draft).
+    pub fn load_draft(&self, thread_id: Option<&str>) -> Result<Option<DraftPayload>, StoreError> {
+        let Some(rec) = self.load_draft_record(thread_id)? else {
+            return Ok(None);
+        };
+        let references: Vec<ThreadReference> =
+            serde_json::from_str(&rec.references_json).unwrap_or_default();
+        Ok(Some(DraftPayload {
+            draft_key: rec.draft_key,
+            text: rec.text,
+            references,
+            version: u64::try_from(rec.version).unwrap_or(0),
+        }))
     }
 
-    /// Loads all persisted drafts (both per-thread and empty-state `None` key).
+    /// Loads all persisted drafts as legacy text map (both per-thread and empty-state `None` key).
     pub fn load_all_drafts(&self) -> Result<BTreeMap<Option<String>, String>, StoreError> {
         let mut stmt = self
             .conn
@@ -1442,6 +1491,46 @@ impl WorkbenchDb {
             drafts.insert(map_key, text);
         }
         Ok(drafts)
+    }
+
+    /// Loads all persisted versioned [`DraftPayload`] rows (`Schema v4`, `M4-06`).
+    pub fn load_all_draft_payloads(
+        &self,
+    ) -> Result<BTreeMap<Option<String>, DraftPayload>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT draft_key, text, version, references_json
+             FROM drafts
+             ORDER BY draft_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut payloads = BTreeMap::new();
+        for row in rows {
+            let (draft_key, text, version, references_json) = row?;
+            let references: Vec<ThreadReference> =
+                serde_json::from_str(&references_json).unwrap_or_default();
+            let map_key = if draft_key.is_empty() {
+                None
+            } else {
+                Some(draft_key.clone())
+            };
+            payloads.insert(
+                map_key,
+                DraftPayload {
+                    draft_key,
+                    text,
+                    references,
+                    version: u64::try_from(version).unwrap_or(0),
+                },
+            );
+        }
+        Ok(payloads)
     }
 
     /// Saves or clears a versioned draft row (`Schema v4`), ignoring stale writes whose
@@ -1586,18 +1675,25 @@ impl WorkbenchDb {
     ) -> Result<InitialStoreSnapshot, StoreError> {
         let projects = self.list_projects(now_ms)?;
         let threads_page = self.search_threads("", false, 0, thread_page_size, now_ms)?;
-        let drafts = self.load_all_drafts()?;
+        let draft_payloads = self.load_all_draft_payloads()?;
+        let drafts = draft_payloads
+            .iter()
+            .map(|(k, v)| (k.clone(), v.text.clone()))
+            .collect();
         let native_session_files = self.list_thread_native_session_files()?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
             drafts,
+            draft_payloads,
             native_session_files,
         })
     }
 
-    /// Atomically submits a user prompt: creates a new thread when `thread_id` is `None` or
-    /// appends the user message to an existing thread, clears the matching draft, and journals the event.
+    /// Atomically submits a prompt: creates a new thread when `thread_id` is `None` or appends
+    /// the message to an existing thread, conditionally clears the matching draft ONLY when
+    /// `origin` is [`SubmitOrigin::User`] with `version <= draft_version`, records parent-child
+    /// lineage for [`SubmitOrigin::Delegation`] child threads, and journals the event (`M4-06`).
     #[allow(clippy::too_many_arguments)]
     pub fn submit_prompt(
         &mut self,
@@ -1607,6 +1703,7 @@ impl WorkbenchDb {
         harness: HarnessKind,
         model_id: Option<&str>,
         thinking_level: Option<ThinkingLevel>,
+        origin: &SubmitOrigin,
         now_ms: i64,
     ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
         let content = raw_content.trim();
@@ -1637,6 +1734,15 @@ impl WorkbenchDb {
             target_thread_id = next_unique_id("thr", now_ms);
         }
 
+        let (parent_thread_id, delegation_request_id) = match origin.delegation_lineage() {
+            Some((parent_id, req_id)) => {
+                let p = (!parent_id.trim().is_empty()).then_some(parent_id);
+                let r = (!req_id.trim().is_empty()).then_some(req_id);
+                (p, r)
+            }
+            None => (None, None),
+        };
+
         let tx = self.conn.transaction()?;
         if created_new {
             let title = derive_thread_title(content);
@@ -1647,13 +1753,15 @@ impl WorkbenchDb {
                     model_id, thinking_level, status_kind, status_summary,
                     pending_interactions_json, pending_count,
                     elapsed_secs, context_used_tokens, context_window_tokens,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms,
+                    parent_thread_id, delegation_request_id
                  ) VALUES (
                     ?1, ?2, ?3, ?4, NULL,
                     ?5, ?6, 'running', ?7,
                     '[]', 0,
                     0, NULL, NULL,
-                    ?8, ?8
+                    ?8, ?8,
+                    ?9, ?10
                  )",
                 params![
                     target_thread_id,
@@ -1664,9 +1772,10 @@ impl WorkbenchDb {
                     thinking_level.map(ThinkingLevel::code),
                     status_summary,
                     now_ms,
+                    parent_thread_id,
+                    delegation_request_id,
                 ],
             )?;
-            tx.execute("DELETE FROM drafts WHERE draft_key = ''", [])?;
         } else {
             tx.execute(
                 "UPDATE threads
@@ -1677,9 +1786,14 @@ impl WorkbenchDb {
                  WHERE id = ?2",
                 params![now_ms, target_thread_id],
             )?;
+        }
+
+        // Strict M4-06 contract: ONLY `SubmitOrigin::User` may delete a draft, and ONLY when
+        // `drafts.version <= draft_version`. Non-User submissions NEVER delete any draft.
+        if let Some((draft_key, draft_version)) = origin.user_draft_key_and_version() {
             tx.execute(
-                "DELETE FROM drafts WHERE draft_key = ?1",
-                params![target_thread_id],
+                "DELETE FROM drafts WHERE draft_key = ?1 AND version <= ?2",
+                params![draft_key, draft_version as i64],
             )?;
         }
 
@@ -1690,6 +1804,7 @@ impl WorkbenchDb {
             "item_id": user_item.id(),
             "item_seq": item_seq,
             "created_new_thread": created_new,
+            "origin": origin,
         })
         .to_string();
         tx.execute(
@@ -2567,6 +2682,9 @@ fn parse_thread_summary_row(
     let updated_at_ms: i64 = row.get(13)?;
     let total_items = row.get::<_, i64>(14)?.max(0) as usize;
     let has_unread_changes = row.get::<_, i64>(15)? != 0;
+    let parent_thread_id: Option<String> = row.get(16)?;
+    let delegation_request_id: Option<String> = row.get(17)?;
+    let delegation_phase_code: Option<String> = row.get(18)?;
 
     let pending_interactions: Vec<PendingInteractionRef> =
         serde_json::from_str(&pending_json).unwrap_or_default();
@@ -2596,6 +2714,11 @@ fn parse_thread_summary_row(
         transcript_loaded: false,
         turn_changes: Vec::new(),
         has_unread_changes,
+        parent_thread_id,
+        delegation_request_id,
+        delegation_phase: delegation_phase_code
+            .as_deref()
+            .and_then(DelegationPhase::from_code),
     })
 }
 
@@ -2740,10 +2863,26 @@ mod tests {
             .expect("append assistant msg");
 
             // Persist both thread-scoped draft and empty-state draft.
-            db.save_draft(Some(&thread.id), "继续追问 Job Object 退出超时", t0 + 2300)
-                .expect("save thread draft");
-            db.save_draft(None, "新建会话草稿：校验中文输入", t0 + 2400)
-                .expect("save empty draft");
+            db.save_draft(
+                &DraftPayload {
+                    draft_key: thread.id.clone(),
+                    text: "继续追问 Job Object 退出超时".into(),
+                    references: Vec::new(),
+                    version: 1,
+                },
+                t0 + 2300,
+            )
+            .expect("save thread draft");
+            db.save_draft(
+                &DraftPayload {
+                    draft_key: String::new(),
+                    text: "新建会话草稿：校验中文输入".into(),
+                    references: Vec::new(),
+                    version: 1,
+                },
+                t0 + 2400,
+            )
+            .expect("save empty draft");
             db.append_journal_event(
                 Some(&thread.id),
                 "session.linked",
@@ -3237,12 +3376,22 @@ mod tests {
             assert_eq!(latest.version, 2);
             assert_eq!(latest.references_json, r#"[{"thread_id":"thr-child"}]"#);
 
-            // Legacy v3 save_draft/load_draft remain compatible.
-            db.save_draft(None, "empty-state legacy compat", t0 + 30)
-                .unwrap();
+            // Versioned save_draft/load_draft work seamlessly on migrated DBs.
+            assert!(
+                db.save_draft(
+                    &DraftPayload {
+                        draft_key: String::new(),
+                        text: "empty-state legacy compat".into(),
+                        references: Vec::new(),
+                        version: 1,
+                    },
+                    t0 + 30,
+                )
+                .unwrap()
+            );
             assert_eq!(
-                db.load_draft(None).unwrap().as_deref(),
-                Some("empty-state legacy compat")
+                db.load_draft(None).unwrap().map(|d| d.text),
+                Some("empty-state legacy compat".to_string())
             );
 
             // Parent-child thread lineage and `idx_threads_parent` index work.
@@ -3285,5 +3434,182 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn m4_06_sqlite_draft_version_lock_and_submit_origin_isolation() {
+        use crate::delegation::{
+            DelegationPhase, RegisterDelegationRequest, mark_dispatching,
+            reconcile_in_flight_delegations, register_delegation,
+        };
+
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\Projects\m4-06-store", t0)
+            .expect("create project");
+        let parent = db
+            .create_thread(&ws.id, "父会话", HarnessKind::Codex, None, None, None, t0 + 10)
+            .expect("create parent thread");
+
+        let ref_chip = ThreadReference::local(&parent.id, "父会话", HarnessKind::Codex);
+
+        // 1. Save v2 draft with text + reference chip, then reject stale v1 overwrite & stale v1 clear.
+        let v2 = DraftPayload {
+            draft_key: parent.id.clone(),
+            text: "用户最新草稿 v2".into(),
+            references: vec![ref_chip.clone()],
+            version: 2,
+        };
+        assert!(db.save_draft(&v2, t0 + 20).unwrap());
+
+        let stale_v1 = DraftPayload {
+            draft_key: parent.id.clone(),
+            text: "迟到旧草稿 v1".into(),
+            references: Vec::new(),
+            version: 1,
+        };
+        assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
+
+        let stale_empty_v1 = DraftPayload::empty_for(Some(&parent.id), 1);
+        assert!(!db.save_draft(&stale_empty_v1, t0 + 26).unwrap());
+
+        let loaded = db.load_draft(Some(&parent.id)).unwrap().expect("draft kept");
+        assert_eq!(loaded, v2);
+
+        // Also save an empty-state draft at v3 to ensure background submits never touch it either.
+        let empty_v3 = DraftPayload {
+            draft_key: String::new(),
+            text: "新会话空态草稿 v3".into(),
+            references: vec![ref_chip.clone()],
+            version: 3,
+        };
+        assert!(db.save_draft(&empty_v3, t0 + 30).unwrap());
+
+        // 2. Background Delegation submit creates a child thread with parent_thread_id + delegation_request_id
+        //    and NEVER deletes either the empty-state draft or the parent thread's draft!
+        let reg = register_delegation(
+            &mut db,
+            &RegisterDelegationRequest {
+                caller_principal: format!("codex:{}", parent.id),
+                request_id: "req-bg-child-1".into(),
+                payload_hash: "hash-child-1".into(),
+                parent_thread_id: Some(parent.id.clone()),
+                target_host_id: None,
+                workspace_id: ws.id.clone(),
+                harness: HarnessKind::Pi,
+            },
+            t0 + 40,
+        )
+        .expect("register delegation")
+        .record()
+        .clone();
+
+        let delegation_origin = SubmitOrigin::Delegation {
+            request_id: reg.id.clone(),
+            parent_thread_id: parent.id.clone(),
+        };
+        let (child_meta, _, created_child) = db
+            .submit_prompt(
+                &ws.id,
+                None,
+                "后台子会话任务",
+                HarnessKind::Pi,
+                None,
+                None,
+                &delegation_origin,
+                t0 + 50,
+            )
+            .expect("delegation submit_prompt");
+        assert!(created_child);
+        assert_eq!(child_meta.parent_thread_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(child_meta.delegation_request_id.as_deref(), Some(reg.id.as_str()));
+        assert_eq!(child_meta.delegation_phase, Some(DelegationPhase::Registered));
+
+        // Transition delegation to UnknownDispatch via crash reconciliation and verify
+        // search_threads & get_thread_metadata project it.
+        mark_dispatching(&mut db, &reg.id, Some(&child_meta.id), t0 + 55).unwrap();
+        let reconciled =
+            reconcile_in_flight_delegations(&mut db, "transport closed mid-dispatch", t0 + 60)
+                .unwrap();
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].phase, DelegationPhase::UnknownDispatch);
+        let refreshed_child = db
+            .get_thread_metadata(&child_meta.id, t0 + 65)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refreshed_child.delegation_phase,
+            Some(DelegationPhase::UnknownDispatch)
+        );
+        let search_page = db.search_threads("", false, 0, 20, t0 + 65).unwrap();
+        let found_child = search_page
+            .threads
+            .iter()
+            .find(|t| t.id == child_meta.id)
+            .expect("child in search page");
+        assert_eq!(
+            found_child.parent_thread_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(
+            found_child.delegation_phase,
+            Some(DelegationPhase::UnknownDispatch)
+        );
+
+        // Both drafts MUST still be completely intact after Delegation submit!
+        assert_eq!(db.load_draft(Some(&parent.id)).unwrap(), Some(v2.clone()));
+        assert_eq!(db.load_draft(None).unwrap(), Some(empty_v3.clone()));
+
+        // 3. Background WatchWake submit to parent thread MUST NOT delete parent's draft!
+        let watch_origin = SubmitOrigin::WatchWake {
+            watch_ids: vec!["watch-01".into()],
+        };
+        let (_, _, created_watch) = db
+            .submit_prompt(
+                &ws.id,
+                Some(&parent.id),
+                "子任务已结束，汇总结果如下",
+                HarnessKind::Codex,
+                None,
+                None,
+                &watch_origin,
+                t0 + 70,
+            )
+            .expect("watch wake submit_prompt");
+        assert!(!created_watch);
+        assert_eq!(db.load_draft(Some(&parent.id)).unwrap(), Some(v2.clone()));
+
+        // 4. Late User submit carrying stale draft_version (1 < 2) MUST NOT delete v2 draft!
+        let stale_user_origin = SubmitOrigin::user(Some(&parent.id), 1);
+        db.submit_prompt(
+            &ws.id,
+            Some(&parent.id),
+            "迟到发送",
+            HarnessKind::Codex,
+            None,
+            None,
+            &stale_user_origin,
+            t0 + 80,
+        )
+        .expect("stale user submit");
+        assert_eq!(db.load_draft(Some(&parent.id)).unwrap(), Some(v2));
+
+        // 5. Matching User submit carrying current draft_version (2 >= 2) cleanly deletes the draft.
+        let matching_user_origin = SubmitOrigin::user(Some(&parent.id), 2);
+        db.submit_prompt(
+            &ws.id,
+            Some(&parent.id),
+            "正式发送",
+            HarnessKind::Codex,
+            None,
+            None,
+            &matching_user_origin,
+            t0 + 90,
+        )
+        .expect("matching user submit");
+        assert_eq!(db.load_draft(Some(&parent.id)).unwrap(), None);
+        // Empty-state draft remains untouched.
+        assert_eq!(db.load_draft(None).unwrap(), Some(empty_v3));
     }
 }

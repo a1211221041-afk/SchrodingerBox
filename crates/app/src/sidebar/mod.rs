@@ -7,27 +7,271 @@
 //! - "需要你" quick-jump section + workspace-grouped thread tree with running summaries & pending dots
 //! - Bottom Oryn-style capsule navigation switching between "线程" and "项目"
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use gpui::{
-    AnyElement, Context, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
-    px, svg,
+    AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{THREAD_HEADER_HEIGHT, WindowChromeMode};
 use workbench_core::model::{
-    HarnessKind, SidebarNavTab, ThreadRunState, ThreadSummary, WorkbenchStore,
+    DelegationBadge, HarnessKind, SidebarNavTab, ThreadReference, ThreadRunState, ThreadSummary,
+    WorkbenchStore,
 };
 use workbench_core::theme::ThemeMode;
 
+use crate::composer::{DraggedThreadRef, ThreadDragPreview};
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 use crate::window::drag_spacer;
+
+/// Explicit pointer travel threshold (in DIP) separating a gentle thread-switch click from
+/// an intentional thread drag into the composer (`M4-08`).
+pub const THREAD_DRAG_THRESHOLD_PX: f32 = 6.0;
+
+#[derive(Debug, Clone, PartialEq)]
+struct ActiveRowPress {
+    thread_id: String,
+    focus_interaction_id: Option<String>,
+    down_x: f32,
+    down_y: f32,
+    max_distance_px: f32,
+    gpui_drag_started: bool,
+    dropped: bool,
+}
+
+/// Deterministic pointer-gesture classifier guarding sidebar thread rows against accidental
+/// active-thread switches when initiating a drag (`M4-08`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThreadDragThresholdTracker {
+    pressed: Option<ActiveRowPress>,
+}
+
+impl ThreadDragThresholdTracker {
+    pub fn begin_press(
+        &mut self,
+        thread_id: String,
+        focus_interaction_id: Option<String>,
+        x: f32,
+        y: f32,
+    ) {
+        self.pressed = Some(ActiveRowPress {
+            thread_id,
+            focus_interaction_id,
+            down_x: x,
+            down_y: y,
+            max_distance_px: 0.0,
+            gpui_drag_started: false,
+            dropped: false,
+        });
+    }
+
+    /// Updates maximum pointer displacement since `MouseDown`, returning `true` once the drag
+    /// threshold (`THREAD_DRAG_THRESHOLD_PX`) has been crossed.
+    pub fn record_move(&mut self, x: f32, y: f32) -> bool {
+        let Some(ref mut press) = self.pressed else {
+            return false;
+        };
+        let dx = x - press.down_x;
+        let dy = y - press.down_y;
+        let dist = dx.hypot(dy);
+        if dist > press.max_distance_px {
+            press.max_distance_px = dist;
+        }
+        press.max_distance_px >= THREAD_DRAG_THRESHOLD_PX
+    }
+
+    pub fn mark_gpui_drag_started(&mut self) {
+        if let Some(ref mut press) = self.pressed {
+            press.gpui_drag_started = true;
+        }
+    }
+
+    pub fn mark_dropped(&mut self) {
+        if let Some(ref mut press) = self.pressed {
+            press.dropped = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_exceeded_threshold(&self) -> bool {
+        self.pressed
+            .as_ref()
+            .is_some_and(|p| p.max_distance_px >= THREAD_DRAG_THRESHOLD_PX)
+    }
+
+    /// Returns `true` when `.on_click` on `thread_id` must be suppressed because the pointer
+    /// crossed the drag threshold or entered a drag/drop gesture.
+    pub fn should_suppress_click(&self, thread_id: &str) -> bool {
+        self.pressed.as_ref().is_some_and(|p| {
+            p.thread_id == thread_id
+                && (p.max_distance_px >= THREAD_DRAG_THRESHOLD_PX
+                    || p.gpui_drag_started
+                    || p.dropped)
+        })
+    }
+
+    /// Clears the in-flight press on `MouseUp`. If GPUI started a drag at its built-in 2px
+    /// threshold but the user released cleanly below [`THREAD_DRAG_THRESHOLD_PX`] without
+    /// dropping, returns `Some((thread_id, focus_interaction_id))` so a gentle slightly-shaky
+    /// click still selects the thread while any drag `>= 6px` never switches threads.
+    pub fn finish_mouse_up(&mut self) -> Option<(String, Option<String>)> {
+        let press = self.pressed.take()?;
+        if press.gpui_drag_started
+            && press.max_distance_px < THREAD_DRAG_THRESHOLD_PX
+            && !press.dropped
+        {
+            Some((press.thread_id, press.focus_interaction_id))
+        } else {
+            None
+        }
+    }
+}
+
+/// Active right-click context menu state anchored to a sidebar thread row (`M4-07`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadContextMenuState {
+    pub reference: ThreadReference,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// One visible node in the flattened sidebar parent-child thread tree (`M4-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarTreeNode<'a> {
+    pub thread: &'a ThreadSummary,
+    pub depth: usize,
+    pub child_count: usize,
+    pub collapsed: bool,
+    pub is_last_sibling: bool,
+}
+
+/// Organizes a workspace's threads into a deterministic parent-child hierarchy tree (`M4-07`).
+///
+/// - Children whose `parent_thread_id` is present in `threads` nest directly beneath their parent.
+/// - Threads whose parent is absent (e.g. filtered out by search/inbox) remain visible as roots.
+/// - Collapsed parents hide their descendants while reporting `collapsed = true` and `child_count`.
+/// - Cycle-safe against malformed `parent_thread_id` graphs.
+pub fn build_sidebar_thread_tree<'a>(
+    threads: &[&'a ThreadSummary],
+    collapsed_parents: &BTreeSet<String>,
+) -> Vec<SidebarTreeNode<'a>> {
+    let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+    let mut children_by_parent: BTreeMap<&str, Vec<&'a ThreadSummary>> = BTreeMap::new();
+    let mut roots: Vec<&'a ThreadSummary> = Vec::new();
+
+    for &thread in threads {
+        let parent_in_group = thread
+            .parent_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|pid| !pid.is_empty() && *pid != thread.id.as_str() && present_ids.contains(pid));
+        if let Some(pid) = parent_in_group {
+            children_by_parent.entry(pid).or_default().push(thread);
+        } else {
+            roots.push(thread);
+        }
+    }
+
+    let mut out = Vec::with_capacity(threads.len());
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+
+    fn push_subtree<'a>(
+        thread: &'a ThreadSummary,
+        depth: usize,
+        is_last_sibling: bool,
+        children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
+        collapsed_parents: &BTreeSet<String>,
+        visited: &mut BTreeSet<&'a str>,
+        out: &mut Vec<SidebarTreeNode<'a>>,
+    ) {
+        if !visited.insert(thread.id.as_str()) {
+            return;
+        }
+        let children = children_by_parent
+            .get(thread.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let collapsed = !children.is_empty() && collapsed_parents.contains(&thread.id);
+        out.push(SidebarTreeNode {
+            thread,
+            depth,
+            child_count: children.len(),
+            collapsed,
+            is_last_sibling,
+        });
+        if collapsed {
+            fn mark_descendants_visited<'a>(
+                parent_id: &str,
+                children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
+                visited: &mut BTreeSet<&'a str>,
+            ) {
+                if let Some(children) = children_by_parent.get(parent_id) {
+                    for child in children {
+                        if visited.insert(child.id.as_str()) {
+                            mark_descendants_visited(child.id.as_str(), children_by_parent, visited);
+                        }
+                    }
+                }
+            }
+            mark_descendants_visited(thread.id.as_str(), children_by_parent, visited);
+            return;
+        }
+        let len = children.len();
+        for (idx, child) in children.iter().enumerate() {
+            push_subtree(
+                child,
+                depth + 1,
+                idx + 1 == len,
+                children_by_parent,
+                collapsed_parents,
+                visited,
+                out,
+            );
+        }
+    }
+
+    let root_len = roots.len();
+    for (idx, root) in roots.into_iter().enumerate() {
+        push_subtree(
+            root,
+            0,
+            idx + 1 == root_len,
+            &children_by_parent,
+            collapsed_parents,
+            &mut visited,
+            &mut out,
+        );
+    }
+
+    // Fallback: if a pure cycle existed with no roots, emit remaining threads at depth 0.
+    if visited.len() < threads.len() {
+        for &thread in threads {
+            if !visited.contains(thread.id.as_str()) {
+                push_subtree(
+                    thread,
+                    0,
+                    true,
+                    &children_by_parent,
+                    collapsed_parents,
+                    &mut visited,
+                    &mut out,
+                );
+            }
+        }
+    }
+
+    out
+}
 
 pub struct SidebarRenderProps<'a> {
     pub width: f32,
     pub chrome_mode: WindowChromeMode,
     pub store: &'a WorkbenchStore,
+    pub collapsed_parent_threads: &'a BTreeSet<String>,
     pub search_input: &'a Entity<InputState>,
     pub workspace_path_input: &'a Entity<InputState>,
 }
@@ -391,7 +635,12 @@ pub fn render_sidebar(
                 .flex_col()
                 .gap(px(12.))
                 .when(active_nav == SidebarNavTab::Threads, |body| {
-                    body.child(render_threads_body(theme, store, cx))
+                    body.child(render_threads_body(
+                        theme,
+                        store,
+                        props.collapsed_parent_threads,
+                        cx,
+                    ))
                 })
                 .when(active_nav == SidebarNavTab::Projects, |body| {
                     body.child(render_projects_body(
@@ -444,6 +693,7 @@ pub fn render_sidebar(
 fn render_threads_body(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
+    collapsed_parents: &BTreeSet<String>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let needs_you = store.needs_you_threads();
@@ -532,11 +782,14 @@ fn render_threads_body(
                         )
                         .child(neutral_count_pill(theme, thread_count)),
                 )
-                .children(group.threads.into_iter().map(|thread| {
-                    let is_selected =
-                        store.active_thread_id.as_deref() == Some(thread.id.as_str());
-                    render_thread_row(theme, thread, is_selected, store.filter.inbox_only, cx)
-                }))
+                .children({
+                    let tree_nodes = build_sidebar_thread_tree(&group.threads, collapsed_parents);
+                    tree_nodes.into_iter().map(|node| {
+                        let is_selected =
+                            store.active_thread_id.as_deref() == Some(node.thread.id.as_str());
+                        render_thread_row(theme, &node, is_selected, store.filter.inbox_only, cx)
+                    })
+                })
         }))
         .when(store.search_has_more, |col| {
             let loaded = store
@@ -672,25 +925,39 @@ fn render_needs_you_section(
 
 fn render_thread_row(
     theme: &GpuiTheme,
-    thread: &ThreadSummary,
+    node: &SidebarTreeNode<'_>,
     is_selected: bool,
     inbox_only: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
+    let thread = node.thread;
     let thread_id = thread.id.clone();
+    let thread_id_down = thread.id.clone();
+    let thread_id_toggle = thread.id.clone();
     let focus_id = if inbox_only {
         thread.first_pending_interaction().map(|p| p.id.clone())
     } else {
         None
     };
+    let focus_id_down = focus_id.clone();
     let has_pending = thread.has_pending_interactions();
     let is_running = thread.state.is_running();
     let subtitle = thread.sidebar_subtitle().to_string();
+    let delegation_badge = thread.delegation_badge();
+    let thread_ref = thread.to_reference();
+    let ctx_ref = thread_ref.clone();
+    let drag_theme = theme.clone();
+    let weak_shell = cx.weak_entity();
+    let depth = node.depth.min(3);
+    let indent_px = (depth as f32) * 14.0;
+    let has_children = node.child_count > 0;
 
-    div()
+    let row_card = div()
         .id(SharedString::from(format!("thread-row-{}", thread.id)))
-        .px(px(10.))
-        .py(px(8.))
+        .flex_1()
+        .min_w(px(0.))
+        .px(px(if depth > 0 { 8. } else { 10. }))
+        .py(px(if depth > 0 { 6.5 } else { 8. }))
         .rounded(if is_selected { theme.r_lg } else { theme.r_sm })
         .cursor_pointer()
         .border_1()
@@ -701,8 +968,37 @@ fn render_thread_row(
         })
         .when(is_selected, |el| el.bg(theme.active))
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_sidebar_row_press(
+                    thread_id_down.clone(),
+                    focus_id_down.clone(),
+                    event.position,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(
+            DraggedThreadRef(thread_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                cx.new(|_| ThreadDragPreview::new(dragged.0.clone(), drag_theme.clone()))
+            },
+        )
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
+            if !this.should_suppress_sidebar_row_click(&thread_id) {
+                this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
+            }
         }))
         .flex()
         .flex_col()
@@ -712,7 +1008,42 @@ fn render_thread_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(5.))
+                // Optional parent expand/collapse toggle button for threads with delegated children
+                .when(has_children, |row| {
+                    let chevron = if node.collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    };
+                    let toggle_id = SharedString::from(format!("btn-toggle-children-{}", thread.id));
+                    row.child(
+                        div()
+                            .id(toggle_id)
+                            .w(px(16.))
+                            .h(px(16.))
+                            .rounded(theme.r_xs)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_parent_thread_collapsed(thread_id_toggle.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                svg()
+                                    .path(chevron.path())
+                                    .size(px(11.))
+                                    .text_color(theme.text_faint),
+                            ),
+                    )
+                })
                 // State indicator: pending (teal dot) / running (good dot) / completed (subtle check)
                 .child(render_thread_state_dot(theme, &thread.state, has_pending))
                 .child(
@@ -733,6 +1064,26 @@ fn render_thread_row(
                         .truncate()
                         .child(thread.title.clone()),
                 )
+                .when(has_children && node.collapsed, |row| {
+                    row.child(
+                        div()
+                            .px(px(4.))
+                            .h(px(15.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_faint)
+                                    .child(format!("+{}", node.child_count)),
+                            ),
+                    )
+                })
                 .when(has_pending, |row| {
                     let count = thread.pending_interactions.len();
                     if count > 1 {
@@ -751,11 +1102,11 @@ fn render_thread_row(
         )
         .child(
             div()
-                .pl(px(13.))
+                .pl(px(if has_children { 21. } else { 13. }))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(5.))
                 .child({
                     let (badge_bg, badge_border, badge_fg) = match thread.harness {
                         HarnessKind::Pi => {
@@ -786,6 +1137,9 @@ fn render_thread_row(
                                 .child(thread.harness.label()),
                         )
                 })
+                .when_some(delegation_badge, |row, badge| {
+                    row.child(render_delegation_badge(theme, badge))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -801,8 +1155,209 @@ fn render_thread_row(
                         .truncate()
                         .child(subtitle),
                 ),
+        );
+
+    if depth == 0 {
+        return row_card.into_any_element();
+    }
+
+    // Indented child row with subtle vertical + horizontal Oryn hairline tree connector
+    div()
+        .relative()
+        .w_full()
+        .pl(px(indent_px))
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .child(
+            div()
+                .absolute()
+                .left(px(indent_px - 8.0))
+                .top(px(0.))
+                .bottom(if node.is_last_sibling {
+                    px(18.)
+                } else {
+                    px(0.)
+                })
+                .w(px(1.))
+                .bg(theme.line_strong),
         )
+        .child(
+            div()
+                .absolute()
+                .left(px(indent_px - 8.0))
+                .top(px(16.))
+                .w(px(7.))
+                .h(px(1.))
+                .bg(theme.line_strong),
+        )
+        .child(row_card)
         .into_any_element()
+}
+
+fn render_delegation_badge(theme: &GpuiTheme, badge: DelegationBadge) -> impl IntoElement {
+    let (bg, border, fg) = match badge {
+        DelegationBadge::Running => (
+            theme.good.opacity(0.14),
+            theme.good.opacity(0.38),
+            theme.good_ink,
+        ),
+        DelegationBadge::NeedsApproval => (
+            theme.accent_soft,
+            theme.brand.opacity(0.42),
+            theme.accent_ink,
+        ),
+        DelegationBadge::Completed => (theme.inset, theme.line, theme.text_muted),
+        DelegationBadge::Failed => (
+            theme.bad.opacity(0.14),
+            theme.bad.opacity(0.45),
+            theme.bad,
+        ),
+        DelegationBadge::Cancelled => (theme.inset, theme.line, theme.text_faint),
+        DelegationBadge::UnknownDispatch => (
+            theme.caution.opacity(0.18),
+            theme.caution.opacity(0.5),
+            theme.caution_ink,
+        ),
+    };
+
+    div()
+        .px(px(4.))
+        .h(px(15.))
+        .rounded(theme.r_xs)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(badge.label()),
+        )
+}
+
+/// Renders the lightweight Oryn floating right-click context menu for a sidebar thread row (`M4-07`).
+pub fn render_thread_context_menu(
+    theme: &GpuiTheme,
+    menu: &ThreadContextMenuState,
+    viewport_width: f32,
+    viewport_height: f32,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    const MENU_W: f32 = 216.0;
+    const MENU_H: f32 = 76.0;
+    let clamped_x = menu.x.clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
+    let clamped_y = menu.y.clamp(8.0, (viewport_height - MENU_H - 8.0).max(8.0));
+    let attach_ref = menu.reference.clone();
+
+    div()
+        .id("thread-context-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_thread_context_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_thread_context_menu(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("thread-context-menu-card")
+                .absolute()
+                .left(px(clamped_x))
+                .top(px(clamped_y))
+                .w(px(MENU_W))
+                .p(px(5.))
+                .rounded(theme.r_lg)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_md.clone())
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .h(px(14.))
+                                .rounded(theme.r_xs)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .text_color(theme.text_faint)
+                                        .child(menu.reference.harness.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child(menu.reference.title.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-ctx-reference-thread")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_sm)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.accent_soft))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.attach_reference_to_active_composer(attach_ref.clone(), cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(IconName::Plus.path())
+                                .size(px(13.))
+                                .text_color(theme.accent_ink),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("引用到当前输入坞"),
+                        ),
+                ),
+        )
 }
 
 fn render_thread_state_dot(
@@ -1308,4 +1863,167 @@ fn nav_capsule_item(
                 .text_color(fg)
                 .child(section.label()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::delegation::DelegationPhase;
+    use workbench_core::model::{TurnMetrics, WorkbenchStore};
+
+    fn make_thread(
+        id: &str,
+        parent: Option<&str>,
+        phase: Option<DelegationPhase>,
+    ) -> ThreadSummary {
+        ThreadSummary {
+            id: id.into(),
+            workspace_id: "ws-1".into(),
+            title: format!("Thread {id}"),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1_700_000_000_000,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 0,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: parent.map(str::to_string),
+            delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
+            delegation_phase: phase,
+        }
+    }
+
+    #[test]
+    fn sidebar_parent_child_tree_builds_nesting_and_toggles_collapse() {
+        let parent = make_thread("thr-p", None, None);
+        let child_1 = make_thread("thr-c1", Some("thr-p"), Some(DelegationPhase::Accepted));
+        let grand = make_thread("thr-g1", Some("thr-c1"), Some(DelegationPhase::Succeeded));
+        let child_2 = make_thread("thr-c2", Some("thr-p"), Some(DelegationPhase::UnknownDispatch));
+        let orphan = make_thread("thr-orphan", Some("thr-missing"), Some(DelegationPhase::Failed));
+        let refs = vec![&parent, &child_1, &grand, &child_2, &orphan];
+
+        // Expanded: parent(0) -> c1(1) -> g1(2), c2(1), orphan(0).
+        let expanded = build_sidebar_thread_tree(&refs, &BTreeSet::new());
+        let shape: Vec<(&str, usize, usize, bool, bool)> = expanded
+            .iter()
+            .map(|n| {
+                (
+                    n.thread.id.as_str(),
+                    n.depth,
+                    n.child_count,
+                    n.collapsed,
+                    n.is_last_sibling,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("thr-p", 0, 2, false, false),
+                ("thr-c1", 1, 1, false, false),
+                ("thr-g1", 2, 0, false, true),
+                ("thr-c2", 1, 0, false, true),
+                ("thr-orphan", 0, 0, false, true),
+            ]
+        );
+
+        // Collapsing parent hides c1, g1, c2 while preserving child_count=2 and orphan root.
+        let mut collapsed_set = BTreeSet::new();
+        collapsed_set.insert("thr-p".to_string());
+        let collapsed = build_sidebar_thread_tree(&refs, &collapsed_set);
+        let collapsed_ids: Vec<(&str, usize, bool)> = collapsed
+            .iter()
+            .map(|n| (n.thread.id.as_str(), n.child_count, n.collapsed))
+            .collect();
+        assert_eq!(
+            collapsed_ids,
+            vec![("thr-p", 2, true), ("thr-orphan", 0, false)]
+        );
+    }
+
+    #[test]
+    fn sidebar_tree_handles_cycles_safely() {
+        let a = make_thread("thr-a", Some("thr-b"), None);
+        let b = make_thread("thr-b", Some("thr-a"), None);
+        let nodes = build_sidebar_thread_tree(&[&a, &b], &BTreeSet::new());
+        assert_eq!(nodes.len(), 2);
+    }
+
+    #[test]
+    fn drag_threshold_tracker_separates_gentle_click_from_intentional_drag() {
+        let mut tracker = ThreadDragThresholdTracker::default();
+
+        // 1. Clean click (0px travel): click allowed, no recovery needed on mouse_up.
+        tracker.begin_press("thr-1".into(), None, 40.0, 100.0);
+        assert!(!tracker.record_move(41.0, 101.0));
+        assert!(!tracker.has_exceeded_threshold());
+        assert!(!tracker.should_suppress_click("thr-1"));
+        assert_eq!(tracker.finish_mouse_up(), None);
+
+        // 2. Slight jitter (3px < 6px threshold) where GPUI started a drag at 2px:
+        //    on_click is suppressed while active, but mouse_up recovers the gentle click.
+        tracker.begin_press("thr-2".into(), Some("int-1".into()), 40.0, 100.0);
+        assert!(!tracker.record_move(43.0, 100.0));
+        tracker.mark_gpui_drag_started();
+        assert!(!tracker.has_exceeded_threshold());
+        assert!(tracker.should_suppress_click("thr-2"));
+        assert_eq!(
+            tracker.finish_mouse_up(),
+            Some(("thr-2".into(), Some("int-1".into())))
+        );
+
+        // 3. Intentional drag (>= 6px threshold): click suppressed AND mouse_up NEVER switches thread!
+        tracker.begin_press("thr-3".into(), None, 40.0, 100.0);
+        assert!(tracker.record_move(46.0, 100.0));
+        tracker.mark_gpui_drag_started();
+        assert!(tracker.has_exceeded_threshold());
+        assert!(tracker.should_suppress_click("thr-3"));
+        assert_eq!(tracker.finish_mouse_up(), None);
+
+        // 4. Dropped onto composer: NEVER switches active thread on mouse_up.
+        tracker.begin_press("thr-4".into(), None, 40.0, 100.0);
+        tracker.record_move(43.0, 100.0);
+        tracker.mark_gpui_drag_started();
+        tracker.mark_dropped();
+        assert!(tracker.should_suppress_click("thr-4"));
+        assert_eq!(tracker.finish_mouse_up(), None);
+    }
+
+    #[test]
+    fn context_menu_and_drag_attach_dedup_and_preserve_active_thread() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_before = store.active_thread_id.clone();
+        let target = store.threads[1].to_reference();
+
+        let p1 = store
+            .attach_draft_reference(active_before.as_deref(), target.clone())
+            .expect("first attach succeeds");
+        assert_eq!(p1.version, 1);
+        assert_eq!(p1.references.len(), 1);
+        assert_eq!(store.active_thread_id, active_before);
+
+        // Re-attaching via drag or right-click deduplicates cleanly.
+        assert!(
+            store
+                .attach_draft_reference(active_before.as_deref(), target.clone())
+                .is_none()
+        );
+        assert_eq!(store.draft_version_for(active_before.as_deref()), 1);
+
+        let p2 = store
+            .remove_draft_reference(active_before.as_deref(), &target.uri)
+            .expect("remove succeeds");
+        assert_eq!(p2.version, 2);
+        assert!(p2.references.is_empty());
+    }
 }

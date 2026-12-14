@@ -67,11 +67,12 @@ use crate::lifecycle::{
     reconcile_disconnect_against_native_turns,
 };
 use crate::model::{
-    AgyBackgroundStatus, HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption,
-    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem,
-    StopTurnOutcome, ThinkingLevel, ThreadRunState, ThreadSearchPage, ThreadSummary,
-    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
-    UnifiedDiffFile, WorkspaceProject, merge_confirmed_diff_files,
+    AgyBackgroundStatus, DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution,
+    ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
+    SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
+    ThreadRunState, ThreadSearchPage, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus,
+    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    merge_confirmed_diff_files,
 };
 use crate::theme::ToolCategory;
 use crate::process::{ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler, ProcessTreeTelemetry};
@@ -298,11 +299,10 @@ pub enum UiCommand {
         item_id: String,
         range: PayloadSliceRange,
     },
-    /// Collapsible command: under channel backpressure, the newest text for the same key
-    /// overwrites any older unsaved draft instead of blocking or dropping edits.
+    /// Collapsible command: under channel backpressure, only the highest `version` for the same
+    /// `draft_key` is retained in the coalesced map (`M4-06`).
     SaveDraft {
-        thread_id_or_empty: String,
-        text: String,
+        payload: DraftPayload,
     },
     UpdateThreadConfig {
         thread_id: String,
@@ -320,6 +320,8 @@ pub enum UiCommand {
         harness: HarnessKind,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
     },
     StopTurn {
         thread_id: String,
@@ -440,14 +442,16 @@ pub enum CoreEvent {
     ThreadSelected {
         thread: ThreadSummary,
         tail_page: TranscriptPage,
-        draft: Option<String>,
+        draft: Option<DraftPayload>,
     },
     SearchResults(ThreadSearchPage),
     OlderTranscriptPageLoaded(TranscriptPage),
     PayloadChunkLoaded(PayloadSlice),
     DraftSaved {
-        thread_id_or_empty: String,
+        draft_key: String,
+        version: u64,
         saved_len: usize,
+        applied: bool,
     },
     ThreadConfigUpdated {
         thread_id: String,
@@ -477,6 +481,7 @@ pub enum CoreEvent {
         thread: ThreadSummary,
         user_item: SequencedTranscriptItem,
         created_new_thread: bool,
+        origin: SubmitOrigin,
     },
     TurnStopped {
         updated_thread: ThreadSummary,
@@ -708,7 +713,7 @@ pub struct RuntimeChannelMetrics {
 
 #[derive(Default)]
 struct SharedChannelState {
-    coalesced_drafts: Mutex<BTreeMap<String, String>>,
+    coalesced_drafts: Mutex<BTreeMap<String, DraftPayload>>,
     backpressure_rejections: AtomicU64,
     coalesced_draft_count: AtomicU64,
     dropped_events_backpressure: AtomicU64,
@@ -724,14 +729,19 @@ impl SharedChannelState {
         }
     }
 
-    fn stash_draft(&self, key: String, text: String) {
+    fn stash_draft(&self, payload: DraftPayload) {
         if let Ok(mut guard) = self.coalesced_drafts.lock() {
-            guard.insert(key, text);
+            let should_store = guard
+                .get(&payload.draft_key)
+                .is_none_or(|existing| payload.version >= existing.version);
+            if should_store {
+                guard.insert(payload.draft_key.clone(), payload);
+            }
         }
         self.coalesced_draft_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn take_coalesced_drafts(&self) -> BTreeMap<String, String> {
+    fn take_coalesced_drafts(&self) -> BTreeMap<String, DraftPayload> {
         self.coalesced_drafts
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
@@ -778,11 +788,8 @@ impl CoreCommandSender {
     pub fn try_send(&self, command: UiCommand) -> Result<SendDisposition, CommandSendError> {
         match self.cmd_tx.try_send(command) {
             Ok(()) => Ok(SendDisposition::Queued),
-            Err(TrySendError::Full(UiCommand::SaveDraft {
-                thread_id_or_empty,
-                text,
-            })) => {
-                self.shared.stash_draft(thread_id_or_empty, text);
+            Err(TrySendError::Full(UiCommand::SaveDraft { payload })) => {
+                self.shared.stash_draft(payload);
                 Ok(SendDisposition::Coalesced)
             }
             Err(TrySendError::Full(cmd)) => {
@@ -1302,20 +1309,20 @@ fn flush_coalesced_drafts(
 ) {
     let pending = shared.take_coalesced_drafts();
     let now = unix_epoch_ms();
-    for (key, text) in pending {
-        let opt_tid = if key.is_empty() {
-            None
-        } else {
-            Some(key.as_str())
-        };
-        match db.save_draft(opt_tid, &text, now) {
-            Ok(()) => emit_event(
+    for (_key, payload) in pending {
+        let saved_len = payload.text.len();
+        let draft_key = payload.draft_key.clone();
+        let version = payload.version;
+        match db.save_draft(&payload, now) {
+            Ok(applied) => emit_event(
                 seq_gen,
                 subscriptions,
                 shared,
                 CoreEvent::DraftSaved {
-                    thread_id_or_empty: key,
-                    saved_len: text.len(),
+                    draft_key,
+                    version,
+                    saved_len,
+                    applied,
                 },
             ),
             Err(err) => emit_event(
@@ -1512,7 +1519,7 @@ enum WorkerAsyncResult {
 enum WorkerInput {
     Command(Result<UiCommand, flume::RecvError>),
     Control(Result<ControlCall, flume::RecvError>),
-    Async(Result<WorkerAsyncResult, flume::RecvError>),
+    Async(Box<Result<WorkerAsyncResult, flume::RecvError>>),
     Codex(Result<CodexEvent, flume::RecvError>),
     Pi {
         thread_id: String,
@@ -2002,6 +2009,14 @@ impl CoreWorker {
                     harness: target_meta.harness,
                     model_id: target_meta.model_id.clone(),
                     thinking_level: target_meta.thinking_level,
+                    origin: SubmitOrigin::Delegation {
+                        request_id: target_meta
+                            .delegation_request_id
+                            .clone()
+                            .unwrap_or_else(|| format!("thread-send-{caller_thread_id}-{now}")),
+                        parent_thread_id: caller_thread_id.to_string(),
+                    },
+                    references: Vec::new(),
                 });
                 let latest_seq = self
                     .db
@@ -9248,7 +9263,11 @@ impl CoreWorker {
                 harness,
                 model_id,
                 thinking_level,
+                origin,
+                references,
             } => {
+                // Full URI prompt injection for `references` belongs to M4-09 (ticket 022).
+                let _ = references;
                 match self.db.submit_prompt(
                     &workspace_id,
                     thread_id.as_deref(),
@@ -9256,6 +9275,7 @@ impl CoreWorker {
                     harness,
                     model_id.as_deref(),
                     thinking_level,
+                    &origin,
                     now,
                 ) {
                     Ok((thread, user_item, created_new_thread)) => {
@@ -9279,6 +9299,7 @@ impl CoreWorker {
                             thread,
                             user_item,
                             created_new_thread,
+                            origin,
                         });
                         let effective_harness = submitted_thread.harness;
                         if effective_harness == HarnessKind::Codex && self.codex_factory.is_some()
@@ -9992,21 +10013,18 @@ impl CoreWorker {
                     Err(e) => Err(e.to_string()),
                 }
             }
-            UiCommand::SaveDraft {
-                thread_id_or_empty,
-                text,
-            } => {
-                let opt_tid = if thread_id_or_empty.is_empty() {
-                    None
-                } else {
-                    Some(thread_id_or_empty.as_str())
-                };
+            UiCommand::SaveDraft { payload } => {
+                let draft_key = payload.draft_key.clone();
+                let version = payload.version;
+                let saved_len = payload.text.len();
                 self.db
-                    .save_draft(opt_tid, &text, now)
-                    .map(|()| {
+                    .save_draft(&payload, now)
+                    .map(|applied| {
                         Some(CoreEvent::DraftSaved {
-                            thread_id_or_empty,
-                            saved_len: text.len(),
+                            draft_key,
+                            version,
+                            saved_len,
+                            applied,
                         })
                     })
                     .map_err(|e| e.to_string())
@@ -10338,7 +10356,7 @@ fn run_worker_loop(
                 Selector::new()
                     .recv(&cmd_rx, WorkerInput::Command)
                     .recv(&control_rx, WorkerInput::Control)
-                    .recv(&worker.async_result_rx, WorkerInput::Async)
+                    .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)))
                     .wait(),
             )
         } else {
@@ -10407,7 +10425,7 @@ fn run_worker_loop(
             let mut selector = Selector::new()
                 .recv(&cmd_rx, WorkerInput::Command)
                 .recv(&control_rx, WorkerInput::Control)
-                .recv(&worker.async_result_rx, WorkerInput::Async);
+                .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)));
             if let Some(ref reclaim_rx) = worker.reclaim_done_rx {
                 selector = selector.recv(reclaim_rx, WorkerInput::ReclaimDone);
             }
@@ -10463,10 +10481,11 @@ fn run_worker_loop(
                 worker.handle_control_call(call);
             }
             Some(WorkerInput::Control(Err(_))) => {}
-            Some(WorkerInput::Async(Ok(async_res))) => {
-                worker.handle_worker_async_result(async_res, unix_epoch_ms());
+            Some(WorkerInput::Async(res)) => {
+                if let Ok(async_res) = *res {
+                    worker.handle_worker_async_result(async_res, unix_epoch_ms());
+                }
             }
-            Some(WorkerInput::Async(Err(_))) => {}
             Some(WorkerInput::Codex(Ok(ev))) => {
                 worker.handle_codex_event(ev);
             }
@@ -10621,8 +10640,10 @@ mod tests {
             .accept(SequencedEvent {
                 seq: 1,
                 event: CoreEvent::DraftSaved {
-                    thread_id_or_empty: String::new(),
+                    draft_key: String::new(),
+                    version: 1,
                     saved_len: 3,
+                    applied: true,
                 },
             })
             .expect("seq 1 accepted");
@@ -10633,8 +10654,10 @@ mod tests {
             .accept(SequencedEvent {
                 seq: 5,
                 event: CoreEvent::DraftSaved {
-                    thread_id_or_empty: String::new(),
+                    draft_key: String::new(),
+                    version: 2,
                     saved_len: 8,
+                    applied: true,
                 },
             })
             .expect("seq 5 accepted");
@@ -10701,12 +10724,16 @@ mod tests {
         ));
         assert_eq!(sender.metrics().backpressure_rejections, 1);
 
-        // Collapsible SaveDraft commands coalesce into the latest-value map per key.
+        // Collapsible SaveDraft commands coalesce into the highest-version map per key.
         assert_eq!(
             sender
                 .try_send(UiCommand::SaveDraft {
-                    thread_id_or_empty: "thr-1".into(),
-                    text: "draft v1".into(),
+                    payload: DraftPayload {
+                        draft_key: "thr-1".into(),
+                        text: "draft v1".into(),
+                        references: Vec::new(),
+                        version: 1,
+                    },
                 })
                 .unwrap(),
             SendDisposition::Coalesced
@@ -10714,19 +10741,37 @@ mod tests {
         assert_eq!(
             sender
                 .try_send(UiCommand::SaveDraft {
-                    thread_id_or_empty: "thr-1".into(),
-                    text: "draft v2 final".into(),
+                    payload: DraftPayload {
+                        draft_key: "thr-1".into(),
+                        text: "draft v2 final".into(),
+                        references: Vec::new(),
+                        version: 2,
+                    },
                 })
                 .unwrap(),
             SendDisposition::Coalesced
         );
-        assert_eq!(sender.metrics().coalesced_drafts, 2);
+        // Stale version (v1) arriving later MUST NOT overwrite v2 in the coalesced slot.
+        assert_eq!(
+            sender
+                .try_send(UiCommand::SaveDraft {
+                    payload: DraftPayload {
+                        draft_key: "thr-1".into(),
+                        text: "stale v1 overwrite".into(),
+                        references: Vec::new(),
+                        version: 1,
+                    },
+                })
+                .unwrap(),
+            SendDisposition::Coalesced
+        );
+        assert_eq!(sender.metrics().coalesced_drafts, 3);
 
         let coalesced = shared.take_coalesced_drafts();
         assert_eq!(coalesced.len(), 1);
         assert_eq!(
-            coalesced.get("thr-1").map(String::as_str),
-            Some("draft v2 final")
+            coalesced.get("thr-1").map(|d| (d.text.as_str(), d.version)),
+            Some(("draft v2 final", 2))
         );
 
         // Dropping receiver reports clean Disconnected error.
@@ -10808,8 +10853,12 @@ mod tests {
 
             handle
                 .try_send(UiCommand::SaveDraft {
-                    thread_id_or_empty: thr_a.clone(),
-                    text: "线程 A 的持久化草稿".into(),
+                    payload: DraftPayload {
+                        draft_key: thr_a.clone(),
+                        text: "线程 A 的持久化草稿".into(),
+                        references: Vec::new(),
+                        version: 1,
+                    },
                 })
                 .unwrap();
             match wait_event(&handle, &mut guard).event {
@@ -10826,6 +10875,8 @@ mod tests {
                     harness: HarnessKind::Codex,
                     model_id: Some("gpt-5.2-codex".into()),
                     thinking_level: Some(ThinkingLevel::Medium),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
             let thr_b = match wait_event(&handle, &mut guard).event {
@@ -11477,8 +11528,12 @@ mod tests {
 
             handle
                 .try_send(UiCommand::SaveDraft {
-                    thread_id_or_empty: String::new(),
-                    text: "草稿编辑绝不拉起 Codex".into(),
+                    payload: DraftPayload {
+                        draft_key: String::new(),
+                        text: "草稿编辑绝不拉起 Codex".into(),
+                        references: Vec::new(),
+                        version: 1,
+                    },
                 })
                 .unwrap();
             assert!(matches!(
@@ -11507,6 +11562,8 @@ mod tests {
                     harness: HarnessKind::Codex,
                     model_id: Some("gpt-6-luna".into()),
                     thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -11649,6 +11706,8 @@ mod tests {
                     harness: HarnessKind::Codex,
                     model_id: Some("gpt-6-luna".into()),
                     thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -12042,6 +12101,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -12255,6 +12316,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -12505,6 +12568,8 @@ mod tests {
                     harness: HarnessKind::Codex,
                     model_id: Some("gpt-6-luna".into()),
                     thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -12789,6 +12854,8 @@ mod tests {
                     harness: HarnessKind::Codex,
                     model_id: Some("gpt-6-luna".into()),
                     thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -12800,8 +12867,9 @@ mod tests {
                         thread,
                         user_item,
                         created_new_thread,
+                    origin,
                     } => {
-                        store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                        store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                     }
                     CoreEvent::ThreadStateUpdated {
                         thread_id,
@@ -13153,6 +13221,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -13288,6 +13358,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -13535,6 +13607,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -13791,6 +13865,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -14068,6 +14144,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -14136,6 +14214,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         loop {
@@ -14380,6 +14460,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -14441,6 +14523,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -14632,6 +14716,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -14671,6 +14757,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -14814,6 +14902,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut local_tid = String::new();
@@ -14978,6 +15068,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -15154,6 +15246,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         loop {
@@ -15173,6 +15267,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut ok_tid = String::new();
@@ -15234,6 +15330,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-6-luna".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         loop {
@@ -15356,6 +15454,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: Some("anthropic/claude-sonnet-4".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -15374,9 +15474,10 @@ mod tests {
                     thread,
                     user_item,
                     created_new_thread,
+                    origin,
                 } => {
                     thread_id = thread.id.clone();
-                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 }
                 CoreEvent::NativeSessionUpdated {
                     native_session_id, ..
@@ -15558,6 +15659,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         loop {
@@ -15722,6 +15825,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: Some("gpt-5.3-codex".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut codex_tid = String::new();
@@ -15731,9 +15836,10 @@ mod tests {
                     thread,
                     user_item,
                     created_new_thread,
+                    origin,
                 } => {
                     codex_tid = thread.id.clone();
-                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 }
                 CoreEvent::ThreadStateUpdated {
                     thread_id,
@@ -15760,6 +15866,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: Some("anthropic/claude-sonnet-4".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut pi_tid_1 = String::new();
@@ -15769,9 +15877,10 @@ mod tests {
                     thread,
                     user_item,
                     created_new_thread,
+                    origin,
                 } => {
                     pi_tid_1 = thread.id.clone();
-                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 }
                 CoreEvent::ModelsLoaded { harness, models } => {
                     store.apply_models_loaded(harness, models);
@@ -15832,6 +15941,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: Some("anthropic/claude-sonnet-4".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut pi_tid_2 = String::new();
@@ -15844,9 +15955,10 @@ mod tests {
                     thread,
                     user_item,
                     created_new_thread,
+                    origin,
                 } => {
                     pi_tid_2 = thread.id.clone();
-                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 }
                 CoreEvent::InteractionRequested {
                     updated_thread,
@@ -15892,6 +16004,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut codex_reply_2 = String::new();
@@ -16004,6 +16118,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -16079,6 +16195,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: Some("anthropic/claude-sonnet-4".into()),
                     thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -16116,6 +16234,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: None,
                     thinking_level: None,
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -16237,6 +16357,8 @@ mod tests {
                         harness: HarnessKind::Pi,
                         model_id: Some("anthropic/claude-sonnet-4".into()),
                         thinking_level: Some(ThinkingLevel::High),
+                        origin: SubmitOrigin::default(),
+                        references: Vec::new(),
                     })
                     .unwrap();
 
@@ -16299,6 +16421,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: None,
                     thinking_level: None,
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -16427,6 +16551,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: Some("anthropic/claude-sonnet-4".into()),
                     thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
 
@@ -16483,6 +16609,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: None,
                     thinking_level: None,
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
             loop {
@@ -16539,6 +16667,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: None,
                     thinking_level: None,
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
             loop {
@@ -16604,6 +16734,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: None,
                     thinking_level: None,
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
             let mut saw_resume_report = false;
@@ -16835,6 +16967,8 @@ mod tests {
                     harness: HarnessKind::Pi,
                     model_id: None,
                     thinking_level: None,
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
                 })
                 .unwrap();
             let mut reply = String::new();
@@ -17011,6 +17145,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -17116,6 +17252,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: Some("anthropic/claude-sonnet-4".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -17318,6 +17456,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: Some("anthropic/claude-sonnet-4".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -17330,9 +17470,10 @@ mod tests {
                     thread,
                     user_item,
                     created_new_thread,
+                    origin,
                 } => {
                     thread_id = thread.id.clone();
-                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 }
                 CoreEvent::NativeSessionUpdated {
                     thread_id: t,
@@ -17397,6 +17538,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -17530,6 +17673,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: Some("anthropic/claude-sonnet-4".into()),
                 thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -17564,6 +17709,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -17693,6 +17840,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: Some("gemini-4-hydrogen".into()),
                 thinking_level: Some(ThinkingLevel::Max),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -17856,6 +18005,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -17882,6 +18033,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut steered_reply = String::new();
@@ -17942,6 +18095,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -18072,6 +18227,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -18247,6 +18404,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -18455,6 +18614,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut codex_tid = String::new();
@@ -18480,6 +18641,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut pi_tid = String::new();
@@ -18521,6 +18684,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -18578,6 +18743,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut followup_reply = String::new();
@@ -18615,6 +18782,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -18677,6 +18846,8 @@ mod tests {
                 harness: HarnessKind::Pi,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut pi_after_crash_ok = false;
@@ -18842,6 +19013,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -18855,9 +19028,10 @@ mod tests {
                     thread,
                     user_item,
                     created_new_thread,
+                    origin,
                 } => {
                     thread_id = thread.id.clone();
-                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 }
                 CoreEvent::NativeSessionUpdated {
                     thread_id: t,
@@ -18937,6 +19111,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -18975,6 +19151,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -19222,6 +19400,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -19235,9 +19415,10 @@ mod tests {
                     thread,
                     user_item,
                     created_new_thread,
+                    origin,
                 } => {
                     thread_id = thread.id.clone();
-                    store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
                 }
                 CoreEvent::NativeSessionUpdated {
                     thread_id: t,
@@ -19348,6 +19529,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -19372,6 +19555,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -19506,6 +19691,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -19658,6 +19845,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut thread_id = String::new();
@@ -19706,6 +19895,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -19818,6 +20009,8 @@ mod tests {
                 harness: HarnessKind::Agy,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -19992,8 +20185,12 @@ mod tests {
 
         handle
             .try_send(UiCommand::SaveDraft {
-                thread_id_or_empty: String::new(),
-                text: "after-resync".into(),
+                payload: DraftPayload {
+                    draft_key: String::new(),
+                    text: "after-resync".into(),
+                    references: Vec::new(),
+                    version: 1,
+                },
             })
             .unwrap();
         let recovered = slow_sub
@@ -20224,6 +20421,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -20377,6 +20576,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let thread_id = loop {
@@ -20400,6 +20601,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
 
@@ -20869,6 +21072,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let tid_a = loop {
@@ -20886,6 +21091,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let tid_b = loop {
@@ -21234,6 +21441,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let thread_id = loop {
@@ -21265,6 +21474,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         turn2_inflight_rx
@@ -21657,6 +21868,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         let mut local_tid = String::new();
@@ -21695,6 +21908,8 @@ mod tests {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
             })
             .unwrap();
         done_rx
@@ -21719,6 +21934,173 @@ mod tests {
             body["delegation"]["request_id"],
             serde_json::json!("cold-survive-01")
         );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() {
+        let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\m4-06-runtime".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::CreateThread {
+                workspace_id: ws_id.clone(),
+                title: "主会话".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                native_session_id: None,
+            })
+            .unwrap();
+        let parent_tid = match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadCreated { thread, .. } => thread.id,
+            other => panic!("expected ThreadCreated, got {other:?}"),
+        };
+
+        let ref_chip = ThreadReference::local(&parent_tid, "主会话", HarnessKind::Codex);
+
+        // Save v2 draft with reference chip, then verify stale v1 SaveDraft is rejected (`applied: false`).
+        let v2_payload = DraftPayload {
+            draft_key: parent_tid.clone(),
+            text: "用户草稿 v2".into(),
+            references: vec![ref_chip.clone()],
+            version: 2,
+        };
+        handle
+            .try_send(UiCommand::SaveDraft {
+                payload: v2_payload.clone(),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::DraftSaved {
+                draft_key,
+                version,
+                applied,
+                ..
+            } => {
+                assert_eq!(draft_key, parent_tid);
+                assert_eq!(version, 2);
+                assert!(applied);
+            }
+            other => panic!("expected DraftSaved v2, got {other:?}"),
+        }
+
+        handle
+            .try_send(UiCommand::SaveDraft {
+                payload: DraftPayload {
+                    draft_key: parent_tid.clone(),
+                    text: "旧草稿 v1".into(),
+                    references: Vec::new(),
+                    version: 1,
+                },
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::DraftSaved {
+                version, applied, ..
+            } => {
+                assert_eq!(version, 1);
+                assert!(!applied, "stale SaveDraft must not overwrite newer draft");
+            }
+            other => panic!("expected DraftSaved v1 rejection, got {other:?}"),
+        }
+
+        // Background Delegation creates child thread -> carries SubmitOrigin::Delegation,
+        // records parent_thread_id, and leaves parent_tid's v2 draft untouched.
+        let bg_origin = SubmitOrigin::Delegation {
+            request_id: "req-rt-child-1".into(),
+            parent_thread_id: parent_tid.clone(),
+        };
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "委派子会话执行检查".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: bg_origin.clone(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                created_new_thread,
+                origin,
+                ..
+            } => {
+                assert!(created_new_thread);
+                assert_eq!(origin, bg_origin);
+                assert_eq!(thread.parent_thread_id.as_deref(), Some(parent_tid.as_str()));
+                assert_eq!(
+                    thread.delegation_request_id.as_deref(),
+                    Some("req-rt-child-1")
+                );
+            }
+            other => panic!("expected background PromptSubmitted, got {other:?}"),
+        }
+
+        // Select parent thread and verify its versioned DraftPayload (text + chips + version=2) survived intact.
+        handle
+            .try_send(UiCommand::SelectThread {
+                thread_id: parent_tid.clone(),
+                tail_limit: 20,
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadSelected { draft, .. } => {
+                assert_eq!(draft, Some(v2_payload));
+            }
+            other => panic!("expected ThreadSelected, got {other:?}"),
+        }
+
+        // WatchWake submission to parent thread also preserves draft.
+        let watch_origin = SubmitOrigin::WatchWake {
+            watch_ids: vec!["w-1".into()],
+        };
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(parent_tid.clone()),
+                content: "子任务已完成汇报".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: watch_origin.clone(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { origin, .. } => assert_eq!(origin, watch_origin),
+            other => panic!("expected WatchWake PromptSubmitted, got {other:?}"),
+        }
+
+        handle
+            .try_send(UiCommand::SelectThread {
+                thread_id: parent_tid,
+                tail_limit: 20,
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadSelected { draft, .. } => {
+                assert_eq!(draft.as_ref().map(|d| d.text.as_str()), Some("用户草稿 v2"));
+                assert_eq!(draft.as_ref().map(|d| d.references.len()), Some(1));
+                assert_eq!(draft.as_ref().map(|d| d.version), Some(2));
+            }
+            other => panic!("expected ThreadSelected after WatchWake, got {other:?}"),
+        }
 
         handle.shutdown();
     }

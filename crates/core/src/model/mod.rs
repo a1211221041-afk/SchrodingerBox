@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
 use crate::theme::ToolCategory;
 
@@ -26,8 +27,9 @@ pub use cards::{
     sanitize_single_line_summary,
 };
 pub use composer::{
-    ComposerEnterAction, ModelOption, StopTurnOutcome, ThinkingLevel, TurnMetrics,
-    decide_composer_enter_action, format_compact_tokens,
+    ComposerEnterAction, DraftPayload, ModelOption, PromptSubmittedOutcome, StopTurnOutcome,
+    SubmitOrigin, ThinkingLevel, ThreadReference, TurnMetrics, decide_composer_enter_action,
+    format_compact_tokens,
 };
 pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,
@@ -245,6 +247,8 @@ pub struct InitialStoreSnapshot {
     pub threads_page: ThreadSearchPage,
     pub drafts: BTreeMap<Option<String>, String>,
     #[serde(default)]
+    pub draft_payloads: BTreeMap<Option<String>, DraftPayload>,
+    #[serde(default)]
     pub native_session_files: BTreeMap<String, String>,
 }
 
@@ -255,6 +259,30 @@ pub struct CacheEvictionStats {
     pub evicted_items: usize,
     pub evicted_diff_files: usize,
     pub evicted_payload_slices: usize,
+}
+
+/// Compact delegation status badge rendered on child / delegated thread rows (`M4-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegationBadge {
+    Running,
+    NeedsApproval,
+    Completed,
+    Failed,
+    Cancelled,
+    UnknownDispatch,
+}
+
+impl DelegationBadge {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Running => "运行中",
+            Self::NeedsApproval => "待审批",
+            Self::Completed => "已完成",
+            Self::Failed => "失败",
+            Self::Cancelled => "已取消",
+            Self::UnknownDispatch => "UnknownDispatch",
+        }
+    }
 }
 
 /// Summary and virtualized transcript state for one conversation thread.
@@ -296,9 +324,60 @@ pub struct ThreadSummary {
     /// right-panel "改动" tab for this thread.
     #[serde(default)]
     pub has_unread_changes: bool,
+    /// Parent thread ID for delegated child threads (`Schema v4`, `M4-07`).
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    /// Associated delegation request identifier (`Schema v4`, `M4-07`).
+    #[serde(default)]
+    pub delegation_request_id: Option<String>,
+    /// Latest persisted delegation lifecycle phase resolved from `delegation_requests` (`M4-07`).
+    #[serde(default)]
+    pub delegation_phase: Option<DelegationPhase>,
 }
 
 impl ThreadSummary {
+    pub fn to_reference(&self) -> ThreadReference {
+        ThreadReference::local(self.id.clone(), self.title.clone(), self.harness)
+    }
+
+    pub fn is_child_thread(&self) -> bool {
+        self.parent_thread_id
+            .as_deref()
+            .is_some_and(|pid| !pid.trim().is_empty())
+    }
+
+    /// Resolves the compact delegation status badge for child / delegated threads (`M4-07`).
+    pub fn delegation_badge(&self) -> Option<DelegationBadge> {
+        if self.delegation_phase.is_none()
+            && !self.is_child_thread()
+            && self.delegation_request_id.is_none()
+        {
+            return None;
+        }
+        if self.delegation_phase == Some(DelegationPhase::UnknownDispatch) {
+            return Some(DelegationBadge::UnknownDispatch);
+        }
+        if self.has_pending_interactions() || self.state == ThreadRunState::NeedsAttention {
+            return Some(DelegationBadge::NeedsApproval);
+        }
+        match self.delegation_phase {
+            Some(
+                DelegationPhase::Registered
+                | DelegationPhase::Dispatching
+                | DelegationPhase::Accepted,
+            ) => Some(DelegationBadge::Running),
+            Some(DelegationPhase::Succeeded) => Some(DelegationBadge::Completed),
+            Some(DelegationPhase::Failed) => Some(DelegationBadge::Failed),
+            Some(DelegationPhase::Cancelled) => Some(DelegationBadge::Cancelled),
+            Some(DelegationPhase::UnknownDispatch) => Some(DelegationBadge::UnknownDispatch),
+            None => match self.state {
+                ThreadRunState::Running { .. } => Some(DelegationBadge::Running),
+                ThreadRunState::NeedsAttention => Some(DelegationBadge::NeedsApproval),
+                ThreadRunState::Completed => Some(DelegationBadge::Completed),
+                ThreadRunState::Idle => None,
+            },
+        }
+    }
     pub fn has_pending_interactions(&self) -> bool {
         !self.pending_interactions.is_empty()
     }
@@ -518,7 +597,7 @@ pub struct WorkbenchStore {
     pub payload_blob_metas: BTreeMap<String, PayloadBlobMeta>,
     /// On-demand payload slices cached for the active thread only (evicted on thread switch).
     pub payload_slices: BTreeMap<String, PayloadSlice>,
-    drafts: BTreeMap<Option<String>, String>,
+    drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
 }
@@ -929,6 +1008,9 @@ impl WorkbenchStore {
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
             },
             ThreadSummary {
                 id: "thr-approval-exec".into(),
@@ -1014,6 +1096,9 @@ impl WorkbenchStore {
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
             },
             ThreadSummary {
                 id: "thr-completed-tokens".into(),
@@ -1052,6 +1137,9 @@ impl WorkbenchStore {
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
             },
             ThreadSummary {
                 id: "thr-codex-rpc".into(),
@@ -1092,6 +1180,9 @@ impl WorkbenchStore {
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
             },
             ThreadSummary {
                 id: "thr-codex-job".into(),
@@ -1119,6 +1210,9 @@ impl WorkbenchStore {
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
             },
             ThreadSummary {
                 id: "thr-ime-dpi".into(),
@@ -1188,6 +1282,9 @@ impl WorkbenchStore {
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
             },
         ];
 
@@ -1755,7 +1852,7 @@ impl WorkbenchStore {
                 .map(|w| w.id.clone())
                 .unwrap_or_default();
         }
-        self.drafts = snapshot.drafts;
+        self.hydrate_drafts_from_snapshot(&snapshot.drafts, &snapshot.draft_payloads);
         self.native_session_files = snapshot.native_session_files;
         self.apply_search_page(snapshot.threads_page, false);
     }
@@ -1790,6 +1887,9 @@ impl WorkbenchStore {
                 existing.pending_interactions = summary.pending_interactions;
                 existing.total_transcript_items = summary.total_transcript_items;
                 existing.has_unread_changes = summary.has_unread_changes;
+                existing.parent_thread_id = summary.parent_thread_id;
+                existing.delegation_request_id = summary.delegation_request_id;
+                existing.delegation_phase = summary.delegation_phase;
                 if !keep_loaded {
                     existing.has_older_history = summary.has_older_history;
                 }
@@ -1831,7 +1931,7 @@ impl WorkbenchStore {
         &mut self,
         mut thread_meta: ThreadSummary,
         tail_page: TranscriptPage,
-        draft: Option<String>,
+        draft: Option<DraftPayload>,
     ) -> CacheEvictionStats {
         let thread_id = thread_meta.id.clone();
         let eviction = self.evict_inactive_thread_caches(Some(&thread_id));
@@ -1865,11 +1965,7 @@ impl WorkbenchStore {
             saved_model_id.as_deref(),
             saved_thinking,
         );
-        if let Some(text) = draft {
-            self.set_draft(Some(&thread_id), text);
-        } else {
-            self.set_draft(Some(&thread_id), String::new());
-        }
+        self.hydrate_draft_from_db(Some(&thread_id), draft);
 
         eviction
     }
@@ -1935,13 +2031,15 @@ impl WorkbenchStore {
         remeasure_idx
     }
 
-    /// Applies a persisted prompt submission returned by `CoreRuntime`.
+    /// Applies a persisted prompt submission returned by `CoreRuntime`, strictly isolating
+    /// background origins (`Delegation` / `WatchWake`) from user focus and draft state (`M4-06`).
     pub fn apply_prompt_submitted(
         &mut self,
         mut thread_meta: ThreadSummary,
         user_item: SequencedTranscriptItem,
         created_new_thread: bool,
-    ) -> Option<usize> {
+        origin: &SubmitOrigin,
+    ) -> PromptSubmittedOutcome {
         let thread_id = thread_meta.id.clone();
         let target_workspace_id = thread_meta.workspace_id.clone();
         // R-010: promote the submitted thread's workspace to the top of `workspaces` to stay
@@ -1956,6 +2054,70 @@ impl WorkbenchStore {
             self.workspaces.insert(0, ws);
         }
         self.disconnect_banners.remove(&thread_id);
+
+        if !origin.is_user() {
+            // Non-User background submission (Delegation / WatchWake):
+            // NEVER switch `active_thread_id`, NEVER evict active caches, NEVER touch drafts.
+            if created_new_thread {
+                thread_meta.transcript.clear();
+                thread_meta.total_transcript_items = thread_meta.total_transcript_items.max(1);
+                thread_meta.earliest_loaded_seq = None;
+                thread_meta.has_older_history = true;
+                thread_meta.transcript_loaded = false;
+                self.threads.retain(|t| t.id != thread_id);
+                self.threads.insert(0, thread_meta);
+                if let Some(ref mut ids) = self.sqlite_search_result_ids {
+                    ids.retain(|id| id != &thread_id);
+                    ids.insert(0, thread_id);
+                }
+                return PromptSubmittedOutcome::default();
+            }
+
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                existing.state = thread_meta.state;
+                existing.updated_label = thread_meta.updated_label;
+                existing.updated_at_ms = thread_meta.updated_at_ms;
+                existing.turn_metrics = thread_meta.turn_metrics;
+                existing.total_transcript_items = thread_meta.total_transcript_items;
+                existing.parent_thread_id = thread_meta.parent_thread_id;
+                existing.delegation_request_id = thread_meta.delegation_request_id;
+                existing.delegation_phase = thread_meta.delegation_phase;
+                let appended_index = if existing.transcript_loaded {
+                    if existing
+                        .transcript
+                        .last()
+                        .is_none_or(|last| last.id() != user_item.item.id())
+                    {
+                        existing.transcript.push(user_item.item);
+                    }
+                    if existing.earliest_loaded_seq.is_none() {
+                        existing.earliest_loaded_seq = Some(user_item.item_seq);
+                    }
+                    existing.transcript.len().checked_sub(1)
+                } else {
+                    None
+                };
+                return PromptSubmittedOutcome {
+                    appended_index,
+                    switched_active_thread: false,
+                    cleared_matching_draft: false,
+                };
+            }
+
+            return PromptSubmittedOutcome::default();
+        }
+
+        let cleared_matching_draft = match origin.user_draft_key_and_version() {
+            Some((draft_key, draft_version)) => {
+                let key_opt = if draft_key.is_empty() {
+                    None
+                } else {
+                    Some(draft_key)
+                };
+                self.clear_draft_if_version_matches(key_opt, draft_version)
+            }
+            None => false,
+        };
 
         if created_new_thread {
             self.evict_inactive_thread_caches(Some(&thread_id));
@@ -1983,17 +2145,22 @@ impl WorkbenchStore {
             self.focused_interaction_id = None;
             self.filter.inbox_only = false;
             self.nav_tab = SidebarNavTab::Threads;
-            self.drafts.remove(&None);
-            return Some(0);
+            return PromptSubmittedOutcome {
+                appended_index: Some(0),
+                switched_active_thread: true,
+                cleared_matching_draft,
+            };
         }
 
-        self.drafts.remove(&Some(thread_id.clone()));
         if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             existing.state = thread_meta.state;
             existing.updated_label = thread_meta.updated_label;
             existing.updated_at_ms = thread_meta.updated_at_ms;
             existing.turn_metrics = thread_meta.turn_metrics;
             existing.total_transcript_items = thread_meta.total_transcript_items;
+            existing.parent_thread_id = thread_meta.parent_thread_id;
+            existing.delegation_request_id = thread_meta.delegation_request_id;
+            existing.delegation_phase = thread_meta.delegation_phase;
             if existing
                 .transcript
                 .last()
@@ -2005,10 +2172,18 @@ impl WorkbenchStore {
                 existing.earliest_loaded_seq = Some(user_item.item_seq);
             }
             existing.transcript_loaded = true;
-            return existing.transcript.len().checked_sub(1);
+            return PromptSubmittedOutcome {
+                appended_index: existing.transcript.len().checked_sub(1),
+                switched_active_thread: false,
+                cleared_matching_draft,
+            };
         }
 
-        None
+        PromptSubmittedOutcome {
+            appended_index: None,
+            switched_active_thread: false,
+            cleared_matching_draft,
+        }
     }
 
     /// Applies a persisted `StopTurn` result from `CoreRuntime`.
@@ -2536,16 +2711,158 @@ impl WorkbenchStore {
     pub fn draft_for(&self, thread_id: Option<&str>) -> &str {
         self.drafts
             .get(&thread_id.map(str::to_string))
-            .map(String::as_str)
+            .map(|d| d.text.as_str())
             .unwrap_or("")
     }
 
+    pub fn draft_references_for(&self, thread_id: Option<&str>) -> &[ThreadReference] {
+        self.drafts
+            .get(&thread_id.map(str::to_string))
+            .map(|d| d.references.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn draft_version_for(&self, thread_id: Option<&str>) -> u64 {
+        self.drafts
+            .get(&thread_id.map(str::to_string))
+            .map_or(0, |d| d.version)
+    }
+
+    pub fn draft_payload_for(&self, thread_id: Option<&str>) -> DraftPayload {
+        self.drafts
+            .get(&thread_id.map(str::to_string))
+            .cloned()
+            .unwrap_or_else(|| DraftPayload::empty_for(thread_id, 0))
+    }
+
+    /// Updates composer draft text for `thread_id`, preserving attached references and bumping
+    /// the shared monotonic `draft_version`.
     pub fn set_draft(&mut self, thread_id: Option<&str>, text: String) {
+        let _ = self.set_draft_text(thread_id, text);
+    }
+
+    /// Updates composer draft text for `thread_id`, preserving attached references, bumping
+    /// `version` if text changed, and returning the updated [`DraftPayload`].
+    pub fn set_draft_text(&mut self, thread_id: Option<&str>, text: String) -> DraftPayload {
         let key = thread_id.map(str::to_string);
-        if text.is_empty() {
-            self.drafts.remove(&key);
-        } else {
-            self.drafts.insert(key, text);
+        let entry = self
+            .drafts
+            .entry(key)
+            .or_insert_with(|| DraftPayload::empty_for(thread_id, 0));
+        if entry.text != text {
+            entry.text = text;
+            entry.version = entry.version.saturating_add(1);
+        }
+        entry.clone()
+    }
+
+    /// Attaches a deduplicated [`ThreadReference`] chip to `thread_id`'s draft, incrementing
+    /// the shared `draft_version`. Returns `None` if an identical reference is already attached.
+    pub fn attach_draft_reference(
+        &mut self,
+        thread_id: Option<&str>,
+        reference: ThreadReference,
+    ) -> Option<DraftPayload> {
+        let key = thread_id.map(str::to_string);
+        let entry = self
+            .drafts
+            .entry(key)
+            .or_insert_with(|| DraftPayload::empty_for(thread_id, 0));
+        if entry
+            .references
+            .iter()
+            .any(|existing| existing.matches_same_thread(&reference))
+        {
+            return None;
+        }
+        entry.references.push(reference);
+        entry.version = entry.version.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Removes a [`ThreadReference`] chip by URI (or thread ID) from `thread_id`'s draft,
+    /// incrementing the shared `draft_version`. Returns `None` if no matching chip existed.
+    pub fn remove_draft_reference(
+        &mut self,
+        thread_id: Option<&str>,
+        uri_or_thread_id: &str,
+    ) -> Option<DraftPayload> {
+        let key = thread_id.map(str::to_string);
+        let entry = self.drafts.get_mut(&key)?;
+        let before = entry.references.len();
+        entry
+            .references
+            .retain(|r| r.uri != uri_or_thread_id && r.thread_id != uri_or_thread_id);
+        if entry.references.len() == before {
+            return None;
+        }
+        entry.version = entry.version.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Clears text and references for `thread_id` ONLY when the current local `version` is
+    /// `<= expected_version` (guards against late submit receipts wiping newer edits, `M4-06`).
+    pub fn clear_draft_if_version_matches(
+        &mut self,
+        thread_id: Option<&str>,
+        expected_version: u64,
+    ) -> bool {
+        let key = thread_id.map(str::to_string);
+        let Some(entry) = self.drafts.get_mut(&key) else {
+            return true;
+        };
+        if entry.version > expected_version {
+            return false;
+        }
+        entry.text.clear();
+        entry.references.clear();
+        entry.version = expected_version;
+        true
+    }
+
+    /// Hydrates a draft loaded from SQLite without overwriting newer local edits.
+    pub fn hydrate_draft_from_db(
+        &mut self,
+        thread_id: Option<&str>,
+        loaded: Option<DraftPayload>,
+    ) {
+        let key = thread_id.map(str::to_string);
+        let existing_version = self.drafts.get(&key).map_or(0, |d| d.version);
+        match loaded {
+            Some(mut payload) => {
+                if payload.version >= existing_version {
+                    payload.draft_key = DraftPayload::draft_key_for(thread_id);
+                    self.drafts.insert(key, payload);
+                }
+            }
+            None => {
+                // Only clear if we have never edited locally (version == 0).
+                if existing_version == 0 {
+                    self.drafts.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn hydrate_drafts_from_snapshot(
+        &mut self,
+        legacy_drafts: &BTreeMap<Option<String>, String>,
+        versioned_drafts: &BTreeMap<Option<String>, DraftPayload>,
+    ) {
+        if !versioned_drafts.is_empty() {
+            for (key, payload) in versioned_drafts {
+                self.hydrate_draft_from_db(key.as_deref(), Some(payload.clone()));
+            }
+            return;
+        }
+        for (key, text) in legacy_drafts {
+            let payload = DraftPayload {
+                draft_key: DraftPayload::draft_key_for(key.as_deref()),
+                text: text.clone(),
+                references: Vec::new(),
+                version: 0,
+            };
+            self.hydrate_draft_from_db(key.as_deref(), Some(payload));
         }
     }
 
@@ -2858,7 +3175,8 @@ impl WorkbenchStore {
                 };
                 thread.turn_metrics.elapsed_secs = Some(0);
             }
-            self.drafts.remove(&Some(thread_id.clone()));
+            let ver = self.draft_version_for(Some(&thread_id));
+            self.clear_draft_if_version_matches(Some(&thread_id), ver);
             return Some(thread_id);
         }
 
@@ -2898,6 +3216,9 @@ impl WorkbenchStore {
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
         };
 
         self.threads.insert(0, new_thread);
@@ -2906,7 +3227,8 @@ impl WorkbenchStore {
         // Clear inbox-only filter so the newly created thread is immediately visible in the sidebar.
         self.filter.inbox_only = false;
         self.nav_tab = SidebarNavTab::Threads;
-        self.drafts.remove(&None);
+        let ver = self.draft_version_for(None);
+        self.clear_draft_if_version_matches(None, ver);
 
         Some(thread_id)
     }
@@ -3732,9 +4054,13 @@ mod tests {
             item_seq: 10,
             item: TranscriptItem::user("u-r010-1", "跨工作区继续发言", "刚刚"),
         };
-        assert!(store
-            .apply_prompt_submitted(target_thread, user_item, false)
-            .is_some());
+        let origin = SubmitOrigin::user(Some(&target_thread.id), 0);
+        assert!(
+            store
+                .apply_prompt_submitted(target_thread, user_item, false, &origin)
+                .appended_index
+                .is_some()
+        );
         assert_eq!(store.workspaces[0].id, "ws-ime-sandbox");
         assert_eq!(store.workspaces[0].last_active_label, "刚刚");
 
@@ -3762,13 +4088,19 @@ mod tests {
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
         };
         let new_user_item = SequencedTranscriptItem {
             item_seq: 1,
             item: TranscriptItem::user("u-r010-2", "在 codex-lab 新建任务", "刚刚"),
         };
+        let new_origin = SubmitOrigin::user(None, 0);
         assert_eq!(
-            store.apply_prompt_submitted(new_thread, new_user_item, true),
+            store
+                .apply_prompt_submitted(new_thread, new_user_item, true, &new_origin)
+                .appended_index,
             Some(0)
         );
         assert_eq!(store.workspaces[0].id, "ws-codex-lab");
@@ -3789,5 +4121,121 @@ mod tests {
         // A model explicitly belonging to a DIFFERENT harness still falls back to a Pi model.
         store.ensure_composer_matches_harness(HarnessKind::Pi, Some("gpt-5.3-codex"), None);
         assert_eq!(store.selected_model_id, "claude-sonnet-4");
+    }
+
+    #[test]
+    fn m4_06_background_prompt_submitted_never_steals_focus_or_clears_draft_and_chips() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_id = store.active_thread_id.clone().expect("active thread");
+        let active_ws = store.active_workspace_id.clone();
+
+        // User edits text and attaches a ThreadReference chip -> shared version increments to 2.
+        let p1 = store.set_draft_text(Some(&active_id), "正在编辑的草稿".into());
+        assert_eq!(p1.version, 1);
+        let ref_a = ThreadReference::local("thr-codex-rpc", "对齐协议", HarnessKind::Codex);
+        let p2 = store
+            .attach_draft_reference(Some(&active_id), ref_a.clone())
+            .expect("attach chip");
+        assert_eq!(p2.version, 2);
+        // Duplicate chip is ignored without bumping version.
+        assert!(
+            store
+                .attach_draft_reference(Some(&active_id), ref_a.clone())
+                .is_none()
+        );
+        assert_eq!(store.draft_version_for(Some(&active_id)), 2);
+
+        // Background Delegation creates a new child thread -> MUST NOT switch active thread or touch draft!
+        let mut child = store.threads[0].clone();
+        child.id = "thr-bg-child-1".into();
+        child.parent_thread_id = Some(active_id.clone());
+        child.delegation_request_id = Some("req-1".into());
+        child.delegation_phase = Some(DelegationPhase::Accepted);
+        child.transcript.clear();
+        let bg_origin = SubmitOrigin::Delegation {
+            request_id: "req-1".into(),
+            parent_thread_id: active_id.clone(),
+        };
+        let bg_item = SequencedTranscriptItem {
+            item_seq: 1,
+            item: TranscriptItem::user("bg-u-1", "子任务执行中", "刚刚"),
+        };
+        let bg_outcome = store.apply_prompt_submitted(child, bg_item, true, &bg_origin);
+        assert!(!bg_outcome.switched_active_thread);
+        assert!(!bg_outcome.cleared_matching_draft);
+        assert_eq!(store.active_thread_id.as_deref(), Some(active_id.as_str()));
+        assert_eq!(store.active_workspace_id, active_ws);
+        assert_eq!(store.draft_for(Some(&active_id)), "正在编辑的草稿");
+        assert_eq!(
+            store.draft_references_for(Some(&active_id)),
+            std::slice::from_ref(&ref_a)
+        );
+        assert!(store.threads.iter().any(|t| t.id == "thr-bg-child-1"));
+
+        // Late User PromptSubmitted receipt (version 1 < current version 2) MUST NOT clear draft or chips!
+        let active_meta = store.active_thread().unwrap().clone();
+        let late_user_origin = SubmitOrigin::user(Some(&active_id), 1);
+        let late_item = SequencedTranscriptItem {
+            item_seq: 99,
+            item: TranscriptItem::user("u-late-1", "先前发送的消息", "刚刚"),
+        };
+        let late_outcome =
+            store.apply_prompt_submitted(active_meta.clone(), late_item, false, &late_user_origin);
+        assert!(!late_outcome.cleared_matching_draft);
+        assert_eq!(store.draft_for(Some(&active_id)), "正在编辑的草稿");
+        assert_eq!(
+            store.draft_references_for(Some(&active_id)),
+            std::slice::from_ref(&ref_a)
+        );
+
+        // Removing a chip bumps version to 3 without disturbing draft text.
+        let p3 = store
+            .remove_draft_reference(Some(&active_id), &ref_a.uri)
+            .expect("remove chip");
+        assert_eq!(p3.version, 3);
+        assert!(p3.references.is_empty());
+        assert_eq!(store.draft_for(Some(&active_id)), "正在编辑的草稿");
+
+        // Matching User PromptSubmitted receipt (version 3) clears text & references.
+        let match_origin = SubmitOrigin::user(Some(&active_id), 3);
+        let ok_item = SequencedTranscriptItem {
+            item_seq: 100,
+            item: TranscriptItem::user("u-ok-2", "正式发送", "刚刚"),
+        };
+        let ok_outcome = store.apply_prompt_submitted(active_meta, ok_item, false, &match_origin);
+        assert!(ok_outcome.cleared_matching_draft);
+        assert_eq!(store.draft_for(Some(&active_id)), "");
+        assert!(store.draft_references_for(Some(&active_id)).is_empty());
+    }
+
+    #[test]
+    fn m4_07_thread_summary_delegation_badge_covers_all_phases() {
+        let mut base = WorkbenchStore::with_demo_data().threads[0].clone();
+        base.pending_interactions.clear();
+        base.state = ThreadRunState::Idle;
+        assert_eq!(base.delegation_badge(), None);
+
+        base.parent_thread_id = Some("thr-parent".into());
+        base.delegation_phase = Some(DelegationPhase::Accepted);
+        assert_eq!(base.delegation_badge(), Some(DelegationBadge::Running));
+        assert_eq!(DelegationBadge::Running.label(), "运行中");
+
+        base.state = ThreadRunState::NeedsAttention;
+        assert_eq!(base.delegation_badge(), Some(DelegationBadge::NeedsApproval));
+        assert_eq!(DelegationBadge::NeedsApproval.label(), "待审批");
+
+        base.state = ThreadRunState::Idle;
+        base.delegation_phase = Some(DelegationPhase::Succeeded);
+        assert_eq!(base.delegation_badge(), Some(DelegationBadge::Completed));
+
+        base.delegation_phase = Some(DelegationPhase::Failed);
+        assert_eq!(base.delegation_badge(), Some(DelegationBadge::Failed));
+
+        base.delegation_phase = Some(DelegationPhase::UnknownDispatch);
+        assert_eq!(
+            base.delegation_badge(),
+            Some(DelegationBadge::UnknownDispatch)
+        );
+        assert_eq!(DelegationBadge::UnknownDispatch.label(), "UnknownDispatch");
     }
 }

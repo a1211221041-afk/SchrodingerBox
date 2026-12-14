@@ -545,6 +545,9 @@ pub fn generate_stress_sqlite_db(
             transcript_loaded: false,
             turn_changes: Vec::new(),
             has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
         });
     }
 

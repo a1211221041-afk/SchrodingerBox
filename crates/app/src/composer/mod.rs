@@ -10,17 +10,82 @@
 //! - Explicit Chinese IME composition awareness (`is_composing` / `marked_range` guard)
 
 use gpui::{
-    Context, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
+    Context, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    svg,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    HarnessKind, ModelOption, ThinkingLevel, TurnMetrics, format_compact_tokens,
+    HarnessKind, ModelOption, ThinkingLevel, ThreadReference, TurnMetrics, format_compact_tokens,
 };
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
+
+/// Drag payload emitted by left-sidebar thread rows and accepted by the composer dock (`M4-08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraggedThreadRef(pub ThreadReference);
+
+/// Compact Oryn-styled floating drag ghost displayed while dragging a thread into the composer.
+pub struct ThreadDragPreview {
+    reference: ThreadReference,
+    theme: GpuiTheme,
+}
+
+impl ThreadDragPreview {
+    pub fn new(reference: ThreadReference, theme: GpuiTheme) -> Self {
+        Self { reference, theme }
+    }
+}
+
+impl Render for ThreadDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        div()
+            .px(px(10.))
+            .py(px(6.))
+            .max_w(px(260.))
+            .rounded(theme.r_md)
+            .bg(theme.floating)
+            .border_1()
+            .border_color(theme.brand.opacity(0.65))
+            .shadow(theme.sh_md.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .px(px(4.))
+                    .h(px(16.))
+                    .rounded(theme.r_xs)
+                    .bg(theme.accent_soft)
+                    .border_1()
+                    .border_color(theme.brand.opacity(0.35))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.accent_ink)
+                            .child(self.reference.harness.label()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(theme.typo.caption_size))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .truncate()
+                    .child(self.reference.title.clone()),
+            )
+    }
+}
 
 /// Visual placement of the shared composer card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +117,7 @@ pub struct ComposerCardProps<'a> {
     pub thinking_level: ThinkingLevel,
     pub available_thinking_levels: &'a [ThinkingLevel],
     pub open_menu: Option<ComposerPopupMenu>,
+    pub references: &'a [ThreadReference],
     pub turn_metrics: &'a TurnMetrics,
     pub status_left: String,
     pub status_right: String,
@@ -166,15 +232,29 @@ pub fn render_composer_card(
                 cx,
             ))
         })
-        // Main L2 composer card
-        .child(
+        // Main L2 composer card (also serves as GPUI on_drop target for DraggedThreadRef, M4-08)
+        .child({
+            let drop_border = theme.brand;
+            let drop_bg = theme.accent_soft;
+            let drop_id = match props.placement {
+                ComposerPlacement::CenteredEmpty => "composer-drop-zone-empty",
+                ComposerPlacement::BottomDock => "composer-drop-zone-dock",
+            };
             div()
+                .id(drop_id)
                 .w_full()
                 .rounded(theme.r_xl)
                 .bg(theme.floating)
                 .border_1()
                 .border_color(border_color)
                 .shadow(theme.sh_md.clone())
+                .can_drop(|value, _, _| value.is::<DraggedThreadRef>())
+                .drag_over::<DraggedThreadRef>(move |style, _, _, _| {
+                    style.border_color(drop_border).bg(drop_bg)
+                })
+                .on_drop(cx.listener(|this, dragged: &DraggedThreadRef, _, cx| {
+                    this.drop_thread_reference_into_composer(dragged.0.clone(), cx);
+                }))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -187,6 +267,9 @@ pub fn render_composer_card(
                         .flex()
                         .flex_col()
                         .gap(px(10.))
+                        // Always keep a stable sibling slot above Textarea so attaching or removing
+                        // Thread Reference Chips NEVER shifts Textarea's child slot or breaks IME.
+                        .child(render_reference_chips_slot(theme, props.references, cx))
                         .child(
                             div()
                                 .w_full()
@@ -457,8 +540,113 @@ pub fn render_composer_card(
                                 .flex_shrink_0()
                                 .child(props.status_right),
                         ),
-                ),
-        )
+                )
+        })
+}
+
+fn render_reference_chips_slot(
+    theme: &GpuiTheme,
+    references: &[ThreadReference],
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("composer-reference-chips-slot")
+        .w_full()
+        .when(!references.is_empty(), |slot| {
+            slot.flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .children(references.iter().enumerate().map(|(idx, reference)| {
+                    let remove_uri = reference.uri.clone();
+                    let short_title = format_reference_chip_title(&reference.title);
+                    let (tag_bg, tag_fg) = match reference.harness {
+                        HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
+                        HarnessKind::Agy => (theme.good.opacity(0.16), theme.good_ink),
+                        HarnessKind::Codex => (theme.inset, theme.text_muted),
+                    };
+                    div()
+                        .id(SharedString::from(format!("composer-ref-chip-{idx}")))
+                        .h(px(24.))
+                        .pl(px(6.))
+                        .pr(px(4.))
+                        .max_w(px(240.))
+                        .rounded(theme.r_sm)
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.brand.opacity(0.38))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .h(px(15.))
+                                .rounded(theme.r_xs)
+                                .bg(tag_bg)
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(tag_fg)
+                                        .child(reference.harness.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(short_title),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("btn-remove-ref-chip-{idx}")))
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded(theme.r_xs)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .hover(|s| s.bg(theme.hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_draft_reference(remove_uri.clone(), cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(10.5))
+                                        .text_color(theme.text_faint),
+                                ),
+                        )
+                }))
+        })
+}
+
+/// Formats a concise display label for a Thread Reference Chip without losing readability.
+pub fn format_reference_chip_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "未命名会话".to_string();
+    }
+    const MAX_CHARS: usize = 24;
+    let mut chars = trimmed.chars();
+    let short: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
 }
 
 fn render_model_popover(
@@ -713,5 +901,15 @@ mod tests {
         );
         assert_eq!(left_real, "运行中 · 运行 14s · 上下文 38.4k / 200k (19%)");
         assert_eq!(right_narrow, "窄窗模式 · 右栏已收起");
+    }
+
+    #[test]
+    fn reference_chip_title_truncates_cleanly_and_handles_empty() {
+        assert_eq!(format_reference_chip_title("   "), "未命名会话");
+        assert_eq!(format_reference_chip_title("短标题"), "短标题");
+        let long = "这是一个非常非常非常非常非常非常非常非常长的子会话标题用于测试截断";
+        let formatted = format_reference_chip_title(long);
+        assert!(formatted.ends_with('…'));
+        assert_eq!(formatted.chars().count(), 25);
     }
 }

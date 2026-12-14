@@ -223,6 +223,160 @@ pub const fn decide_composer_enter_action(
     }
 }
 
+/// Origin of a prompt submission separating interactive user composer actions from
+/// background delegation and persistent watch wakeups (`M4-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SubmitOrigin {
+    /// Interactive submission initiated by the human operator from the composer dock.
+    User {
+        /// Draft key (`""` for empty-state composer or the target `thread_id`).
+        draft_key: String,
+        /// Monotonic draft version captured at submit time for optimistic lock cleanup.
+        draft_version: u64,
+    },
+    /// Background prompt/child-thread creation initiated by a delegation tool call.
+    Delegation {
+        request_id: String,
+        parent_thread_id: String,
+    },
+    /// Background wake notification emitted when watched child thread(s) reach terminal state.
+    WatchWake { watch_ids: Vec<String> },
+}
+
+impl SubmitOrigin {
+    /// Constructs a `User` submission origin for `thread_id` (`None` -> empty-state key `""`).
+    pub fn user(thread_id: Option<&str>, draft_version: u64) -> Self {
+        Self::User {
+            draft_key: thread_id.unwrap_or("").to_string(),
+            draft_version,
+        }
+    }
+
+    pub const fn is_user(&self) -> bool {
+        matches!(self, Self::User { .. })
+    }
+
+    pub fn user_draft_key_and_version(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::User {
+                draft_key,
+                draft_version,
+            } => Some((draft_key.as_str(), *draft_version)),
+            Self::Delegation { .. } | Self::WatchWake { .. } => None,
+        }
+    }
+
+    pub fn delegation_lineage(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Delegation {
+                request_id,
+                parent_thread_id,
+            } => Some((parent_thread_id.as_str(), request_id.as_str())),
+            Self::User { .. } | Self::WatchWake { .. } => None,
+        }
+    }
+}
+
+impl Default for SubmitOrigin {
+    fn default() -> Self {
+        Self::User {
+            draft_key: String::new(),
+            draft_version: 0,
+        }
+    }
+}
+
+/// Reference to another thread attached to the composer dock via drag-and-drop or context menu
+/// (`M4-06`/`M4-07`/`M4-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReference {
+    pub uri: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub title: String,
+    pub harness: HarnessKind,
+}
+
+impl ThreadReference {
+    /// Canonical local thread URI (`workbench://local/threads/<thread_id>`).
+    pub fn local_uri(thread_id: &str) -> String {
+        format!("workbench://local/threads/{thread_id}")
+    }
+
+    /// Creates a local thread reference for `(thread_id, title, harness)`.
+    pub fn local(
+        thread_id: impl Into<String>,
+        title: impl Into<String>,
+        harness: HarnessKind,
+    ) -> Self {
+        let thread_id = thread_id.into();
+        let uri = Self::local_uri(&thread_id);
+        Self {
+            uri,
+            thread_id,
+            host_id: None,
+            title: title.into(),
+            harness,
+        }
+    }
+
+    /// Returns `true` when `other` refers to the same logical thread (for chip deduplication).
+    pub fn matches_same_thread(&self, other: &Self) -> bool {
+        self.uri == other.uri
+            || (self.thread_id == other.thread_id && self.host_id == other.host_id)
+    }
+}
+
+/// Unified versioned draft payload binding composer text and attached thread reference chips
+/// under a single monotonically increasing `version` (`M4-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DraftPayload {
+    pub draft_key: String,
+    pub text: String,
+    #[serde(default)]
+    pub references: Vec<ThreadReference>,
+    #[serde(default)]
+    pub version: u64,
+}
+
+impl DraftPayload {
+    pub fn draft_key_for(thread_id: Option<&str>) -> String {
+        thread_id.unwrap_or("").to_string()
+    }
+
+    pub fn empty_for(thread_id: Option<&str>, version: u64) -> Self {
+        Self {
+            draft_key: Self::draft_key_for(thread_id),
+            text: String::new(),
+            references: Vec::new(),
+            version,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.references.is_empty()
+    }
+
+    pub fn thread_id(&self) -> Option<&str> {
+        if self.draft_key.is_empty() {
+            None
+        } else {
+            Some(self.draft_key.as_str())
+        }
+    }
+}
+
+/// Outcome returned by [`super::WorkbenchStore::apply_prompt_submitted`] so the GPUI shell can
+/// decide whether to reset/append transcript rows or clear the composer without stealing focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PromptSubmittedOutcome {
+    pub appended_index: Option<usize>,
+    pub switched_active_thread: bool,
+    pub cleared_matching_draft: bool,
+}
+
 /// Result returned when stopping an active running turn cleanly writes an audit trail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopTurnOutcome {

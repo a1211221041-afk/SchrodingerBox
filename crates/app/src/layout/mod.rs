@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _,
+    AppContext as _, ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity, Focusable as _,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathPromptOptions, Render, Styled, Subscription, Task, Window,
-    div, prelude::FluentBuilder as _, px,
+    MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point, Render, Styled, Subscription,
+    Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use workbench_core::command::{
@@ -25,9 +25,10 @@ use workbench_core::layout::{
 use workbench_core::lifecycle::{DisconnectBannerState, ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    HarnessKind, InteractionPayload, PayloadBlobKind, PayloadSliceRange, SelectionBlockKey,
-    SidebarNavTab, StreamBatchFlush, ThinkingLevel, TranscriptItem, TranscriptSelection,
-    WorkbenchStore, decide_composer_enter_action,
+    DraftPayload, HarnessKind, InteractionPayload, PayloadBlobKind, PayloadSliceRange,
+    SelectionBlockKey, SidebarNavTab, StreamBatchFlush, SubmitOrigin, ThinkingLevel,
+    ThreadReference, TranscriptItem, TranscriptSelection, WorkbenchStore,
+    decide_composer_enter_action,
 };
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
 use workbench_core::replay::{
@@ -37,9 +38,12 @@ use workbench_core::replay::{
 use workbench_core::theme::ThemeMode;
 
 use crate::AutomationConfig;
-use crate::composer::ComposerPopupMenu;
+use crate::composer::{ComposerPopupMenu, DraggedThreadRef};
 use crate::right_panel::{RightPanelRenderProps, render_right_panel};
-use crate::sidebar::{SidebarRenderProps, render_sidebar};
+use crate::sidebar::{
+    SidebarRenderProps, ThreadContextMenuState, ThreadDragThresholdTracker, render_sidebar,
+    render_thread_context_menu,
+};
 use crate::theme::{GpuiTheme, apply_theme_mode};
 use crate::thread::{ThreadSheetProps, TranscriptController, render_thread_sheet};
 use crate::window::LaunchConfig;
@@ -96,7 +100,7 @@ pub struct WorkbenchShell {
     event_seq_guard: EventSeqGuard,
     _core_event_task: Option<Task<()>>,
     draft_save_task: Option<Task<()>>,
-    pending_draft_flush: Option<(String, String)>,
+    pending_draft_flush: Option<DraftPayload>,
     search_debounce_task: Option<Task<()>>,
     pending_history_anchor: Option<(String, Option<(String, f32)>)>,
     last_core_error: Option<String>,
@@ -107,6 +111,9 @@ pub struct WorkbenchShell {
     workspace_path_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
     composer_menu: Option<ComposerPopupMenu>,
+    collapsed_parent_threads: BTreeSet<String>,
+    thread_context_menu: Option<ThreadContextMenuState>,
+    drag_tracker: ThreadDragThresholdTracker,
     question_inputs: BTreeMap<String, Entity<InputState>>,
     question_textareas: BTreeMap<String, Entity<TextareaState>>,
     collapsed_diff_files: BTreeSet<String>,
@@ -361,6 +368,13 @@ impl WorkbenchShell {
                             let _ = handle.try_send(UiCommand::LoadInitialState {
                                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
                             });
+                            // R-018: also resynchronize the currently open thread's transcript stream.
+                            if let Some(active_tid) = this.store.active_thread_id.clone() {
+                                let _ = handle.try_send(UiCommand::SelectThread {
+                                    thread_id: active_tid,
+                                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                                });
+                            }
                         }
                     });
                     if alive.is_err() {
@@ -391,6 +405,9 @@ impl WorkbenchShell {
             workspace_path_input,
             composer_textarea,
             composer_menu: None,
+            collapsed_parent_threads: BTreeSet::new(),
+            thread_context_menu: None,
+            drag_tracker: ThreadDragThresholdTracker::default(),
             question_inputs,
             question_textareas,
             collapsed_diff_files: BTreeSet::new(),
@@ -474,21 +491,21 @@ impl WorkbenchShell {
         if self.store.draft_for(active_id.as_deref()) == text {
             return;
         }
-        self.store.set_draft(active_id.as_deref(), text.clone());
+        let payload = self.store.set_draft_text(active_id.as_deref(), text);
         if self.core_handle.is_some() {
-            self.schedule_draft_save(active_id.as_deref(), text, cx);
+            self.schedule_draft_save(payload, cx);
         }
         cx.notify();
     }
 
-    fn schedule_draft_save(
-        &mut self,
-        thread_id: Option<&str>,
-        text: String,
-        cx: &mut Context<Self>,
-    ) {
-        let key = thread_id.unwrap_or("").to_string();
-        self.pending_draft_flush = Some((key, text));
+    fn schedule_draft_save(&mut self, payload: DraftPayload, cx: &mut Context<Self>) {
+        let should_stage = self
+            .pending_draft_flush
+            .as_ref()
+            .is_none_or(|prev| prev.draft_key != payload.draft_key || payload.version >= prev.version);
+        if should_stage {
+            self.pending_draft_flush = Some(payload);
+        }
         self.draft_save_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
             let _ = weak.update(cx, |this, _| {
@@ -499,12 +516,111 @@ impl WorkbenchShell {
 
     fn flush_pending_draft_save(&mut self) {
         self.draft_save_task = None;
-        if let Some((thread_id_or_empty, text)) = self.pending_draft_flush.take() {
-            self.dispatch_core_command(UiCommand::SaveDraft {
-                thread_id_or_empty,
-                text,
-            });
+        if let Some(payload) = self.pending_draft_flush.take() {
+            self.dispatch_core_command(UiCommand::SaveDraft { payload });
         }
+    }
+
+    /// Expands or collapses delegated child rows beneath `parent_thread_id` (`M4-07`).
+    pub fn toggle_parent_thread_collapsed(
+        &mut self,
+        parent_thread_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.collapsed_parent_threads.remove(&parent_thread_id) {
+            self.collapsed_parent_threads.insert(parent_thread_id);
+        }
+        cx.notify();
+    }
+
+    /// Opens the lightweight sidebar right-click context menu for `reference` (`M4-07`).
+    pub fn open_thread_context_menu(
+        &mut self,
+        reference: ThreadReference,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.thread_context_menu = Some(ThreadContextMenuState {
+            reference,
+            x: f32::from(position.x),
+            y: f32::from(position.y),
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss_thread_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.thread_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Attaches `reference` as a deduplicated Thread Reference Chip to the currently active
+    /// composer draft (`M4-07`/`M4-08`) without changing `active_thread_id`, touching
+    /// `composer_textarea`, or interrupting IME composition.
+    pub fn attach_reference_to_active_composer(
+        &mut self,
+        reference: ThreadReference,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        let active_id = self.store.active_thread_id.clone();
+        if let Some(payload) = self
+            .store
+            .attach_draft_reference(active_id.as_deref(), reference)
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    /// Handles a GPUI `.on_drop::<DraggedThreadRef>` onto the composer dock (`M4-08`).
+    pub fn drop_thread_reference_into_composer(
+        &mut self,
+        reference: ThreadReference,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_tracker.mark_dropped();
+        self.attach_reference_to_active_composer(reference, cx);
+    }
+
+    /// Removes one Thread Reference Chip by URI from the active composer draft (`M4-08`)
+    /// without touching `composer_textarea` or interrupting IME composition.
+    pub fn remove_draft_reference(&mut self, uri: String, cx: &mut Context<Self>) {
+        let active_id = self.store.active_thread_id.clone();
+        if let Some(payload) = self.store.remove_draft_reference(active_id.as_deref(), &uri)
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn begin_sidebar_row_press(
+        &mut self,
+        thread_id: String,
+        focus_interaction_id: Option<String>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thread_context_menu.take().is_some() {
+            cx.notify();
+        }
+        self.drag_tracker.begin_press(
+            thread_id,
+            focus_interaction_id,
+            f32::from(position.x),
+            f32::from(position.y),
+        );
+    }
+
+    pub fn mark_sidebar_drag_started(&mut self) {
+        self.drag_tracker.mark_gpui_drag_started();
+    }
+
+    pub fn should_suppress_sidebar_row_click(&self, thread_id: &str) -> bool {
+        self.drag_tracker.should_suppress_click(thread_id)
     }
 
     fn on_search_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
@@ -811,23 +927,39 @@ impl WorkbenchShell {
                 thread,
                 user_item,
                 created_new_thread,
+                origin,
             } => {
                 let target_thread_id = thread.id.clone();
-                let new_idx =
-                    self.store
-                        .apply_prompt_submitted(thread, user_item, created_new_thread);
-                let is_active_target = created_new_thread
-                    || self.store.active_thread_id.as_deref() == Some(target_thread_id.as_str());
-                if created_new_thread {
-                    self.transcript
-                        .reset_for_thread(self.store.active_thread(), None);
-                } else if is_active_target && let Some(idx) = new_idx {
+                let outcome = self.store.apply_prompt_submitted(
+                    thread,
+                    user_item,
+                    created_new_thread,
+                    &origin,
+                );
+                if origin.is_user() {
+                    let is_active_target = outcome.switched_active_thread
+                        || self.store.active_thread_id.as_deref()
+                            == Some(target_thread_id.as_str());
+                    if outcome.switched_active_thread {
+                        self.transcript
+                            .reset_for_thread(self.store.active_thread(), None);
+                    } else if is_active_target && let Some(idx) = outcome.appended_index {
+                        self.transcript.on_user_message_appended(idx);
+                    }
+                    self.layout.set_sidebar_nav(self.store.nav_tab);
+                    // Only clear composer when the receipt's draft_version still matches the
+                    // latest local edit version (never wipe newer edits or interrupt IME).
+                    if outcome.cleared_matching_draft && is_active_target {
+                        self.composer_textarea
+                            .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                    }
+                } else if self.store.active_thread_id.as_deref()
+                    == Some(target_thread_id.as_str())
+                    && let Some(idx) = outcome.appended_index
+                {
+                    // Background origin (Delegation / WatchWake): NEVER switch active thread,
+                    // NEVER reset transcript, NEVER touch composer_textarea or user drafts.
                     self.transcript.on_user_message_appended(idx);
-                }
-                self.layout.set_sidebar_nav(self.store.nav_tab);
-                if is_active_target {
-                    self.composer_textarea
-                        .update(cx, |textarea, cx| textarea.set_value("", window, cx));
                 }
                 true
             }
@@ -1996,6 +2128,7 @@ impl WorkbenchShell {
             return;
         }
         self.composer_menu = None;
+        self.thread_context_menu = None;
         self.draft_save_task = None;
         self.pending_draft_flush = None;
 
@@ -2006,9 +2139,11 @@ impl WorkbenchShell {
                 return;
             }
             let thread_id = self.store.active_thread_id.clone();
+            let draft_payload = self.store.draft_payload_for(thread_id.as_deref());
             let harness = self.store.active_harness();
             let model_id = Some(self.store.selected_model_id.clone());
             let thinking_level = Some(self.store.thinking_level);
+            let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
             self.dispatch_core_command(UiCommand::SubmitPrompt {
                 workspace_id,
                 thread_id,
@@ -2016,6 +2151,8 @@ impl WorkbenchShell {
                 harness,
                 model_id,
                 thinking_level,
+                origin,
+                references: draft_payload.references,
             });
             cx.notify();
             return;
@@ -2359,8 +2496,10 @@ impl WorkbenchShell {
             .store
             .draft_for(self.store.active_thread_id.as_deref())
             .to_string();
-        self.composer_textarea
-            .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
+        if self.composer_textarea.read(cx).value().as_ref() != draft.as_str() {
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
+        }
     }
 
     pub fn select_right_tab(
@@ -2438,6 +2577,10 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.thread_context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.composer_menu.take().is_some() {
                 cx.notify();
                 return;
@@ -2468,6 +2611,8 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drag_tracker
+            .record_move(f32::from(event.position.x), f32::from(event.position.y));
         if !self.resizing_right {
             return;
         }
@@ -2483,10 +2628,14 @@ impl WorkbenchShell {
     fn on_shell_mouse_up(
         &mut self,
         _event: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        if let Some((thread_id, focus_id)) = self.drag_tracker.finish_mouse_up() {
+            self.select_thread(thread_id, focus_id, window, cx);
+            return;
+        }
         if self.resizing_right {
             self.resizing_right = false;
             changed = true;
@@ -2572,9 +2721,12 @@ impl Render for WorkbenchShell {
         let weak_shell = cx.weak_entity();
         let right_panel_shell = weak_shell.clone();
         let collapsed_diff_files = self.collapsed_diff_files.clone();
+        let collapsed_parent_threads = self.collapsed_parent_threads.clone();
+        let thread_context_menu = self.thread_context_menu.clone();
 
         div()
             .id("workbench-shell-root")
+            .relative()
             .size_full()
             .p(px(metrics.outer_gap))
             .bg(theme.bg)
@@ -2586,6 +2738,13 @@ impl Render for WorkbenchShell {
             .when(resizing, |el| el.cursor(CursorStyle::ResizeLeftRight))
             .on_key_down(cx.listener(Self::on_shell_key_down))
             .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
+            .on_drag_move::<DraggedThreadRef>(cx.listener(
+                |this, event: &DragMoveEvent<DraggedThreadRef>, _, _| {
+                    let pos = event.event.position;
+                    this.drag_tracker
+                        .record_move(f32::from(pos.x), f32::from(pos.y));
+                },
+            ))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
             // Left sidebar sheet + 8 DIP gap
@@ -2596,6 +2755,7 @@ impl Render for WorkbenchShell {
                         width: metrics.sidebar_width,
                         chrome_mode,
                         store: &store_snapshot,
+                        collapsed_parent_threads: &collapsed_parent_threads,
                         search_input: &search_input,
                         workspace_path_input: &workspace_path_input,
                     },
@@ -2677,6 +2837,10 @@ impl Render for WorkbenchShell {
                     cx,
                 ))
             })
+            // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
+            .when_some(thread_context_menu, |root, menu| {
+                root.child(render_thread_context_menu(&theme, &menu, vw, vh, cx))
+            })
     }
 }
 
@@ -2702,4 +2866,50 @@ fn write_json_report(path: &PathBuf, json: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     std::fs::write(path, json).expect("failed to write JSON telemetry report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::delegation::DelegationPhase;
+    use workbench_core::model::SequencedTranscriptItem;
+
+    #[test]
+    fn shell_store_background_prompt_submitted_keeps_active_thread_and_composer_draft() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_id = store.active_thread_id.clone().expect("active thread");
+        let draft = store.set_draft_text(Some(&active_id), "微软拼音输入中未发送正文".into());
+        assert_eq!(draft.version, 1);
+
+        let attached_ref = store.threads[1].to_reference();
+        let draft_with_chip = store
+            .attach_draft_reference(Some(&active_id), attached_ref.clone())
+            .expect("attach chip");
+        assert_eq!(draft_with_chip.version, 2);
+
+        // Simulate background Delegation PromptSubmitted arriving while user is composing.
+        let mut child = store.threads[0].clone();
+        child.id = "thr-bg-ui-check".into();
+        child.parent_thread_id = Some(active_id.clone());
+        child.delegation_phase = Some(DelegationPhase::Accepted);
+        let bg_origin = SubmitOrigin::Delegation {
+            request_id: "req-ui-bg".into(),
+            parent_thread_id: active_id.clone(),
+        };
+        let outcome = store.apply_prompt_submitted(
+            child,
+            SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::user("bg-msg-1", "子会话后台启动", "刚刚"),
+            },
+            true,
+            &bg_origin,
+        );
+
+        assert!(!outcome.switched_active_thread);
+        assert!(!outcome.cleared_matching_draft);
+        assert_eq!(store.active_thread_id.as_deref(), Some(active_id.as_str()));
+        assert_eq!(store.draft_for(Some(&active_id)), "微软拼音输入中未发送正文");
+        assert_eq!(store.draft_references_for(Some(&active_id)), &[attached_ref]);
+    }
 }

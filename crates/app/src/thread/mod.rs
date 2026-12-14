@@ -516,6 +516,8 @@ pub fn render_thread_sheet(
                                         thinking_level: store.thinking_level,
                                         available_thinking_levels: &active_thinking_levels,
                                         open_menu: props.open_composer_menu,
+                                        references: store
+                                            .draft_references_for(store.active_thread_id.as_deref()),
                                         turn_metrics: &turn_metrics,
                                         status_left: status_left.clone(),
                                         status_right: status_right.clone(),
@@ -1252,6 +1254,7 @@ fn render_empty_state(
                         thinking_level: store.thinking_level,
                         available_thinking_levels: active_thinking_levels,
                         open_menu: open_composer_menu,
+                        references: store.draft_references_for(store.active_thread_id.as_deref()),
                         turn_metrics,
                         status_left,
                         status_right,

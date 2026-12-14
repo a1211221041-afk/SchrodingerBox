@@ -100,14 +100,42 @@ fn m4_04_real_workbench_cli_named_pipe_end_to_end_and_security_enforcement() {
         let ws = db
             .open_or_create_project(r"D:\m4-04-cli-workspace", now)
             .expect("create project");
+        let user_origin = workbench_core::model::SubmitOrigin::user(None, 0);
         let (pi_thr, _, _) = db
-            .submit_prompt(&ws.id, None, "pi caller root", HarnessKind::Pi, None, None, now + 1)
+            .submit_prompt(
+                &ws.id,
+                None,
+                "pi caller root",
+                HarnessKind::Pi,
+                None,
+                None,
+                &user_origin,
+                now + 1,
+            )
             .expect("create pi caller thread");
         let (agy_thr, _, _) = db
-            .submit_prompt(&ws.id, None, "agy other root", HarnessKind::Agy, None, None, now + 2)
+            .submit_prompt(
+                &ws.id,
+                None,
+                "agy other root",
+                HarnessKind::Agy,
+                None,
+                None,
+                &user_origin,
+                now + 2,
+            )
             .expect("create agy other thread");
         let (ref_thr, _, _) = db
-            .submit_prompt(&ws.id, None, "summarize build status", HarnessKind::Codex, None, None, now + 3)
+            .submit_prompt(
+                &ws.id,
+                None,
+                "summarize build status",
+                HarnessKind::Codex,
+                None,
+                None,
+                &user_origin,
+                now + 3,
+            )
             .expect("create ref thread");
         db.append_transcript_item(
             &ref_thr.id,
@@ -576,6 +604,8 @@ fn m4_04_pi_and_agy_launch_injects_session_env_and_revokes_on_reclaim_or_exit() 
             harness: HarnessKind::Pi,
             model_id: None,
             thinking_level: None,
+            origin: workbench_core::model::SubmitOrigin::user(None, 0),
+            references: Vec::new(),
         })
         .expect("submit pi prompt");
     let mut pi_tid = String::new();
@@ -608,6 +638,8 @@ fn m4_04_pi_and_agy_launch_injects_session_env_and_revokes_on_reclaim_or_exit() 
             harness: HarnessKind::Agy,
             model_id: None,
             thinking_level: None,
+            origin: workbench_core::model::SubmitOrigin::user(None, 0),
+            references: Vec::new(),
         })
         .expect("submit agy prompt");
     let mut agy_tid = String::new();

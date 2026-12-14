@@ -92,9 +92,7 @@ pub struct GpuiTheme {
 
     pub good: Hsla,
     pub good_ink: Hsla,
-    #[allow(dead_code)]
     pub caution: Hsla,
-    #[allow(dead_code)]
     pub caution_ink: Hsla,
     pub bad: Hsla,
 
