@@ -458,6 +458,7 @@ pub fn render_tool_call_card(
                 .w_full()
                 .h(px(40.))
                 .px(px(10.))
+                .overflow_hidden()
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
                 .on_click(move |_, _window, cx| {
@@ -493,15 +494,17 @@ pub fn render_tool_call_card(
                         .flex_shrink_0()
                         .child(record.tool_name.clone()),
                 )
-                // Concise intent / action summary
+                // Concise intent / action summary (guaranteed single-line to prevent vertical clipping)
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(theme.typo.ui_sm_size))
                         .text_color(theme.text_muted)
-                        .truncate()
-                        .child(record.summary.clone()),
+                        .child(record.collapsed_summary()),
                 )
                 // Diff +N -M stat or line/duration stat
                 .when_some(diff_stats, |row, (add, del)| {

@@ -432,7 +432,7 @@ impl CodexThreadItem {
                     summary: if command.trim().is_empty() {
                         "执行命令".to_string()
                     } else {
-                        command.clone()
+                        crate::model::sanitize_single_line_summary(command)
                     },
                     status: resolved_status,
                     line_count: None,

@@ -1053,7 +1053,7 @@ pub fn build_pi_tool_call_record(
             id: tool_call_id.to_string(),
             category: ToolCategory::Exec,
             tool_name: tool_name.to_string(),
-            summary: command.clone(),
+            summary: crate::model::sanitize_single_line_summary(&command),
             status,
             line_count,
             duration_ms,

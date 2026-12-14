@@ -475,11 +475,18 @@ pub fn build_agy_tool_call_record(
             .unwrap_or_else(|| name.clone());
         let cwd = extract_cwd(tool.args.as_ref()).or_else(|| fallback_cwd.map(str::to_string));
         let line_count = (!output_text.is_empty()).then(|| output_text.lines().count());
+        let summary_raw = tool
+            .args
+            .as_ref()
+            .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&command);
         let record = ToolCallRecord {
             id: item_id.to_string(),
             category: ToolCategory::Exec,
             tool_name: name,
-            summary: command.clone(),
+            summary: crate::model::sanitize_single_line_summary(summary_raw),
             status,
             line_count,
             duration_ms,

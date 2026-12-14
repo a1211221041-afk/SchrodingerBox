@@ -23,6 +23,7 @@ pub use cards::{
     InteractionPayload, InteractionResolution, MemoryReadings, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload,
     ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes, merge_confirmed_diff_files,
+    sanitize_single_line_summary,
 };
 pub use composer::{
     ComposerEnterAction, ModelOption, StopTurnOutcome, ThinkingLevel, TurnMetrics,

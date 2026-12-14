@@ -47,6 +47,19 @@ pub(crate) mod tool_category_serde {
     }
 }
 
+/// Collapses embedded `\r`, `\n`, `\t`, and repeated whitespace into a single line
+/// so fixed-height collapsed tool card headers never wrap or vertically clip.
+pub fn sanitize_single_line_summary(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 /// Classification of a large payload stored out-of-line in SQLite `payload_blobs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PayloadBlobKind {
@@ -514,6 +527,12 @@ impl ToolCallRecord {
             return Some(format!("{lines} 行"));
         }
         self.duration_label()
+    }
+
+    /// Single-line sanitized summary safe for the fixed-height 40 DIP collapsed card header.
+    /// Collapses embedded newlines/tabs/excess whitespace even for records loaded from older SQLite rows.
+    pub fn collapsed_summary(&self) -> String {
+        sanitize_single_line_summary(&self.summary)
     }
 
     /// Toggles collapsed/expanded state and returns the new `expanded` boolean.
@@ -1168,5 +1187,40 @@ diff --git a/queries/init.sql b/queries/init.sql
         // Fragment without any confirmed file path header must be discarded strictly.
         let unconfirmed_fragment = "@@ -1,1 +1,1 @@\n-old\n+new\n";
         assert!(UnifiedDiffFile::parse_multi_file_unified_diff(unconfirmed_fragment, true).is_empty());
+    }
+
+    #[test]
+    fn collapsed_summary_collapses_multiline_command_to_single_line() {
+        let multiline = "$allProcs = Get-CimInstance Win32_Process\r\n  $byId = @{}\nforeach ($p in $allProcs) {\t$p.Name }\n";
+        let sanitized = sanitize_single_line_summary(multiline);
+        assert_eq!(
+            sanitized,
+            "$allProcs = Get-CimInstance Win32_Process $byId = @{} foreach ($p in $allProcs) { $p.Name }"
+        );
+        assert!(!sanitized.contains('\n') && !sanitized.contains('\r') && !sanitized.contains('\t'));
+
+        let record = ToolCallRecord {
+            id: "tool-multiline".into(),
+            category: ToolCategory::Exec,
+            tool_name: "run_command".into(),
+            summary: multiline.into(),
+            status: ToolStatus::Succeeded,
+            line_count: Some(4),
+            duration_ms: None,
+            payload: ToolPayload::Command {
+                command: multiline.into(),
+                output: "ok".into(),
+                exit_code: Some(0),
+                cwd: None,
+            },
+            expanded: false,
+        };
+        assert_eq!(record.collapsed_summary(), sanitized);
+        // Full multi-line script remains untouched in the expanded payload.
+        if let ToolPayload::Command { command, .. } = &record.payload {
+            assert!(command.contains('\n'));
+        } else {
+            panic!("expected Command payload");
+        }
     }
 }
