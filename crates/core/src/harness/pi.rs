@@ -116,7 +116,7 @@ pub struct PiSessionHeader {
     pub timestamp: Option<String>,
 }
 
-/// Validation failure returned by [`parse_and_validate_pi_session_header`].
+/// Validation failure returned by [`parse_and_validate_pi_session_header`] and [`inspect_pi_session_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PiSessionHeaderError {
     Io(String),
@@ -127,6 +127,7 @@ pub enum PiSessionHeaderError {
     UnsupportedVersion { actual: Option<u64> },
     MissingId,
     MissingCwd,
+    SessionIdMismatch { expected: String, actual: String },
     CwdMismatch { expected: String, actual: String },
 }
 
@@ -151,6 +152,10 @@ impl fmt::Display for PiSessionHeaderError {
             ),
             Self::MissingId => write!(f, "Pi 会话首行缺少非空 id 字段"),
             Self::MissingCwd => write!(f, "Pi 会话首行缺少非空 cwd 字段"),
+            Self::SessionIdMismatch { expected, actual } => write!(
+                f,
+                "Pi 会话文件头 id 与原记录不一致（期望：{expected}，实际：{actual}）"
+            ),
             Self::CwdMismatch { expected, actual } => write!(
                 f,
                 "Pi 会话文件 cwd 与当前工作区不一致（期望：{expected}，实际：{actual}）"
@@ -366,6 +371,181 @@ pub fn parse_and_validate_pi_session_header(
         }
     }
     Ok(header)
+}
+
+/// Extracted model & thinking-level configuration from an empty (message-free) native Pi JSONL v3
+/// session file (`M2-03`), aligned with `codex-host/packages/adapters/pi/src/pi-empty-session.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiEmptySessionConfig {
+    /// `(provider, model_id)` recorded by the latest `model_change` entry, if present.
+    pub model: Option<(String, String)>,
+    /// Thinking level recorded by the latest `thinking_level_change` entry, if present.
+    pub thinking_level: Option<String>,
+}
+
+impl PiEmptySessionConfig {
+    /// Canonical `provider/model_id` workbench reference for `self.model`.
+    pub fn model_ref(&self) -> Option<String> {
+        self.model.as_ref().map(|(provider, id)| {
+            if provider.trim().is_empty() || id.contains('/') {
+                id.clone()
+            } else {
+                format!("{}/{}", provider.trim(), id.trim())
+            }
+        })
+    }
+}
+
+/// Complete inspection snapshot of a native Pi JSONL v3 session file (`M2-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiSessionFileInspection {
+    pub header: PiSessionHeader,
+    /// `true` iff the session file has zero `type == "message"` entries (no user/assistant messages).
+    pub is_empty_session: bool,
+    /// Total count of `type == "message"` entries observed in the file.
+    pub message_entry_count: usize,
+    /// Latest `model_change` / `thinking_level_change` captured in a linear, message-free v3 session.
+    /// `None` for non-empty or branched sessions, which retain Pi's own native restore behavior.
+    pub empty_config: Option<PiEmptySessionConfig>,
+}
+
+/// Validates a native Pi JSONL v3 session file's header (`id` & normalized `cwd`) and scans its
+/// entries to determine whether it is an empty (message-free) session and extract any persisted
+/// `model_change` / `thinking_level_change` configuration (`M2-03`).
+pub fn inspect_pi_session_file(
+    session_file: &Path,
+    expected_session_id: Option<&str>,
+    expected_cwd: Option<&str>,
+) -> Result<PiSessionFileInspection, PiSessionHeaderError> {
+    let header = parse_and_validate_pi_session_header(session_file, expected_cwd)?;
+    if let Some(expected_id) = expected_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && header.id != expected_id
+    {
+        return Err(PiSessionHeaderError::SessionIdMismatch {
+            expected: expected_id.to_string(),
+            actual: header.id,
+        });
+    }
+
+    let file =
+        File::open(session_file).map_err(|err| PiSessionHeaderError::Io(err.to_string()))?;
+    let reader = BufReader::new(file);
+
+    let mut message_entry_count = 0usize;
+    let mut linear_empty_eligible = true;
+    let mut previous_id: Option<String> = None;
+    let mut model: Option<(String, String)> = None;
+    let mut thinking_level: Option<String> = None;
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|err| PiSessionHeaderError::Io(err.to_string()))?;
+        if line_idx == 0 {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            linear_empty_eligible = false;
+            continue;
+        };
+        let Some(obj) = value.as_object() else {
+            linear_empty_eligible = false;
+            continue;
+        };
+        let entry_type = obj.get("type").and_then(Value::as_str);
+        if entry_type == Some("message") {
+            message_entry_count = message_entry_count.saturating_add(1);
+            linear_empty_eligible = false;
+            continue;
+        }
+
+        if !linear_empty_eligible {
+            continue;
+        }
+
+        let Some(entry_id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            linear_empty_eligible = false;
+            continue;
+        };
+        let parent_id = match obj.get("parentId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                linear_empty_eligible = false;
+                continue;
+            }
+        };
+        if parent_id != previous_id.as_deref() {
+            linear_empty_eligible = false;
+            continue;
+        }
+        previous_id = Some(entry_id.to_string());
+
+        match entry_type {
+            Some("model_change") => {
+                let provider = obj
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let model_id = obj
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(p), Some(m)) = (provider, model_id) {
+                    model = Some((p.to_string(), m.to_string()));
+                }
+            }
+            Some("thinking_level_change") => {
+                if let Some(level) = obj
+                    .get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    thinking_level = Some(level.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_empty_session = message_entry_count == 0;
+    let empty_config =
+        if is_empty_session && linear_empty_eligible && (model.is_some() || thinking_level.is_some())
+        {
+            Some(PiEmptySessionConfig {
+                model,
+                thinking_level,
+            })
+        } else {
+            None
+        };
+
+    Ok(PiSessionFileInspection {
+        header,
+        is_empty_session,
+        message_entry_count,
+        empty_config,
+    })
+}
+
+/// Convenience helper returning the restorable [`PiEmptySessionConfig`] for a linear, message-free
+/// Pi JSONL v3 session file (`Ok(None)` for non-empty, branched, or unconfigured sessions).
+pub fn read_pi_empty_session_config(
+    session_file: &Path,
+) -> Result<Option<PiEmptySessionConfig>, PiSessionHeaderError> {
+    Ok(inspect_pi_session_file(session_file, None, None)?.empty_config)
 }
 
 /// One model entry returned by Pi `get_available_models` or `get_state`.
@@ -1142,6 +1322,13 @@ impl PiClient {
             .as_ref()
             .and_then(|p| p.alive_pids().ok())
             .unwrap_or_default()
+    }
+
+    pub fn alive_pids_result(&self) -> Result<Vec<u32>, crate::process::JobError> {
+        match self.process.as_ref() {
+            Some(p) => p.alive_pids(),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub fn job(&self) -> Option<Arc<ProcessJob>> {
@@ -2185,6 +2372,7 @@ pub(crate) mod test_fixture {
     use super::*;
 
     const FAKE_PI_RPC_SCRIPT: &str = r#"
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -2201,9 +2389,20 @@ for (let i = 0; i < args.length; i++) {
 const stateDir = process.env.FAKE_PI_STATE_DIR || process.cwd();
 const sessionCwd = process.env.FAKE_PI_SESSION_CWD || process.cwd();
 const unknownThinkingLevels = process.env.FAKE_PI_UNKNOWN_THINKING_LEVELS === '1';
+const overrideSessionId = process.env.FAKE_PI_OVERRIDE_SESSION_ID || '';
+const exitDelayMs = Number(process.env.FAKE_PI_EXIT_DELAY_MS || '0') || 0;
+const spawnGrandchild = process.env.FAKE_PI_SPAWN_GRANDCHILD === '1';
 const logFile = process.env.FAKE_PI_LOG_FILE || path.join(stateDir, 'pi-rpc-log.jsonl');
 
 fs.mkdirSync(stateDir, { recursive: true });
+
+let grandchild = null;
+if (spawnGrandchild) {
+  grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+}
 
 let sessionId = 'pi-sess-' + process.pid + '-' + Date.now();
 let entries = [];
@@ -2237,21 +2436,15 @@ if (sessionFile && fs.existsSync(sessionFile)) {
   fs.writeFileSync(sessionFile, JSON.stringify(header) + '\n', 'utf8');
 }
 
-let currentModel = {
-  provider: 'anthropic',
-  id: 'claude-sonnet-4',
-  name: 'Claude Sonnet 4',
-  reasoning: true,
-  api: 'anthropic-messages',
-  contextWindow: 200000,
-};
-let currentThinking = 'high';
-let isStreaming = false;
-let pendingUiResolve = null;
-let aborted = false;
-
 const models = [
-  currentModel,
+  {
+    provider: 'anthropic',
+    id: 'claude-sonnet-4',
+    name: 'Claude Sonnet 4',
+    reasoning: true,
+    api: 'anthropic-messages',
+    contextWindow: 200000,
+  },
   {
     provider: 'openai',
     id: 'gpt-5.3-codex',
@@ -2261,6 +2454,35 @@ const models = [
     contextWindow: 200000,
   },
 ];
+
+let currentModel = { ...models[0] };
+let currentThinking = 'high';
+
+// Real Pi restores saved model/thinking for non-empty sessions, whereas empty (message-free)
+// v3 sessions restart at global defaults until explicitly restored via set_model/set_thinking_level.
+const hasAnyMessageEntry = entries.some((e) => e && e.type === 'message');
+if (hasAnyMessageEntry) {
+  for (const entry of entries) {
+    if (entry.type === 'model_change' && entry.provider && entry.modelId) {
+      const found = models.find((m) => m.provider === entry.provider && m.id === entry.modelId);
+      currentModel = found || {
+        provider: entry.provider,
+        id: entry.modelId,
+        name: entry.modelId,
+        reasoning: true,
+        api: 'anthropic-messages',
+        contextWindow: 200000,
+      };
+    } else if (entry.type === 'thinking_level_change' && entry.thinkingLevel) {
+      currentThinking = entry.thinkingLevel;
+    }
+  }
+}
+
+let isStreaming = false;
+let pendingUiResolve = null;
+let pendingSlowAbortResolve = null;
+let aborted = false;
 
 function writeFrame(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -2405,6 +2627,65 @@ async function runScenario(message) {
     return;
   }
 
+  if (message.includes('SLOW_ABORT_LATE_END')) {
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: '慢速回合进行中，等待中止…' },
+    });
+    await new Promise((resolve) => {
+      pendingSlowAbortResolve = resolve;
+    });
+    pendingSlowAbortResolve = null;
+    // Emit the stale aborted turn's `agent_end` AFTER a short delay so a follow-up prompt
+    // submitted immediately after `StopTurn` is already registered in `active_pi_turns`.
+    setTimeout(() => {
+      writeFrame({
+        type: 'agent_end',
+        messages: [
+          {
+            role: 'assistant',
+            stopReason: 'aborted',
+            content: [{ type: 'text', text: '旧回合迟到的中止收尾。' }],
+          },
+        ],
+      });
+    }, 120);
+    isStreaming = false;
+    return;
+  }
+
+  if (message.includes('WAIT_UI_RECLAIM_BLOCK')) {
+    writeFrame({
+      type: 'extension_ui_request',
+      id: 'ui-reclaim-block-confirm',
+      method: 'confirm',
+      title: '空闲回收门禁测试确认',
+      message: '挂起期间自动与手动空闲回收均必须被拦截',
+    });
+    const resp = await waitForUiResponse('ui-reclaim-block-confirm');
+    const reply = `门禁放行后完成: confirmed=${resp.confirmed}`;
+    writeFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: reply },
+    });
+    writeFrame({
+      type: 'message_end',
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: reply }] },
+    });
+    appendEntry({
+      type: 'message',
+      id: 'ent-a-' + (entries.length + 1),
+      parentId: leafId,
+      message: { role: 'assistant', content: [{ type: 'text', text: reply }] },
+    });
+    isStreaming = false;
+    writeFrame({
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: reply }] }],
+    });
+    return;
+  }
+
   if (message.includes('WAIT_ABORT_UI')) {
     writeFrame({
       type: 'message_update',
@@ -2480,6 +2761,10 @@ async function runScenario(message) {
       messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: summary }] }],
     });
     return;
+  }
+
+  if (message.includes('DELAYED_FOLLOWUP')) {
+    await new Promise((resolve) => setTimeout(resolve, 220));
   }
 
   // Default full streaming + thinking + tool + compaction scenario
@@ -2589,13 +2874,13 @@ rl.on('line', (raw) => {
   switch (frame.type) {
     case 'get_state':
       respond(id, 'get_state', true, {
-        sessionId,
+        sessionId: overrideSessionId || sessionId,
         sessionFile,
         model: currentModel,
         thinkingLevel: currentThinking,
         isStreaming,
         isCompacting: false,
-        messageCount: entries.length,
+        messageCount: entries.filter((e) => e && e.type === 'message').length,
         contextUsage: { tokens: 12400, contextWindow: currentModel.contextWindow, percent: 6 },
       });
       break;
@@ -2622,11 +2907,24 @@ rl.on('line', (raw) => {
         api: 'anthropic-messages',
         contextWindow: 200000,
       };
+      appendEntry({
+        type: 'model_change',
+        id: 'ent-m-' + (entries.length + 1),
+        parentId: leafId,
+        provider: currentModel.provider,
+        modelId: currentModel.id,
+      });
       respond(id, 'set_model', true, currentModel);
       break;
     }
     case 'set_thinking_level':
       currentThinking = frame.level || 'high';
+      appendEntry({
+        type: 'thinking_level_change',
+        id: 'ent-t-' + (entries.length + 1),
+        parentId: leafId,
+        thinkingLevel: currentThinking,
+      });
       respond(id, 'set_thinking_level', true, { level: currentThinking });
       break;
     case 'prompt':
@@ -2644,6 +2942,11 @@ rl.on('line', (raw) => {
         pendingUiResolve = null;
         fn({ id: 'ui-abort-confirm', cancelled: true });
       }
+      if (pendingSlowAbortResolve) {
+        const fn = pendingSlowAbortResolve;
+        pendingSlowAbortResolve = null;
+        fn();
+      }
       break;
     default:
       respond(id, frame.type || 'unknown', false, 'Unknown command: ' + frame.type);
@@ -2651,7 +2954,17 @@ rl.on('line', (raw) => {
 });
 
 rl.on('close', () => {
-  process.exit(0);
+  const finish = () => {
+    if (grandchild && !grandchild.killed) {
+      try { grandchild.kill(); } catch {}
+    }
+    process.exit(0);
+  };
+  if (exitDelayMs > 0) {
+    setTimeout(finish, exitDelayMs);
+  } else {
+    finish();
+  }
 });
 "#;
 
@@ -3072,6 +3385,112 @@ mod tests {
             None
         );
         client.shutdown(Duration::from_secs(3)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_pi_session_file_extracts_empty_session_config_and_enforces_session_id() {
+        let root = temp_dir("jsonl-v3-empty-config");
+        let workspace = root.join("EmptyWs");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws_escaped = workspace.to_string_lossy().replace('\\', "\\\\");
+
+        // 1. Linear empty session with model_change & thinking_level_change entries -> extracted.
+        let empty_file = root.join("empty-configured.jsonl");
+        std::fs::write(
+            &empty_file,
+            format!(
+                concat!(
+                    "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-empty-42\",\"cwd\":\"{}\"}}\n",
+                    "{{\"type\":\"model_change\",\"id\":\"e1\",\"parentId\":null,\"provider\":\"anthropic\",\"modelId\":\"claude-sonnet-4\"}}\n",
+                    "{{\"type\":\"thinking_level_change\",\"id\":\"e2\",\"parentId\":\"e1\",\"thinkingLevel\":\"medium\"}}\n",
+                    "{{\"type\":\"model_change\",\"id\":\"e3\",\"parentId\":\"e2\",\"provider\":\"openai\",\"modelId\":\"gpt-5.3-codex\"}}\n",
+                    "{{\"type\":\"thinking_level_change\",\"id\":\"e4\",\"parentId\":\"e3\",\"thinkingLevel\":\"xhigh\"}}\n",
+                ),
+                ws_escaped
+            ),
+        )
+        .unwrap();
+
+        let inspected = inspect_pi_session_file(
+            &empty_file,
+            Some("pi-empty-42"),
+            Some(&workspace.to_string_lossy()),
+        )
+        .expect("valid empty v3 session");
+        assert!(inspected.is_empty_session);
+        assert_eq!(inspected.message_entry_count, 0);
+        let cfg = inspected
+            .empty_config
+            .expect("empty session config must be extracted");
+        assert_eq!(
+            cfg.model,
+            Some(("openai".to_string(), "gpt-5.3-codex".to_string()))
+        );
+        assert_eq!(cfg.model_ref().as_deref(), Some("openai/gpt-5.3-codex"));
+        assert_eq!(cfg.thinking_level.as_deref(), Some("xhigh"));
+        assert_eq!(
+            read_pi_empty_session_config(&empty_file).unwrap(),
+            Some(cfg)
+        );
+
+        // 2. Session ID mismatch rejected before spawning Pi.
+        let err = inspect_pi_session_file(
+            &empty_file,
+            Some("pi-other-99"),
+            Some(&workspace.to_string_lossy()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PiSessionHeaderError::SessionIdMismatch {
+                expected: "pi-other-99".to_string(),
+                actual: "pi-empty-42".to_string(),
+            }
+        );
+
+        // 3. Non-empty session (contains a `message` entry) -> is_empty_session = false, empty_config = None.
+        let nonempty_file = root.join("nonempty.jsonl");
+        std::fs::write(
+            &nonempty_file,
+            format!(
+                concat!(
+                    "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-nonempty-1\",\"cwd\":\"{}\"}}\n",
+                    "{{\"type\":\"model_change\",\"id\":\"e1\",\"parentId\":null,\"provider\":\"openai\",\"modelId\":\"gpt-5.3-codex\"}}\n",
+                    "{{\"type\":\"message\",\"id\":\"e2\",\"parentId\":\"e1\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
+                ),
+                ws_escaped
+            ),
+        )
+        .unwrap();
+        let nonempty = inspect_pi_session_file(
+            &nonempty_file,
+            Some("pi-nonempty-1"),
+            Some(&workspace.to_string_lossy()),
+        )
+        .expect("valid non-empty session");
+        assert!(!nonempty.is_empty_session);
+        assert_eq!(nonempty.message_entry_count, 1);
+        assert!(nonempty.empty_config.is_none());
+
+        // 4. Branched empty session (broken parentId chain) -> is_empty_session = true, empty_config = None.
+        let branched_file = root.join("branched.jsonl");
+        std::fs::write(
+            &branched_file,
+            format!(
+                concat!(
+                    "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-branch-1\",\"cwd\":\"{}\"}}\n",
+                    "{{\"type\":\"model_change\",\"id\":\"e1\",\"parentId\":null,\"provider\":\"openai\",\"modelId\":\"gpt-5.3-codex\"}}\n",
+                    "{{\"type\":\"thinking_level_change\",\"id\":\"e2\",\"parentId\":null,\"thinkingLevel\":\"low\"}}\n",
+                ),
+                ws_escaped
+            ),
+        )
+        .unwrap();
+        let branched = inspect_pi_session_file(&branched_file, None, None).unwrap();
+        assert!(branched.is_empty_session);
+        assert!(branched.empty_config.is_none());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

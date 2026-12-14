@@ -1059,27 +1059,32 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub fn reclaim_idle_codex_process(&mut self, cx: &mut Context<Self>) {
+    pub fn reclaim_idle_process(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::ReclaimIdleProcess {
-                harness: HarnessKind::Codex,
-            });
+            self.dispatch_core_command(UiCommand::ReclaimIdleProcess { harness });
             cx.notify();
             return;
         }
+        let prev = self.store.process_reclaim_for(harness);
         self.store
             .apply_process_reclaim_updated(ProcessReclaimReport {
-                harness: HarnessKind::Codex,
+                harness,
+                thread_id: None,
                 phase: ReclaimPhase::Idle,
                 process_running: false,
                 alive_child_processes: 0,
                 blockers: Vec::new(),
-                message: "当前回放模式未托管真实 Codex 进程".to_string(),
-                last_resume_latency_ms: self.store.process_reclaim.last_resume_latency_ms,
-                last_resumed_session_id: self.store.process_reclaim.last_resumed_session_id.clone(),
+                message: format!("当前回放模式未托管真实 {} 进程", harness.label()),
+                last_resume_latency_ms: prev.last_resume_latency_ms,
+                last_resumed_session_id: prev.last_resumed_session_id,
                 queued_prompts: 0,
+                auto_triggered: false,
             });
         cx.notify();
+    }
+
+    pub fn reclaim_idle_codex_process(&mut self, cx: &mut Context<Self>) {
+        self.reclaim_idle_process(HarnessKind::Codex, cx);
     }
 
     pub fn check_disconnect_recovery(&mut self, thread_id: String, cx: &mut Context<Self>) {

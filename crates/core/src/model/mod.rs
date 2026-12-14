@@ -465,6 +465,8 @@ pub struct WorkbenchStore {
     pub filter: SidebarFilter,
     pub memory_readings: MemoryReadings,
     pub process_reclaim: ProcessReclaimReport,
+    /// Per-harness idle-reclaim & cold-resume reports so Codex and Pi coexist cleanly (`M2-04`).
+    pub harness_reclaim_reports: BTreeMap<HarnessKind, ProcessReclaimReport>,
     /// Per-thread disconnect recovery / explicit retry banners shown above the composer dock (`M1-09`).
     pub disconnect_banners: BTreeMap<String, DisconnectBannerState>,
     pub available_models: Vec<ModelOption>,
@@ -517,6 +519,7 @@ impl WorkbenchStore {
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
+            harness_reclaim_reports: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -555,6 +558,7 @@ impl WorkbenchStore {
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
+            harness_reclaim_reports: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1171,6 +1175,7 @@ impl WorkbenchStore {
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
+            harness_reclaim_reports: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -2232,7 +2237,20 @@ impl WorkbenchStore {
 
     /// Applies a process idle-reclaim gate / cold-resume latency report from `CoreRuntime`.
     pub fn apply_process_reclaim_updated(&mut self, report: ProcessReclaimReport) {
+        self.harness_reclaim_reports
+            .insert(report.harness, report.clone());
         self.process_reclaim = report;
+    }
+
+    /// Returns the most recent idle-reclaim / cold-resume report scoped to `harness`.
+    pub fn process_reclaim_for(&self, harness: HarnessKind) -> ProcessReclaimReport {
+        if let Some(report) = self.harness_reclaim_reports.get(&harness) {
+            return report.clone();
+        }
+        if self.process_reclaim.harness == harness {
+            return self.process_reclaim.clone();
+        }
+        ProcessReclaimReport::default_for_harness(harness)
     }
 
     pub fn disconnect_banner_for(&self, thread_id: &str) -> Option<&DisconnectBannerState> {

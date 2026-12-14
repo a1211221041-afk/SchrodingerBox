@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::model::HarnessKind;
 
 pub use reclaim::{
-    BackgroundTasksState, ReclaimBlocker, ReclaimBlockerKind, ReclaimDecision,
-    SessionReclaimSnapshot, evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
+    BackgroundTasksState, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ReclaimBlocker, ReclaimBlockerKind,
+    ReclaimDecision, SessionReclaimSnapshot, evaluate_shared_process_reclaim,
+    format_reclaim_blockers_summary,
 };
 pub use recovery::{
     DisconnectBannerState, DisconnectReconcileOutcome, NativeTurnRecord, PendingDisconnectCheck,
@@ -204,17 +205,32 @@ impl ReclaimPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProcessReclaimReport {
     pub harness: HarnessKind,
+    /// Optional local thread ID for per-session harnesses (e.g. Pi); `None` for shared processes.
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub phase: ReclaimPhase,
     pub process_running: bool,
     pub alive_child_processes: usize,
     pub blockers: Vec<ReclaimBlocker>,
     pub message: String,
-    /// Latency (ms) from clicking Send (`SubmitPrompt`) to `thread/resume` confirmation.
+    /// Latency (ms) from clicking Send (`SubmitPrompt`) to native session resume confirmation.
     pub last_resume_latency_ms: Option<u64>,
-    /// Native session ID confirmed by the most recent cold `thread/resume`.
+    /// Native session ID confirmed by the most recent cold resume.
     pub last_resumed_session_id: Option<String>,
     /// Number of prompts currently buffered while an idle reclaim is finishing.
     pub queued_prompts: usize,
+    /// True when this report originated from the automatic idle-reclaim timer (`M2-04`).
+    #[serde(default)]
+    pub auto_triggered: bool,
+}
+
+impl ProcessReclaimReport {
+    pub fn default_for_harness(harness: HarnessKind) -> Self {
+        Self {
+            harness,
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(test)]

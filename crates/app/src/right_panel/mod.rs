@@ -21,7 +21,7 @@ use workbench_core::layout::{
     WindowControlsSlot,
 };
 use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
-use workbench_core::model::{MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore};
+use workbench_core::model::{HarnessKind, MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore};
 use workbench_core::theme::ThemeMode;
 
 use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
@@ -339,7 +339,9 @@ fn render_info_tab(
 
     let ws_name = workspace.map(|w| w.name.as_str()).unwrap_or("未选择工作区");
     let ws_path = workspace.map(|w| w.path.as_str()).unwrap_or("-");
-    let harness_label = store.active_harness().label();
+    let active_harness = store.active_harness();
+    let harness_label = active_harness.label();
+    let reclaim_report = store.process_reclaim_for(active_harness);
     let native_session_label = active_thread
         .and_then(|t| t.native_session_id.as_deref())
         .unwrap_or("未建立");
@@ -503,10 +505,11 @@ fn render_info_tab(
                         ),
                 ),
         )
-        // Manual idle-process reclaim gate & cold-resume latency card (`M1-08`)
+        // Idle-process reclaim gate & cold-resume latency card (`M1-08` Codex / `M2-04` Pi)
         .child(render_idle_reclaim_card(
             theme,
-            &store.process_reclaim,
+            active_harness,
+            &reclaim_report,
             readings.active_harness_processes,
             cx,
         ))
@@ -781,18 +784,31 @@ fn render_changes_tab(
 
 fn render_idle_reclaim_card(
     theme: &GpuiTheme,
+    target_harness: HarnessKind,
     report: &ProcessReclaimReport,
     active_harness_processes: usize,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let is_reclaiming = report.phase == ReclaimPhase::Reclaiming;
+    let harness_running = match target_harness {
+        HarnessKind::Pi => report.process_running || report.alive_child_processes > 0,
+        _ => report.process_running || active_harness_processes > 0,
+    };
     let (status_color, status_text_color, status_label) = match report.phase {
         ReclaimPhase::Reclaiming => (theme.caution, theme.caution_ink, "回收中"),
-        ReclaimPhase::Reclaimed => (theme.good, theme.good_ink, "已回收"),
+        ReclaimPhase::Reclaimed => (
+            theme.good,
+            theme.good_ink,
+            if report.auto_triggered {
+                "已自动回收"
+            } else {
+                "已回收"
+            },
+        ),
         ReclaimPhase::Blocked => (theme.caution, theme.caution_ink, "门禁拦截"),
         ReclaimPhase::Failed => (theme.bad, theme.bad, "回收异常"),
         ReclaimPhase::Idle => {
-            if report.process_running || active_harness_processes > 0 {
+            if harness_running {
                 (theme.good, theme.good_ink, "运行中")
             } else {
                 (theme.text_faint, theme.text_faint, "未启动")
@@ -801,10 +817,19 @@ fn render_idle_reclaim_card(
     };
     let summary_text = if !report.message.trim().is_empty() {
         report.message.clone()
-    } else if report.process_running || active_harness_processes > 0 {
-        format!("当前托管 {active_harness_processes} 个子进程，可随时检验安全门禁并手动回收")
+    } else if harness_running {
+        match target_harness {
+            HarnessKind::Pi => format!(
+                "Pi 托管 {} 个子进程 · 支持空闲自动回收门禁与手动触发",
+                report.alive_child_processes
+            ),
+            _ => format!("当前托管 {active_harness_processes} 个子进程，可随时检验安全门禁并手动回收"),
+        }
     } else {
-        "零常驻子进程 · 首次发送任务时按需冷启或恢复".to_string()
+        match target_harness {
+            HarnessKind::Pi => "零常驻 Pi 进程 · 空闲达阈值自动回收，发消息时冷续原会话".to_string(),
+            _ => "零常驻子进程 · 首次发送任务时按需冷启或恢复".to_string(),
+        }
     };
     let visible_blockers = report.blockers.iter().take(4).collect::<Vec<_>>();
     let hidden_blocker_count = report.blockers.len().saturating_sub(visible_blockers.len());
@@ -848,7 +873,7 @@ fn render_idle_reclaim_card(
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child("空闲回收门禁"),
+                                .child(format!("空闲回收 · {}", target_harness.label())),
                         )
                         .child(
                             div()
@@ -892,8 +917,8 @@ fn render_idle_reclaim_card(
                         .when(!is_reclaiming, |btn| {
                             btn.cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reclaim_idle_codex_process(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reclaim_idle_process(target_harness, cx);
                                 }))
                         })
                         .child(
@@ -918,7 +943,10 @@ fn render_idle_reclaim_card(
                                 .child(if is_reclaiming {
                                     "回收中…"
                                 } else {
-                                    "手动回收空闲进程"
+                                    match target_harness {
+                                        HarnessKind::Pi => "手动回收 Pi",
+                                        _ => "手动回收空闲进程",
+                                    }
                                 }),
                         ),
                 ),

@@ -4,7 +4,13 @@
 //! hosted by a shared Harness process must satisfy all five hard gates before the
 //! process tree is eligible for idle teardown.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+
+/// Default idle threshold before an eligible Pi per-session process is automatically reclaimed
+/// (`M2-04`, 5 minutes in production; configurable in `CoreRuntimeConfig` for fast tests).
+pub const DEFAULT_PI_IDLE_RECLAIM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Background / detached task count known for a hosted session.
 ///
