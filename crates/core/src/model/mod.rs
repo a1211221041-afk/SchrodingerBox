@@ -6,14 +6,22 @@ pub mod cards;
 pub mod composer;
 pub mod transcript;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
 
 use crate::theme::ToolCategory;
 
+/// Default tail / upward page size when loading thread transcripts from SQLite.
+pub const DEFAULT_TRANSCRIPT_PAGE_SIZE: usize = 40;
+/// Default page size for paginated SQLite thread title searches.
+pub const DEFAULT_THREAD_SEARCH_PAGE_SIZE: usize = 50;
+
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
-    InteractionPayload, InteractionResolution, MemoryReadings, QuestionDetail, QuestionOption,
-    ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes,
+    InteractionPayload, InteractionResolution, MemoryReadings, PayloadBlobKind, PayloadBlobMeta,
+    PayloadSlice, PayloadSliceRange, QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload,
+    ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes,
 };
 pub use composer::{
     ComposerEnterAction, ModelOption, StopTurnOutcome, ThinkingLevel, TurnMetrics,
@@ -28,7 +36,7 @@ pub use transcript::{
 };
 
 /// Supported local agent harnesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HarnessKind {
     #[default]
     Codex,
@@ -42,6 +50,23 @@ impl HarnessKind {
             Self::Codex => "Codex",
             Self::Pi => "Pi",
             Self::Agy => "agy",
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::Agy => "agy",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some(Self::Codex),
+            "pi" => Some(Self::Pi),
+            "agy" => Some(Self::Agy),
+            _ => None,
         }
     }
 }
@@ -64,7 +89,7 @@ impl SidebarNavTab {
 }
 
 /// A local directory workspace grouping related threads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProject {
     pub id: String,
     pub name: String,
@@ -98,7 +123,7 @@ impl WorkspaceProject {
 }
 
 /// Kind of blocking server-initiated interaction requiring user attention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PendingInteractionKind {
     Approval,
     Question,
@@ -114,7 +139,7 @@ impl PendingInteractionKind {
 }
 
 /// Reference to a pending approval or structured question card inside a thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingInteractionRef {
     pub id: String,
     pub kind: PendingInteractionKind,
@@ -122,7 +147,7 @@ pub struct PendingInteractionRef {
 }
 
 /// High-level execution state shown on a thread row and header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadRunState {
     Idle,
     Running { action_summary: String },
@@ -161,21 +186,87 @@ pub enum StreamApplyResult {
     AppendedNew { index: usize },
 }
 
+/// One transcript item paired with its monotonic per-thread SQLite sequence number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequencedTranscriptItem {
+    pub item_seq: i64,
+    pub item: TranscriptItem,
+}
+
+/// One paginated transcript slice loaded from SQLite (either tail page or upward `before_seq` page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptPage {
+    pub thread_id: String,
+    /// Items ordered chronologically ascending (`item_seq` increasing).
+    pub items: Vec<SequencedTranscriptItem>,
+    pub earliest_seq: Option<i64>,
+    pub latest_seq: Option<i64>,
+    pub total_items: usize,
+    pub has_more: bool,
+    /// Out-of-line large payload blob metadata associated with items in this page.
+    pub payload_blobs: Vec<PayloadBlobMeta>,
+}
+
+/// One page of lightweight thread summaries returned by SQLite title / inbox search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSearchPage {
+    pub query: String,
+    pub inbox_only: bool,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_matches: usize,
+    pub has_more: bool,
+    pub threads: Vec<ThreadSummary>,
+}
+
+/// Cold-start snapshot loaded asynchronously from SQLite without loading any thread transcripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialStoreSnapshot {
+    pub projects: Vec<WorkspaceProject>,
+    pub threads_page: ThreadSearchPage,
+    pub drafts: BTreeMap<Option<String>, String>,
+}
+
+/// Accounting returned by [`WorkbenchStore::evict_inactive_thread_caches`] for verification and telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheEvictionStats {
+    pub evicted_threads: usize,
+    pub evicted_items: usize,
+    pub evicted_diff_files: usize,
+    pub evicted_payload_slices: usize,
+}
+
 /// Summary and virtualized transcript state for one conversation thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: String,
     pub workspace_id: String,
     pub title: String,
     pub harness: HarnessKind,
+    /// Native harness session identifier (e.g. Codex thread ID / Pi session ID / agy conversation ID).
+    pub native_session_id: Option<String>,
+    /// Per-thread selected model ID persisted across restarts.
+    pub model_id: Option<String>,
+    /// Per-thread selected thinking level persisted across restarts.
+    pub thinking_level: Option<ThinkingLevel>,
     pub state: ThreadRunState,
     pub updated_label: String,
+    /// Unix epoch milliseconds used for deterministic SQLite ordering.
+    pub updated_at_ms: i64,
     pub turn_metrics: TurnMetrics,
     pub pending_interactions: Vec<PendingInteractionRef>,
     pub transcript: Vec<TranscriptItem>,
     /// Older transcript pages stored oldest-first; `.pop()` yields the page immediately preceding
     /// `transcript[0]` for upward history pagination without jumping scroll position.
     pub archived_history_pages: Vec<Vec<TranscriptItem>>,
+    /// Total persisted transcript items in SQLite (kept even after inactive view cache eviction).
+    pub total_transcript_items: usize,
+    /// Smallest SQLite `item_seq` currently loaded in `transcript` (cursor for upward pagination).
+    pub earliest_loaded_seq: Option<i64>,
+    /// True when SQLite holds older items preceding `earliest_loaded_seq`.
+    pub has_older_history: bool,
+    /// True when this thread's tail transcript is currently resident in memory.
+    pub transcript_loaded: bool,
 }
 
 impl ThreadSummary {
@@ -188,11 +279,66 @@ impl ThreadSummary {
     }
 
     pub fn has_more_history(&self) -> bool {
-        !self.archived_history_pages.is_empty()
+        !self.archived_history_pages.is_empty() || self.has_older_history
     }
 
     pub fn archived_history_page_count(&self) -> usize {
-        self.archived_history_pages.len()
+        if !self.archived_history_pages.is_empty() {
+            return self.archived_history_pages.len();
+        }
+        if self.has_older_history {
+            let remaining = self
+                .total_transcript_items
+                .saturating_sub(self.transcript.len());
+            return remaining.div_ceil(DEFAULT_TRANSCRIPT_PAGE_SIZE).max(1);
+        }
+        0
+    }
+
+    /// Counts how many [`UnifiedDiffFile`] payloads are currently resident in this thread's view cache.
+    pub fn cached_diff_file_count(&self) -> usize {
+        let count_items = |items: &[TranscriptItem]| -> usize {
+            items
+                .iter()
+                .map(|item| match item {
+                    TranscriptItem::ToolCall(rec) => match &rec.payload {
+                        ToolPayload::Diff { files } => files.len(),
+                        _ => 0,
+                    },
+                    TranscriptItem::Interaction { card, .. } => match &card.payload {
+                        InteractionPayload::Approval(detail) => detail.diff_files.len(),
+                        InteractionPayload::Question(_) => 0,
+                    },
+                    _ => 0,
+                })
+                .sum()
+        };
+        count_items(&self.transcript)
+            + self
+                .archived_history_pages
+                .iter()
+                .map(|page| count_items(page))
+                .sum::<usize>()
+    }
+
+    /// Releases resident transcript rows, archived pages, and embedded Diff/output buffers,
+    /// leaving lightweight sidebar/index metadata intact for on-demand SQLite reload.
+    pub fn evict_cached_view_data(&mut self) -> (usize, usize) {
+        let archived_items: usize = self.archived_history_pages.iter().map(Vec::len).sum();
+        let evicted_items = self.transcript.len() + archived_items;
+        let evicted_diffs = self.cached_diff_file_count();
+
+        if self.total_transcript_items < evicted_items {
+            self.total_transcript_items = evicted_items;
+        }
+        self.transcript.clear();
+        self.transcript.shrink_to_fit();
+        self.archived_history_pages.clear();
+        self.archived_history_pages.shrink_to_fit();
+        self.earliest_loaded_seq = None;
+        self.transcript_loaded = false;
+        self.has_older_history = self.total_transcript_items > 0;
+        (evicted_items, evicted_diffs)
     }
 
     pub fn find_interaction_index(&self, interaction_id: &str) -> Option<usize> {
@@ -278,6 +424,18 @@ pub struct WorkbenchStore {
     pub available_models: Vec<ModelOption>,
     pub selected_model_id: String,
     pub thinking_level: ThinkingLevel,
+    /// When `true`, switching threads automatically evicts non-active transcript/Diff view caches
+    /// and relies on `CoreRuntime` + SQLite to load tail pages on demand.
+    pub persistence_backed: bool,
+    /// Authoritative paginated thread IDs returned by SQLite title/inbox search when backed by DB.
+    pub sqlite_search_result_ids: Option<Vec<String>>,
+    pub search_page: usize,
+    pub search_total_matches: usize,
+    pub search_has_more: bool,
+    /// Metadata for out-of-line large payloads belonging to currently loaded transcript items.
+    pub payload_blob_metas: BTreeMap<String, PayloadBlobMeta>,
+    /// On-demand payload slices cached for the active thread only (evicted on thread switch).
+    pub payload_slices: BTreeMap<String, PayloadSlice>,
     drafts: BTreeMap<Option<String>, String>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -309,7 +467,47 @@ impl WorkbenchStore {
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
+            persistence_backed: false,
+            sqlite_search_result_ids: None,
+            search_page: 0,
+            search_total_matches: 0,
+            search_has_more: false,
+            payload_blob_metas: BTreeMap::new(),
+            payload_slices: BTreeMap::new(),
             workspaces,
+            threads: Vec::new(),
+            drafts: BTreeMap::new(),
+            next_thread_seq: 1,
+            next_workspace_seq: 1,
+        }
+    }
+
+    /// Constructs a blank persistence-backed workbench store awaiting `InitialStateLoaded`
+    /// from `CoreRuntime` (zero loaded transcripts, zero Harness processes).
+    pub fn empty_for_persistence() -> Self {
+        let available_models = ModelOption::default_catalog();
+        let selected_model_id = available_models
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        Self {
+            active_workspace_id: String::new(),
+            active_thread_id: None,
+            focused_interaction_id: None,
+            nav_tab: SidebarNavTab::Threads,
+            filter: SidebarFilter::default(),
+            memory_readings: MemoryReadings::unmeasured(),
+            available_models,
+            selected_model_id,
+            thinking_level: ThinkingLevel::High,
+            persistence_backed: true,
+            sqlite_search_result_ids: Some(Vec::new()),
+            search_page: 0,
+            search_total_matches: 0,
+            search_has_more: false,
+            payload_blob_metas: BTreeMap::new(),
+            payload_slices: BTreeMap::new(),
+            workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
             next_thread_seq: 1,
@@ -443,10 +641,14 @@ impl WorkbenchStore {
                 workspace_id: "ws-workbench".into(),
                 title: "M0 工具卡、内联交互与虚拟化转录".into(),
                 harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::Running {
                     action_summary: "运行 cargo test -p workbench-core 校验工具卡与统一 Diff".into(),
                 },
                 updated_label: "刚刚".into(),
+                updated_at_ms: 1_700_000_060_000,
                 turn_metrics: TurnMetrics {
                     elapsed_secs: Some(14),
                     context_used_tokens: Some(38_400),
@@ -625,14 +827,22 @@ impl WorkbenchStore {
                         false,
                     ),
                 ],
+                total_transcript_items: 17,
+                earliest_loaded_seq: None,
+                has_older_history: false,
+                transcript_loaded: true,
             },
             ThreadSummary {
                 id: "thr-approval-exec".into(),
                 workspace_id: "ws-workbench".into(),
                 title: "验收三栏布局与右栏拖拽上限修复".into(),
                 harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::NeedsAttention,
                 updated_label: "3 分钟前".into(),
+                updated_at_ms: 1_700_000_050_000,
                 turn_metrics: TurnMetrics {
                     elapsed_secs: Some(32),
                     context_used_tokens: Some(24_600),
@@ -700,14 +910,22 @@ impl WorkbenchStore {
                         },
                     ),
                 ],
+                total_transcript_items: 5,
+                earliest_loaded_seq: None,
+                has_older_history: false,
+                transcript_loaded: true,
             },
             ThreadSummary {
                 id: "thr-completed-tokens".into(),
                 workspace_id: "ws-workbench".into(),
                 title: "M0 骨架：三栏纸面与深浅青碧令牌".into(),
                 harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::Completed,
                 updated_label: "28 分钟前".into(),
+                updated_at_ms: 1_700_000_040_000,
                 turn_metrics: TurnMetrics {
                     elapsed_secs: Some(47),
                     context_used_tokens: Some(18_200),
@@ -728,16 +946,24 @@ impl WorkbenchStore {
                         false,
                     ),
                 ],
+                total_transcript_items: 2,
+                earliest_loaded_seq: None,
+                has_older_history: false,
+                transcript_loaded: true,
             },
             ThreadSummary {
                 id: "thr-codex-rpc".into(),
                 workspace_id: "ws-codex-lab".into(),
                 title: "对齐 app-server 双向审批协议 Schema".into(),
                 harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::Running {
                     action_summary: "读取 codex app-server generate-json-schema 导出定义".into(),
                 },
                 updated_label: "14 分钟前".into(),
+                updated_at_ms: 1_700_000_030_000,
                 turn_metrics: TurnMetrics {
                     elapsed_secs: Some(9),
                     context_used_tokens: Some(11_800),
@@ -758,14 +984,22 @@ impl WorkbenchStore {
                         false,
                     ),
                 ],
+                total_transcript_items: 2,
+                earliest_loaded_seq: None,
+                has_older_history: false,
+                transcript_loaded: true,
             },
             ThreadSummary {
                 id: "thr-codex-job".into(),
                 workspace_id: "ws-codex-lab".into(),
                 title: "Windows Job Object 进程树回收校验".into(),
                 harness: HarnessKind::Pi,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::Completed,
                 updated_label: "1 小时前".into(),
+                updated_at_ms: 1_700_000_020_000,
                 turn_metrics: TurnMetrics::empty(),
                 pending_interactions: Vec::new(),
                 archived_history_pages: Vec::new(),
@@ -775,14 +1009,22 @@ impl WorkbenchStore {
                     "12:55",
                     false,
                 )],
+                total_transcript_items: 1,
+                earliest_loaded_seq: None,
+                has_older_history: false,
+                transcript_loaded: true,
             },
             ThreadSummary {
                 id: "thr-ime-dpi".into(),
                 workspace_id: "ws-ime-sandbox".into(),
                 title: "微软拼音候选框定位与 125% DPI 标题栏检查".into(),
                 harness: HarnessKind::Agy,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::NeedsAttention,
                 updated_label: "2 小时前".into(),
+                updated_at_ms: 1_700_000_010_000,
                 turn_metrics: TurnMetrics {
                     elapsed_secs: Some(23),
                     context_used_tokens: None,
@@ -833,6 +1075,10 @@ impl WorkbenchStore {
                         },
                     ),
                 ],
+                total_transcript_items: 3,
+                earliest_loaded_seq: None,
+                has_older_history: false,
+                transcript_loaded: true,
             },
         ];
 
@@ -852,6 +1098,13 @@ impl WorkbenchStore {
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
+            persistence_backed: false,
+            sqlite_search_result_ids: None,
+            search_page: 0,
+            search_total_matches: 0,
+            search_has_more: false,
+            payload_blob_metas: BTreeMap::new(),
+            payload_slices: BTreeMap::new(),
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -906,6 +1159,9 @@ impl WorkbenchStore {
     pub fn select_model(&mut self, model_id: &str) -> bool {
         if self.available_models.iter().any(|m| m.id == model_id) {
             self.selected_model_id = model_id.to_string();
+            if let Some(thread) = self.active_thread_mut() {
+                thread.model_id = Some(model_id.to_string());
+            }
             true
         } else {
             false
@@ -921,17 +1177,28 @@ impl WorkbenchStore {
             .iter()
             .position(|m| m.id == self.selected_model_id)
             .map_or(0, |idx| (idx + 1) % self.available_models.len());
-        self.selected_model_id = self.available_models[next_idx].id.clone();
+        let next_id = self.available_models[next_idx].id.clone();
+        self.selected_model_id = next_id.clone();
+        if let Some(thread) = self.active_thread_mut() {
+            thread.model_id = Some(next_id);
+        }
         self.available_models.get(next_idx)
     }
 
     pub fn set_thinking_level(&mut self, level: ThinkingLevel) {
         self.thinking_level = level;
+        if let Some(thread) = self.active_thread_mut() {
+            thread.thinking_level = Some(level);
+        }
     }
 
     pub fn cycle_thinking_level(&mut self) -> ThinkingLevel {
         self.thinking_level = self.thinking_level.next();
-        self.thinking_level
+        let next = self.thinking_level;
+        if let Some(thread) = self.active_thread_mut() {
+            thread.thinking_level = Some(next);
+        }
+        next
     }
 
     /// Returns truthful turn metrics for the active thread, or all-`None` in empty state.
@@ -1070,7 +1337,33 @@ impl WorkbenchStore {
     }
 
     /// Groups threads matching `self.filter` under their local workspace directories.
+    ///
+    /// When `sqlite_search_result_ids` is populated (SQLite persistence mode), preserves the
+    /// authoritative paginated result set returned by SQLite while grouping under workspaces.
     pub fn filtered_workspace_groups(&self) -> Vec<WorkspaceThreadGroup<'_>> {
+        if let Some(ref matched_ids) = self.sqlite_search_result_ids {
+            let matched_set: BTreeSet<&str> = matched_ids.iter().map(String::as_str).collect();
+            return self
+                .workspaces
+                .iter()
+                .filter_map(|workspace| {
+                    let threads: Vec<&ThreadSummary> = matched_ids
+                        .iter()
+                        .filter_map(|id| self.threads.iter().find(|t| t.id == *id))
+                        .filter(|t| {
+                            t.workspace_id == workspace.id
+                                && matched_set.contains(t.id.as_str())
+                        })
+                        .collect();
+                    if threads.is_empty() {
+                        None
+                    } else {
+                        Some(WorkspaceThreadGroup { workspace, threads })
+                    }
+                })
+                .collect();
+        }
+
         self.workspaces
             .iter()
             .filter_map(|workspace| {
@@ -1118,15 +1411,23 @@ impl WorkbenchStore {
         self.active_thread_id = None;
         self.focused_interaction_id = None;
         self.nav_tab = SidebarNavTab::Threads;
+        if self.persistence_backed {
+            self.evict_inactive_thread_caches(None);
+        }
     }
 
     /// Activates an existing thread and optionally records a pending interaction target
     /// (for inbox jump -> scroll/highlight into the approval or question card).
+    ///
+    /// In persistence-backed mode, immediately evicts resident transcripts & Diff caches of
+    /// all inactive threads so memory does not grow across repeated thread switches.
     pub fn select_thread(&mut self, thread_id: &str, focus_interaction_id: Option<&str>) -> bool {
         let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) else {
             return false;
         };
         let workspace_id = thread.workspace_id.clone();
+        let saved_model_id = thread.model_id.clone();
+        let saved_thinking = thread.thinking_level;
         let resolved_focus = focus_interaction_id.map(str::to_string).or_else(|| {
             if self.filter.inbox_only {
                 thread.first_pending_interaction().map(|p| p.id.clone())
@@ -1138,7 +1439,420 @@ impl WorkbenchStore {
         self.active_workspace_id = workspace_id;
         self.active_thread_id = Some(thread_id.to_string());
         self.focused_interaction_id = resolved_focus;
+        if let Some(model_id) = saved_model_id
+            && self.available_models.iter().any(|m| m.id == model_id)
+        {
+            self.selected_model_id = model_id;
+        }
+        if let Some(level) = saved_thinking {
+            self.thinking_level = level;
+        }
+        if self.persistence_backed {
+            self.evict_inactive_thread_caches(Some(thread_id));
+        }
         true
+    }
+
+    /// Explicitly releases resident transcript items, archived history pages, embedded Diffs,
+    /// and cached payload slices for every thread except `keep_thread_id` (M1-02 memory bound).
+    ///
+    /// Lightweight `ThreadSummary` index metadata (ID, title, workspace, status, pending count,
+    /// `native_session_id`, model/thinking config, `total_transcript_items`) stays intact so the
+    /// sidebar remains complete and switching back triggers an on-demand tail page load from SQLite.
+    pub fn evict_inactive_thread_caches(
+        &mut self,
+        keep_thread_id: Option<&str>,
+    ) -> CacheEvictionStats {
+        let mut stats = CacheEvictionStats::default();
+        for thread in &mut self.threads {
+            if keep_thread_id == Some(thread.id.as_str()) {
+                continue;
+            }
+            if thread.transcript.is_empty()
+                && thread.archived_history_pages.is_empty()
+                && !thread.transcript_loaded
+            {
+                continue;
+            }
+            let (items, diffs) = thread.evict_cached_view_data();
+            stats.evicted_threads += 1;
+            stats.evicted_items += items;
+            stats.evicted_diff_files += diffs;
+        }
+
+        let before_slices = self.payload_slices.len();
+        self.payload_slices
+            .retain(|_, slice| keep_thread_id == Some(slice.thread_id.as_str()));
+        stats.evicted_payload_slices = before_slices.saturating_sub(self.payload_slices.len());
+
+        self.payload_blob_metas
+            .retain(|_, meta| keep_thread_id == Some(meta.thread_id.as_str()));
+
+        stats
+    }
+
+    pub fn payload_blob_meta(&self, item_id: &str) -> Option<&PayloadBlobMeta> {
+        self.payload_blob_metas.get(item_id)
+    }
+
+    pub fn has_unloaded_payload_blob(&self, item_id: &str) -> bool {
+        self.payload_blob_metas.contains_key(item_id) && !self.payload_slices.contains_key(item_id)
+    }
+
+    /// Hydrates cold-start workspaces, first page of lightweight thread summaries, and drafts
+    /// loaded asynchronously from SQLite (zero transcript items loaded).
+    pub fn apply_initial_snapshot(&mut self, snapshot: InitialStoreSnapshot) {
+        self.persistence_backed = true;
+        self.workspaces = snapshot.projects;
+        if self.active_workspace_id.is_empty()
+            || !self
+                .workspaces
+                .iter()
+                .any(|w| w.id == self.active_workspace_id)
+        {
+            self.active_workspace_id = self
+                .workspaces
+                .first()
+                .map(|w| w.id.clone())
+                .unwrap_or_default();
+        }
+        self.drafts = snapshot.drafts;
+        self.apply_search_page(snapshot.threads_page, false);
+    }
+
+    /// Applies one page of SQLite thread title/inbox search results without discarding the
+    /// currently open thread's resident transcript.
+    pub fn apply_search_page(&mut self, page: ThreadSearchPage, append: bool) {
+        let mut next_ids = if append {
+            self.sqlite_search_result_ids.clone().unwrap_or_default()
+        } else {
+            Vec::with_capacity(page.threads.len())
+        };
+
+        for summary in page.threads {
+            let id = summary.id.clone();
+            if !next_ids.contains(&id) {
+                next_ids.push(id.clone());
+            }
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == id) {
+                let keep_loaded = self.active_thread_id.as_deref() == Some(id.as_str())
+                    && existing.transcript_loaded;
+                existing.workspace_id = summary.workspace_id;
+                existing.title = summary.title;
+                existing.harness = summary.harness;
+                existing.native_session_id = summary.native_session_id;
+                existing.model_id = summary.model_id;
+                existing.thinking_level = summary.thinking_level;
+                existing.state = summary.state;
+                existing.updated_label = summary.updated_label;
+                existing.updated_at_ms = summary.updated_at_ms;
+                existing.turn_metrics = summary.turn_metrics;
+                existing.pending_interactions = summary.pending_interactions;
+                existing.total_transcript_items = summary.total_transcript_items;
+                if !keep_loaded {
+                    existing.has_older_history = summary.has_older_history;
+                }
+            } else {
+                self.threads.push(summary);
+            }
+        }
+
+        // Prune stale inactive index rows that are no longer in the current search result set
+        // when starting a fresh page-0 query (preserving the active thread if any).
+        if !append {
+            let active_id = self.active_thread_id.clone();
+            let keep_set: BTreeSet<&str> = next_ids.iter().map(String::as_str).collect();
+            self.threads.retain(|t| {
+                keep_set.contains(t.id.as_str()) || active_id.as_deref() == Some(t.id.as_str())
+            });
+        }
+
+        self.threads
+            .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+        self.sqlite_search_result_ids = Some(next_ids);
+        self.search_page = page.page;
+        self.search_total_matches = page.total_matches;
+        self.search_has_more = page.has_more;
+    }
+
+    /// Applies an opened/registered workspace returned by `CoreRuntime`.
+    pub fn apply_workspace_opened(
+        &mut self,
+        project: WorkspaceProject,
+        all_projects: Vec<WorkspaceProject>,
+    ) {
+        self.workspaces = all_projects;
+        self.active_workspace_id = project.id;
+    }
+
+    /// Applies a newly selected thread's SQLite tail page, evicting all inactive thread caches first.
+    pub fn apply_thread_tail_page(
+        &mut self,
+        mut thread_meta: ThreadSummary,
+        tail_page: TranscriptPage,
+        draft: Option<String>,
+    ) -> CacheEvictionStats {
+        let thread_id = thread_meta.id.clone();
+        let eviction = self.evict_inactive_thread_caches(Some(&thread_id));
+
+        thread_meta.transcript = tail_page.items.into_iter().map(|s| s.item).collect();
+        thread_meta.archived_history_pages.clear();
+        thread_meta.total_transcript_items = tail_page.total_items;
+        thread_meta.earliest_loaded_seq = tail_page.earliest_seq;
+        thread_meta.has_older_history = tail_page.has_more;
+        thread_meta.transcript_loaded = true;
+
+        let saved_model_id = thread_meta.model_id.clone();
+        let saved_thinking = thread_meta.thinking_level;
+        let workspace_id = thread_meta.workspace_id.clone();
+
+        for meta in tail_page.payload_blobs {
+            self.payload_blob_metas.insert(meta.item_id.clone(), meta);
+        }
+
+        if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            *existing = thread_meta;
+        } else {
+            self.threads.insert(0, thread_meta);
+        }
+
+        self.active_workspace_id = workspace_id;
+        self.active_thread_id = Some(thread_id.clone());
+        if let Some(model_id) = saved_model_id
+            && self.available_models.iter().any(|m| m.id == model_id)
+        {
+            self.selected_model_id = model_id;
+        }
+        if let Some(level) = saved_thinking {
+            self.thinking_level = level;
+        }
+        if let Some(text) = draft {
+            self.set_draft(Some(&thread_id), text);
+        } else {
+            self.set_draft(Some(&thread_id), String::new());
+        }
+
+        eviction
+    }
+
+    /// Prepends an older SQLite transcript page (loaded via `before_seq`) into `thread_id`.
+    ///
+    /// Returns the number of newly prepended items.
+    pub fn apply_older_transcript_page(&mut self, page: TranscriptPage) -> usize {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == page.thread_id) else {
+            return 0;
+        };
+        let existing_ids: BTreeSet<String> = thread
+            .transcript
+            .iter()
+            .map(|item| item.id().to_string())
+            .collect();
+        let older_items: Vec<TranscriptItem> = page
+            .items
+            .into_iter()
+            .map(|s| s.item)
+            .filter(|item| !existing_ids.contains(item.id()))
+            .collect();
+        let count = older_items.len();
+        if count > 0 {
+            thread.transcript.splice(0..0, older_items);
+        }
+        if let Some(seq) = page.earliest_seq {
+            thread.earliest_loaded_seq = Some(
+                thread
+                    .earliest_loaded_seq
+                    .map_or(seq, |prev| prev.min(seq)),
+            );
+        }
+        thread.total_transcript_items = page.total_items;
+        thread.has_older_history = page.has_more;
+
+        for meta in page.payload_blobs {
+            self.payload_blob_metas.insert(meta.item_id.clone(), meta);
+        }
+        count
+    }
+
+    /// Caches an on-demand [`PayloadSlice`] and injects its text/Diff into the matching resident
+    /// tool call card if loaded, returning the transcript row index to remeasure.
+    pub fn apply_payload_slice(&mut self, slice: PayloadSlice) -> Option<usize> {
+        let thread_id = slice.thread_id.clone();
+        let item_id = slice.item_id.clone();
+        let mut remeasure_idx = None;
+
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            for (idx, item) in thread.transcript.iter_mut().enumerate() {
+                if let TranscriptItem::ToolCall(record) = item
+                    && record.id == item_id
+                {
+                    record.apply_payload_slice(&slice);
+                    remeasure_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+
+        self.payload_slices.insert(item_id, slice);
+        remeasure_idx
+    }
+
+    /// Applies a persisted prompt submission returned by `CoreRuntime`.
+    pub fn apply_prompt_submitted(
+        &mut self,
+        mut thread_meta: ThreadSummary,
+        user_item: SequencedTranscriptItem,
+        created_new_thread: bool,
+    ) -> Option<usize> {
+        let thread_id = thread_meta.id.clone();
+        if created_new_thread {
+            self.evict_inactive_thread_caches(Some(&thread_id));
+            thread_meta.transcript = vec![user_item.item];
+            thread_meta.total_transcript_items = 1;
+            thread_meta.earliest_loaded_seq = Some(user_item.item_seq);
+            thread_meta.has_older_history = false;
+            thread_meta.transcript_loaded = true;
+            self.threads.retain(|t| t.id != thread_id);
+            self.threads.insert(0, thread_meta);
+            if let Some(ref mut ids) = self.sqlite_search_result_ids {
+                ids.retain(|id| id != &thread_id);
+                ids.insert(0, thread_id.clone());
+            }
+            self.active_thread_id = Some(thread_id);
+            self.focused_interaction_id = None;
+            self.filter.inbox_only = false;
+            self.nav_tab = SidebarNavTab::Threads;
+            self.drafts.remove(&None);
+            return Some(0);
+        }
+
+        self.drafts.remove(&Some(thread_id.clone()));
+        if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            existing.state = thread_meta.state;
+            existing.updated_label = thread_meta.updated_label;
+            existing.updated_at_ms = thread_meta.updated_at_ms;
+            existing.turn_metrics = thread_meta.turn_metrics;
+            existing.total_transcript_items = thread_meta.total_transcript_items;
+            if existing
+                .transcript
+                .last()
+                .is_none_or(|last| last.id() != user_item.item.id())
+            {
+                existing.transcript.push(user_item.item);
+            }
+            if existing.earliest_loaded_seq.is_none() {
+                existing.earliest_loaded_seq = Some(user_item.item_seq);
+            }
+            existing.transcript_loaded = true;
+            return existing.transcript.len().checked_sub(1);
+        }
+
+        None
+    }
+
+    /// Applies a persisted `StopTurn` result from `CoreRuntime`.
+    pub fn apply_turn_stopped(
+        &mut self,
+        updated_thread: ThreadSummary,
+        notice_item: SequencedTranscriptItem,
+    ) -> Option<(usize, Vec<usize>)> {
+        let thread = self
+            .threads
+            .iter_mut()
+            .find(|t| t.id == updated_thread.id)?;
+        let mut interrupted_tools = Vec::new();
+        for (idx, item) in thread.transcript.iter_mut().enumerate() {
+            match item {
+                TranscriptItem::AssistantMessage {
+                    is_streaming: true, ..
+                } => item.finish_streaming(),
+                TranscriptItem::ToolCall(rec) if rec.status == ToolStatus::Running => {
+                    rec.status = ToolStatus::Failed;
+                    interrupted_tools.push(idx);
+                }
+                _ => {}
+            }
+        }
+        thread.state = updated_thread.state;
+        thread.updated_label = updated_thread.updated_label;
+        thread.updated_at_ms = updated_thread.updated_at_ms;
+        thread.total_transcript_items = updated_thread.total_transcript_items;
+        let notice_index = thread.transcript.len();
+        if thread
+            .transcript
+            .last()
+            .is_none_or(|last| last.id() != notice_item.item.id())
+        {
+            thread.transcript.push(notice_item.item);
+            Some((notice_index, interrupted_tools))
+        } else {
+            Some((notice_index.saturating_sub(1), interrupted_tools))
+        }
+    }
+
+    /// Applies an interaction resolution (approval/question/cancel) persisted by `CoreRuntime`.
+    pub fn apply_interaction_resolved(
+        &mut self,
+        updated_thread: ThreadSummary,
+        interaction_id: &str,
+        resolution: InteractionResolution,
+    ) -> Option<usize> {
+        let thread = self
+            .threads
+            .iter_mut()
+            .find(|t| t.id == updated_thread.id)?;
+        thread.state = updated_thread.state;
+        thread.updated_label = updated_thread.updated_label;
+        thread.updated_at_ms = updated_thread.updated_at_ms;
+        thread.pending_interactions = updated_thread.pending_interactions;
+
+        let mut row_idx = None;
+        for (idx, item) in thread.transcript.iter_mut().enumerate() {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+            {
+                card.resolution = Some(resolution);
+                row_idx = Some(idx);
+                break;
+            }
+        }
+        if self.focused_interaction_id.as_deref() == Some(interaction_id) {
+            self.focused_interaction_id = None;
+        }
+        row_idx
+    }
+
+    /// Updates a thread's saved model/thinking config after confirmation from `CoreRuntime`.
+    pub fn apply_thread_config_updated(
+        &mut self,
+        thread_id: &str,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+    ) {
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            thread.model_id = model_id.clone();
+            thread.thinking_level = thinking_level;
+        }
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            if let Some(m) = model_id
+                && self.available_models.iter().any(|opt| opt.id == m)
+            {
+                self.selected_model_id = m;
+            }
+            if let Some(level) = thinking_level {
+                self.thinking_level = level;
+            }
+        }
+    }
+
+    /// Updates a thread's `native_session_id` after confirmation from `CoreRuntime`.
+    pub fn apply_native_session_updated(
+        &mut self,
+        thread_id: &str,
+        native_session_id: Option<String>,
+    ) {
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            thread.native_session_id = native_session_id;
+        }
     }
 
     pub fn select_workspace(&mut self, workspace_id: &str) -> bool {
@@ -1513,10 +2227,14 @@ impl WorkbenchStore {
             workspace_id: self.active_workspace_id.clone(),
             title,
             harness,
+            native_session_id: None,
+            model_id: Some(self.selected_model_id.clone()),
+            thinking_level: Some(self.thinking_level),
             state: ThreadRunState::Running {
                 action_summary: format!("已创建会话，准备派发给 {}…", harness.label()),
             },
             updated_label: "刚刚".into(),
+            updated_at_ms: 0,
             turn_metrics: TurnMetrics {
                 elapsed_secs: Some(0),
                 context_used_tokens: None,
@@ -1529,6 +2247,10 @@ impl WorkbenchStore {
                 "刚刚",
             )],
             archived_history_pages: Vec::new(),
+            total_transcript_items: 1,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: true,
         };
 
         self.threads.insert(0, new_thread);
@@ -2124,5 +2846,91 @@ mod tests {
         let empty = WorkbenchStore::empty_state();
         assert!(empty.is_empty_state());
         assert_eq!(empty.active_turn_metrics(), TurnMetrics::empty());
+    }
+
+    #[test]
+    fn evict_inactive_thread_caches_releases_transcripts_diffs_and_payload_slices_on_switch() {
+        let mut store = WorkbenchStore::with_demo_data();
+        store.persistence_backed = true;
+        store.payload_blob_metas.insert(
+            "tool-2".into(),
+            PayloadBlobMeta {
+                item_id: "tool-2".into(),
+                thread_id: "thr-m0-layout".into(),
+                kind: PayloadBlobKind::UnifiedDiff,
+                byte_len: 16_384,
+                line_count: 420,
+            },
+        );
+        store.payload_slices.insert(
+            "tool-2".into(),
+            PayloadSlice {
+                item_id: "tool-2".into(),
+                thread_id: "thr-m0-layout".into(),
+                kind: PayloadBlobKind::UnifiedDiff,
+                content: "@@ -1,1 +1,2 @@\n line\n+added".into(),
+                range: PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 4096,
+                },
+                next_cursor: 28,
+                total_bytes: 16_384,
+                total_lines: 420,
+                has_more: true,
+            },
+        );
+
+        let before_items = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-m0-layout")
+            .unwrap()
+            .transcript
+            .len();
+        assert!(before_items > 0);
+        assert!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-m0-layout")
+                .unwrap()
+                .cached_diff_file_count()
+                > 0
+        );
+
+        // Switching to `thr-completed-tokens` in persistence-backed mode evicts all inactive caches.
+        assert!(store.select_thread("thr-completed-tokens", None));
+
+        let active = store.active_thread().unwrap();
+        assert_eq!(active.id, "thr-completed-tokens");
+        assert!(!active.transcript.is_empty());
+
+        // Previously active `thr-m0-layout` has all transcript items, archived pages, diffs, and payload slices freed,
+        // while lightweight index metadata remains intact for sidebar rendering & SQLite reload.
+        let evicted = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-m0-layout")
+            .unwrap();
+        assert!(evicted.transcript.is_empty());
+        assert_eq!(evicted.transcript.capacity(), 0);
+        assert!(evicted.archived_history_pages.is_empty());
+        assert_eq!(evicted.cached_diff_file_count(), 0);
+        assert!(!evicted.transcript_loaded);
+        assert!(evicted.has_older_history);
+        assert_eq!(evicted.title, "M0 工具卡、内联交互与虚拟化转录");
+        assert!(evicted.total_transcript_items >= before_items);
+        assert!(store.payload_slices.is_empty());
+        assert!(store.payload_blob_metas.is_empty());
+
+        // Switching to empty state evicts the remaining active thread cache too.
+        store.start_new_thread(None);
+        assert!(store.is_empty_state());
+        assert!(
+            store
+                .threads
+                .iter()
+                .all(|t| t.transcript.is_empty() && !t.transcript_loaded)
+        );
     }
 }

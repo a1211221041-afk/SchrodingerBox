@@ -3,8 +3,10 @@
 //! Keeps layout geometry, theme token tables, and future persistence/protocol
 //! logic strictly decoupled from the GPUI presentation layer.
 
+pub mod command;
 pub mod layout;
 pub mod model;
 pub mod process;
 pub mod replay;
+pub mod store;
 pub mod theme;

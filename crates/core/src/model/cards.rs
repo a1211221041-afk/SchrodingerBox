@@ -4,12 +4,118 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::theme::ToolCategory;
 
 use super::PendingInteractionKind;
 
+pub(crate) mod tool_category_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::theme::ToolCategory;
+
+    pub fn serialize<S>(category: &ToolCategory, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let code = match category {
+            ToolCategory::Read => "read",
+            ToolCategory::Edit => "edit",
+            ToolCategory::Exec => "exec",
+            ToolCategory::Web => "web",
+            ToolCategory::Agent => "agent",
+        };
+        serializer.serialize_str(code)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<ToolCategory, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let code = String::deserialize(deserializer)?;
+        match code.as_str() {
+            "read" => Ok(ToolCategory::Read),
+            "edit" => Ok(ToolCategory::Edit),
+            "exec" => Ok(ToolCategory::Exec),
+            "web" => Ok(ToolCategory::Web),
+            "agent" => Ok(ToolCategory::Agent),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown ToolCategory '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Classification of a large payload stored out-of-line in SQLite `payload_blobs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PayloadBlobKind {
+    CommandOutput,
+    UnifiedDiff,
+    ReadPreview,
+    TextDetail,
+}
+
+impl PayloadBlobKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::CommandOutput => "command_output",
+            Self::UnifiedDiff => "unified_diff",
+            Self::ReadPreview => "read_preview",
+            Self::TextDetail => "text_detail",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "command_output" => Some(Self::CommandOutput),
+            "unified_diff" => Some(Self::UnifiedDiff),
+            "read_preview" => Some(Self::ReadPreview),
+            "text_detail" => Some(Self::TextDetail),
+            _ => None,
+        }
+    }
+}
+
+/// Lightweight metadata describing an out-of-line large payload blob in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadBlobMeta {
+    pub item_id: String,
+    pub thread_id: String,
+    pub kind: PayloadBlobKind,
+    pub byte_len: usize,
+    pub line_count: usize,
+}
+
+/// On-demand slice specification for reading a portion of a large command output or unified Diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PayloadSliceRange {
+    /// Byte range `[offset, offset + limit)` snapped to valid UTF-8 character boundaries.
+    Bytes { offset: usize, limit: usize },
+    /// 0-indexed line range `[start_line, start_line + line_count)`.
+    Lines {
+        start_line: usize,
+        line_count: usize,
+    },
+}
+
+/// One slice returned on demand from SQLite `payload_blobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadSlice {
+    pub item_id: String,
+    pub thread_id: String,
+    pub kind: PayloadBlobKind,
+    pub content: String,
+    pub range: PayloadSliceRange,
+    /// Next byte offset (for `Bytes`) or next 0-based line index (for `Lines`).
+    pub next_cursor: usize,
+    pub total_bytes: usize,
+    pub total_lines: usize,
+    pub has_more: bool,
+}
+
 /// Execution lifecycle state of a single tool invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStatus {
     Running,
     Succeeded,
@@ -39,7 +145,7 @@ impl ToolStatus {
 }
 
 /// Line classification inside a unified diff hunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffLineKind {
     Context,
     Added,
@@ -47,7 +153,7 @@ pub enum DiffLineKind {
 }
 
 /// One rendered line inside a [`DiffHunk`], preserving original old/new line numbers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub old_line: Option<u32>,
@@ -56,14 +162,14 @@ pub struct DiffLine {
 }
 
 /// A contiguous hunk (`@@ -a,b +c,d @@`) inside a [`UnifiedDiffFile`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffHunk {
     pub header: String,
     pub lines: Vec<DiffLine>,
 }
 
 /// Structured unified diff for a single workspace file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnifiedDiffFile {
     pub path: String,
     pub hunks: Vec<DiffHunk>,
@@ -189,7 +295,7 @@ fn parse_hunk_start_lines(header: &str) -> Option<(u32, u32)> {
 }
 
 /// Structured detail payload revealed when a [`ToolCallRecord`] is expanded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolPayload {
     Command {
         command: String,
@@ -211,9 +317,10 @@ pub enum ToolPayload {
 }
 
 /// Complete record for one rounded tool call card in the conversation transcript (M0-08).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallRecord {
     pub id: String,
+    #[serde(with = "tool_category_serde")]
     pub category: ToolCategory,
     pub tool_name: String,
     pub summary: String,
@@ -262,6 +369,62 @@ impl ToolCallRecord {
         self.expanded = !self.expanded;
         self.expanded
     }
+
+    /// Applies an on-demand [`PayloadSlice`] fetched from SQLite into this tool card's display payload.
+    pub fn apply_payload_slice(&mut self, slice: &PayloadSlice) {
+        let append = match slice.range {
+            PayloadSliceRange::Bytes { offset, .. } => offset > 0,
+            PayloadSliceRange::Lines { start_line, .. } => start_line > 0,
+        };
+        match (&mut self.payload, slice.kind) {
+            (ToolPayload::Command { output, .. }, PayloadBlobKind::CommandOutput) => {
+                if append && !output.is_empty() {
+                    output.push_str(&slice.content);
+                } else {
+                    *output = slice.content.clone();
+                }
+            }
+            (ToolPayload::ReadResult { preview, .. }, PayloadBlobKind::ReadPreview) => {
+                if append && !preview.is_empty() {
+                    preview.push_str(&slice.content);
+                } else {
+                    *preview = slice.content.clone();
+                }
+            }
+            (ToolPayload::Text { detail }, PayloadBlobKind::TextDetail) => {
+                if append && !detail.is_empty() {
+                    detail.push_str(&slice.content);
+                } else {
+                    *detail = slice.content.clone();
+                }
+            }
+            (ToolPayload::Diff { files }, PayloadBlobKind::UnifiedDiff) => {
+                if let Ok(parsed_files) = serde_json::from_str::<Vec<UnifiedDiffFile>>(&slice.content)
+                {
+                    *files = parsed_files;
+                } else {
+                    let path = files
+                        .first()
+                        .map(|f| f.path.clone())
+                        .unwrap_or_else(|| self.summary.clone());
+                    let confirmed = files.first().is_none_or(|f| f.confirmed);
+                    let parsed = UnifiedDiffFile::from_unified_diff(path, &slice.content, confirmed);
+                    if append {
+                        if let Some(first) = files.first_mut() {
+                            first.hunks.extend(parsed.hunks);
+                            first.additions += parsed.additions;
+                            first.deletions += parsed.deletions;
+                        } else {
+                            files.push(parsed);
+                        }
+                    } else {
+                        *files = vec![parsed];
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Aggregates confirmed file diffs across a sequence of [`ToolCallRecord`]s grouped by file path.
@@ -302,7 +465,7 @@ pub fn aggregate_confirmed_file_changes<'a>(
 }
 
 /// Target kind of an inline approval card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalTargetKind {
     Command,
     FileChange,
@@ -318,7 +481,7 @@ impl ApprovalTargetKind {
 }
 
 /// Structured details for a command or file-change approval request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalDetail {
     pub target: ApprovalTargetKind,
     pub command: Option<String>,
@@ -328,7 +491,7 @@ pub struct ApprovalDetail {
 }
 
 /// Selectable option inside a structured question card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
@@ -336,7 +499,7 @@ pub struct QuestionOption {
 }
 
 /// Structured question fields (single-select or multi-select + optional custom text input).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionDetail {
     pub prompt: String,
     pub multi_select: bool,
@@ -361,14 +524,14 @@ impl QuestionDetail {
 }
 
 /// Payload distinguishing approval vs structured question interaction cards.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InteractionPayload {
     Approval(ApprovalDetail),
     Question(QuestionDetail),
 }
 
 /// Final, immutable audit outcome recorded directly on an [`InteractionCard`] once resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InteractionResolution {
     Approved {
         note: Option<String>,
@@ -443,7 +606,7 @@ impl InteractionResolution {
 }
 
 /// Interactive inline approval or structured question card embedded in a thread transcript (M0-09).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteractionCard {
     pub id: String,
     pub related_tool_id: Option<String>,

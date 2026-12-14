@@ -14,12 +14,16 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
+use workbench_core::command::{
+    CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, EventSeqGuard, UiCommand,
+};
 use workbench_core::layout::{
     LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
 use workbench_core::model::{
-    ComposerEnterAction, InteractionPayload, SelectionBlockKey, SidebarNavTab, StreamBatchFlush,
-    ThinkingLevel, TranscriptItem, TranscriptSelection, WorkbenchStore,
+    ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
+    HarnessKind, InteractionPayload, PayloadSliceRange, SelectionBlockKey, SidebarNavTab,
+    StreamBatchFlush, ThinkingLevel, TranscriptItem, TranscriptSelection, WorkbenchStore,
     decide_composer_enter_action,
 };
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
@@ -36,6 +40,9 @@ use crate::window::LaunchConfig;
 
 const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const SEARCH_QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
+const INITIAL_PAYLOAD_CHUNK_BYTES: usize = 32 * 1024;
 
 struct TabSlideAnim {
     from: f32,
@@ -79,6 +86,14 @@ pub struct WorkbenchShell {
     layout: LayoutState,
     store: WorkbenchStore,
     transcript: TranscriptController,
+    core_handle: Option<CoreHandle>,
+    event_seq_guard: EventSeqGuard,
+    _core_event_task: Option<Task<()>>,
+    draft_save_task: Option<Task<()>>,
+    pending_draft_flush: Option<(String, String)>,
+    search_debounce_task: Option<Task<()>>,
+    pending_history_anchor: Option<(String, Option<(String, f32)>)>,
+    last_core_error: Option<String>,
     search_input: Entity<InputState>,
     workspace_path_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
@@ -107,7 +122,15 @@ impl WorkbenchShell {
             .or_else(|| automation.scenario.default_right_panel_override());
         layout.right_panel_tab = config.initial_tab;
 
-        let mut store = automation.scenario.build_store();
+        let (mut store, core_handle) = if let Some(db_path) = automation.resolved_db_path() {
+            let handle = CoreRuntime::spawn_file(db_path, CoreRuntimeConfig::default());
+            let _ = handle.try_send(UiCommand::LoadInitialState {
+                thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+            });
+            (WorkbenchStore::empty_for_persistence(), Some(handle))
+        } else {
+            (automation.scenario.build_store(), None)
+        };
         // Sample real Windows Private Working Set on startup (zero subprocesses).
         if let Ok(sample) = sample_current_process_memory() {
             store
@@ -147,8 +170,7 @@ impl WorkbenchShell {
             cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = state.read(cx).value().to_string();
-                    this.store.set_search_query(query);
-                    cx.notify();
+                    this.on_search_query_changed(query, cx);
                 }
             }),
             cx.subscribe_in(
@@ -168,9 +190,7 @@ impl WorkbenchShell {
                 |this, state, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         let text = state.read(cx).value().to_string();
-                        let active_id = this.store.active_thread_id.clone();
-                        this.store.set_draft(active_id.as_deref(), text);
-                        cx.notify();
+                        this.on_composer_draft_changed(text, cx);
                     }
                     InputEvent::PressEnter { shift, .. } => {
                         let snapshot = state.read(cx);
@@ -260,11 +280,38 @@ impl WorkbenchShell {
             }))
         };
 
+        // Event-driven async bridge consuming CoreRuntime SequencedEvents with zero idle polling.
+        let core_event_task = core_handle.as_ref().map(|handle| {
+            let rx = handle.clone_receiver();
+            cx.spawn_in(window, async move |weak, cx| {
+                while let Some(first) = rx.recv_async().await {
+                    let mut batch = Vec::with_capacity(8);
+                    batch.push(first);
+                    batch.extend(rx.drain_ready());
+
+                    let alive = weak.update_in(cx, |this, window, cx| {
+                        this.apply_sequenced_event_batch(batch, window, cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            })
+        });
+
         let mut shell = Self {
             theme_mode: config.theme,
             layout,
             store,
             transcript,
+            core_handle,
+            event_seq_guard: EventSeqGuard::new(),
+            _core_event_task: core_event_task,
+            draft_save_task: None,
+            pending_draft_flush: None,
+            search_debounce_task: None,
+            pending_history_anchor: None,
+            last_core_error: None,
             search_input,
             workspace_path_input,
             composer_textarea,
@@ -320,6 +367,359 @@ impl WorkbenchShell {
 
     pub fn question_input_for(&self, interaction_id: &str) -> Option<Entity<InputState>> {
         self.question_inputs.get(interaction_id).cloned()
+    }
+
+    fn dispatch_core_command(&mut self, cmd: UiCommand) {
+        if let Some(ref core) = self.core_handle
+            && let Err(err) = core.try_send(cmd)
+        {
+            self.last_core_error = Some(err.to_string());
+        }
+    }
+
+    fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        let active_id = self.store.active_thread_id.clone();
+        if self.store.draft_for(active_id.as_deref()) == text {
+            return;
+        }
+        self.store.set_draft(active_id.as_deref(), text.clone());
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(active_id.as_deref(), text, cx);
+        }
+        cx.notify();
+    }
+
+    fn schedule_draft_save(
+        &mut self,
+        thread_id: Option<&str>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = thread_id.unwrap_or("").to_string();
+        self.pending_draft_flush = Some((key, text));
+        self.draft_save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
+            let _ = weak.update(cx, |this, _| {
+                this.flush_pending_draft_save();
+            });
+        }));
+    }
+
+    fn flush_pending_draft_save(&mut self) {
+        self.draft_save_task = None;
+        if let Some((thread_id_or_empty, text)) = self.pending_draft_flush.take() {
+            self.dispatch_core_command(UiCommand::SaveDraft {
+                thread_id_or_empty,
+                text,
+            });
+        }
+    }
+
+    fn on_search_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.store.set_search_query(query.clone());
+        if self.core_handle.is_some() {
+            let inbox_only = self.store.filter.inbox_only;
+            self.search_debounce_task = Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(SEARCH_QUERY_DEBOUNCE).await;
+                let _ = weak.update(cx, |this, _| {
+                    this.dispatch_core_command(UiCommand::SearchThreads {
+                        query,
+                        inbox_only,
+                        page: 0,
+                        page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+                    });
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn dispatch_search_now(&mut self, page: usize) {
+        self.search_debounce_task = None;
+        if self.core_handle.is_some() {
+            let query = self.store.filter.search_query.clone();
+            let inbox_only = self.store.filter.inbox_only;
+            self.dispatch_core_command(UiCommand::SearchThreads {
+                query,
+                inbox_only,
+                page,
+                page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+            });
+        }
+    }
+
+    pub fn load_more_search_results(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() && self.store.search_has_more {
+            let next_page = self.store.search_page.saturating_add(1);
+            self.dispatch_search_now(next_page);
+            cx.notify();
+        }
+    }
+
+    pub fn open_projects_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.sidebar_open = true;
+        self.store.set_nav_tab(SidebarNavTab::Projects);
+        self.layout.set_sidebar_nav(SidebarNavTab::Projects);
+        self.workspace_path_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn ensure_question_inputs_for_active_thread(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.store.active_thread() else {
+            return;
+        };
+        let thread_id = thread.id.clone();
+        let pending_questions: Vec<(String, String, String)> = thread
+            .transcript
+            .iter()
+            .filter_map(|item| {
+                if let TranscriptItem::Interaction { card, .. } = item
+                    && card.is_pending()
+                    && !self.question_inputs.contains_key(&card.id)
+                    && let InteractionPayload::Question(detail) = &card.payload
+                    && detail.allow_free_text
+                {
+                    let placeholder = detail
+                        .free_text_placeholder
+                        .clone()
+                        .unwrap_or_else(|| "输入补充说明（可选）…".into());
+                    Some((card.id.clone(), placeholder, detail.draft_free_text.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (interaction_id, placeholder, initial_text) in pending_questions {
+            let input_entity = cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .clean_on_escape();
+                if !initial_text.is_empty() {
+                    state.set_value(initial_text, window, cx);
+                }
+                state
+            });
+            let tid = thread_id.clone();
+            let iid = interaction_id.clone();
+            self._subscriptions.push(cx.subscribe_in(
+                &input_entity,
+                window,
+                move |this, state, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        let text = state.read(cx).value().to_string();
+                        this.store.set_question_free_text(&tid, &iid, text);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.submit_question(tid.clone(), iid.clone(), cx);
+                    }
+                    _ => {}
+                },
+            ));
+            self.question_inputs.insert(interaction_id, input_entity);
+        }
+    }
+
+    fn apply_sequenced_event_batch(
+        &mut self,
+        batch: Vec<workbench_core::command::SequencedEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut needs_notify = false;
+        for raw_ev in batch {
+            let Some(accepted) = self.event_seq_guard.accept(raw_ev) else {
+                continue;
+            };
+            if self.apply_core_event(accepted.event, window, cx) {
+                needs_notify = true;
+            }
+        }
+        if needs_notify {
+            cx.notify();
+        }
+    }
+
+    fn apply_core_event(
+        &mut self,
+        event: CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match event {
+            CoreEvent::InitialStateLoaded(snapshot) => {
+                self.store.apply_initial_snapshot(snapshot);
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::WorkspaceOpened { project, projects } => {
+                self.store.apply_workspace_opened(project, projects);
+                true
+            }
+            CoreEvent::ThreadCreated { thread, tail_page } => {
+                self.store.apply_thread_tail_page(thread, tail_page, None);
+                self.transcript
+                    .reset_for_thread(self.store.active_thread(), None);
+                self.ensure_question_inputs_for_active_thread(window, cx);
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::ThreadSelected {
+                thread,
+                tail_page,
+                draft,
+            } => {
+                if self.store.active_thread_id.as_deref() != Some(thread.id.as_str()) {
+                    return false;
+                }
+                self.store.apply_thread_tail_page(thread, tail_page, draft);
+                self.transcript.reset_for_thread(
+                    self.store.active_thread(),
+                    self.store.focused_interaction_id.as_deref(),
+                );
+                self.ensure_question_inputs_for_active_thread(window, cx);
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::SearchResults(page) => {
+                if page.query != self.store.filter.search_query
+                    || page.inbox_only != self.store.filter.inbox_only
+                {
+                    return false;
+                }
+                let append = page.page > 0;
+                self.store.apply_search_page(page, append);
+                true
+            }
+            CoreEvent::OlderTranscriptPageLoaded(page) => {
+                if self.store.active_thread_id.as_deref() != Some(page.thread_id.as_str()) {
+                    return false;
+                }
+                let fallback_top = self
+                    .pending_history_anchor
+                    .take()
+                    .filter(|(tid, _)| tid == &page.thread_id)
+                    .and_then(|(_, snap)| snap);
+                let prepended = self.store.apply_older_transcript_page(page);
+                if prepended > 0
+                    && let Some(thread) = self.store.active_thread()
+                {
+                    self.transcript
+                        .apply_history_prepend(thread, prepended, fallback_top);
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                true
+            }
+            CoreEvent::PayloadChunkLoaded(slice) => {
+                let thread_id = slice.thread_id.clone();
+                if let Some(row_idx) = self.store.apply_payload_slice(slice)
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.transcript.remeasure_item(row_idx);
+                }
+                true
+            }
+            CoreEvent::DraftSaved { .. } => false,
+            CoreEvent::ThreadConfigUpdated {
+                thread_id,
+                model_id,
+                thinking_level,
+            } => {
+                self.store
+                    .apply_thread_config_updated(&thread_id, model_id, thinking_level);
+                true
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id,
+                native_session_id,
+            } => {
+                self.store
+                    .apply_native_session_updated(&thread_id, native_session_id);
+                true
+            }
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+            } => {
+                let new_idx =
+                    self.store
+                        .apply_prompt_submitted(thread, user_item, created_new_thread);
+                if created_new_thread {
+                    self.transcript
+                        .reset_for_thread(self.store.active_thread(), None);
+                } else if let Some(idx) = new_idx {
+                    self.transcript.on_user_message_appended(idx);
+                }
+                self.layout.set_sidebar_nav(self.store.nav_tab);
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                true
+            }
+            CoreEvent::TurnStopped {
+                updated_thread,
+                notice_item,
+                ..
+            } => {
+                let tid = updated_thread.id.clone();
+                if let Some((notice_idx, interrupted)) =
+                    self.store.apply_turn_stopped(updated_thread, notice_item)
+                    && self.store.active_thread_id.as_deref() == Some(tid.as_str())
+                {
+                    self.transcript.on_turn_stopped(notice_idx, &interrupted);
+                }
+                true
+            }
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                interaction_id,
+                resolution,
+            } => {
+                let tid = updated_thread.id.clone();
+                self.question_inputs.remove(&interaction_id);
+                if let Some(row_idx) = self.store.apply_interaction_resolved(
+                    updated_thread,
+                    &interaction_id,
+                    resolution,
+                ) && self.store.active_thread_id.as_deref() == Some(tid.as_str())
+                {
+                    self.transcript.remeasure_item(row_idx);
+                }
+                true
+            }
+            CoreEvent::TranscriptItemAppended { thread_id, item } => {
+                if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thread.total_transcript_items = thread.total_transcript_items.saturating_add(1);
+                    if thread.transcript_loaded {
+                        let new_idx = thread.transcript.len();
+                        thread.transcript.push(item.item);
+                        if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                            self.transcript.on_user_message_appended(new_idx);
+                        }
+                    }
+                }
+                true
+            }
+            CoreEvent::PayloadBlobStored { meta } => {
+                if self.store.active_thread_id.as_deref() == Some(meta.thread_id.as_str()) {
+                    self.store
+                        .payload_blob_metas
+                        .insert(meta.item_id.clone(), meta);
+                }
+                false
+            }
+            CoreEvent::Error { operation, message } => {
+                self.last_core_error = Some(format!("{operation}: {message}"));
+                true
+            }
+            CoreEvent::ShutdownComplete => false,
+        }
     }
 
     pub fn refresh_memory_sample(&mut self, cx: &mut Context<Self>) {
@@ -634,13 +1034,28 @@ impl WorkbenchShell {
     }
 
     pub fn select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
-        self.store.select_model(&model_id);
+        if self.store.select_model(&model_id)
+            && let Some(thread_id) = self.store.active_thread_id.clone()
+        {
+            self.dispatch_core_command(UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id: Some(model_id),
+                thinking_level: Some(self.store.thinking_level),
+            });
+        }
         self.composer_menu = None;
         cx.notify();
     }
 
     pub fn set_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
         self.store.set_thinking_level(level);
+        if let Some(thread_id) = self.store.active_thread_id.clone() {
+            self.dispatch_core_command(UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id: Some(self.store.selected_model_id.clone()),
+                thinking_level: Some(level),
+            });
+        }
         self.composer_menu = None;
         cx.notify();
     }
@@ -650,6 +1065,12 @@ impl WorkbenchShell {
         // Cancel any active local replay stream before settling the turn in the store.
         self.replay_stream_task = None;
         self.flush_pending_stream_deltas(true, cx);
+        if self.core_handle.is_some() {
+            if let Some(thread_id) = self.store.active_thread_id.clone() {
+                self.dispatch_core_command(UiCommand::StopTurn { thread_id });
+            }
+            return;
+        }
         if let Some(outcome) = self.store.stop_active_turn() {
             self.transcript
                 .on_turn_stopped(outcome.notice_index, &outcome.interrupted_tool_indices);
@@ -698,6 +1119,7 @@ impl WorkbenchShell {
     pub fn toggle_inbox_filter(&mut self, cx: &mut Context<Self>) {
         self.store.toggle_inbox_filter();
         self.layout.set_sidebar_nav(self.store.nav_tab);
+        self.dispatch_search_now(0);
         cx.notify();
     }
 
@@ -705,6 +1127,7 @@ impl WorkbenchShell {
         self.store.set_search_query("");
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dispatch_search_now(0);
         cx.notify();
     }
 
@@ -712,6 +1135,7 @@ impl WorkbenchShell {
         self.store.clear_filters();
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dispatch_search_now(0);
         cx.notify();
     }
 
@@ -722,7 +1146,9 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.composer_menu = None;
+        self.flush_pending_draft_save();
         self.store.start_new_thread(workspace_id.as_deref());
+        self.question_inputs.clear();
         self.transcript.reset_for_thread(None, None);
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
@@ -739,6 +1165,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.composer_menu = None;
+        self.flush_pending_draft_save();
         let prev_thread_id = self.store.active_thread_id.clone();
         if self
             .store
@@ -754,10 +1181,18 @@ impl WorkbenchShell {
                         .focus_interaction_in_active_thread(thread, target_id);
                 }
             } else {
+                self.pending_history_anchor = None;
+                self.question_inputs.clear();
                 self.transcript.reset_for_thread(
                     self.store.active_thread(),
                     self.store.focused_interaction_id.as_deref(),
                 );
+                if self.core_handle.is_some() {
+                    self.dispatch_core_command(UiCommand::SelectThread {
+                        thread_id,
+                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    });
+                }
             }
             self.sync_composer_from_store_draft(window, cx);
             cx.notify();
@@ -772,6 +1207,16 @@ impl WorkbenchShell {
 
     pub fn submit_local_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.workspace_path_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::OpenWorkspace { path: raw });
+            self.workspace_path_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
         if self.store.open_local_workspace(&raw).is_some() {
             self.workspace_path_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -786,7 +1231,39 @@ impl WorkbenchShell {
             return;
         }
         let raw = snapshot.value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
         self.composer_menu = None;
+        self.draft_save_task = None;
+        self.pending_draft_flush = None;
+
+        if self.core_handle.is_some() {
+            let workspace_id = self.store.active_workspace_id.clone();
+            if self.store.active_thread_id.is_none() && workspace_id.is_empty() {
+                self.open_projects_panel(window, cx);
+                return;
+            }
+            let thread_id = self.store.active_thread_id.clone();
+            let harness = self
+                .store
+                .selected_model()
+                .map(|m| m.harness)
+                .unwrap_or(HarnessKind::Codex);
+            let model_id = Some(self.store.selected_model_id.clone());
+            let thinking_level = Some(self.store.thinking_level);
+            self.dispatch_core_command(UiCommand::SubmitPrompt {
+                workspace_id,
+                thread_id,
+                content: raw,
+                harness,
+                model_id,
+                thinking_level,
+            });
+            cx.notify();
+            return;
+        }
+
         let prev_thread_id = self.store.active_thread_id.clone();
         if self.store.submit_message(&raw).is_some() {
             let created_or_switched = prev_thread_id != self.store.active_thread_id;
@@ -824,6 +1301,25 @@ impl WorkbenchShell {
             .store
             .active_thread()
             .and_then(|thread| self.transcript.top_anchor_snapshot(thread));
+
+        if self.core_handle.is_some() {
+            let Some(before_seq) = self
+                .store
+                .active_thread()
+                .and_then(|thread| thread.earliest_loaded_seq)
+            else {
+                return;
+            };
+            self.pending_history_anchor = Some((thread_id.clone(), fallback_top));
+            self.dispatch_core_command(UiCommand::LoadOlderTranscriptPage {
+                thread_id,
+                before_seq,
+                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            });
+            cx.notify();
+            return;
+        }
+
         let prepended = self.store.load_earlier_history(&thread_id);
         if prepended > 0
             && let Some(thread) = self.store.active_thread()
@@ -893,6 +1389,25 @@ impl WorkbenchShell {
 
     pub fn toggle_tool_call(&mut self, thread_id: String, tool_id: String, cx: &mut Context<Self>) {
         if let Some(row_idx) = self.store.toggle_tool_call(&thread_id, &tool_id) {
+            let expanded = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .and_then(|t| t.transcript.get(row_idx))
+                .is_some_and(|item| matches!(item, TranscriptItem::ToolCall(rec) if rec.expanded));
+            if expanded
+                && self.core_handle.is_some()
+                && self.store.has_unloaded_payload_blob(&tool_id)
+            {
+                self.dispatch_core_command(UiCommand::LoadPayloadChunk {
+                    item_id: tool_id,
+                    range: PayloadSliceRange::Bytes {
+                        offset: 0,
+                        limit: INITIAL_PAYLOAD_CHUNK_BYTES,
+                    },
+                });
+            }
             if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
                 self.transcript.remeasure_item(row_idx);
             }
@@ -926,6 +1441,16 @@ impl WorkbenchShell {
         note: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ResolveApproval {
+                thread_id,
+                interaction_id,
+                approved,
+                note,
+            });
+            cx.notify();
+            return;
+        }
         let row_idx = self
             .store
             .threads
@@ -982,6 +1507,17 @@ impl WorkbenchShell {
             .map(|input| input.read(cx).value().to_string())
             .unwrap_or(draft_text);
 
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ResolveQuestion {
+                thread_id,
+                interaction_id,
+                selected_options,
+                free_text: Some(free_text),
+            });
+            cx.notify();
+            return;
+        }
+
         if self
             .store
             .resolve_question(&thread_id, &interaction_id, selected_options, Some(free_text))
@@ -1000,6 +1536,14 @@ impl WorkbenchShell {
         interaction_id: String,
         cx: &mut Context<Self>,
     ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CancelQuestion {
+                thread_id,
+                interaction_id,
+            });
+            cx.notify();
+            return;
+        }
         let row_idx = self
             .store
             .threads
@@ -1304,6 +1848,7 @@ impl Render for WorkbenchShell {
                     show_jump_to_bottom,
                     show_load_earlier,
                     archived_pages_remaining,
+                    core_error: self.last_core_error.as_deref(),
                     shell: weak_shell,
                 },
                 window,

@@ -464,6 +464,38 @@ fn render_threads_body(
                     render_thread_row(theme, thread, is_selected, store.filter.inbox_only, cx)
                 }))
         }))
+        .when(store.search_has_more, |col| {
+            let loaded = store
+                .sqlite_search_result_ids
+                .as_ref()
+                .map_or(store.threads.len(), Vec::len);
+            let total = store.search_total_matches;
+            col.child(
+                div()
+                    .id("btn-load-more-threads")
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(theme.r_md)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.load_more_search_results(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.accent_ink)
+                            .child(format!("加载更多会话（{loaded}/{total}）")),
+                    ),
+            )
+        })
 }
 
 fn render_needs_you_section(
@@ -716,6 +748,8 @@ fn render_empty_filter_notice(
         "收件箱中没有匹配该标题的待处理会话"
     } else if store.filter.inbox_only {
         "当前没有待审批或待提问会话"
+    } else if !store.filter.is_active() && store.threads.is_empty() {
+        "暂无本地会话，选择项目后即可开始"
     } else {
         "没有找到匹配该标题的会话"
     };

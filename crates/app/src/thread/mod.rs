@@ -360,6 +360,7 @@ pub struct ThreadSheetProps<'a> {
     pub show_jump_to_bottom: bool,
     pub show_load_earlier: bool,
     pub archived_pages_remaining: usize,
+    pub core_error: Option<&'a str>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
@@ -390,6 +391,10 @@ pub fn render_thread_sheet(
         metrics.right_panel_auto_collapsed,
         active_thread.is_none(),
     );
+    let status_left = match props.core_error {
+        Some(err) => format!("本地存储异常：{err}"),
+        None => status_left,
+    };
 
     div()
         .id("workbench-thread-sheet")
@@ -815,6 +820,40 @@ fn render_empty_state(
                                         )
                                 })),
                         )
+                        .when(store.workspaces.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .id("btn-empty-open-projects")
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_md)
+                                    .bg(theme.accent_soft)
+                                    .border_1()
+                                    .border_color(theme.brand.opacity(0.45))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .hover(|s| s.bg(theme.hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_projects_panel(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::FolderPlus.path())
+                                            .size(px(13.))
+                                            .text_color(theme.accent_ink),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.accent_ink)
+                                            .child("添加本地项目目录"),
+                                    ),
+                            )
+                        })
                         .when(!active_ws_path.is_empty(), |col| {
                             col.child(
                                 div()

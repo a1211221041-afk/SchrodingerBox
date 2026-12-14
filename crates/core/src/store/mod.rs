@@ -1,0 +1,2115 @@
+//! SQLite local persistence layer for M1-02 (`rusqlite` bundled, WAL + foreign keys).
+//!
+//! Persists:
+//! - Local workspace `projects`
+//! - `threads` (including `native_session_id`, `harness`, per-thread `model_id` / `thinking_level`,
+//!   run state, pending interaction index, and turn metrics)
+//! - `transcript_items` with monotonic per-thread `item_seq` for tail loading and upward `before_seq` pagination
+//! - `payload_blobs` for out-of-line large command outputs and unified Diffs with on-demand byte/line slicing
+//! - `event_journal` for incremental event persistence
+//! - `drafts` keyed by thread ID (or empty string `""` for the centered empty-state composer)
+
+pub mod schema;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, InitialStoreSnapshot, InteractionPayload,
+    InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
+    PendingInteractionRef, SequencedTranscriptItem, StopTurnOutcome, ThinkingLevel,
+    ThreadRunState, ThreadSearchPage, ThreadSummary, ToolPayload, ToolStatus, TranscriptItem,
+    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, snap_to_char_boundary,
+};
+
+/// Maximum inline byte budget for tool command output / text / diff previews inside `transcript_items`.
+/// Payloads exceeding this threshold are automatically stored in `payload_blobs` for on-demand slicing.
+pub const INLINE_PAYLOAD_PREVIEW_BYTES: usize = 8 * 1024;
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Error returned by [`WorkbenchDb`] SQLite operations.
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Json(serde_json::Error),
+    Io(std::io::Error),
+    InvalidInput(String),
+    NotFound(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(err) => write!(f, "sqlite error: {err}"),
+            Self::Json(err) => write!(f, "json serialization error: {err}"),
+            Self::Io(err) => write!(f, "io error: {err}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sqlite(value)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// One row read back from `event_journal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub seq: i64,
+    pub thread_id: Option<String>,
+    pub event_type: String,
+    pub payload_json: String,
+    pub created_at_ms: i64,
+}
+
+/// Action requested against a pending interaction card stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractionResolveAction {
+    Approval {
+        approved: bool,
+        note: Option<String>,
+    },
+    Question {
+        selected_options: Vec<String>,
+        free_text: Option<String>,
+    },
+    CancelQuestion,
+}
+
+/// Current Unix epoch time in milliseconds.
+pub fn unix_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// Formats a concise human-readable relative timestamp label for sidebar metadata rows.
+pub fn format_relative_time_label(updated_at_ms: i64, now_ms: i64) -> String {
+    let diff_secs = now_ms.saturating_sub(updated_at_ms) / 1000;
+    if diff_secs < 60 {
+        "刚刚".to_string()
+    } else if diff_secs < 3600 {
+        format!("{} 分钟前", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{} 小时前", diff_secs / 3600)
+    } else {
+        format!("{} 天前", diff_secs / 86_400)
+    }
+}
+
+fn next_unique_id(prefix: &str, now_ms: i64) -> String {
+    let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{now_ms:x}-{n}")
+}
+
+/// Single-owner SQLite database handle managed by the dedicated `CoreRuntime` background thread.
+pub struct WorkbenchDb {
+    conn: Connection,
+    journal_mode: String,
+    schema_version: i64,
+}
+
+impl WorkbenchDb {
+    /// Opens (or creates) a file-backed SQLite database, creating parent directories if missing,
+    /// enabling WAL mode + foreign keys, and applying pending schema migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        let journal_mode = schema::apply_pragmas(&conn)?;
+        let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        Ok(Self {
+            conn,
+            journal_mode,
+            schema_version,
+        })
+    }
+
+    /// Opens an isolated in-memory SQLite database with full schema migrations applied.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        let journal_mode = schema::apply_pragmas(&conn)?;
+        let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        Ok(Self {
+            conn,
+            journal_mode,
+            schema_version,
+        })
+    }
+
+    pub fn journal_mode(&self) -> &str {
+        &self.journal_mode
+    }
+
+    pub fn schema_version(&self) -> i64 {
+        self.schema_version
+    }
+
+    /// Inserts or updates a workspace project record.
+    pub fn upsert_project(
+        &mut self,
+        project: &WorkspaceProject,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                path = excluded.path,
+                short_badge = excluded.short_badge,
+                last_active_at_ms = excluded.last_active_at_ms",
+            params![
+                project.id,
+                project.name,
+                project.path,
+                project.short_badge,
+                now_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Opens an existing local directory project (case-insensitive path match on Windows)
+    /// or creates a new project row and returns it.
+    pub fn open_or_create_project(
+        &mut self,
+        raw_path: &str,
+        now_ms: i64,
+    ) -> Result<WorkspaceProject, StoreError> {
+        let trimmed = raw_path.trim().trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "workspace path must not be empty".into(),
+            ));
+        }
+
+        let existing: Option<(String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name, path, short_badge
+                 FROM projects
+                 WHERE path = ?1 COLLATE NOCASE",
+                params![trimmed],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        if let Some((id, name, path, short_badge)) = existing {
+            self.conn.execute(
+                "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            )?;
+            return Ok(WorkspaceProject {
+                id,
+                name,
+                path,
+                short_badge,
+                last_active_label: "刚刚".to_string(),
+            });
+        }
+
+        let id = next_unique_id("ws", now_ms);
+        let project = WorkspaceProject::from_local_path(id, trimmed);
+        self.upsert_project(&project, now_ms)?;
+        Ok(project)
+    }
+
+    /// Lists all persisted local workspace projects ordered by most recently active first.
+    pub fn list_projects(&self, now_ms: i64) -> Result<Vec<WorkspaceProject>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, path, short_badge, last_active_at_ms
+             FROM projects
+             ORDER BY last_active_at_ms DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let last_active_at_ms: i64 = row.get(4)?;
+            Ok(WorkspaceProject {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                path: row.get(2)?,
+                short_badge: row.get(3)?,
+                last_active_label: format_relative_time_label(last_active_at_ms, now_ms),
+            })
+        })?;
+        let mut projects = Vec::new();
+        for row in rows {
+            projects.push(row?);
+        }
+        Ok(projects)
+    }
+
+    /// Inserts or updates a thread's metadata row (does not overwrite `transcript_items`).
+    pub fn upsert_thread(
+        &mut self,
+        thread: &ThreadSummary,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let (status_kind, status_summary) = encode_thread_run_state(&thread.state);
+        let pending_json = serde_json::to_string(&thread.pending_interactions)?;
+        let pending_count = thread.pending_interactions.len() as i64;
+        let updated_at_ms = if thread.updated_at_ms > 0 {
+            thread.updated_at_ms
+        } else {
+            now_ms
+        };
+        let thinking_code = thread.thinking_level.map(ThinkingLevel::code);
+
+        self.conn.execute(
+            "INSERT INTO threads (
+                id, project_id, title, harness, native_session_id,
+                model_id, thinking_level, status_kind, status_summary,
+                pending_interactions_json, pending_count,
+                elapsed_secs, context_used_tokens, context_window_tokens,
+                created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                title = excluded.title,
+                harness = excluded.harness,
+                native_session_id = excluded.native_session_id,
+                model_id = excluded.model_id,
+                thinking_level = excluded.thinking_level,
+                status_kind = excluded.status_kind,
+                status_summary = excluded.status_summary,
+                pending_interactions_json = excluded.pending_interactions_json,
+                pending_count = excluded.pending_count,
+                elapsed_secs = excluded.elapsed_secs,
+                context_used_tokens = excluded.context_used_tokens,
+                context_window_tokens = excluded.context_window_tokens,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                thread.id,
+                thread.workspace_id,
+                thread.title,
+                thread.harness.code(),
+                thread.native_session_id,
+                thread.model_id,
+                thinking_code,
+                status_kind,
+                status_summary,
+                pending_json,
+                pending_count,
+                thread.turn_metrics.elapsed_secs.map(|v| v as i64),
+                thread.turn_metrics.context_used_tokens.map(|v| v as i64),
+                thread.turn_metrics.context_window_tokens.map(|v| v as i64),
+                updated_at_ms,
+                updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Creates a new thread belonging to `workspace_id` and persists it in SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread(
+        &mut self,
+        workspace_id: &str,
+        title: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        native_session_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ThreadSummary, StoreError> {
+        let trimmed_title = title.trim();
+        let final_title = if trimmed_title.is_empty() {
+            "新会话".to_string()
+        } else {
+            trimmed_title.to_string()
+        };
+        let thread = ThreadSummary {
+            id: next_unique_id("thr", now_ms),
+            workspace_id: workspace_id.to_string(),
+            title: final_title,
+            harness,
+            native_session_id: native_session_id.map(str::to_string),
+            model_id: model_id.map(str::to_string),
+            thinking_level,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_string(),
+            updated_at_ms: now_ms,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 0,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: true,
+        };
+        self.upsert_thread(&thread, now_ms)?;
+        Ok(thread)
+    }
+
+    /// Fetches lightweight metadata for a single thread (without loading its transcript items).
+    pub fn get_thread_metadata(
+        &self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<ThreadSummary>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT
+                    t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                    t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                    t.pending_interactions_json, t.elapsed_secs,
+                    t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                    (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                 FROM threads t
+                 WHERE t.id = ?1",
+                params![thread_id],
+                |row| parse_thread_summary_row(row, now_ms),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Persists per-thread `model_id` and `thinking_level` overrides.
+    pub fn update_thread_config(
+        &mut self,
+        thread_id: &str,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET model_id = ?1, thinking_level = ?2, updated_at_ms = ?3
+             WHERE id = ?4",
+            params![
+                model_id,
+                thinking_level.map(ThinkingLevel::code),
+                now_ms,
+                thread_id
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Persists or updates a thread's native Harness session identifier (for M1-03/04 cold resume).
+    pub fn update_thread_native_session(
+        &mut self,
+        thread_id: &str,
+        native_session_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET native_session_id = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![native_session_id, now_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Performs paginated SQLite title & inbox search returning lightweight [`ThreadSummary`] rows
+    /// (zero transcript items loaded).
+    pub fn search_threads(
+        &self,
+        query: &str,
+        inbox_only: bool,
+        page: usize,
+        page_size: usize,
+        now_ms: i64,
+    ) -> Result<ThreadSearchPage, StoreError> {
+        let page_size = page_size.max(1);
+        let trimmed = query.trim();
+        let has_query = !trimmed.is_empty();
+        let like_pattern = format!("%{}%", escape_like_pattern(trimmed));
+        let offset = (page.saturating_mul(page_size)) as i64;
+        let limit = page_size as i64;
+
+        let total_matches: usize = match (has_query, inbox_only) {
+            (false, false) => self.conn.query_row("SELECT COUNT(*) FROM threads", [], |r| {
+                Ok(r.get::<_, i64>(0)? as usize)
+            })?,
+            (false, true) => self.conn.query_row(
+                "SELECT COUNT(*) FROM threads WHERE pending_count > 0",
+                [],
+                |r| Ok(r.get::<_, i64>(0)? as usize),
+            )?,
+            (true, false) => self.conn.query_row(
+                "SELECT COUNT(*) FROM threads WHERE title LIKE ?1 ESCAPE '\\' COLLATE NOCASE",
+                params![like_pattern],
+                |r| Ok(r.get::<_, i64>(0)? as usize),
+            )?,
+            (true, true) => self.conn.query_row(
+                "SELECT COUNT(*) FROM threads WHERE pending_count > 0 AND title LIKE ?1 ESCAPE '\\' COLLATE NOCASE",
+                params![like_pattern],
+                |r| Ok(r.get::<_, i64>(0)? as usize),
+            )?,
+        };
+
+        let mut threads = Vec::new();
+        match (has_query, inbox_only) {
+            (false, false) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT
+                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                        t.pending_interactions_json, t.elapsed_secs,
+                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                     FROM threads t
+                     ORDER BY t.updated_at_ms DESC, t.id ASC
+                     LIMIT ?1 OFFSET ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![limit, offset], |row| parse_thread_summary_row(row, now_ms))?;
+                for r in rows {
+                    threads.push(r?);
+                }
+            }
+            (false, true) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT
+                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                        t.pending_interactions_json, t.elapsed_secs,
+                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                     FROM threads t
+                     WHERE t.pending_count > 0
+                     ORDER BY t.updated_at_ms DESC, t.id ASC
+                     LIMIT ?1 OFFSET ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![limit, offset], |row| parse_thread_summary_row(row, now_ms))?;
+                for r in rows {
+                    threads.push(r?);
+                }
+            }
+            (true, false) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT
+                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                        t.pending_interactions_json, t.elapsed_secs,
+                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                     FROM threads t
+                     WHERE t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                     ORDER BY t.updated_at_ms DESC, t.id ASC
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows = stmt.query_map(params![like_pattern, limit, offset], |row| {
+                    parse_thread_summary_row(row, now_ms)
+                })?;
+                for r in rows {
+                    threads.push(r?);
+                }
+            }
+            (true, true) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT
+                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                        t.pending_interactions_json, t.elapsed_secs,
+                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id)
+                     FROM threads t
+                     WHERE t.pending_count > 0 AND t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                     ORDER BY t.updated_at_ms DESC, t.id ASC
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows = stmt.query_map(params![like_pattern, limit, offset], |row| {
+                    parse_thread_summary_row(row, now_ms)
+                })?;
+                for r in rows {
+                    threads.push(r?);
+                }
+            }
+        }
+
+        let has_more = page
+            .saturating_add(1)
+            .saturating_mul(page_size)
+            < total_matches;
+
+        Ok(ThreadSearchPage {
+            query: query.to_string(),
+            inbox_only,
+            page,
+            page_size,
+            total_matches,
+            has_more,
+            threads,
+        })
+    }
+
+    /// Appends one transcript item to `thread_id`, assigning the next monotonic per-thread
+    /// `item_seq`. Oversized tool outputs/Diffs are automatically offloaded to `payload_blobs`.
+    pub fn append_transcript_item(
+        &mut self,
+        thread_id: &str,
+        item: &TranscriptItem,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let tx = self.conn.transaction()?;
+        let seq = insert_transcript_item_in_tx(&tx, thread_id, item, now_ms)?;
+        tx.execute(
+            "UPDATE threads SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Appends multiple transcript items inside a single SQLite transaction.
+    pub fn append_transcript_items_batch(
+        &mut self,
+        thread_id: &str,
+        items: &[TranscriptItem],
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut seqs = Vec::with_capacity(items.len());
+        for item in items {
+            let seq = insert_transcript_item_in_tx(&tx, thread_id, item, now_ms)?;
+            seqs.push(seq);
+        }
+        tx.execute(
+            "UPDATE threads SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(seqs)
+    }
+
+    /// Updates the serialized payload of an existing transcript item by `(thread_id, item_id)`.
+    pub fn update_transcript_item(
+        &mut self,
+        thread_id: &str,
+        item: &TranscriptItem,
+    ) -> Result<bool, StoreError> {
+        let payload_json = serde_json::to_string(item)?;
+        let rows = self.conn.execute(
+            "UPDATE transcript_items
+             SET payload_json = ?1
+             WHERE thread_id = ?2 AND item_id = ?3",
+            params![payload_json, thread_id, item.id()],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Loads only the tail page (default [`DEFAULT_TRANSCRIPT_PAGE_SIZE`] = 40 items) for `thread_id`.
+    pub fn load_transcript_tail(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<TranscriptPage, StoreError> {
+        let limit = limit.max(1);
+        let total_items: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1
+             ORDER BY item_seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            let (item_seq, json) = row?;
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            items.push(SequencedTranscriptItem { item_seq, item });
+        }
+        items.reverse();
+
+        self.build_transcript_page(thread_id, items, total_items)
+    }
+
+    /// Loads up to `limit` older transcript items strictly preceding `before_seq` (upward pagination).
+    pub fn load_transcript_before(
+        &self,
+        thread_id: &str,
+        before_seq: i64,
+        limit: usize,
+    ) -> Result<TranscriptPage, StoreError> {
+        let limit = limit.max(1);
+        let total_items: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq < ?2
+             ORDER BY item_seq DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![thread_id, before_seq, limit as i64], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            let (item_seq, json) = row?;
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            items.push(SequencedTranscriptItem { item_seq, item });
+        }
+        items.reverse();
+
+        self.build_transcript_page(thread_id, items, total_items)
+    }
+
+    fn build_transcript_page(
+        &self,
+        thread_id: &str,
+        items: Vec<SequencedTranscriptItem>,
+        total_items: usize,
+    ) -> Result<TranscriptPage, StoreError> {
+        let earliest_seq = items.first().map(|s| s.item_seq);
+        let latest_seq = items.last().map(|s| s.item_seq);
+        let has_more = if let Some(earliest) = earliest_seq {
+            self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_items
+                    WHERE thread_id = ?1 AND item_seq < ?2
+                )",
+                params![thread_id, earliest],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+
+        let mut payload_blobs = Vec::new();
+        for seq_item in &items {
+            if let Some(meta) = self.get_payload_blob_meta(seq_item.item.id())? {
+                payload_blobs.push(meta);
+            }
+        }
+
+        Ok(TranscriptPage {
+            thread_id: thread_id.to_string(),
+            items,
+            earliest_seq,
+            latest_seq,
+            total_items,
+            has_more,
+            payload_blobs,
+        })
+    }
+
+    /// Stores a large command output or unified Diff out-of-line in `payload_blobs`.
+    pub fn put_payload_blob(
+        &mut self,
+        item_id: &str,
+        thread_id: &str,
+        kind: PayloadBlobKind,
+        content: &str,
+        now_ms: i64,
+    ) -> Result<PayloadBlobMeta, StoreError> {
+        let byte_len = content.len();
+        let line_count = count_text_lines(content);
+        self.conn.execute(
+            "INSERT INTO payload_blobs (
+                item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(item_id) DO UPDATE SET
+                thread_id = excluded.thread_id,
+                kind = excluded.kind,
+                content = excluded.content,
+                byte_len = excluded.byte_len,
+                line_count = excluded.line_count,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                item_id,
+                thread_id,
+                kind.code(),
+                content,
+                byte_len as i64,
+                line_count as i64,
+                now_ms,
+            ],
+        )?;
+        Ok(PayloadBlobMeta {
+            item_id: item_id.to_string(),
+            thread_id: thread_id.to_string(),
+            kind,
+            byte_len,
+            line_count,
+        })
+    }
+
+    /// Reads lightweight metadata for a stored payload blob without reading its content.
+    pub fn get_payload_blob_meta(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<PayloadBlobMeta>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT item_id, thread_id, kind, byte_len, line_count
+                 FROM payload_blobs
+                 WHERE item_id = ?1",
+                params![item_id],
+                |row| {
+                    let kind_code: String = row.get(2)?;
+                    let kind = PayloadBlobKind::from_code(&kind_code)
+                        .unwrap_or(PayloadBlobKind::TextDetail);
+                    Ok(PayloadBlobMeta {
+                        item_id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        kind,
+                        byte_len: row.get::<_, i64>(3)? as usize,
+                        line_count: row.get::<_, i64>(4)? as usize,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Reads an on-demand byte range or line range slice from `payload_blobs`.
+    ///
+    /// Byte ranges use SQLite `SUBSTR(CAST(content AS BLOB), ...)` so multi-megabyte blobs
+    /// are never loaded whole into RAM, and snap cleanly to UTF-8 character boundaries.
+    pub fn read_payload_slice(
+        &self,
+        item_id: &str,
+        range: PayloadSliceRange,
+    ) -> Result<Option<PayloadSlice>, StoreError> {
+        let Some(meta) = self.get_payload_blob_meta(item_id)? else {
+            return Ok(None);
+        };
+
+        match range {
+            PayloadSliceRange::Bytes { offset, limit } => {
+                if offset >= meta.byte_len || limit == 0 {
+                    return Ok(Some(PayloadSlice {
+                        item_id: meta.item_id,
+                        thread_id: meta.thread_id,
+                        kind: meta.kind,
+                        content: String::new(),
+                        range,
+                        next_cursor: offset.min(meta.byte_len),
+                        total_bytes: meta.byte_len,
+                        total_lines: meta.line_count,
+                        has_more: offset < meta.byte_len,
+                    }));
+                }
+
+                // Read up to `limit + 6` bytes from SQLite so UTF-8 boundaries at both ends snap cleanly.
+                let sql_start = (offset as i64).saturating_add(1);
+                let sql_len = (limit.saturating_add(6)) as i64;
+                let raw: Vec<u8> = self.conn.query_row(
+                    "SELECT SUBSTR(CAST(content AS BLOB), ?1, ?2)
+                     FROM payload_blobs
+                     WHERE item_id = ?3",
+                    params![sql_start, sql_len, item_id],
+                    |row| row.get(0),
+                )?;
+
+                let (text, start_skip, byte_len_taken) = slice_utf8_bytes(&raw, limit);
+                let next_cursor = offset
+                    .saturating_add(start_skip)
+                    .saturating_add(byte_len_taken)
+                    .min(meta.byte_len);
+
+                Ok(Some(PayloadSlice {
+                    item_id: meta.item_id,
+                    thread_id: meta.thread_id,
+                    kind: meta.kind,
+                    content: text,
+                    range,
+                    next_cursor,
+                    total_bytes: meta.byte_len,
+                    total_lines: meta.line_count,
+                    has_more: next_cursor < meta.byte_len,
+                }))
+            }
+            PayloadSliceRange::Lines {
+                start_line,
+                line_count,
+            } => {
+                if start_line >= meta.line_count || line_count == 0 {
+                    return Ok(Some(PayloadSlice {
+                        item_id: meta.item_id,
+                        thread_id: meta.thread_id,
+                        kind: meta.kind,
+                        content: String::new(),
+                        range,
+                        next_cursor: start_line.min(meta.line_count),
+                        total_bytes: meta.byte_len,
+                        total_lines: meta.line_count,
+                        has_more: start_line < meta.line_count,
+                    }));
+                }
+
+                let full: String = self.conn.query_row(
+                    "SELECT content FROM payload_blobs WHERE item_id = ?1",
+                    params![item_id],
+                    |row| row.get(0),
+                )?;
+
+                let selected: Vec<&str> = full.lines().skip(start_line).take(line_count).collect();
+                let returned_lines = selected.len();
+                let next_cursor = start_line.saturating_add(returned_lines);
+
+                Ok(Some(PayloadSlice {
+                    item_id: meta.item_id,
+                    thread_id: meta.thread_id,
+                    kind: meta.kind,
+                    content: selected.join("\n"),
+                    range,
+                    next_cursor,
+                    total_bytes: meta.byte_len,
+                    total_lines: meta.line_count,
+                    has_more: next_cursor < meta.line_count,
+                }))
+            }
+        }
+    }
+
+    /// Saves or clears a draft for `thread_id` (`None` maps to empty-state key `""`).
+    pub fn save_draft(
+        &mut self,
+        thread_id: Option<&str>,
+        text: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let key = thread_id.unwrap_or("");
+        if text.is_empty() {
+            self.conn
+                .execute("DELETE FROM drafts WHERE draft_key = ?1", params![key])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO drafts (draft_key, text, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(draft_key) DO UPDATE SET
+                    text = excluded.text,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![key, text, now_ms],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Loads one draft by `thread_id` (`None` = empty-state draft).
+    pub fn load_draft(&self, thread_id: Option<&str>) -> Result<Option<String>, StoreError> {
+        let key = thread_id.unwrap_or("");
+        self.conn
+            .query_row(
+                "SELECT text FROM drafts WHERE draft_key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Loads all persisted drafts (both per-thread and empty-state `None` key).
+    pub fn load_all_drafts(&self) -> Result<BTreeMap<Option<String>, String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT draft_key, text FROM drafts ORDER BY draft_key ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut drafts = BTreeMap::new();
+        for row in rows {
+            let (key, text) = row?;
+            let map_key = if key.is_empty() { None } else { Some(key) };
+            drafts.insert(map_key, text);
+        }
+        Ok(drafts)
+    }
+
+    /// Appends one incremental event record into `event_journal`.
+    pub fn append_journal_event(
+        &mut self,
+        thread_id: Option<&str>,
+        event_type: &str,
+        payload_json: &str,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![thread_id, event_type, payload_json, now_ms],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Reads incremental journal entries after `after_seq` (optionally scoped to `thread_id`).
+    pub fn read_journal_events(
+        &self,
+        thread_id: Option<&str>,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        let limit = limit.max(1) as i64;
+        let mut entries = Vec::new();
+        if let Some(tid) = thread_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq, thread_id, event_type, payload_json, created_at_ms
+                 FROM event_journal
+                 WHERE thread_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![tid, after_seq, limit], |row| {
+                Ok(JournalEntry {
+                    seq: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    event_type: row.get(2)?,
+                    payload_json: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                entries.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq, thread_id, event_type, payload_json, created_at_ms
+                 FROM event_journal
+                 WHERE seq > ?1
+                 ORDER BY seq ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after_seq, limit], |row| {
+                Ok(JournalEntry {
+                    seq: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    event_type: row.get(2)?,
+                    payload_json: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                entries.push(row?);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Loads cold-start metadata snapshot: projects, first page of lightweight thread summaries,
+    /// and all saved drafts (zero transcript rows loaded).
+    pub fn load_initial_snapshot(
+        &self,
+        thread_page_size: usize,
+        now_ms: i64,
+    ) -> Result<InitialStoreSnapshot, StoreError> {
+        let projects = self.list_projects(now_ms)?;
+        let threads_page = self.search_threads("", false, 0, thread_page_size, now_ms)?;
+        let drafts = self.load_all_drafts()?;
+        Ok(InitialStoreSnapshot {
+            projects,
+            threads_page,
+            drafts,
+        })
+    }
+
+    /// Atomically submits a user prompt: creates a new thread when `thread_id` is `None` or
+    /// appends the user message to an existing thread, clears the matching draft, and journals the event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_prompt(
+        &mut self,
+        workspace_id: &str,
+        thread_id: Option<&str>,
+        raw_content: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        now_ms: i64,
+    ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
+        let content = raw_content.trim();
+        if content.is_empty() {
+            return Err(StoreError::InvalidInput("prompt must not be empty".into()));
+        }
+
+        let created_new;
+        let target_thread_id;
+        if let Some(tid) = thread_id {
+            if self.get_thread_metadata(tid, now_ms)?.is_none() {
+                return Err(StoreError::NotFound(format!("thread '{tid}' not found")));
+            }
+            created_new = false;
+            target_thread_id = tid.to_string();
+        } else {
+            let ws_exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                params![workspace_id],
+                |r| r.get(0),
+            )?;
+            if !ws_exists {
+                return Err(StoreError::NotFound(format!(
+                    "workspace '{workspace_id}' not found"
+                )));
+            }
+            created_new = true;
+            target_thread_id = next_unique_id("thr", now_ms);
+        }
+
+        let tx = self.conn.transaction()?;
+        if created_new {
+            let title = derive_thread_title(content);
+            let status_summary = format!("已创建会话，准备派发给 {}…", harness.label());
+            tx.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, harness, native_session_id,
+                    model_id, thinking_level, status_kind, status_summary,
+                    pending_interactions_json, pending_count,
+                    elapsed_secs, context_used_tokens, context_window_tokens,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, NULL,
+                    ?5, ?6, 'running', ?7,
+                    '[]', 0,
+                    0, NULL, NULL,
+                    ?8, ?8
+                 )",
+                params![
+                    target_thread_id,
+                    workspace_id,
+                    title,
+                    harness.code(),
+                    model_id,
+                    thinking_level.map(ThinkingLevel::code),
+                    status_summary,
+                    now_ms,
+                ],
+            )?;
+            tx.execute("DELETE FROM drafts WHERE draft_key = ''", [])?;
+        } else {
+            tx.execute(
+                "UPDATE threads
+                 SET status_kind = CASE WHEN status_kind IN ('idle', 'completed') THEN 'running' ELSE status_kind END,
+                     status_summary = CASE WHEN status_kind IN ('idle', 'completed') THEN '已发送，等待 Harness 响应…' ELSE status_summary END,
+                     elapsed_secs = CASE WHEN status_kind IN ('idle', 'completed') THEN 0 ELSE elapsed_secs END,
+                     updated_at_ms = ?1
+                 WHERE id = ?2",
+                params![now_ms, target_thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM drafts WHERE draft_key = ?1",
+                params![target_thread_id],
+            )?;
+        }
+
+        let msg_id = next_unique_id("msg-u", now_ms);
+        let user_item = TranscriptItem::user(msg_id, content, "刚刚");
+        let item_seq = insert_transcript_item_in_tx(&tx, &target_thread_id, &user_item, now_ms)?;
+        let journal_payload = serde_json::json!({
+            "item_id": user_item.id(),
+            "item_seq": item_seq,
+            "created_new_thread": created_new,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, 'prompt.submitted', ?2, ?3)",
+            params![target_thread_id, journal_payload, now_ms],
+        )?;
+        tx.commit()?;
+
+        let updated_thread = self
+            .get_thread_metadata(&target_thread_id, now_ms)?
+            .ok_or_else(|| StoreError::NotFound(target_thread_id.clone()))?;
+
+        Ok((
+            updated_thread,
+            SequencedTranscriptItem {
+                item_seq,
+                item: user_item,
+            },
+            created_new,
+        ))
+    }
+
+    /// Stops an active running turn in SQLite, settling any running tools/streaming items,
+    /// appending a permanent `SystemNotice` audit entry, and journaling the stop event.
+    pub fn stop_turn(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<(ThreadSummary, StopTurnOutcome, SequencedTranscriptItem)>, StoreError> {
+        let Some(meta) = self.get_thread_metadata(thread_id, now_ms)? else {
+            return Ok(None);
+        };
+        let tail = self.load_transcript_tail(thread_id, DEFAULT_TRANSCRIPT_PAGE_SIZE)?;
+        let had_streaming = tail.items.iter().any(|s| {
+            matches!(
+                s.item,
+                TranscriptItem::AssistantMessage {
+                    is_streaming: true,
+                    ..
+                }
+            )
+        });
+        if !meta.state.is_running() && !had_streaming {
+            return Ok(None);
+        }
+
+        let mut stopped_streaming_items = 0usize;
+        let mut interrupted_tool_indices = Vec::new();
+        let mut updated_items = Vec::new();
+
+        for (idx, seq_item) in tail.items.into_iter().enumerate() {
+            let mut item = seq_item.item;
+            match &mut item {
+                TranscriptItem::AssistantMessage {
+                    is_streaming: true, ..
+                } => {
+                    item.finish_streaming();
+                    stopped_streaming_items += 1;
+                    updated_items.push(item);
+                }
+                TranscriptItem::ToolCall(rec) if rec.status == ToolStatus::Running => {
+                    rec.status = ToolStatus::Failed;
+                    interrupted_tool_indices.push(idx);
+                    updated_items.push(item);
+                }
+                _ => {}
+            }
+        }
+
+        let elapsed_suffix = meta
+            .turn_metrics
+            .format_elapsed()
+            .map(|e| format!("（运行 {e}）"))
+            .unwrap_or_default();
+        let notice_id = next_unique_id("stop-notice", now_ms);
+        let notice_item = TranscriptItem::system_notice(
+            notice_id.clone(),
+            format!("已手动停止当前回合{elapsed_suffix}，保留已生成内容。"),
+            "刚刚",
+        );
+
+        let next_status = if meta.has_pending_interactions() {
+            "needs_attention"
+        } else {
+            "idle"
+        };
+
+        let tx = self.conn.transaction()?;
+        for item in &updated_items {
+            let json = serde_json::to_string(item)?;
+            tx.execute(
+                "UPDATE transcript_items SET payload_json = ?1
+                 WHERE thread_id = ?2 AND item_id = ?3",
+                params![json, thread_id, item.id()],
+            )?;
+        }
+        let item_seq = insert_transcript_item_in_tx(&tx, thread_id, &notice_item, now_ms)?;
+        tx.execute(
+            "UPDATE threads
+             SET status_kind = ?1, status_summary = NULL, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![next_status, now_ms, thread_id],
+        )?;
+        let journal_payload = serde_json::json!({
+            "notice_id": notice_id,
+            "item_seq": item_seq,
+            "stopped_streaming_items": stopped_streaming_items,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, 'turn.stopped', ?2, ?3)",
+            params![thread_id, journal_payload, now_ms],
+        )?;
+        tx.commit()?;
+
+        let updated_thread = self
+            .get_thread_metadata(thread_id, now_ms)?
+            .ok_or_else(|| StoreError::NotFound(thread_id.to_string()))?;
+        let outcome = StopTurnOutcome {
+            thread_id: thread_id.to_string(),
+            notice_index: updated_thread.total_transcript_items.saturating_sub(1),
+            notice_id,
+            stopped_streaming_items,
+            interrupted_tool_indices,
+        };
+
+        Ok(Some((
+            updated_thread,
+            outcome,
+            SequencedTranscriptItem {
+                item_seq,
+                item: notice_item,
+            },
+        )))
+    }
+
+    /// Resolves a pending approval or structured question card strictly once in SQLite,
+    /// updating the transcript item, clearing it from `pending_interactions_json`, and journaling.
+    pub fn resolve_interaction(
+        &mut self,
+        thread_id: &str,
+        interaction_id: &str,
+        action: InteractionResolveAction,
+        now_ms: i64,
+    ) -> Result<Option<(ThreadSummary, InteractionResolution)>, StoreError> {
+        let Some(mut meta) = self.get_thread_metadata(thread_id, now_ms)? else {
+            return Ok(None);
+        };
+
+        // Locate matching interaction transcript row.
+        let candidate_rows: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT item_seq, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_kind = 'interaction'
+                 ORDER BY item_seq DESC",
+            )?;
+            let rows = stmt.query_map(params![thread_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut target: Option<(i64, TranscriptItem)> = None;
+        for (seq, json) in candidate_rows {
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            if item.interaction_id() == Some(interaction_id) {
+                target = Some((seq, item));
+                break;
+            }
+        }
+
+        let Some((item_seq, mut item)) = target else {
+            return Ok(None);
+        };
+
+        let resolution = match &mut item {
+            TranscriptItem::Interaction { card, .. } => {
+                if card.is_resolved() {
+                    return Ok(None);
+                }
+                match (&mut card.payload, action) {
+                    (
+                        InteractionPayload::Approval(_),
+                        InteractionResolveAction::Approval { approved, note },
+                    ) => {
+                        let normalized = note
+                            .map(|n| n.trim().to_string())
+                            .filter(|n| !n.is_empty());
+                        let res = if approved {
+                            InteractionResolution::Approved { note: normalized }
+                        } else {
+                            InteractionResolution::Rejected { note: normalized }
+                        };
+                        card.resolution = Some(res.clone());
+                        res
+                    }
+                    (
+                        InteractionPayload::Question(detail),
+                        InteractionResolveAction::Question {
+                            selected_options,
+                            free_text,
+                        },
+                    ) => {
+                        let mut valid_selected = Vec::new();
+                        for opt_id in selected_options {
+                            if detail.options.iter().any(|o| o.id == opt_id)
+                                && !valid_selected.contains(&opt_id)
+                            {
+                                valid_selected.push(opt_id);
+                                if !detail.multi_select {
+                                    break;
+                                }
+                            }
+                        }
+                        let final_text = if detail.allow_free_text {
+                            free_text
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        };
+                        if valid_selected.is_empty() && final_text.is_none() {
+                            return Ok(None);
+                        }
+                        detail.draft_selected = valid_selected.clone();
+                        detail.draft_free_text = final_text.clone().unwrap_or_default();
+                        let res = InteractionResolution::Submitted {
+                            selected_options: valid_selected,
+                            free_text: final_text,
+                        };
+                        card.resolution = Some(res.clone());
+                        res
+                    }
+                    (
+                        InteractionPayload::Question(_),
+                        InteractionResolveAction::CancelQuestion,
+                    ) => {
+                        let res = InteractionResolution::Cancelled;
+                        card.resolution = Some(res.clone());
+                        res
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+
+        let summary_text = match &item {
+            TranscriptItem::Interaction { card, .. } => card.resolution_summary(),
+            _ => None,
+        };
+
+        meta.pending_interactions
+            .retain(|p| p.id != interaction_id);
+        if meta.pending_interactions.is_empty() && meta.state == ThreadRunState::NeedsAttention {
+            meta.state = if resolution.is_positive() {
+                ThreadRunState::Running {
+                    action_summary: summary_text
+                        .unwrap_or_else(|| "交互已处理，继续执行…".to_string()),
+                }
+            } else {
+                ThreadRunState::Idle
+            };
+        }
+
+        let (status_kind, status_summary) = encode_thread_run_state(&meta.state);
+        let pending_json = serde_json::to_string(&meta.pending_interactions)?;
+        let pending_count = meta.pending_interactions.len() as i64;
+        let updated_item_json = serde_json::to_string(&item)?;
+        let journal_payload = serde_json::json!({
+            "interaction_id": interaction_id,
+            "resolution": resolution,
+        })
+        .to_string();
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE transcript_items SET payload_json = ?1
+             WHERE thread_id = ?2 AND item_seq = ?3",
+            params![updated_item_json, thread_id, item_seq],
+        )?;
+        tx.execute(
+            "UPDATE threads
+             SET status_kind = ?1,
+                 status_summary = ?2,
+                 pending_interactions_json = ?3,
+                 pending_count = ?4,
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                status_kind,
+                status_summary,
+                pending_json,
+                pending_count,
+                now_ms,
+                thread_id,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, 'interaction.resolved', ?2, ?3)",
+            params![thread_id, journal_payload, now_ms],
+        )?;
+        tx.commit()?;
+
+        let updated_thread = self
+            .get_thread_metadata(thread_id, now_ms)?
+            .ok_or_else(|| StoreError::NotFound(thread_id.to_string()))?;
+
+        Ok(Some((updated_thread, resolution)))
+    }
+}
+
+fn insert_transcript_item_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+    item: &TranscriptItem,
+    now_ms: i64,
+) -> Result<i64, StoreError> {
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(item_seq), 0) + 1
+         FROM transcript_items
+         WHERE thread_id = ?1",
+        params![thread_id],
+        |row| row.get(0),
+    )?;
+
+    let (stored_item, offloaded_blob) = split_oversized_tool_payload(item);
+    let item_kind = transcript_item_kind(&stored_item);
+    let payload_json = serde_json::to_string(&stored_item)?;
+
+    tx.execute(
+        "INSERT INTO transcript_items (
+            thread_id, item_seq, item_id, item_kind, payload_json, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            thread_id,
+            next_seq,
+            stored_item.id(),
+            item_kind,
+            payload_json,
+            now_ms,
+        ],
+    )?;
+
+    if let Some((kind, full_content)) = offloaded_blob {
+        let byte_len = full_content.len() as i64;
+        let line_count = count_text_lines(&full_content) as i64;
+        tx.execute(
+            "INSERT INTO payload_blobs (
+                item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(item_id) DO UPDATE SET
+                thread_id = excluded.thread_id,
+                kind = excluded.kind,
+                content = excluded.content,
+                byte_len = excluded.byte_len,
+                line_count = excluded.line_count,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                stored_item.id(),
+                thread_id,
+                kind.code(),
+                full_content,
+                byte_len,
+                line_count,
+                now_ms,
+            ],
+        )?;
+    }
+
+    Ok(next_seq)
+}
+
+fn split_oversized_tool_payload(
+    item: &TranscriptItem,
+) -> (TranscriptItem, Option<(PayloadBlobKind, String)>) {
+    let TranscriptItem::ToolCall(rec) = item else {
+        return (item.clone(), None);
+    };
+
+    match &rec.payload {
+        ToolPayload::Command {
+            command,
+            output,
+            exit_code,
+            cwd,
+        } if output.len() > INLINE_PAYLOAD_PREVIEW_BYTES => {
+            let mut compact = rec.clone();
+            compact.payload = ToolPayload::Command {
+                command: command.clone(),
+                output: truncate_inline_preview(output, INLINE_PAYLOAD_PREVIEW_BYTES),
+                exit_code: *exit_code,
+                cwd: cwd.clone(),
+            };
+            (
+                TranscriptItem::ToolCall(compact),
+                Some((PayloadBlobKind::CommandOutput, output.clone())),
+            )
+        }
+        ToolPayload::ReadResult {
+            path,
+            line_range,
+            preview,
+        } if preview.len() > INLINE_PAYLOAD_PREVIEW_BYTES => {
+            let mut compact = rec.clone();
+            compact.payload = ToolPayload::ReadResult {
+                path: path.clone(),
+                line_range: line_range.clone(),
+                preview: truncate_inline_preview(preview, INLINE_PAYLOAD_PREVIEW_BYTES),
+            };
+            (
+                TranscriptItem::ToolCall(compact),
+                Some((PayloadBlobKind::ReadPreview, preview.clone())),
+            )
+        }
+        ToolPayload::Text { detail } if detail.len() > INLINE_PAYLOAD_PREVIEW_BYTES => {
+            let mut compact = rec.clone();
+            compact.payload = ToolPayload::Text {
+                detail: truncate_inline_preview(detail, INLINE_PAYLOAD_PREVIEW_BYTES),
+            };
+            (
+                TranscriptItem::ToolCall(compact),
+                Some((PayloadBlobKind::TextDetail, detail.clone())),
+            )
+        }
+        ToolPayload::Diff { files } => {
+            let serialized_len = serde_json::to_string(files).map_or(0, |s| s.len());
+            if serialized_len > INLINE_PAYLOAD_PREVIEW_BYTES {
+                let full_json = serde_json::to_string(files).unwrap_or_default();
+                let mut compact = rec.clone();
+                let preview_files: Vec<UnifiedDiffFile> = files
+                    .iter()
+                    .map(|f| UnifiedDiffFile {
+                        path: f.path.clone(),
+                        hunks: f
+                            .hunks
+                            .iter()
+                            .take(1)
+                            .map(|h| crate::model::DiffHunk {
+                                header: h.header.clone(),
+                                lines: h.lines.iter().take(12).cloned().collect(),
+                            })
+                            .collect(),
+                        additions: f.additions,
+                        deletions: f.deletions,
+                        confirmed: f.confirmed,
+                    })
+                    .collect();
+                compact.payload = ToolPayload::Diff {
+                    files: preview_files,
+                };
+                (
+                    TranscriptItem::ToolCall(compact),
+                    Some((PayloadBlobKind::UnifiedDiff, full_json)),
+                )
+            } else {
+                (item.clone(), None)
+            }
+        }
+        _ => (item.clone(), None),
+    }
+}
+
+fn truncate_inline_preview(text: &str, max_bytes: usize) -> String {
+    let end = snap_to_char_boundary(text, max_bytes.min(text.len()));
+    let lines = count_text_lines(text);
+    format!(
+        "{}\n… [已截断，共 {} 字节 / {} 行，按需读取完整输出]",
+        &text[..end],
+        text.len(),
+        lines
+    )
+}
+
+fn transcript_item_kind(item: &TranscriptItem) -> &'static str {
+    match item {
+        TranscriptItem::UserMessage { .. } => "user",
+        TranscriptItem::AssistantMessage { .. } => "assistant",
+        TranscriptItem::ToolCall(_) => "tool_call",
+        TranscriptItem::Interaction { .. } => "interaction",
+        TranscriptItem::SystemNotice { .. } => "system_notice",
+    }
+}
+
+fn encode_thread_run_state(state: &ThreadRunState) -> (&'static str, Option<&str>) {
+    match state {
+        ThreadRunState::Idle => ("idle", None),
+        ThreadRunState::Running { action_summary } => ("running", Some(action_summary.as_str())),
+        ThreadRunState::NeedsAttention => ("needs_attention", None),
+        ThreadRunState::Completed => ("completed", None),
+    }
+}
+
+fn decode_thread_run_state(kind: &str, summary: Option<String>) -> ThreadRunState {
+    match kind {
+        "running" => ThreadRunState::Running {
+            action_summary: summary.unwrap_or_else(|| "执行中…".to_string()),
+        },
+        "needs_attention" => ThreadRunState::NeedsAttention,
+        "completed" => ThreadRunState::Completed,
+        _ => ThreadRunState::Idle,
+    }
+}
+
+fn parse_thread_summary_row(
+    row: &rusqlite::Row<'_>,
+    now_ms: i64,
+) -> rusqlite::Result<ThreadSummary> {
+    let harness_code: String = row.get(3)?;
+    let thinking_code: Option<String> = row.get(6)?;
+    let status_kind: String = row.get(7)?;
+    let status_summary: Option<String> = row.get(8)?;
+    let pending_json: String = row.get(9)?;
+    let elapsed_secs: Option<i64> = row.get(10)?;
+    let context_used_tokens: Option<i64> = row.get(11)?;
+    let context_window_tokens: Option<i64> = row.get(12)?;
+    let updated_at_ms: i64 = row.get(13)?;
+    let total_items = row.get::<_, i64>(14)?.max(0) as usize;
+
+    let pending_interactions: Vec<PendingInteractionRef> =
+        serde_json::from_str(&pending_json).unwrap_or_default();
+
+    Ok(ThreadSummary {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        title: row.get(2)?,
+        harness: HarnessKind::from_code(&harness_code).unwrap_or_default(),
+        native_session_id: row.get(4)?,
+        model_id: row.get(5)?,
+        thinking_level: thinking_code.as_deref().and_then(ThinkingLevel::from_code),
+        state: decode_thread_run_state(&status_kind, status_summary),
+        updated_label: format_relative_time_label(updated_at_ms, now_ms),
+        updated_at_ms,
+        turn_metrics: TurnMetrics {
+            elapsed_secs: elapsed_secs.and_then(|v| u64::try_from(v).ok()),
+            context_used_tokens: context_used_tokens.and_then(|v| u64::try_from(v).ok()),
+            context_window_tokens: context_window_tokens.and_then(|v| u64::try_from(v).ok()),
+        },
+        pending_interactions,
+        transcript: Vec::new(),
+        archived_history_pages: Vec::new(),
+        total_transcript_items: total_items,
+        earliest_loaded_seq: None,
+        has_older_history: total_items > 0,
+        transcript_loaded: false,
+    })
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn count_text_lines(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.lines().count()
+    }
+}
+
+/// Decodes a UTF-8 byte window starting at `raw` (which may begin/end mid-codepoint due to
+/// SQLite byte slicing) into a valid UTF-8 string of at most `limit` bytes (or 1 complete
+/// character if `limit` is smaller than the first character's UTF-8 byte width).
+///
+/// Returns `(decoded_string, leading_bytes_skipped, decoded_byte_len)`.
+fn slice_utf8_bytes(raw: &[u8], limit: usize) -> (String, usize, usize) {
+    let mut start_skip = 0usize;
+    while start_skip < raw.len() && (raw[start_skip] & 0b1100_0000) == 0b1000_0000 {
+        start_skip += 1;
+    }
+    let slice = &raw[start_skip..];
+    if slice.is_empty() {
+        return (String::new(), start_skip, 0);
+    }
+
+    // Determine valid UTF-8 prefix of `slice`.
+    let valid_prefix = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or(""),
+    };
+
+    if valid_prefix.len() <= limit {
+        return (valid_prefix.to_string(), start_skip, valid_prefix.len());
+    }
+
+    let mut cut = 0usize;
+    for (idx, ch) in valid_prefix.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > limit {
+            if cut == 0 {
+                // Guarantee forward progress when `limit` is smaller than a single multi-byte char.
+                cut = next;
+            }
+            break;
+        }
+        cut = next;
+    }
+    let taken = &valid_prefix[..cut];
+    (taken.to_string(), start_skip, taken.len())
+}
+
+fn derive_thread_title(content: &str) -> String {
+    let first_line = content
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(content)
+        .trim();
+    const MAX_CHARS: usize = 36;
+    let mut chars = first_line.chars();
+    let truncated: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ToolCallRecord, UnifiedDiffFile};
+    use crate::theme::ToolCategory;
+
+    fn temp_db_path(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-store-test-{label}-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        dir.join("workbench.db")
+    }
+
+    #[test]
+    fn sqlite_wal_migrations_and_cold_restart_recover_projects_native_session_config_and_drafts() {
+        let db_path = temp_db_path("cold-restart");
+        let t0 = 1_700_000_000_000_i64;
+
+        let (project_id, thread_id) = {
+            let mut db = WorkbenchDb::open(&db_path).expect("open file-backed sqlite db");
+            assert_eq!(db.journal_mode(), "wal");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+
+            let project = db
+                .open_or_create_project(r"D:\Projects\alpha-repo\", t0)
+                .expect("create project");
+            assert_eq!(project.name, "alpha-repo");
+
+            // Re-opening same path case-insensitively reuses the same project row.
+            let reopened = db
+                .open_or_create_project(r"d:\projects\ALPHA-REPO", t0 + 1000)
+                .expect("reuse existing project");
+            assert_eq!(reopened.id, project.id);
+
+            let thread = db
+                .create_thread(
+                    &project.id,
+                    "Codex 原生会话冷启恢复校验",
+                    HarnessKind::Codex,
+                    Some("gpt-5.3-codex"),
+                    Some(ThinkingLevel::Max),
+                    Some("codex-native-thr-019a"),
+                    t0 + 2000,
+                )
+                .expect("create thread");
+
+            db.append_transcript_item(
+                &thread.id,
+                &TranscriptItem::user("m-1", "检查 cold resume 契约", "10:00"),
+                t0 + 2100,
+            )
+            .expect("append user msg");
+            db.append_transcript_item(
+                &thread.id,
+                &TranscriptItem::assistant("m-2", "已持久化 `native_session_id`。", "10:01", false),
+                t0 + 2200,
+            )
+            .expect("append assistant msg");
+
+            // Persist both thread-scoped draft and empty-state draft.
+            db.save_draft(Some(&thread.id), "继续追问 Job Object 退出超时", t0 + 2300)
+                .expect("save thread draft");
+            db.save_draft(None, "新建会话草稿：校验中文输入", t0 + 2400)
+                .expect("save empty draft");
+            db.append_journal_event(
+                Some(&thread.id),
+                "session.linked",
+                r#"{"native_session_id":"codex-native-thr-019a"}"#,
+                t0 + 2500,
+            )
+            .expect("append journal event");
+
+            (project.id, thread.id)
+        };
+
+        // Reopen the exact same SQLite DB file from scratch (simulating full app restart).
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen sqlite db");
+            assert_eq!(db.journal_mode(), "wal");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+
+            let snap = db
+                .load_initial_snapshot(20, t0 + 10_000)
+                .expect("load initial snapshot");
+            assert_eq!(snap.projects.len(), 1);
+            assert_eq!(snap.projects[0].id, project_id);
+            assert_eq!(snap.threads_page.threads.len(), 1);
+
+            let meta = &snap.threads_page.threads[0];
+            assert_eq!(meta.id, thread_id);
+            assert_eq!(
+                meta.native_session_id.as_deref(),
+                Some("codex-native-thr-019a")
+            );
+            assert_eq!(meta.model_id.as_deref(), Some("gpt-5.3-codex"));
+            assert_eq!(meta.thinking_level, Some(ThinkingLevel::Max));
+            assert_eq!(meta.total_transcript_items, 2);
+            // Cold-start snapshot loads lightweight metadata only (zero transcript items in RAM).
+            assert!(meta.transcript.is_empty());
+            assert!(!meta.transcript_loaded);
+
+            assert_eq!(
+                snap.drafts.get(&Some(thread_id.clone())).map(String::as_str),
+                Some("继续追问 Job Object 退出超时")
+            );
+            assert_eq!(
+                snap.drafts.get(&None).map(String::as_str),
+                Some("新建会话草稿：校验中文输入")
+            );
+
+            let tail = db.load_transcript_tail(&thread_id, 40).expect("load tail");
+            assert_eq!(tail.items.len(), 2);
+            assert_eq!(tail.items[0].item.id(), "m-1");
+            assert_eq!(tail.items[1].item.id(), "m-2");
+            assert!(!tail.has_more);
+
+            let journal = db
+                .read_journal_events(Some(&thread_id), 0, 10)
+                .expect("read journal");
+            assert_eq!(journal.len(), 1);
+            assert_eq!(journal[0].event_type, "session.linked");
+        }
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn sqlite_paginated_title_search_and_inbox_filter_work_without_loading_transcripts() {
+        let mut db = WorkbenchDb::open_in_memory().expect("in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\WorkSpace\search-lab", t0)
+            .unwrap();
+
+        for i in 0..12 {
+            let title = if i % 2 == 0 {
+                format!("Codex 审批链路优化 #{i:02}")
+            } else {
+                format!("普通架构整理 #{i:02}")
+            };
+            let mut thr = db
+                .create_thread(
+                    &ws.id,
+                    &title,
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    None,
+                    t0 + (i as i64) * 1000,
+                )
+                .unwrap();
+            if i == 4 || i == 10 {
+                thr.state = ThreadRunState::NeedsAttention;
+                thr.pending_interactions.push(PendingInteractionRef {
+                    id: format!("req-{i}"),
+                    kind: crate::model::PendingInteractionKind::Approval,
+                    summary: "批准执行".into(),
+                });
+                db.upsert_thread(&thr, t0 + (i as i64) * 1000).unwrap();
+            }
+        }
+
+        // Case-insensitive paginated title search: 6 matches for "codex", page size 4 -> page 0 (4) + page 1 (2).
+        let p0 = db
+            .search_threads("CODEX", false, 0, 4, t0 + 99_000)
+            .unwrap();
+        assert_eq!(p0.total_matches, 6);
+        assert_eq!(p0.threads.len(), 4);
+        assert!(p0.has_more);
+        assert_eq!(p0.threads[0].title, "Codex 审批链路优化 #10");
+
+        let p1 = db
+            .search_threads("codex", false, 1, 4, t0 + 99_000)
+            .unwrap();
+        assert_eq!(p1.total_matches, 6);
+        assert_eq!(p1.threads.len(), 2);
+        assert!(!p1.has_more);
+        assert_eq!(p1.threads[1].title, "Codex 审批链路优化 #00");
+
+        // Inbox-only filter returns only threads with pending interactions.
+        let inbox = db
+            .search_threads("", true, 0, 10, t0 + 99_000)
+            .unwrap();
+        assert_eq!(inbox.total_matches, 2);
+        assert_eq!(inbox.threads.len(), 2);
+        assert!(inbox.threads.iter().all(|t| t.has_pending_interactions()));
+    }
+
+    #[test]
+    fn transcript_tail_load_and_before_seq_upward_pagination_preserve_exact_order() {
+        let mut db = WorkbenchDb::open_in_memory().expect("in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\WorkSpace\history-lab", t0)
+            .unwrap();
+        let thr = db
+            .create_thread(&ws.id, "长历史分页会话", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+
+        let items: Vec<TranscriptItem> = (1..=95)
+            .map(|n| TranscriptItem::user(format!("item-{n:03}"), format!("消息 #{n}"), "10:00"))
+            .collect();
+        let seqs = db
+            .append_transcript_items_batch(&thr.id, &items, t0 + 1000)
+            .unwrap();
+        assert_eq!(seqs.len(), 95);
+        assert_eq!(seqs[0], 1);
+        assert_eq!(seqs[94], 95);
+
+        // Tail page (40 items) returns seq 56..=95 with has_more = true.
+        let tail = db.load_transcript_tail(&thr.id, 40).unwrap();
+        assert_eq!(tail.total_items, 95);
+        assert_eq!(tail.items.len(), 40);
+        assert_eq!(tail.earliest_seq, Some(56));
+        assert_eq!(tail.latest_seq, Some(95));
+        assert!(tail.has_more);
+        assert_eq!(tail.items.first().unwrap().item.id(), "item-056");
+        assert_eq!(tail.items.last().unwrap().item.id(), "item-095");
+
+        // Upward page 1 (`before_seq = 56`, limit 40) returns seq 16..=55 with has_more = true.
+        let older1 = db.load_transcript_before(&thr.id, 56, 40).unwrap();
+        assert_eq!(older1.items.len(), 40);
+        assert_eq!(older1.earliest_seq, Some(16));
+        assert_eq!(older1.latest_seq, Some(55));
+        assert!(older1.has_more);
+
+        // Upward page 2 (`before_seq = 16`, limit 40) returns seq 1..=15 with has_more = false.
+        let older2 = db.load_transcript_before(&thr.id, 16, 40).unwrap();
+        assert_eq!(older2.items.len(), 15);
+        assert_eq!(older2.earliest_seq, Some(1));
+        assert_eq!(older2.latest_seq, Some(15));
+        assert!(!older2.has_more);
+        assert_eq!(older2.items.first().unwrap().item.id(), "item-001");
+    }
+
+    #[test]
+    fn payload_blob_auto_offload_and_on_demand_byte_and_line_slicing_are_utf8_lossless() {
+        let mut db = WorkbenchDb::open_in_memory().expect("in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\WorkSpace\blob-lab", t0)
+            .unwrap();
+        let thr = db
+            .create_thread(&ws.id, "大输出与大 Diff 按需切片", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+
+        // Build a large UTF-8 command output (> 8 KiB) containing multi-byte Chinese characters.
+        let mut full_output = String::new();
+        for i in 0..320 {
+            full_output.push_str(&format!("行 {i:03}: 编译校验日志 output-payload-segment\n"));
+        }
+        assert!(full_output.len() > INLINE_PAYLOAD_PREVIEW_BYTES);
+
+        let tool_item = TranscriptItem::tool_call(ToolCallRecord {
+            id: "tool-big-log".into(),
+            category: ToolCategory::Exec,
+            tool_name: "bash".into(),
+            summary: "运行全量测试日志".into(),
+            status: ToolStatus::Succeeded,
+            line_count: Some(320),
+            duration_ms: Some(1200),
+            payload: ToolPayload::Command {
+                command: "cargo test --workspace -- --nocapture".into(),
+                output: full_output.clone(),
+                exit_code: Some(0),
+                cwd: Some(r"D:\WorkSpace\blob-lab".into()),
+            },
+            expanded: false,
+        });
+        db.append_transcript_item(&thr.id, &tool_item, t0 + 100)
+            .unwrap();
+
+        // Tail page keeps only the compact inline preview and exposes PayloadBlobMeta.
+        let tail = db.load_transcript_tail(&thr.id, 10).unwrap();
+        assert_eq!(tail.payload_blobs.len(), 1);
+        assert_eq!(tail.payload_blobs[0].item_id, "tool-big-log");
+        assert_eq!(tail.payload_blobs[0].byte_len, full_output.len());
+        assert_eq!(tail.payload_blobs[0].line_count, 320);
+
+        // Reconstruct entire blob via small UTF-8 byte slices (limit = 113 bytes, cutting mid-CJK).
+        let mut reconstructed = String::new();
+        let mut offset = 0usize;
+        let mut chunks = 0usize;
+        loop {
+            let slice = db
+                .read_payload_slice("tool-big-log", PayloadSliceRange::Bytes { offset, limit: 113 })
+                .unwrap()
+                .expect("blob exists");
+            reconstructed.push_str(&slice.content);
+            chunks += 1;
+            assert!(slice.next_cursor > offset || !slice.has_more);
+            offset = slice.next_cursor;
+            if !slice.has_more {
+                break;
+            }
+        }
+        assert!(chunks > 50);
+        assert_eq!(reconstructed, full_output);
+
+        // Also test explicit line-range slicing on a large unified diff blob.
+        let diff_text = (0..50)
+            .map(|n| format!("+pub const LINE_{n}: usize = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = UnifiedDiffFile::from_unified_diff("src/generated.rs", &diff_text, true);
+        assert_eq!(parsed.additions, 50);
+
+        db.put_payload_blob(
+            "tool-big-diff",
+            &thr.id,
+            PayloadBlobKind::UnifiedDiff,
+            &diff_text,
+            t0 + 200,
+        )
+        .unwrap();
+        let slice_lines = db
+            .read_payload_slice(
+                "tool-big-diff",
+                PayloadSliceRange::Lines {
+                    start_line: 10,
+                    line_count: 5,
+                },
+            )
+            .unwrap()
+            .expect("diff blob exists");
+        assert_eq!(slice_lines.total_lines, 50);
+        assert_eq!(slice_lines.next_cursor, 15);
+        assert!(slice_lines.has_more);
+        let lines: Vec<&str> = slice_lines.content.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "+pub const LINE_10: usize = 10;");
+        assert_eq!(lines[4], "+pub const LINE_14: usize = 14;");
+    }
+}

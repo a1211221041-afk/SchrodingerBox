@@ -11,10 +11,14 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+flume = "0.12"
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui-component = "0.13.0"
 gpui-kit-assets = { version = "0.13.0", features = ["gpui-pre"] }
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16" }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

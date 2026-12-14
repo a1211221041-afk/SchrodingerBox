@@ -15,6 +15,8 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use super::cards::{InteractionCard, ToolCallRecord};
 
 /// Default batching interval for coalescing streaming token deltas (milliseconds).
@@ -23,7 +25,7 @@ pub const DEFAULT_STREAM_FLUSH_INTERVAL_MS: u64 = 32;
 pub const DEFAULT_STREAM_MAX_BUFFERED_BYTES: usize = 256;
 
 /// Inline styling classification for a rendered span inside prose blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InlineStyleKind {
     Plain,
     Code,
@@ -32,7 +34,7 @@ pub enum InlineStyleKind {
 }
 
 /// Non-overlapping UTF-8 byte range inside a block's rendered text carrying an inline style.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyledRange {
     pub start: usize,
     pub end: usize,
@@ -48,7 +50,7 @@ pub struct HighlightSpan {
 }
 
 /// Single list entry inside a parsed [`MarkdownBlock::List`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkdownListItem {
     /// Stable block-scoped identifier (`<item_id>#b<block_ix>-i<entry_ix>`).
     pub id: String,
@@ -61,7 +63,7 @@ pub struct MarkdownListItem {
 }
 
 /// Parsed Markdown block belonging to an assistant message, with a deterministic stable `id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarkdownBlock {
     Heading {
         id: String,
@@ -119,7 +121,7 @@ impl MarkdownBlock {
 }
 
 /// One row rendered by the virtualized conversation transcript list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TranscriptItem {
     UserMessage {
         id: String,

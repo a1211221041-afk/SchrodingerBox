@@ -1,0 +1,131 @@
+//! SQLite schema definition, WAL/foreign-key PRAGMA configuration, and versioned migrations
+//! for M1-02 local persistence.
+
+use rusqlite::Connection;
+
+/// Current SQLite schema migration version.
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+const MIGRATION_001_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    short_badge TEXT NOT NULL,
+    last_active_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_projects_last_active
+    ON projects (last_active_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS threads (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    native_session_id TEXT,
+    model_id TEXT,
+    thinking_level TEXT,
+    status_kind TEXT NOT NULL,
+    status_summary TEXT,
+    pending_interactions_json TEXT NOT NULL DEFAULT '[]',
+    pending_count INTEGER NOT NULL DEFAULT 0,
+    elapsed_secs INTEGER,
+    context_used_tokens INTEGER,
+    context_window_tokens INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_threads_project_updated
+    ON threads (project_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_threads_updated
+    ON threads (updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_threads_pending_updated
+    ON threads (pending_count, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_threads_title
+    ON threads (title COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS transcript_items (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    item_seq INTEGER NOT NULL,
+    item_id TEXT NOT NULL,
+    item_kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, item_seq),
+    UNIQUE (thread_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_transcript_items_thread_item_id
+    ON transcript_items (thread_id, item_id);
+
+CREATE TABLE IF NOT EXISTS payload_blobs (
+    item_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    line_count INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payload_blobs_thread
+    ON payload_blobs (thread_id);
+
+CREATE TABLE IF NOT EXISTS event_journal (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_journal_thread_seq
+    ON event_journal (thread_id, seq);
+
+CREATE TABLE IF NOT EXISTS drafts (
+    draft_key TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
+/// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
+///
+/// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
+/// `"memory"` for in-memory DBs).
+pub fn apply_pragmas(conn: &Connection) -> rusqlite::Result<String> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let journal_mode: String =
+        conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "busy_timeout", 5000_i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(journal_mode.to_ascii_lowercase())
+}
+
+/// Ensures `schema_migrations` exists and applies all pending schema versions transactionally.
+pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at_ms INTEGER NOT NULL
+        );",
+    )?;
+
+    let mut current: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+
+    if current < 1 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_001_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![1_i64, "001_initial_m1_schema", now_ms],
+        )?;
+        tx.commit()?;
+        current = 1;
+    }
+
+    Ok(current)
+}

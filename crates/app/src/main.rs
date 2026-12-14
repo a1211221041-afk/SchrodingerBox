@@ -23,11 +23,13 @@ use crate::layout::WorkbenchShell;
 use crate::theme::{FontConfig, GpuiTheme, apply_theme_mode};
 use crate::window::{LaunchConfig, build_window_options};
 
-/// CLI options controlling deterministic M0 replay scenarios, live streaming, and automated
-/// real-process memory / 60 token/s telemetry collection.
+/// CLI options controlling SQLite persistence (`--db-path`), deterministic M0 replay scenarios
+/// (`--scenario`), live streaming, and automated real-process memory / 60 token/s telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationConfig {
     pub scenario: ReplayScenario,
+    pub scenario_explicit: bool,
+    pub db_path: Option<PathBuf>,
     pub replay_stream: bool,
     pub sample_memory_out: Option<PathBuf>,
     pub replay_bench_out: Option<PathBuf>,
@@ -40,6 +42,8 @@ impl Default for AutomationConfig {
     fn default() -> Self {
         Self {
             scenario: ReplayScenario::DefaultWorkbench,
+            scenario_explicit: false,
+            db_path: None,
             replay_stream: false,
             sample_memory_out: None,
             replay_bench_out: None,
@@ -50,10 +54,40 @@ impl Default for AutomationConfig {
     }
 }
 
+/// Resolves the default Windows local SQLite database path:
+/// `%LOCALAPPDATA%\gpui-harness-workbench\workbench.db`.
+pub fn default_sqlite_db_path() -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
+        return PathBuf::from(local_app_data)
+            .join("gpui-harness-workbench")
+            .join("workbench.db");
+    }
+    PathBuf::from("workbench.db")
+}
+
 impl AutomationConfig {
     pub fn from_args() -> Self {
         let args: Vec<String> = std::env::args().skip(1).collect();
         Self::parse_args(&args)
+    }
+
+    /// Returns the SQLite DB path when running in M1 persistence mode, or `None` when running in
+    /// deterministic zero-process M0 replay mode (`--scenario`, `--replay-stream`, `--replay-bench-out`,
+    /// or `--sample-memory-out` without an explicit `--db-path`).
+    pub fn resolved_db_path(&self) -> Option<PathBuf> {
+        if let Some(ref explicit) = self.db_path {
+            return Some(explicit.clone());
+        }
+        if self.scenario_explicit
+            || self.replay_stream
+            || self.sample_memory_out.is_some()
+            || self.replay_bench_out.is_some()
+        {
+            return None;
+        }
+        Some(default_sqlite_db_path())
     }
 
     pub fn parse_args(args: &[String]) -> Self {
@@ -62,9 +96,18 @@ impl AutomationConfig {
         while i < args.len() {
             match args[i].as_str() {
                 "--scenario" => {
+                    cfg.scenario_explicit = true;
                     if let Some(val) = args.get(i + 1) {
                         if let Some(scenario) = ReplayScenario::from_cli_str(val) {
                             cfg.scenario = scenario;
+                        }
+                        i += 1;
+                    }
+                }
+                "--db-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.db_path = Some(PathBuf::from(val));
                         }
                         i += 1;
                     }
@@ -251,5 +294,37 @@ mod tests {
             bench_cfg.replay_bench_out,
             Some(PathBuf::from("out/bench.json"))
         );
+        assert_eq!(bench_cfg.resolved_db_path(), None);
+    }
+
+    #[test]
+    fn cli_db_path_defaults_to_localappdata_and_preserves_scenario_replay_mode() {
+        // Default launch (no --scenario, no --db-path) resolves to LOCALAPPDATA SQLite DB.
+        let default_cfg = AutomationConfig::parse_args(&[]);
+        let resolved = default_cfg
+            .resolved_db_path()
+            .expect("default mode uses SQLite persistence");
+        assert!(resolved.ends_with(PathBuf::from("gpui-harness-workbench").join("workbench.db"))
+            || resolved.ends_with("workbench.db"));
+
+        // Explicit --db-path overrides default and enables SQLite persistence.
+        let custom_args: Vec<String> = ["--db-path", r"D:\Temp\custom-workbench.db"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let custom_cfg = AutomationConfig::parse_args(&custom_args);
+        assert_eq!(
+            custom_cfg.resolved_db_path(),
+            Some(PathBuf::from(r"D:\Temp\custom-workbench.db"))
+        );
+
+        // Explicit --scenario stays in zero-process M0 replay mode.
+        let replay_args: Vec<String> = ["--scenario", "default"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let replay_cfg = AutomationConfig::parse_args(&replay_args);
+        assert!(replay_cfg.scenario_explicit);
+        assert_eq!(replay_cfg.resolved_db_path(), None);
     }
 }

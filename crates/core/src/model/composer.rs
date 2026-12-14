@@ -4,10 +4,12 @@
 //! - Deterministic Chinese IME-safe `Enter` key dispatch decision function
 //! - Turn abort (`stop_active_turn`) outcome metadata
 
+use serde::{Deserialize, Serialize};
+
 use super::HarnessKind;
 
 /// Selectable LLM model option presented in the floating composer dock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelOption {
     pub id: String,
     pub label: String,
@@ -54,7 +56,7 @@ impl ModelOption {
 }
 
 /// Configurable reasoning / thinking effort level in the floating composer dock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThinkingLevel {
     Off,
     Low,
@@ -93,6 +95,17 @@ impl ThinkingLevel {
         }
     }
 
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
     pub const fn next(self) -> Self {
         match self {
             Self::Off => Self::Low,
@@ -107,7 +120,7 @@ impl ThinkingLevel {
 /// Truthful turn metrics displayed on the Oryn-style `11 DIP` composer bottom status row.
 ///
 /// Any unmeasured or unreported field MUST remain `None` rather than fabricating zero/mock values.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TurnMetrics {
     pub elapsed_secs: Option<u64>,
     pub context_used_tokens: Option<u64>,
@@ -211,7 +224,7 @@ pub const fn decide_composer_enter_action(
 }
 
 /// Result returned when stopping an active running turn cleanly writes an audit trail.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopTurnOutcome {
     pub thread_id: String,
     pub notice_index: usize,
