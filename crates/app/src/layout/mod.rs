@@ -2,6 +2,7 @@
 //! (virtualized transcript + reading anchor + selection/copy), interactive right-panel
 //! left-edge resizer, and right panel sheet.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -15,11 +16,12 @@ use workbench_core::layout::{
     LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
 use workbench_core::model::{
-    SelectionBlockKey, SidebarNavTab, StreamBatchFlush, TranscriptSelection, WorkbenchStore,
+    InteractionPayload, SelectionBlockKey, SidebarNavTab, StreamBatchFlush, TranscriptItem,
+    TranscriptSelection, WorkbenchStore,
 };
 use workbench_core::theme::ThemeMode;
 
-use crate::right_panel::render_right_panel;
+use crate::right_panel::{RightPanelRenderProps, render_right_panel};
 use crate::sidebar::{SidebarRenderProps, render_sidebar};
 use crate::theme::{GpuiTheme, apply_theme_mode};
 use crate::thread::{ThreadSheetProps, TranscriptController, render_thread_sheet};
@@ -61,6 +63,8 @@ pub struct WorkbenchShell {
     search_input: Entity<InputState>,
     workspace_path_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
+    question_inputs: BTreeMap<String, Entity<InputState>>,
+    collapsed_diff_files: BTreeSet<String>,
     resizing_right: bool,
     tab_anim: Option<TabSlideAnim>,
     _subscriptions: Vec<Subscription>,
@@ -96,7 +100,7 @@ impl WorkbenchShell {
                 .submit_on_enter(true)
         });
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = state.read(cx).value().to_string();
@@ -132,6 +136,59 @@ impl WorkbenchShell {
             ),
         ];
 
+        // Provision real InputState entities for any pending structured question cards that accept custom text.
+        let mut question_inputs = BTreeMap::new();
+        for thread in &store.threads {
+            for item in &thread.transcript {
+                if let TranscriptItem::Interaction { card, .. } = item
+                    && card.is_pending()
+                    && let InteractionPayload::Question(detail) = &card.payload
+                    && detail.allow_free_text
+                {
+                    let placeholder = detail
+                        .free_text_placeholder
+                        .clone()
+                        .unwrap_or_else(|| "输入补充说明（可选）…".into());
+                    let initial_text = detail.draft_free_text.clone();
+                    let input_entity = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx)
+                            .placeholder(placeholder)
+                            .clean_on_escape();
+                        if !initial_text.is_empty() {
+                            state.set_value(initial_text, window, cx);
+                        }
+                        state
+                    });
+                    let thread_id = thread.id.clone();
+                    let interaction_id = card.id.clone();
+                    subscriptions.push(cx.subscribe_in(
+                        &input_entity,
+                        window,
+                        move |this, state, event: &InputEvent, _, cx| match event {
+                            InputEvent::Change => {
+                                let text = state.read(cx).value().to_string();
+                                this.store.set_question_free_text(
+                                    &thread_id,
+                                    &interaction_id,
+                                    text,
+                                );
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter { .. } => {
+                                this.submit_question(
+                                    thread_id.clone(),
+                                    interaction_id.clone(),
+                                    cx,
+                                );
+                            }
+                            _ => {}
+                        },
+                    ));
+                    question_inputs.insert(card.id.clone(), input_entity);
+                }
+            }
+        }
+
         let shell = Self {
             theme_mode: config.theme,
             layout,
@@ -140,6 +197,8 @@ impl WorkbenchShell {
             search_input,
             workspace_path_input,
             composer_textarea,
+            question_inputs,
+            collapsed_diff_files: BTreeSet::new(),
             resizing_right: false,
             tab_anim: None,
             _subscriptions: subscriptions,
@@ -163,6 +222,10 @@ impl WorkbenchShell {
 
     pub fn copied_feedback_key(&self) -> Option<&str> {
         self.transcript.copied_feedback_key()
+    }
+
+    pub fn question_input_for(&self, interaction_id: &str) -> Option<Entity<InputState>> {
+        self.question_inputs.get(interaction_id).cloned()
     }
 
     fn spawn_m0_replay_stream(&self, cx: &mut Context<Self>) {
@@ -207,30 +270,45 @@ impl WorkbenchShell {
 
         if self.transcript.stream_batcher.has_pending() && !self.transcript.has_stream_flush_task()
         {
-            let wait = Duration::from_millis(self.transcript.stream_batcher.flush_interval_ms);
-            let task = cx.spawn(async move |weak, cx| {
-                cx.background_executor().timer(wait).await;
-                let _ = weak.update(cx, |this, cx| {
-                    this.flush_pending_stream_deltas(false, cx);
-                });
-            });
-            self.transcript.set_stream_flush_task(Some(task));
+            let delay_ms = self
+                .transcript
+                .stream_batcher
+                .remaining_flush_ms(now_ms)
+                .unwrap_or(self.transcript.stream_batcher.flush_interval_ms)
+                .max(1);
+            self.schedule_stream_flush(delay_ms, cx);
         }
 
         cx.notify();
     }
 
+    fn schedule_stream_flush(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        let wait = Duration::from_millis(delay_ms);
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = weak.update(cx, |this, cx| {
+                this.flush_pending_stream_deltas(false, cx);
+            });
+        });
+        self.transcript.set_stream_flush_task(Some(task));
+    }
+
     pub fn flush_pending_stream_deltas(&mut self, force: bool, cx: &mut Context<Self>) {
         self.transcript.set_stream_flush_task(None);
+        let now_ms = self.transcript.now_ms();
         let flushed = if force {
             self.transcript.stream_batcher.flush_now()
         } else {
-            let now_ms = self.transcript.now_ms();
             self.transcript.stream_batcher.poll_flush(now_ms)
         };
         if let Some(batch) = flushed {
             self.commit_stream_batch(&batch);
             cx.notify();
+        } else if !force
+            && let Some(remaining_ms) = self.transcript.stream_batcher.remaining_flush_ms(now_ms)
+        {
+            // R-004: OS timer woke slightly before `flush_interval_ms` elapsed; re-arm for remainder.
+            self.schedule_stream_flush(remaining_ms.max(1), cx);
         }
     }
 
@@ -478,6 +556,139 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    pub fn toggle_tool_call(&mut self, thread_id: String, tool_id: String, cx: &mut Context<Self>) {
+        if let Some(row_idx) = self.store.toggle_tool_call(&thread_id, &tool_id) {
+            if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                self.transcript.remeasure_item(row_idx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_question_option(
+        &mut self,
+        thread_id: String,
+        interaction_id: String,
+        option_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row_idx) =
+            self.store
+                .toggle_question_option(&thread_id, &interaction_id, &option_id)
+        {
+            if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                self.transcript.remeasure_item(row_idx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn resolve_approval(
+        &mut self,
+        thread_id: String,
+        interaction_id: String,
+        approved: bool,
+        note: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let row_idx = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.find_interaction_index(&interaction_id));
+        if self
+            .store
+            .resolve_approval(&thread_id, &interaction_id, approved, note)
+        {
+            if let Some(idx) = row_idx
+                && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+            {
+                self.transcript.remeasure_item(idx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn submit_question(
+        &mut self,
+        thread_id: String,
+        interaction_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((row_idx, selected_options, draft_text)) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| {
+                t.transcript.iter().enumerate().find_map(|(idx, item)| {
+                    if let TranscriptItem::Interaction { card, .. } = item
+                        && card.id == interaction_id
+                        && let InteractionPayload::Question(detail) = &card.payload
+                    {
+                        Some((
+                            idx,
+                            detail.draft_selected.clone(),
+                            detail.draft_free_text.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            })
+        else {
+            return;
+        };
+
+        let free_text = self
+            .question_inputs
+            .get(&interaction_id)
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or(draft_text);
+
+        if self
+            .store
+            .resolve_question(&thread_id, &interaction_id, selected_options, Some(free_text))
+        {
+            self.question_inputs.remove(&interaction_id);
+            if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                self.transcript.remeasure_item(row_idx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_question(
+        &mut self,
+        thread_id: String,
+        interaction_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let row_idx = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.find_interaction_index(&interaction_id));
+        if self.store.cancel_question(&thread_id, &interaction_id) {
+            self.question_inputs.remove(&interaction_id);
+            if let Some(idx) = row_idx
+                && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+            {
+                self.transcript.remeasure_item(idx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_right_panel_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.collapsed_diff_files.remove(&path) {
+            self.collapsed_diff_files.insert(path);
+        }
+        cx.notify();
+    }
+
     fn is_any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.search_input.read(cx).focus_handle(cx).is_focused(window)
             || self
@@ -490,6 +701,10 @@ impl WorkbenchShell {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .question_inputs
+                .values()
+                .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn sync_composer_from_store_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -673,6 +888,8 @@ impl Render for WorkbenchShell {
             })
             .unwrap_or((false, 0));
         let weak_shell = cx.weak_entity();
+        let right_panel_shell = weak_shell.clone();
+        let collapsed_diff_files = self.collapsed_diff_files.clone();
 
         div()
             .id("workbench-shell-root")
@@ -762,12 +979,17 @@ impl Render for WorkbenchShell {
                 )
                 .child(render_right_panel(
                     &theme,
-                    &metrics,
-                    chrome_mode,
-                    self.layout.right_panel_tab,
-                    slider_pos,
-                    vw,
-                    vh,
+                    RightPanelRenderProps {
+                        metrics: &metrics,
+                        chrome_mode,
+                        active_tab: self.layout.right_panel_tab,
+                        slider_position: slider_pos,
+                        viewport_width: vw,
+                        viewport_height: vh,
+                        store: &store_snapshot,
+                        collapsed_diff_files: &collapsed_diff_files,
+                        shell: right_panel_shell,
+                    },
                     window,
                     cx,
                 ))

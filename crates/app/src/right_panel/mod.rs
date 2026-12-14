@@ -1,38 +1,61 @@
-//! Right paper sheet (`default 420 DIP`, `min 360 DIP`, sliding-pill "信息 / 改动" tabs).
+//! Right paper sheet (`default 420 DIP`, `min 360 DIP`, sliding-pill "信息 / 改动" tabs, M0-11).
+//!
+//! - Preserves fixed panel width (zero width jitter across tab switches), sliding active pill
+//!   background, and collapse/window controls.
+//! - "信息" tab: live selected thread run state, workspace & Harness metadata, and Oryn-style
+//!   big-number memory cards (`app.exe` / Harness / process-tree peak, truthfully showing
+//!   "0 进程 / 待采样" when no active Harness is running).
+//! - "改动" tab: file-grouped read-only inline unified Diffs sourced exclusively from confirmed
+//!   succeeded tool changes, with `+N -M` totals, per-file collapse/expand, and clean empty state.
+
+use std::collections::BTreeSet;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder as _, px, svg,
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    svg,
 };
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
     LayoutMetrics, RightPanelTab, THREAD_HEADER_HEIGHT, WINDOW_CONTROL_SIZE, WindowChromeMode,
     WindowControlsSlot,
 };
-use workbench_core::theme::{ACCENT_HUE_DEG, TINT_HUE_DEG, ToolCategory};
+use workbench_core::model::{MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore};
+use workbench_core::theme::ThemeMode;
 
+use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 use crate::window::{drag_spacer, render_window_controls};
 
-const TAB_ITEM_WIDTH: f32 = 76.0;
+const TAB_ITEM_WIDTH: f32 = 82.0;
 const TAB_TRACK_PAD: f32 = 3.0;
 const TAB_ITEM_GAP: f32 = 2.0;
 
-#[allow(clippy::too_many_arguments)]
+pub struct RightPanelRenderProps<'a> {
+    pub metrics: &'a LayoutMetrics,
+    pub chrome_mode: WindowChromeMode,
+    pub active_tab: RightPanelTab,
+    pub slider_position: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub store: &'a WorkbenchStore,
+    pub collapsed_diff_files: &'a BTreeSet<String>,
+    pub shell: WeakEntity<WorkbenchShell>,
+}
+
 pub fn render_right_panel(
     theme: &GpuiTheme,
-    metrics: &LayoutMetrics,
-    chrome_mode: WindowChromeMode,
-    active_tab: RightPanelTab,
-    slider_position: f32,
-    viewport_width: f32,
-    viewport_height: f32,
+    props: RightPanelRenderProps<'_>,
     window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let slider_left = TAB_TRACK_PAD + slider_position * (TAB_ITEM_WIDTH + TAB_ITEM_GAP);
+    let metrics = props.metrics;
+    let active_tab = props.active_tab;
+    let slider_left = TAB_TRACK_PAD + props.slider_position * (TAB_ITEM_WIDTH + TAB_ITEM_GAP);
     let dpi_pct = (window.scale_factor() * 100.0).round() as i32;
+    let active_thread = props.store.active_thread();
+    let confirmed_file_count = active_thread.map_or(0, |t| t.confirmed_file_changes().len());
 
     div()
         .id("workbench-right-panel")
@@ -83,8 +106,8 @@ pub fn render_right_panel(
                                 .h(px(28.))
                                 .rounded(theme.r_sm)
                                 .bg(match theme.mode {
-                                    workbench_core::theme::ThemeMode::Dark => theme.active,
-                                    workbench_core::theme::ThemeMode::Light => theme.panel,
+                                    ThemeMode::Dark => theme.active,
+                                    ThemeMode::Light => theme.panel,
                                 })
                                 .border_1()
                                 .border_color(theme.line_strong)
@@ -95,6 +118,7 @@ pub fn render_right_panel(
                             IconName::Info,
                             RightPanelTab::Info,
                             active_tab == RightPanelTab::Info,
+                            None,
                             theme,
                             cx,
                         ))
@@ -103,11 +127,12 @@ pub fn render_right_panel(
                             IconName::GitCompare,
                             RightPanelTab::Changes,
                             active_tab == RightPanelTab::Changes,
+                            (confirmed_file_count > 0).then_some(confirmed_file_count),
                             theme,
                             cx,
                         )),
                 )
-                .child(drag_spacer(chrome_mode))
+                .child(drag_spacer(props.chrome_mode))
                 // Windows caption controls occupy the right end when right panel is open in Custom chrome mode
                 .when(
                     metrics.controls_slot == WindowControlsSlot::RightPanelHeader,
@@ -138,29 +163,36 @@ pub fn render_right_panel(
                     )
                 }),
         )
-        // Fixed-width tab content (switching tabs never alters panel width)
+        // Fixed-width scrollable tab content (switching tabs never alters panel width)
         .child(
             div()
+                .id("right-panel-scroll-body")
                 .flex_1()
                 .min_h(px(0.))
                 .p(px(16.))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .overflow_hidden()
                 .when(active_tab == RightPanelTab::Info, |body| {
                     body.child(render_info_tab(
                         theme,
+                        props.store,
                         metrics,
-                        chrome_mode,
-                        viewport_width,
-                        viewport_height,
+                        props.chrome_mode,
+                        props.viewport_width,
+                        props.viewport_height,
                         dpi_pct,
                         cx,
                     ))
                 })
                 .when(active_tab == RightPanelTab::Changes, |body| {
-                    body.child(render_changes_tab(theme))
+                    body.child(render_changes_tab(
+                        theme,
+                        active_thread,
+                        props.collapsed_diff_files,
+                        props.shell.clone(),
+                    ))
                 }),
         )
 }
@@ -170,6 +202,7 @@ fn tab_button(
     icon: IconName,
     tab: RightPanelTab,
     selected: bool,
+    badge_count: Option<usize>,
     theme: &GpuiTheme,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -195,7 +228,7 @@ fn tab_button(
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(5.))
+        .gap(px(4.))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_right_tab(tab, window, cx);
         }))
@@ -211,10 +244,30 @@ fn tab_button(
                 .text_color(fg)
                 .child(tab.label()),
         )
+        .when_some(badge_count, |row, count| {
+            row.child(
+                div()
+                    .px(px(4.))
+                    .h(px(15.))
+                    .rounded(theme.r_xs)
+                    .bg(theme.accent_soft)
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.accent_ink)
+                            .child(count.to_string()),
+                    ),
+            )
+        })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_info_tab(
     theme: &GpuiTheme,
+    store: &WorkbenchStore,
     metrics: &LayoutMetrics,
     chrome_mode: WindowChromeMode,
     viewport_width: f32,
@@ -222,16 +275,67 @@ fn render_info_tab(
     dpi_pct: i32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let active_thread = store.active_thread();
+    let workspace = store.active_thread_workspace();
+    let readings = &store.memory_readings;
+
+    let (hero_color, hero_title, hero_subtitle) = match active_thread {
+        Some(thread) => {
+            if thread.has_pending_interactions() {
+                (
+                    theme.brand,
+                    "待审批".to_string(),
+                    format!("{} 项挂起交互等待你处理", thread.pending_interactions.len()),
+                )
+            } else {
+                match &thread.state {
+                    ThreadRunState::Running { action_summary } => {
+                        (theme.good, "运行中".to_string(), action_summary.clone())
+                    }
+                    ThreadRunState::NeedsAttention => (
+                        theme.brand,
+                        "待审批".to_string(),
+                        "等待用户确认".to_string(),
+                    ),
+                    ThreadRunState::Completed => (
+                        theme.good,
+                        "已完成".to_string(),
+                        format!("最近更新 · {}", thread.updated_label),
+                    ),
+                    ThreadRunState::Idle => (
+                        theme.text_faint,
+                        "空闲".to_string(),
+                        format!("上次活动 · {}", thread.updated_label),
+                    ),
+                }
+            }
+        }
+        None => (
+            theme.text_faint,
+            "新会话草稿".to_string(),
+            "选择本地工作区并输入第一条任务".to_string(),
+        ),
+    };
+
+    let ws_name = workspace.map(|w| w.name.as_str()).unwrap_or("未选择工作区");
+    let ws_path = workspace.map(|w| w.path.as_str()).unwrap_or("-");
+    let harness_label = active_thread.map(|t| t.harness.label()).unwrap_or("Codex");
+    let item_count = active_thread.map_or(0, |t| t.transcript.len());
+    let (changed_files, changed_add, changed_del) = active_thread
+        .map(ThreadSummary::confirmed_diff_totals)
+        .unwrap_or((0, 0, 0));
+
     let chrome_label = match chrome_mode {
         WindowChromeMode::Custom => "自绘无边框（WindowControlArea）",
         WindowChromeMode::Native => "原生系统标题栏回退",
     };
 
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(12.))
-        // Ready hero block (Oryn Info panel aesthetic)
+        // Live thread status hero block (Oryn Info panel aesthetic)
         .child(
             div()
                 .flex()
@@ -243,17 +347,19 @@ fn render_info_tab(
                         .w(px(40.))
                         .h(px(40.))
                         .rounded_full()
-                        .bg(theme.good.opacity(0.16))
+                        .bg(hero_color.opacity(0.16))
                         .border_1()
-                        .border_color(theme.good.opacity(0.45))
+                        .border_color(hero_color.opacity(0.45))
                         .flex()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .child(div().w(px(16.)).h(px(16.)).rounded_full().bg(theme.good)),
+                        .child(div().w(px(16.)).h(px(16.)).rounded_full().bg(hero_color)),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -262,17 +368,18 @@ fn render_info_tab(
                                 .text_size(px(18.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child("就绪"),
+                                .child(hero_title),
                         )
                         .child(
                             div()
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .text_color(theme.text_muted)
-                                .child("Harness Workbench · M0 骨架"),
+                                .truncate()
+                                .child(hero_subtitle),
                         ),
                 ),
         )
-        // Two-column big-number cards showing live runtime layout & DPI metrics
+        // Oryn-style big-number memory reading cards (app.exe + Harness / process tree)
         .child(
             div()
                 .flex()
@@ -280,24 +387,57 @@ fn render_info_tab(
                 .gap(px(8.))
                 .child(metric_card(
                     theme,
-                    IconName::Activity,
-                    "视口与缩放",
-                    format!("{}×{}", viewport_width.round() as i32, viewport_height.round() as i32),
-                    format!("DPI {}% · 缝距 {} DIP", dpi_pct, metrics.outer_gap as i32),
+                    IconName::MemoryStick,
+                    "app.exe 私有工作集",
+                    MemoryReadings::format_mib(readings.app_private_ws_kib),
+                    if readings.app_private_ws_kib.is_some() {
+                        "桌面与核心同进程".to_string()
+                    } else {
+                        "待采样 · 目标 ≤100 MiB".to_string()
+                    },
                 ))
                 .child(metric_card(
                     theme,
-                    IconName::MemoryStick,
-                    "右栏宽度",
-                    format!("{} DIP", metrics.right_panel_width.round() as i32),
-                    format!(
-                        "左 {} / 中 {}",
-                        metrics.sidebar_width.round() as i32,
-                        metrics.main_width.round() as i32
-                    ),
+                    IconName::Activity,
+                    "Harness 进程树",
+                    readings.harness_headline(),
+                    readings.harness_subtitle(),
                 )),
         )
-        // Theme token inspection card
+        // Process tree peak breakdown strip (strictly factual, zero fabricated numbers)
+        .child(
+            div()
+                .rounded(theme.r_lg)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .px(px(12.))
+                .py(px(9.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_faint)
+                        .child("整树峰值"),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(format!(
+                            "{} · 活跃子进程 {}",
+                            MemoryReadings::format_mib(readings.tree_peak_kib),
+                            readings.active_harness_processes
+                        )),
+                ),
+        )
+        // Workspace & Harness context card
         .child(
             div()
                 .rounded(theme.r_lg)
@@ -307,7 +447,7 @@ fn render_info_tab(
                 .p(px(12.))
                 .flex()
                 .flex_col()
-                .gap(px(9.))
+                .gap(px(8.))
                 .child(
                     div()
                         .flex()
@@ -319,46 +459,45 @@ fn render_info_tab(
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child("D 稿青碧令牌"),
+                                .child("会话与工作区"),
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .child(format!("tint {TINT_HUE_DEG}° · accent {ACCENT_HUE_DEG}°")),
+                                .px(px(7.))
+                                .h(px(20.))
+                                .rounded(theme.r_xs)
+                                .bg(theme.accent_soft)
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.accent_ink)
+                                        .child(harness_label),
+                                ),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(swatch(theme, theme.bg))
-                        .child(swatch(theme, theme.panel))
-                        .child(swatch(theme, theme.raised))
-                        .child(swatch(theme, theme.inset))
-                        .child(swatch(theme, theme.brand))
-                        .child(swatch(theme, theme.good))
-                        .child(swatch(theme, theme.caution))
-                        .child(swatch(theme, theme.bad))
-                        .child(swatch(theme, theme.category_color(ToolCategory::Read)))
-                        .child(swatch(theme, theme.category_color(ToolCategory::Web))),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_muted)
-                        .child(format!("窗框策略：{chrome_label}")),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .child("圆角回退 0.70：侧栏 25 · 纸面 22 · 工具卡 13 · 按钮 8 DIP"),
-                ),
+                .child(info_kv_row(theme, "工作区", ws_name.to_string(), false))
+                .child(info_kv_row(theme, "本地路径", ws_path.to_string(), true))
+                .child(info_kv_row(
+                    theme,
+                    "转录条目",
+                    format!("{item_count} 项"),
+                    false,
+                ))
+                .child(info_kv_row(
+                    theme,
+                    "已确认改动",
+                    if changed_files == 0 {
+                        "无".to_string()
+                    } else {
+                        format!("{changed_files} 文件 (+{changed_add} -{changed_del})")
+                    },
+                    true,
+                )),
         )
-        // Quick live verification actions
+        // Viewport / DPI & quick visual debug actions
         .child(
             div()
                 .rounded(theme.r_lg)
@@ -371,10 +510,36 @@ fn render_info_tab(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(theme.typo.caption_size))
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_faint)
+                                .child("窗口与布局"),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .child(format!(
+                                    "{}×{} · {}% · 右栏 {} DIP",
+                                    viewport_width.round() as i32,
+                                    viewport_height.round() as i32,
+                                    dpi_pct,
+                                    metrics.right_panel_width.round() as i32
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
                         .text_color(theme.text_faint)
-                        .child("实时调试操作"),
+                        .child(format!("窗框策略：{chrome_label}")),
                 )
                 .child(
                     div()
@@ -433,8 +598,20 @@ fn render_info_tab(
         )
 }
 
-fn render_changes_tab(theme: &GpuiTheme) -> impl IntoElement {
+fn render_changes_tab(
+    theme: &GpuiTheme,
+    active_thread: Option<&ThreadSummary>,
+    collapsed_diff_files: &BTreeSet<String>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let confirmed_files = active_thread
+        .map(ThreadSummary::confirmed_file_changes)
+        .unwrap_or_default();
+    let total_add: usize = confirmed_files.iter().map(|f| f.additions).sum();
+    let total_del: usize = confirmed_files.iter().map(|f| f.deletions).sum();
+
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(10.))
@@ -444,46 +621,111 @@ fn render_changes_tab(theme: &GpuiTheme) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
                         .text_size(px(theme.typo.ui_sm_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child("改动预览（零抖宽验证）"),
+                        .child(if confirmed_files.is_empty() {
+                            "本回合已确认改动".to_string()
+                        } else {
+                            format!("本回合已确认改动（{} 个文件）", confirmed_files.len())
+                        }),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.good_ink)
-                                .child("+42"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.bad)
-                                .child("-6"),
-                        ),
-                ),
+                .when(!confirmed_files.is_empty(), |row| {
+                    row.child(render_diff_stat_pair(theme, total_add, total_del))
+                }),
         )
-        .child(diff_preview_card(
-            theme,
-            "crates/core/src/layout.rs",
-            "+ pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 420.0;",
-            "+ pub const RIGHT_PANEL_MIN_WIDTH: f32 = 360.0;",
-            "- // legacy fixed width",
-        ))
-        .child(diff_preview_card(
-            theme,
-            "crates/app/src/window/mod.rs",
-            "+ appears_transparent: config.chrome_mode == Custom",
-            "+ .window_control_area(WindowControlArea::Max)",
-            "- // no native fallback",
-        ))
+        .when(confirmed_files.is_empty(), |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(26.))
+                    .rounded(theme.r_lg)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded(theme.r_md)
+                            .bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(IconName::FileDiff.path())
+                                    .size(px(16.))
+                                    .text_color(theme.text_faint),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.ui_sm_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_muted)
+                            .child("当前会话暂无已确认改动"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .child("仅展示已成功确认的文件路径、差异与增删统计"),
+                    ),
+            )
+        })
+        .children(confirmed_files.iter().enumerate().map(|(ix, file)| {
+            let collapsed = collapsed_diff_files.contains(&file.path);
+            render_unified_diff_file(
+                theme,
+                SharedString::from(format!("right-diff-file-{ix}")),
+                file,
+                collapsed,
+                Some((shell.clone(), file.path.clone())),
+                true,
+            )
+        }))
+}
+
+fn info_kv_row(
+    theme: &GpuiTheme,
+    label: &'static str,
+    value: String,
+    mono: bool,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_faint)
+                .flex_shrink_0()
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .when(mono, |el| el.font(theme.fonts.mono_font.clone()))
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .truncate()
+                .child(value),
+        )
 }
 
 fn metric_card(
@@ -520,6 +762,7 @@ fn metric_card(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
+                        .truncate()
                         .child(title),
                 ),
         )
@@ -536,63 +779,5 @@ fn metric_card(
                 .text_color(theme.text_muted)
                 .truncate()
                 .child(subtitle),
-        )
-}
-
-fn swatch(theme: &GpuiTheme, color: gpui::Hsla) -> impl IntoElement {
-    div()
-        .w(px(18.))
-        .h(px(18.))
-        .rounded(theme.r_xs)
-        .bg(color)
-        .border_1()
-        .border_color(theme.line_strong)
-}
-
-fn diff_preview_card(
-    theme: &GpuiTheme,
-    path: &'static str,
-    added_a: &'static str,
-    added_b: &'static str,
-    removed: &'static str,
-) -> impl IntoElement {
-    div()
-        .rounded(theme.r_lg)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.line)
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .px(px(10.))
-                .h(px(30.))
-                .border_b_1()
-                .border_color(theme.line)
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text)
-                        .truncate()
-                        .child(path),
-                ),
-        )
-        .child(
-            div()
-                .p(px(10.))
-                .bg(theme.inset)
-                .font(theme.fonts.mono_font.clone())
-                .text_size(px(theme.typo.caption_size))
-                .line_height(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_color(theme.good_ink).truncate().child(added_a))
-                .child(div().text_color(theme.good_ink).truncate().child(added_b))
-                .child(div().text_color(theme.bad).truncate().child(removed)),
         )
 }

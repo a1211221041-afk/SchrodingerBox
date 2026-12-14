@@ -12,7 +12,7 @@ use gpui::{
     ListAlignment, ListOffset, ListState, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Task, WeakEntity, Window, div, list, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::input::TextareaState;
+use gpui_component::input::{InputState, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
     LayoutMetrics, THREAD_HEADER_HEIGHT, WindowChromeMode, WindowControlsSlot,
@@ -23,9 +23,7 @@ use workbench_core::model::{
     WorkbenchStore, word_range_at,
 };
 
-use crate::cards::{
-    render_code_block_card, render_interaction_placeholder, render_tool_call_placeholder,
-};
+use crate::cards::{render_code_block_card, render_interaction_card, render_tool_call_card};
 use crate::composer::{ComposerCardProps, ComposerPlacement, render_composer_card};
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
@@ -152,7 +150,8 @@ impl TranscriptController {
         let max_scroll_y = self.list_state.max_offset_for_scrollbar().y;
         let at_bottom = max_scroll_y <= px(0.)
             || self.list_state.is_following_tail()
-            || self.list_state.is_scrolled_to_end().unwrap_or(false);
+            || self.list_state.is_scrolled_to_end().unwrap_or(false)
+            || (-self.list_state.scroll_px_offset_for_scrollbar().y) >= max_scroll_y - px(1.0);
         let top = self.list_state.logical_scroll_top();
         let top_item_id = thread
             .and_then(|t| t.transcript.get(top.item_ix))
@@ -160,6 +159,12 @@ impl TranscriptController {
 
         self.scroll_anchor
             .on_user_scroll(at_bottom, top_item_id, f32::from(top.offset_in_item));
+    }
+
+    /// Remeasures a single virtual list row after height-changing state updates
+    /// (e.g. expanding/collapsing a tool card or resolving an inline interaction card).
+    pub fn remeasure_item(&mut self, index: usize) {
+        self.list_state.remeasure_items(index..index + 1);
     }
 
     /// Applies a batched tail streaming update without disturbing earlier rows or active selection.
@@ -858,15 +863,20 @@ fn render_thread_transcript_body(
                 let focused_interaction_id = shell_ref.store().focused_interaction_id.as_deref();
                 let selection = shell_ref.transcript_selection();
                 let copied_key = shell_ref.copied_feedback_key();
+                let question_input = item
+                    .interaction_id()
+                    .and_then(|id| shell_ref.question_input_for(id));
                 let is_first = ix == 0;
                 let is_last = ix + 1 == active_thread.transcript.len();
 
                 render_virtual_transcript_row(
                     &theme,
+                    &active_thread.id,
                     item,
                     focused_interaction_id,
                     selection,
                     copied_key,
+                    question_input,
                     is_first,
                     is_last,
                     list_shell.clone(),
@@ -996,10 +1006,12 @@ fn render_thread_transcript_body(
 #[allow(clippy::too_many_arguments)]
 fn render_virtual_transcript_row(
     theme: &GpuiTheme,
+    thread_id: &str,
     item: &TranscriptItem,
     focused_interaction_id: Option<&str>,
     selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
+    question_input: Option<Entity<InputState>>,
     is_first: bool,
     is_last: bool,
     shell: WeakEntity<WorkbenchShell>,
@@ -1020,22 +1032,27 @@ fn render_virtual_transcript_row(
                 .max_w(px(760.))
                 .child(render_transcript_item(
                     theme,
+                    thread_id,
                     item,
                     focused_interaction_id,
                     selection,
                     copied_key,
+                    question_input,
                     shell,
                 )),
         )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_transcript_item(
     theme: &GpuiTheme,
+    thread_id: &str,
     item: &TranscriptItem,
     focused_interaction_id: Option<&str>,
     selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
+    question_input: Option<Entity<InputState>>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
     match item {
@@ -1063,28 +1080,13 @@ fn render_transcript_item(
             shell,
         )
         .into_any_element(),
-        TranscriptItem::ToolCallPlaceholder {
-            id,
-            category,
-            tool_name,
-            summary,
-            status_label,
-            stats_label,
-            completed,
-        } => render_tool_call_placeholder(
-            theme,
-            id,
-            *category,
-            tool_name,
-            summary,
-            status_label,
-            stats_label.as_deref(),
-            *completed,
-        )
-        .into_any_element(),
-        TranscriptItem::InteractionPlaceholder { interaction, .. } => {
-            let is_focused = focused_interaction_id == Some(interaction.id.as_str());
-            render_interaction_placeholder(theme, interaction, is_focused).into_any_element()
+        TranscriptItem::ToolCall(record) => {
+            render_tool_call_card(theme, thread_id, record, shell).into_any_element()
+        }
+        TranscriptItem::Interaction { card, .. } => {
+            let is_focused = focused_interaction_id == Some(card.id.as_str());
+            render_interaction_card(theme, thread_id, card, is_focused, question_input, shell)
+                .into_any_element()
         }
     }
 }

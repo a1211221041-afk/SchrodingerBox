@@ -472,6 +472,8 @@ fn render_needs_you_section(
     needs_you: &[&ThreadSummary],
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pending_items_total: usize = needs_you.iter().map(|t| t.pending_interactions.len()).sum();
+
     div()
         .flex()
         .flex_col()
@@ -498,7 +500,7 @@ fn render_needs_you_section(
                         .text_color(theme.text_faint)
                         .child("需要你"),
                 )
-                .child(inbox_count_pill(theme, needs_you.len(), false)),
+                .child(inbox_count_pill(theme, pending_items_total, false)),
         )
         .children(needs_you.iter().map(|thread| {
             let thread_id = thread.id.clone();
@@ -626,14 +628,19 @@ fn render_thread_row(
                         .child(thread.title.clone()),
                 )
                 .when(has_pending, |row| {
-                    row.child(
-                        div()
-                            .w(px(7.))
-                            .h(px(7.))
-                            .rounded_full()
-                            .bg(theme.brand)
-                            .flex_shrink_0(),
-                    )
+                    let count = thread.pending_interactions.len();
+                    if count > 1 {
+                        row.child(inbox_count_pill(theme, count, false))
+                    } else {
+                        row.child(
+                            div()
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(theme.brand)
+                                .flex_shrink_0(),
+                        )
+                    }
                 }),
         )
         .child(

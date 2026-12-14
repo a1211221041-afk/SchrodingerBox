@@ -15,9 +15,7 @@
 
 use std::ops::Range;
 
-use crate::theme::ToolCategory;
-
-use super::PendingInteractionRef;
+use super::cards::{InteractionCard, ToolCallRecord};
 
 /// Default batching interval for coalescing streaming token deltas (milliseconds).
 pub const DEFAULT_STREAM_FLUSH_INTERVAL_MS: u64 = 32;
@@ -135,20 +133,12 @@ pub enum TranscriptItem {
         blocks: Vec<MarkdownBlock>,
         is_streaming: bool,
     },
-    /// Compact tool-call placeholder row (extended with full Diff/output in M0-08).
-    ToolCallPlaceholder {
-        id: String,
-        category: ToolCategory,
-        tool_name: String,
-        summary: String,
-        status_label: String,
-        stats_label: Option<String>,
-        completed: bool,
-    },
-    /// Inline approval / question anchor placeholder (extended with interactive forms in M0-09).
-    InteractionPlaceholder {
-        id: String,
-        interaction: PendingInteractionRef,
+    /// Rounded collapsible tool-call card with command output or unified Diff (M0-08).
+    ToolCall(ToolCallRecord),
+    /// Inline approval or structured question card with single-resolution audit trail (M0-09).
+    Interaction {
+        item_id: String,
+        card: InteractionCard,
     },
 }
 
@@ -183,39 +173,22 @@ impl TranscriptItem {
         }
     }
 
-    pub fn tool_placeholder(
-        id: impl Into<String>,
-        category: ToolCategory,
-        tool_name: impl Into<String>,
-        summary: impl Into<String>,
-        status_label: impl Into<String>,
-        stats_label: Option<String>,
-        completed: bool,
-    ) -> Self {
-        Self::ToolCallPlaceholder {
-            id: id.into(),
-            category,
-            tool_name: tool_name.into(),
-            summary: summary.into(),
-            status_label: status_label.into(),
-            stats_label,
-            completed,
-        }
+    pub fn tool_call(record: ToolCallRecord) -> Self {
+        Self::ToolCall(record)
     }
 
-    pub fn interaction_placeholder(
-        id: impl Into<String>,
-        interaction: PendingInteractionRef,
-    ) -> Self {
-        Self::InteractionPlaceholder { id: id.into(), interaction }
+    pub fn interaction(item_id: impl Into<String>, card: InteractionCard) -> Self {
+        Self::Interaction {
+            item_id: item_id.into(),
+            card,
+        }
     }
 
     pub fn id(&self) -> &str {
         match self {
-            Self::UserMessage { id, .. }
-            | Self::AssistantMessage { id, .. }
-            | Self::ToolCallPlaceholder { id, .. }
-            | Self::InteractionPlaceholder { id, .. } => id.as_str(),
+            Self::UserMessage { id, .. } | Self::AssistantMessage { id, .. } => id.as_str(),
+            Self::ToolCall(record) => record.id.as_str(),
+            Self::Interaction { item_id, .. } => item_id.as_str(),
         }
     }
 
@@ -230,14 +203,14 @@ impl TranscriptItem {
             Self::UserMessage { content, .. } | Self::AssistantMessage { content, .. } => {
                 Some(content.as_str())
             }
-            Self::ToolCallPlaceholder { .. } | Self::InteractionPlaceholder { .. } => None,
+            Self::ToolCall(_) | Self::Interaction { .. } => None,
         }
     }
 
-    /// Returns the referenced pending interaction ID if this row is an interaction card.
+    /// Returns the referenced interaction ID if this row is an interaction card.
     pub fn interaction_id(&self) -> Option<&str> {
         match self {
-            Self::InteractionPlaceholder { interaction, .. } => Some(interaction.id.as_str()),
+            Self::Interaction { card, .. } => Some(card.id.as_str()),
             _ => None,
         }
     }
@@ -251,7 +224,7 @@ impl TranscriptItem {
             Self::AssistantMessage { blocks, .. } => {
                 blocks.iter().find_map(|b| b.selectable_text(block_id))
             }
-            Self::ToolCallPlaceholder { .. } | Self::InteractionPlaceholder { .. } => None,
+            Self::ToolCall(_) | Self::Interaction { .. } => None,
         }
     }
 
@@ -749,6 +722,18 @@ impl StreamDeltaBatcher {
         }
     }
 
+    /// Returns remaining milliseconds before the pending batch is due to flush, or `None` if idle.
+    ///
+    /// Used to re-arm the UI flush timer when an OS timer wakes slightly early (< `flush_interval_ms`).
+    pub fn remaining_flush_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.has_pending() {
+            return None;
+        }
+        let first = self.first_delta_at_ms?;
+        let elapsed = now_ms.saturating_sub(first);
+        Some(self.flush_interval_ms.saturating_sub(elapsed))
+    }
+
     /// Forces immediate emission of any buffered deltas (e.g., on turn completion).
     pub fn flush_now(&mut self) -> Option<StreamBatchFlush> {
         if self.buffer.is_empty() {
@@ -1092,7 +1077,7 @@ pub fn merge_highlight_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::PendingInteractionKind;
+    use crate::model::cards::{ApprovalDetail, ApprovalTargetKind, InteractionPayload};
 
     #[test]
     fn markdown_parser_handles_headings_lists_quotes_inline_code_and_fenced_blocks() {
@@ -1229,10 +1214,13 @@ fn main() {
         assert!(batcher.push_delta("thr-1", "msg-a", "好", 110).is_empty());
         assert!(batcher.has_pending());
         assert_eq!(batcher.buffered_chunks(), 2);
+        assert_eq!(batcher.remaining_flush_ms(125), Some(7));
         assert!(batcher.poll_flush(125).is_none());
 
         // Time window elapsed -> single merged batch emitted.
+        assert_eq!(batcher.remaining_flush_ms(132), Some(0));
         let flushed = batcher.poll_flush(132).expect("window elapsed");
+        assert_eq!(batcher.remaining_flush_ms(132), None);
         assert_eq!(flushed.thread_id, "thr-1");
         assert_eq!(flushed.item_id, "msg-a");
         assert_eq!(flushed.delta, "你好");
@@ -1293,15 +1281,24 @@ fn main() {
 
     #[test]
     fn focused_interaction_lookup_drives_virtual_list_reveal_index() {
-        let approval = PendingInteractionRef {
+        let approval = InteractionCard {
             id: "req-approve-cargo-test".into(),
-            kind: PendingInteractionKind::Approval,
+            related_tool_id: None,
+            title: "命令审批".into(),
             summary: "批准执行 cargo test".into(),
+            payload: InteractionPayload::Approval(ApprovalDetail {
+                target: ApprovalTargetKind::Command,
+                command: Some("cargo test".into()),
+                cwd: None,
+                diff_files: Vec::new(),
+                reason: None,
+            }),
+            resolution: None,
         };
         let items = vec![
             TranscriptItem::user("u1", "hi", "14:00"),
             TranscriptItem::assistant("a1", "working", "14:01", false),
-            TranscriptItem::interaction_placeholder("int-1", approval),
+            TranscriptItem::interaction("int-1", approval),
             TranscriptItem::assistant("a2", "trailing note", "14:02", false),
         ];
 

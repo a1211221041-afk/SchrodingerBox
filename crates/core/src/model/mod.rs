@@ -2,12 +2,18 @@
 //! inbox pending-interaction focus, workspace switching, empty-state thread creation,
 //! and virtualized conversation transcripts.
 
+pub mod cards;
 pub mod transcript;
 
 use std::collections::BTreeMap;
 
 use crate::theme::ToolCategory;
 
+pub use cards::{
+    ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
+    InteractionPayload, InteractionResolution, MemoryReadings, QuestionDetail, QuestionOption,
+    ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes,
+};
 pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,
     InlineStyleKind, MarkdownBlock, MarkdownListItem, ScrollAnchorState, ScrollCommand,
@@ -120,6 +126,15 @@ pub enum ThreadRunState {
 }
 
 impl ThreadRunState {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Idle => "空闲",
+            Self::Running { .. } => "运行中",
+            Self::NeedsAttention => "待审批",
+            Self::Completed => "已完成",
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self, Self::Running { .. })
     }
@@ -178,6 +193,25 @@ impl ThreadSummary {
         find_interaction_item_index(&self.transcript, interaction_id)
     }
 
+    /// Aggregates confirmed file diffs produced by succeeded tool calls in this thread.
+    ///
+    /// Never includes unconfirmed previews (pending approvals) or running/failed edits.
+    pub fn confirmed_file_changes(&self) -> Vec<UnifiedDiffFile> {
+        let tools = self.transcript.iter().filter_map(|item| match item {
+            TranscriptItem::ToolCall(record) => Some(record),
+            _ => None,
+        });
+        aggregate_confirmed_file_changes(tools)
+    }
+
+    /// Returns `(file_count, total_additions, total_deletions)` across confirmed file changes.
+    pub fn confirmed_diff_totals(&self) -> (usize, usize, usize) {
+        let files = self.confirmed_file_changes();
+        let additions = files.iter().map(|f| f.additions).sum();
+        let deletions = files.iter().map(|f| f.deletions).sum();
+        (files.len(), additions, deletions)
+    }
+
     /// Concise secondary line rendered under the thread title in the sidebar tree.
     pub fn sidebar_subtitle(&self) -> &str {
         if let Some(pending) = self.first_pending_interaction() {
@@ -234,6 +268,7 @@ pub struct WorkbenchStore {
     pub focused_interaction_id: Option<String>,
     pub nav_tab: SidebarNavTab,
     pub filter: SidebarFilter,
+    pub memory_readings: MemoryReadings,
     drafts: BTreeMap<Option<String>, String>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -269,10 +304,15 @@ impl WorkbenchStore {
             },
         ];
 
-        let approval_ref = PendingInteractionRef {
+        let approval_cmd_ref = PendingInteractionRef {
             id: "req-approve-cargo-test".into(),
             kind: PendingInteractionKind::Approval,
             summary: "批准执行 cargo test --workspace --nocapture".into(),
+        };
+        let approval_file_ref = PendingInteractionRef {
+            id: "req-approve-patch-window".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "批准修改 crates/app/src/window/mod.rs 标题栏贴靠回退".into(),
         };
         let question_ref = PendingInteractionRef {
             id: "req-ask-chrome-fallback".into(),
@@ -280,14 +320,89 @@ impl WorkbenchStore {
             summary: "确认 125% DPI 下是否保留无边框自绘标题栏".into(),
         };
 
+        let transcript_edit_diff = UnifiedDiffFile::from_unified_diff(
+            "crates/core/src/model/transcript.rs",
+            "\
+@@ -740,8 +740,16 @@ impl StreamDeltaBatcher {
+     pub fn poll_flush(&mut self, now_ms: u64) -> Option<StreamBatchFlush> {
+         let first = self.first_delta_at_ms?;
+         if self.has_pending() && now_ms.saturating_sub(first) >= self.flush_interval_ms {
+             self.flush_now()
+         } else {
+             None
+         }
+     }
++
++    pub fn remaining_flush_ms(&self, now_ms: u64) -> Option<u64> {
++        if !self.has_pending() {
++            return None;
++        }
++        let first = self.first_delta_at_ms?;
++        Some(self.flush_interval_ms.saturating_sub(now_ms.saturating_sub(first)))
++    }
+ }",
+            true,
+        );
+        let thread_anchor_diff = UnifiedDiffFile::from_unified_diff(
+            "crates/app/src/thread/mod.rs",
+            "\
+@@ -150,7 +150,8 @@ impl TranscriptController {
+     pub fn sync_scroll_anchor(&mut self, thread: Option<&ThreadSummary>) {
+         let max_scroll_y = self.list_state.max_offset_for_scrollbar().y;
+         let at_bottom = max_scroll_y <= px(0.)
+             || self.list_state.is_following_tail()
+-            || self.list_state.is_scrolled_to_end().unwrap_or(false);
++            || self.list_state.is_scrolled_to_end().unwrap_or(false)
++            || (-self.list_state.scroll_px_offset_for_scrollbar().y) >= max_scroll_y - px(1.0);
+         let top = self.list_state.logical_scroll_top();",
+            true,
+        );
+        let layout_drag_diff = UnifiedDiffFile::from_unified_diff(
+            "crates/core/src/layout.rs",
+            "\
+@@ -142,8 +142,10 @@ impl LayoutState {
+     pub fn drag_right_panel_width(&mut self, candidate: f32, viewport_width: f32) {
+-        let max_w = (viewport_width * 0.70).round();
+-        self.right_panel_desired_width = candidate.clamp(RIGHT_PANEL_MIN_WIDTH, max_w);
++        let max_avail = max_right_panel_width(viewport_width, self.sidebar_open);
++        let min_avail = RIGHT_PANEL_MIN_WIDTH.min(max_avail);
++        self.right_panel_desired_width = candidate.clamp(min_avail, max_avail).round();
+     }
+ }",
+            true,
+        );
+        let pending_window_patch_diff = UnifiedDiffFile::from_unified_diff(
+            "crates/app/src/window/mod.rs",
+            "\
+@@ -65,6 +65,9 @@ pub fn build_window_options(config: &LaunchConfig, cx: &App) -> WindowOptions {
+     let titlebar = match config.chrome_mode {
+         WindowChromeMode::Custom => Some(TitlebarOptions {
+             appears_transparent: true,
++            // Reserve 48 DIP header height for Windows snap & drag regions
++            traffic_light_position: None,
+             ..Default::default()
+         }),
+         WindowChromeMode::Native => None,
+     };",
+            false,
+        );
+        let failed_unconfirmed_diff = UnifiedDiffFile::from_unified_diff(
+            "crates/app/src/theme/mod.rs",
+            "\
+@@ -12,2 +12,2 @@
+-pub const RADIUS_FALLBACK_SCALE: f32 = 0.70;
++pub const RADIUS_FALLBACK_SCALE: f32 = 0.65;",
+            false,
+        );
+
         let threads = vec![
             ThreadSummary {
                 id: "thr-m0-layout".into(),
                 workspace_id: "ws-workbench".into(),
-                title: "M0 虚拟化转录、流式批处理与选区复制".into(),
+                title: "M0 工具卡、内联交互与虚拟化转录".into(),
                 harness: HarnessKind::Codex,
                 state: ThreadRunState::Running {
-                    action_summary: "运行 cargo test -p workbench-core 校验虚拟列表与锚点不变量".into(),
+                    action_summary: "运行 cargo test -p workbench-core 校验工具卡与统一 Diff".into(),
                 },
                 updated_label: "刚刚".into(),
                 pending_interactions: Vec::new(),
@@ -311,15 +426,21 @@ impl WorkbenchStore {
                             "核对左栏搜索、收件箱过滤和中栏空态首次发送落位，避免切换线程丢草稿。",
                             "13:45",
                         ),
-                        TranscriptItem::tool_placeholder(
-                            "tool-hist-1",
-                            ToolCategory::Read,
-                            "read",
-                            "读取 crates/core/src/model/mod.rs 核对草稿映射",
-                            "已完成",
-                            Some("815 行".into()),
-                            true,
-                        ),
+                        TranscriptItem::tool_call(ToolCallRecord {
+                            id: "tool-hist-1".into(),
+                            category: ToolCategory::Read,
+                            tool_name: "read".into(),
+                            summary: "读取 crates/core/src/model/mod.rs 核对草稿映射".into(),
+                            status: ToolStatus::Succeeded,
+                            line_count: Some(815),
+                            duration_ms: Some(120),
+                            payload: ToolPayload::ReadResult {
+                                path: "crates/core/src/model/mod.rs".into(),
+                                line_range: Some("L706-L725".into()),
+                                preview: "pub fn draft_for(&self, thread_id: Option<&str>) -> &str {\n    self.drafts.get(&thread_id.map(str::to_string)).map(String::as_str).unwrap_or(\"\")\n}".into(),
+                            },
+                            expanded: false,
+                        }),
                         TranscriptItem::assistant(
                             "msg-hist-1b",
                             "已按 `Option<ThreadId>` 分桶保存空态与各线程草稿，发送首条任务后自动切换至激活线程并同步清空空态草稿。",
@@ -331,56 +452,128 @@ impl WorkbenchStore {
                 transcript: vec![
                     TranscriptItem::user(
                         "msg-1",
-                        "落地 M0-06 与 M0-07：用 GPUI 变高虚拟列表渲染转录区，加上批量流式合并、阅读锚点/回到底部浮钮，以及分段划选、代码块复制与整条复制。",
+                        "落地 M0-08/09/11：升级圆角工具调用卡（5 类图标与展开输出/统一 Diff）、内联审批与提问卡留痕联动，以及右栏「信息」「改动」真实数据视图。",
                         "14:06",
                     ),
-                    TranscriptItem::tool_placeholder(
-                        "tool-1",
-                        ToolCategory::Read,
-                        "read",
-                        "读取 gpui::list / ListState 变高虚拟化与 TextLayout 命中测试接口",
-                        "已完成",
-                        Some("42 行".into()),
-                        true,
-                    ),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-1".into(),
+                        category: ToolCategory::Read,
+                        tool_name: "read".into(),
+                        summary: "读快照与 ListState 滚动偏移接口".into(),
+                        status: ToolStatus::Succeeded,
+                        line_count: Some(42),
+                        duration_ms: Some(95),
+                        payload: ToolPayload::ReadResult {
+                            path: "crates/app/src/thread/mod.rs".into(),
+                            line_range: Some("L150-L164".into()),
+                            preview: "let max_scroll_y = self.list_state.max_offset_for_scrollbar().y;\nlet offset_y = -self.list_state.scroll_px_offset_for_scrollbar().y;\nlet at_bottom = max_scroll_y <= px(0.) || offset_y >= max_scroll_y - px(1.0);".into(),
+                        },
+                        expanded: false,
+                    }),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-web-1".into(),
+                        category: ToolCategory::Web,
+                        tool_name: "web".into(),
+                        summary: "对照 Oryn v0.2.7 D 稿工具卡圆角与 Diff 着色令牌".into(),
+                        status: ToolStatus::Succeeded,
+                        line_count: None,
+                        duration_ms: Some(640),
+                        payload: ToolPayload::Text {
+                            detail: "source: ref-oryn/docs/assets/tool-cards-light.png\n- 工具卡圆角: r-lg = 13 DIP (18 * 0.70)\n- 展开井: --inset 背景 + 等宽行号列 + 柔绿新增 / 柔红删除底色".into(),
+                        },
+                        expanded: false,
+                    }),
                     TranscriptItem::assistant(
                         "msg-2",
-                        "## 转录虚拟化与锚点方案\n\n已确认 `gpui::list` + `ListState` 原生支持按可见区与 overdraw 窗口按需测量变高行，正文采用 Oryn 的 **14.5 DIP / 1.7 行高** 连续无框排版。\n\n> 向上滚离底部后立即切换为 `ScrollAnchorState::Detached`，新增流式增量与向上历史分页均严守原阅读位置，绝不跳回顶部或底部。\n\n- 使用 `StreamDeltaBatcher` 按 `32ms` 时间窗或 `256B` 阈值合并高频 token，避免每 token 触发整列表重排\n- 使用稳定 `(item_id, block_id)` 作为选区锚点，流式追加尾块或前插旧历史时既有选区不被冲毁\n- 页头 48 DIP 面包屑已补加 `.overflow_hidden()` 防止极窄窗横向挤压",
+                        "## 圆角工具卡与统一 Diff 方案\n\n已确认 `gpui::list` + `ListState` 原生支持按可见区按需测量变高行，点击工具卡头部展开或折叠后会精确调用 `remeasure_items` 更新行高。\n\n> 右栏「改动」仅聚合已成功工具卡中 `confirmed == true` 的统一 Diff，绝不混入待审批预览或失败改动。\n\n- 5 类低彩度图标方块：`read` / `edit` / `bash` / `web` / `agent`\n- 3 种状态：`执行中` / `已完成` / `失败`，展开后在 `--inset` 下沉井展示命令输出或着色统一 Diff\n- 已顺手清零 `R-004` 的贴底偏移判定与早醒定时器重挂",
                         "14:07",
                         false,
                     ),
-                    TranscriptItem::tool_placeholder(
-                        "tool-2",
-                        ToolCategory::Edit,
-                        "edit",
-                        "新增 crates/core/src/model/transcript.rs 核心解析器、批处理器与选区状态机",
-                        "已完成",
-                        Some("+540 -0".into()),
-                        true,
-                    ),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-2".into(),
+                        category: ToolCategory::Edit,
+                        tool_name: "edit".into(),
+                        summary: "补齐 StreamDeltaBatcher 早醒剩余时间与 sync_scroll_anchor 贴底判定".into(),
+                        status: ToolStatus::Succeeded,
+                        line_count: None,
+                        duration_ms: Some(310),
+                        payload: ToolPayload::Diff {
+                            files: vec![transcript_edit_diff, thread_anchor_diff],
+                        },
+                        expanded: true,
+                    }),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-agent-1".into(),
+                        category: ToolCategory::Agent,
+                        tool_name: "agent".into(),
+                        summary: "子代理核对 WCAG AA 对比度与右栏零抖宽不变量".into(),
+                        status: ToolStatus::Succeeded,
+                        line_count: None,
+                        duration_ms: Some(1400),
+                        payload: ToolPayload::Text {
+                            detail: "subagent: layout-auditor\n- 校验右栏标签切换宽度锁定在 right_panel_width (默认 420 DIP)\n- 校验浅/深两套 Diff 增删着色对比度满足可读性要求".into(),
+                        },
+                        expanded: false,
+                    }),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-failed-1".into(),
+                        category: ToolCategory::Exec,
+                        tool_name: "bash".into(),
+                        summary: "cargo clippy --workspace --all-targets -- -D warnings（首次检查发现未用字段）".into(),
+                        status: ToolStatus::Failed,
+                        line_count: None,
+                        duration_ms: Some(2300),
+                        payload: ToolPayload::Command {
+                            command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                            output: "error: field `draft_note` is never read\n  --> crates/core/src/model/cards.rs:198:9\n   |\n   = note: `-D dead-code` implied by `-D warnings`\nerror: could not compile `workbench-core` due to 1 previous error".into(),
+                            exit_code: Some(101),
+                            cwd: Some(r"D:\WorkSpace\Everything\gpui-harness-workbench".into()),
+                        },
+                        expanded: false,
+                    }),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-failed-edit-preview".into(),
+                        category: ToolCategory::Edit,
+                        tool_name: "edit".into(),
+                        summary: "尝试调整圆角系数 0.65（已中止，未确认不计入右栏改动）".into(),
+                        status: ToolStatus::Failed,
+                        line_count: None,
+                        duration_ms: Some(180),
+                        payload: ToolPayload::Diff {
+                            files: vec![failed_unconfirmed_diff],
+                        },
+                        expanded: false,
+                    }),
                     TranscriptItem::assistant(
                         "msg-3",
-                        "下面是 `StreamDeltaBatcher` 与 `ScrollAnchorState` 的核心协作片段，可直接划选代码块内任意行或点击右上角一键复制：\n\n```rust\npub fn commit_batched_delta(\n    store: &mut WorkbenchStore,\n    batcher: &mut StreamDeltaBatcher,\n    anchor: &ScrollAnchorState,\n    now_ms: u64,\n) -> Option<ScrollCommand> {\n    let batch = batcher.poll_flush(now_ms)?;\n    store.apply_stream_batch(&batch)?;\n    // 仅处于 AtBottom 时自动贴底；用户上滚阅读时保持锁定\n    Some(anchor.on_tail_appended())\n}\n```\n\n1. 在历史消息段或代码块中拖拽鼠标即可精确划选 UTF-8 中英文，按 `Ctrl+C` 无损写入 Windows 剪贴板\n2. 聚焦底部输入框或左栏搜索框时 `Ctrl+C` 交还输入框本身，零焦点冲突",
+                        "下面是 `StreamDeltaBatcher` 与 `ScrollAnchorState` 的核心协作片段，可直接划选代码块内任意行或点击右上角一键复制：\n\n```rust\npub fn commit_batched_delta(\n    store: &mut WorkbenchStore,\n    batcher: &mut StreamDeltaBatcher,\n    anchor: &ScrollAnchorState,\n    now_ms: u64,\n) -> Option<ScrollCommand> {\n    let batch = batcher.poll_flush(now_ms)?;\n    store.apply_stream_batch(&batch)?;\n    // 仅处于 AtBottom 时自动贴底；用户上滚阅读时保持锁定\n    Some(anchor.on_tail_appended())\n}\n```\n\n1. 点击任意工具卡行即可在折叠摘要与 `--inset` 展开井间切换\n2. 切换到右侧「改动」标签可按文件查看已确认的只读行内统一 Diff",
                         "14:09",
                         false,
                     ),
                     TranscriptItem::user(
                         "msg-4",
-                        "再确认一下流式未闭合代码块和向上加载历史分页的边界表现，顺便把验证命令列出来。",
+                        "跑一遍全量单测和 clippy，顺便确认运行中工具卡的实时输出排版。",
                         "14:11",
                     ),
-                    TranscriptItem::tool_placeholder(
-                        "tool-3",
-                        ToolCategory::Exec,
-                        "bash",
-                        "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings",
-                        "执行中",
-                        None,
-                        false,
-                    ),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-3".into(),
+                        category: ToolCategory::Exec,
+                        tool_name: "bash".into(),
+                        summary: "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings".into(),
+                        status: ToolStatus::Running,
+                        line_count: None,
+                        duration_ms: Some(2000),
+                        payload: ToolPayload::Command {
+                            command: "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings".into(),
+                            output: "=== RUN   workbench_core::model::tests\n--- PASS: tool_card_categories_statuses_and_unified_diff_stats (0.01s)\n--- PASS: approval_and_question_single_resolution_and_inbox_sync (0.01s)\n=== RUN   workbench_app::tests\n    running 3 tests...".into(),
+                            exit_code: None,
+                            cwd: Some(r"D:\WorkSpace\Everything\gpui-harness-workbench".into()),
+                        },
+                        expanded: true,
+                    }),
                     TranscriptItem::assistant(
                         "msg-5",
-                        "未闭合围栏代码块会在到达流尾时安全产出 `CodeBlock { closed: false }`，保留原有缩进与换行，不破坏前置已闭合段落与选区索引。\n\n```powershell\ncargo test --workspace\ncargo clippy --workspace --all-targets -- -D warnings\ncargo build --release --bin workbench\n```\n\n向上滚至列表顶部后可点击「加载更早历史」分批前插旧记录，系统会自动按 `anchor_item_id` 补偿 `ListOffset`。",
+                        "单测与静态检查正在持续执行，流式正文与展开工具卡并排渲染时滚动锚点保持稳定：\n\n```powershell\ncargo test --workspace\ncargo clippy --workspace --all-targets -- -D warnings\ncargo build --release --bin workbench\n```",
                         "14:12",
                         false,
                     ),
@@ -393,7 +586,7 @@ impl WorkbenchStore {
                 harness: HarnessKind::Codex,
                 state: ThreadRunState::NeedsAttention,
                 updated_label: "3 分钟前".into(),
-                pending_interactions: vec![approval_ref.clone()],
+                pending_interactions: vec![approval_cmd_ref, approval_file_ref],
                 archived_history_pages: Vec::new(),
                 transcript: vec![
                     TranscriptItem::user(
@@ -401,22 +594,59 @@ impl WorkbenchStore {
                         "修掉右栏左拖过界后的回撤死区，并跑一遍全工作区测试确认无回归。",
                         "14:01",
                     ),
-                    TranscriptItem::tool_placeholder(
-                        "tool-app-1",
-                        ToolCategory::Edit,
-                        "edit",
-                        "更新 crates/core/src/layout.rs 中的 drag_right_panel_width 钳制逻辑",
-                        "已完成",
-                        Some("+18 -4".into()),
-                        true,
-                    ),
+                    TranscriptItem::tool_call(ToolCallRecord {
+                        id: "tool-app-1".into(),
+                        category: ToolCategory::Edit,
+                        tool_name: "edit".into(),
+                        summary: "更新 crates/core/src/layout.rs 中的 drag_right_panel_width 钳制逻辑".into(),
+                        status: ToolStatus::Succeeded,
+                        line_count: None,
+                        duration_ms: Some(240),
+                        payload: ToolPayload::Diff {
+                            files: vec![layout_drag_diff],
+                        },
+                        expanded: false,
+                    }),
                     TranscriptItem::assistant(
                         "msg-app-2",
-                        "已将拖拽时的 `right_panel_desired_width` 钳制到 `compute_layout` 的实际可用最大右栏宽度，避免继续向左拖出死区：\n\n```rust\nlet max_avail = max_right_panel_width(viewport_width, self.sidebar_open);\nself.right_panel_desired_width = candidate.clamp(min_avail, max_avail).round();\n```\n\n执行全量测试前需要你的命令审批：",
+                        "已将拖拽时的 `right_panel_desired_width` 钳制到 `compute_layout` 的实际可用最大右栏宽度，避免继续向左拖出死区。执行全量测试与窗框补丁前需要你的内联审批：",
                         "14:03",
                         false,
                     ),
-                    TranscriptItem::interaction_placeholder("int-approve-cargo-test", approval_ref),
+                    TranscriptItem::interaction(
+                        "int-approve-cargo-test",
+                        InteractionCard {
+                            id: "req-approve-cargo-test".into(),
+                            related_tool_id: Some("tool-app-1".into()),
+                            title: "执行工作区全量测试".into(),
+                            summary: "批准执行 cargo test --workspace --nocapture".into(),
+                            payload: InteractionPayload::Approval(ApprovalDetail {
+                                target: ApprovalTargetKind::Command,
+                                command: Some("cargo test --workspace --nocapture".into()),
+                                cwd: Some(r"D:\WorkSpace\Everything\gpui-harness-workbench".into()),
+                                diff_files: Vec::new(),
+                                reason: Some("验证右栏拖拽钳制修复不会影响窄窗与宽屏布局单测".into()),
+                            }),
+                            resolution: None,
+                        },
+                    ),
+                    TranscriptItem::interaction(
+                        "int-approve-patch-window",
+                        InteractionCard {
+                            id: "req-approve-patch-window".into(),
+                            related_tool_id: None,
+                            title: "写入标题栏贴靠配置补丁".into(),
+                            summary: "批准修改 crates/app/src/window/mod.rs 标题栏贴靠回退".into(),
+                            payload: InteractionPayload::Approval(ApprovalDetail {
+                                target: ApprovalTargetKind::FileChange,
+                                command: None,
+                                cwd: Some(r"D:\WorkSpace\Everything\gpui-harness-workbench".into()),
+                                diff_files: vec![pending_window_patch_diff],
+                                reason: Some("显式注明 48 DIP 页头拖动区域与系统贴靠约定".into()),
+                            }),
+                            resolution: None,
+                        },
+                    ),
                 ],
             },
             ThreadSummary {
@@ -490,7 +720,7 @@ impl WorkbenchStore {
                 harness: HarnessKind::Agy,
                 state: ThreadRunState::NeedsAttention,
                 updated_label: "2 小时前".into(),
-                pending_interactions: vec![question_ref.clone()],
+                pending_interactions: vec![question_ref],
                 archived_history_pages: Vec::new(),
                 transcript: vec![
                     TranscriptItem::user(
@@ -504,7 +734,36 @@ impl WorkbenchStore {
                         "11:48",
                         false,
                     ),
-                    TranscriptItem::interaction_placeholder("int-ask-chrome-fallback", question_ref),
+                    TranscriptItem::interaction(
+                        "int-ask-chrome-fallback",
+                        InteractionCard {
+                            id: "req-ask-chrome-fallback".into(),
+                            related_tool_id: None,
+                            title: "125% DPI 标题栏策略确认".into(),
+                            summary: "确认 125% DPI 下是否保留无边框自绘标题栏".into(),
+                            payload: InteractionPayload::Question(QuestionDetail {
+                                prompt: "请选择 Windows 125% DPI 环境下的默认窗框策略（可附带说明）：".into(),
+                                multi_select: false,
+                                options: vec![
+                                    QuestionOption {
+                                        id: "opt-custom-default".into(),
+                                        label: "默认无边框自绘（保留 --native-titlebar 回退）".into(),
+                                        description: Some("贴合 Oryn 页头与右栏窗口控件位置，异常时支持命令行切换".into()),
+                                    },
+                                    QuestionOption {
+                                        id: "opt-native-fallback".into(),
+                                        label: "高 DPI 默认切换原生系统标题栏".into(),
+                                        description: Some("优先保证所有第三方贴靠工具与系统标题栏一致".into()),
+                                    },
+                                ],
+                                allow_free_text: true,
+                                free_text_placeholder: Some("补充说明（可选），例如特定多屏缩放场景…".into()),
+                                draft_selected: vec!["opt-custom-default".into()],
+                                draft_free_text: String::new(),
+                            }),
+                            resolution: None,
+                        },
+                    ),
                 ],
             },
         ];
@@ -515,6 +774,7 @@ impl WorkbenchStore {
             focused_interaction_id: None,
             nav_tab: SidebarNavTab::Threads,
             filter: SidebarFilter::default(),
+            memory_readings: MemoryReadings::unmeasured(),
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -762,6 +1022,241 @@ impl WorkbenchStore {
         Some(StreamApplyResult::AppendedNew { index })
     }
 
+    /// Toggles collapsed/expanded state for a tool call card and returns its transcript index
+    /// so the virtual list can remeasure only that row.
+    pub fn toggle_tool_call(&mut self, thread_id: &str, tool_id: &str) -> Option<usize> {
+        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
+        for (idx, item) in thread.transcript.iter_mut().enumerate() {
+            if let TranscriptItem::ToolCall(record) = item
+                && record.id == tool_id
+            {
+                record.toggle_expanded();
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Toggles a single-select or multi-select option on a pending structured question card.
+    pub fn toggle_question_option(
+        &mut self,
+        thread_id: &str,
+        interaction_id: &str,
+        option_id: &str,
+    ) -> Option<usize> {
+        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
+        for (idx, item) in thread.transcript.iter_mut().enumerate() {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+                && card.toggle_option(option_id)
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Updates draft custom text on a pending structured question card.
+    pub fn set_question_free_text(
+        &mut self,
+        thread_id: &str,
+        interaction_id: &str,
+        text: String,
+    ) -> Option<usize> {
+        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
+        for (idx, item) in thread.transcript.iter_mut().enumerate() {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+            {
+                return card.set_free_text(text).then_some(idx);
+            }
+        }
+        None
+    }
+
+    /// Resolves a pending approval card strictly once (subsequent calls return `false` idempotently).
+    ///
+    /// Records the final decision directly on the card, decrements sidebar inbox pending count by 1,
+    /// and transitions the thread run state once all pending interactions on the thread are cleared.
+    pub fn resolve_approval(
+        &mut self,
+        thread_id: &str,
+        interaction_id: &str,
+        approved: bool,
+        note: Option<String>,
+    ) -> bool {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let normalized_note = note
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+
+        let mut summary_for_state = None;
+        let mut resolved = false;
+        for item in &mut thread.transcript {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+            {
+                if card.is_resolved() || !matches!(card.payload, InteractionPayload::Approval(_)) {
+                    return false;
+                }
+                card.resolution = Some(if approved {
+                    InteractionResolution::Approved {
+                        note: normalized_note,
+                    }
+                } else {
+                    InteractionResolution::Rejected {
+                        note: normalized_note,
+                    }
+                });
+                summary_for_state = card.resolution_summary();
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            return false;
+        }
+
+        thread
+            .pending_interactions
+            .retain(|pending| pending.id != interaction_id);
+        thread.updated_label = "刚刚".into();
+
+        if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
+        {
+            thread.state = if approved {
+                ThreadRunState::Running {
+                    action_summary: summary_for_state.unwrap_or_else(|| "审批已通过，继续执行…".into()),
+                }
+            } else {
+                ThreadRunState::Idle
+            };
+        }
+        if self.focused_interaction_id.as_deref() == Some(interaction_id) {
+            self.focused_interaction_id = None;
+        }
+        true
+    }
+
+    /// Resolves a pending structured question card strictly once with selected options and/or custom
+    /// free text (returns `false` if already resolved or if both selections and text are empty).
+    pub fn resolve_question(
+        &mut self,
+        thread_id: &str,
+        interaction_id: &str,
+        selected_options: Vec<String>,
+        free_text: Option<String>,
+    ) -> bool {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let normalized_text = free_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut summary_for_state = None;
+        let mut resolved = false;
+        for item in &mut thread.transcript {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+            {
+                if card.is_resolved() {
+                    return false;
+                }
+                let InteractionPayload::Question(detail) = &mut card.payload else {
+                    return false;
+                };
+                // Filter to valid option IDs defined on the question card and preserve order without duplicates.
+                let mut valid_selected = Vec::new();
+                for opt_id in selected_options {
+                    if detail.options.iter().any(|o| o.id == opt_id)
+                        && !valid_selected.contains(&opt_id)
+                    {
+                        valid_selected.push(opt_id);
+                        if !detail.multi_select {
+                            break;
+                        }
+                    }
+                }
+                let final_text = if detail.allow_free_text {
+                    normalized_text
+                } else {
+                    None
+                };
+                if valid_selected.is_empty() && final_text.is_none() {
+                    return false;
+                }
+
+                detail.draft_selected = valid_selected.clone();
+                detail.draft_free_text = final_text.clone().unwrap_or_default();
+                card.resolution = Some(InteractionResolution::Submitted {
+                    selected_options: valid_selected,
+                    free_text: final_text,
+                });
+                summary_for_state = card.resolution_summary();
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            return false;
+        }
+
+        thread
+            .pending_interactions
+            .retain(|pending| pending.id != interaction_id);
+        thread.updated_label = "刚刚".into();
+
+        if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
+        {
+            thread.state = ThreadRunState::Running {
+                action_summary: summary_for_state.unwrap_or_else(|| "已提交回答，继续执行…".into()),
+            };
+        }
+        if self.focused_interaction_id.as_deref() == Some(interaction_id) {
+            self.focused_interaction_id = None;
+        }
+        true
+    }
+
+    /// Cancels a pending structured question card strictly once and updates inbox counts.
+    pub fn cancel_question(&mut self, thread_id: &str, interaction_id: &str) -> bool {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let mut resolved = false;
+        for item in &mut thread.transcript {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+            {
+                if card.is_resolved() || !matches!(card.payload, InteractionPayload::Question(_)) {
+                    return false;
+                }
+                card.resolution = Some(InteractionResolution::Cancelled);
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            return false;
+        }
+
+        thread
+            .pending_interactions
+            .retain(|pending| pending.id != interaction_id);
+        thread.updated_label = "刚刚".into();
+        if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
+        {
+            thread.state = ThreadRunState::Idle;
+        }
+        if self.focused_interaction_id.as_deref() == Some(interaction_id) {
+            self.focused_interaction_id = None;
+        }
+        true
+    }
+
     /// Submits a message from either the centered empty-state composer or the bottom dock.
     ///
     /// - From empty state (`active_thread_id == None`): creates and activates a new thread
@@ -852,7 +1347,7 @@ mod tests {
         let store = WorkbenchStore::with_demo_data();
 
         assert_eq!(store.workspaces.len(), 3);
-        assert_eq!(store.pending_interaction_count(), 2);
+        assert_eq!(store.pending_interaction_count(), 3);
 
         let groups = store.filtered_workspace_groups();
         assert_eq!(groups.len(), 3);
@@ -1017,5 +1512,349 @@ mod tests {
             tail.copyable_message_text(),
             Some("流式段落第一段\n\n```rust\nlet x = 1;")
         );
+    }
+
+    #[test]
+    fn tool_call_categories_statuses_expand_toggle_and_unified_diff_stats() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let thread = store.active_thread().expect("default thread active");
+
+        let tools: Vec<&ToolCallRecord> = thread
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::ToolCall(rec) => Some(rec),
+                _ => None,
+            })
+            .collect();
+
+        // Demo replay covers all 5 categories and all 3 execution statuses.
+        for cat in [
+            ToolCategory::Read,
+            ToolCategory::Edit,
+            ToolCategory::Exec,
+            ToolCategory::Web,
+            ToolCategory::Agent,
+        ] {
+            assert!(
+                tools.iter().any(|t| t.category == cat),
+                "missing tool category {cat:?}"
+            );
+        }
+        assert!(tools.iter().any(|t| t.status == ToolStatus::Running));
+        assert!(tools.iter().any(|t| t.status == ToolStatus::Succeeded));
+        assert!(tools.iter().any(|t| t.status == ToolStatus::Failed));
+
+        // Edit tool parses real unified diffs with exact line numbers and +N -M counts.
+        let edit_tool = tools
+            .iter()
+            .find(|t| t.id == "tool-2")
+            .expect("edit tool present");
+        let (add, del) = edit_tool.diff_stats().expect("edit tool has diff stats");
+        assert_eq!((add, del), (10, 1));
+        assert!(edit_tool.expanded);
+
+        // Toggle expand/collapse returns exact row index and flips state cleanly.
+        let toggled_idx = store
+            .toggle_tool_call("thr-m0-layout", "tool-2")
+            .expect("tool-2 toggled");
+        match &store.active_thread().unwrap().transcript[toggled_idx] {
+            TranscriptItem::ToolCall(rec) => assert!(!rec.expanded),
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+        assert_eq!(
+            store.toggle_tool_call("thr-m0-layout", "tool-2"),
+            Some(toggled_idx)
+        );
+        match &store.active_thread().unwrap().transcript[toggled_idx] {
+            TranscriptItem::ToolCall(rec) => assert!(rec.expanded),
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn approval_approve_reject_is_strictly_single_resolution_and_syncs_inbox_filter() {
+        let mut store = WorkbenchStore::with_demo_data();
+        store.toggle_inbox_filter();
+        assert_eq!(store.pending_interaction_count(), 3);
+
+        // Approve the first command approval -> inbox count drops 3 -> 2, card retains conclusion.
+        assert!(store.resolve_approval(
+            "thr-approval-exec",
+            "req-approve-cargo-test",
+            true,
+            Some("确认只在本地跑单测".into()),
+        ));
+        assert_eq!(store.pending_interaction_count(), 2);
+
+        // Re-submitting or trying to reject an already-resolved approval is idempotently ignored.
+        assert!(!store.resolve_approval(
+            "thr-approval-exec",
+            "req-approve-cargo-test",
+            false,
+            None,
+        ));
+        assert_eq!(store.pending_interaction_count(), 2);
+
+        // Thread still has 1 pending file-change approval, so it remains in inbox filter.
+        let visible_mid: Vec<&str> = store
+            .filtered_workspace_groups()
+            .iter()
+            .flat_map(|g| g.threads.iter().map(|t| t.id.as_str()))
+            .collect();
+        assert_eq!(visible_mid, vec!["thr-approval-exec", "thr-ime-dpi"]);
+
+        // Reject the second approval -> inbox count drops 2 -> 1, thread automatically leaves inbox list.
+        assert!(store.resolve_approval(
+            "thr-approval-exec",
+            "req-approve-patch-window",
+            false,
+            Some("暂不改窗口代码".into()),
+        ));
+        assert_eq!(store.pending_interaction_count(), 1);
+        assert!(!store.resolve_approval(
+            "thr-approval-exec",
+            "req-approve-patch-window",
+            true,
+            None,
+        ));
+
+        let visible_after: Vec<&str> = store
+            .filtered_workspace_groups()
+            .iter()
+            .flat_map(|g| g.threads.iter().map(|t| t.id.as_str()))
+            .collect();
+        assert_eq!(visible_after, vec!["thr-ime-dpi"]);
+
+        // Verify both audit trails are preserved on the transcript cards themselves.
+        let approval_thread = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-approval-exec")
+            .unwrap();
+        assert_eq!(approval_thread.state, ThreadRunState::Idle);
+        let cmd_card = approval_thread
+            .transcript
+            .iter()
+            .find_map(|it| match it {
+                TranscriptItem::Interaction { card, .. }
+                    if card.id == "req-approve-cargo-test" =>
+                {
+                    Some(card)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            cmd_card.resolution_summary().as_deref(),
+            Some("已批准：确认只在本地跑单测")
+        );
+        let file_card = approval_thread
+            .transcript
+            .iter()
+            .find_map(|it| match it {
+                TranscriptItem::Interaction { card, .. }
+                    if card.id == "req-approve-patch-window" =>
+                {
+                    Some(card)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            file_card.resolution_summary().as_deref(),
+            Some("已拒绝：暂不改窗口代码")
+        );
+    }
+
+    #[test]
+    fn structured_question_supports_single_multi_free_text_cancel_and_idempotency() {
+        let mut store = WorkbenchStore::with_demo_data();
+        assert_eq!(store.pending_interaction_count(), 3);
+
+        // Single-select question on `thr-ime-dpi`: switching option replaces previous selection.
+        assert!(
+            store
+                .toggle_question_option("thr-ime-dpi", "req-ask-chrome-fallback", "opt-native-fallback")
+                .is_some()
+        );
+        assert!(
+            store
+                .set_question_free_text(
+                    "thr-ime-dpi",
+                    "req-ask-chrome-fallback",
+                    "125% 多屏也保持一致".into(),
+                )
+                .is_some()
+        );
+
+        // Empty submission is rejected while still pending.
+        assert!(!store.resolve_question(
+            "thr-ime-dpi",
+            "req-ask-chrome-fallback",
+            Vec::new(),
+            Some("   ".into()),
+        ));
+        assert_eq!(store.pending_interaction_count(), 3);
+
+        // Valid single-select + free text submission resolves once and decrements inbox count.
+        assert!(store.resolve_question(
+            "thr-ime-dpi",
+            "req-ask-chrome-fallback",
+            vec![
+                "opt-native-fallback".into(),
+                "opt-custom-default".into(), // single-select keeps only the first valid option
+            ],
+            Some("125% 多屏也保持一致".into()),
+        ));
+        assert_eq!(store.pending_interaction_count(), 2);
+
+        // Duplicate submit or cancel after resolution is idempotently ignored.
+        assert!(!store.resolve_question(
+            "thr-ime-dpi",
+            "req-ask-chrome-fallback",
+            vec!["opt-custom-default".into()],
+            None,
+        ));
+        assert!(!store.cancel_question("thr-ime-dpi", "req-ask-chrome-fallback"));
+        assert!(
+            store
+                .toggle_question_option("thr-ime-dpi", "req-ask-chrome-fallback", "opt-custom-default")
+                .is_none()
+        );
+
+        let ime_thread = store.threads.iter().find(|t| t.id == "thr-ime-dpi").unwrap();
+        let q_card = ime_thread
+            .transcript
+            .iter()
+            .find_map(|it| match it {
+                TranscriptItem::Interaction { card, .. }
+                    if card.id == "req-ask-chrome-fallback" =>
+                {
+                    Some(card)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            q_card.resolution_summary().as_deref(),
+            Some("已提交：高 DPI 默认切换原生系统标题栏；补充：125% 多屏也保持一致")
+        );
+
+        // Multi-select question card supports toggling multiple options and cancellation.
+        let mut multi_card = InteractionCard {
+            id: "req-multi".into(),
+            related_tool_id: None,
+            title: "选择验证项".into(),
+            summary: "选择验证项".into(),
+            payload: InteractionPayload::Question(QuestionDetail {
+                prompt: "选择需要启用的检查项：".into(),
+                multi_select: true,
+                options: vec![
+                    QuestionOption {
+                        id: "a".into(),
+                        label: "Clippy".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        id: "b".into(),
+                        label: "Release".into(),
+                        description: None,
+                    },
+                ],
+                allow_free_text: true,
+                free_text_placeholder: None,
+                draft_selected: Vec::new(),
+                draft_free_text: String::new(),
+            }),
+            resolution: None,
+        };
+        assert!(!multi_card.can_submit_question());
+        assert!(multi_card.toggle_option("a"));
+        assert!(multi_card.toggle_option("b"));
+        assert!(multi_card.can_submit_question());
+        if let InteractionPayload::Question(ref q) = multi_card.payload {
+            assert_eq!(q.draft_selected, vec!["a", "b"]);
+        }
+        assert!(multi_card.toggle_option("a"));
+        if let InteractionPayload::Question(ref q) = multi_card.payload {
+            assert_eq!(q.draft_selected, vec!["b"]);
+        }
+    }
+
+    #[test]
+    fn right_panel_aggregates_only_confirmed_file_changes_and_formats_unmeasured_memory() {
+        let store = WorkbenchStore::with_demo_data();
+
+        // Active thread has 2 confirmed diffs (`transcript.rs`, `thread/mod.rs`) and 1 failed unconfirmed diff (`theme/mod.rs`).
+        let main_thread = store.active_thread().unwrap();
+        let changes = main_thread.confirmed_file_changes();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].path, "crates/core/src/model/transcript.rs");
+        assert_eq!((changes[0].additions, changes[0].deletions), (8, 0));
+        assert_eq!(changes[1].path, "crates/app/src/thread/mod.rs");
+        assert_eq!((changes[1].additions, changes[1].deletions), (2, 1));
+        assert!(
+            !changes
+                .iter()
+                .any(|f| f.path == "crates/app/src/theme/mod.rs"),
+            "failed/unconfirmed diff must never appear in confirmed changes"
+        );
+        assert_eq!(main_thread.confirmed_diff_totals(), (2, 10, 1));
+
+        // Thread with no confirmed edits returns an empty list (clean empty state).
+        let empty_changes_thread = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-completed-tokens")
+            .unwrap();
+        assert!(empty_changes_thread.confirmed_file_changes().is_empty());
+
+        // Same-file edits across multiple succeeded tools merge cleanly into one grouped entry.
+        let tool_a = ToolCallRecord {
+            id: "t-a".into(),
+            category: ToolCategory::Edit,
+            tool_name: "edit".into(),
+            summary: "edit 1".into(),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Diff {
+                files: vec![UnifiedDiffFile::from_unified_diff(
+                    "src/lib.rs",
+                    "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}",
+                    true,
+                )],
+            },
+            expanded: false,
+        };
+        let tool_b = ToolCallRecord {
+            id: "t-b".into(),
+            category: ToolCategory::Edit,
+            tool_name: "edit".into(),
+            summary: "edit 2".into(),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Diff {
+                files: vec![UnifiedDiffFile::from_unified_diff(
+                    "src/lib.rs",
+                    "@@ -10,2 +11,1 @@\n-fn old() {}\n fn keep() {}",
+                    true,
+                )],
+            },
+            expanded: false,
+        };
+        let merged = aggregate_confirmed_file_changes([&tool_a, &tool_b]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].hunks.len(), 2);
+        assert_eq!((merged[0].additions, merged[0].deletions), (1, 1));
+
+        // Memory readings default to explicit unmeasured zero-process state (never fabricated).
+        assert_eq!(store.memory_readings.active_harness_processes, 0);
+        assert_eq!(store.memory_readings.harness_headline(), "0 进程");
+        assert!(store.memory_readings.harness_subtitle().contains("待采样"));
+        assert_eq!(MemoryReadings::format_mib(None), "待采样");
+        assert_eq!(MemoryReadings::format_mib(Some(51_200)), "50.0 MiB");
     }
 }
