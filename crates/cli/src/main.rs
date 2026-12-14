@@ -365,10 +365,10 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     "--harness" => {
                         args_map.insert("harness".into(), Value::String(val));
                     }
-                    "--workspace-id" => {
+                    "--workspace-id" | "--workspace" | "--shared-workspace-id" => {
                         args_map.insert("workspace_id".into(), Value::String(val));
                     }
-                    "--target-host-id" => {
+                    "--target-host-id" | "--host" | "--host-id" => {
                         args_map.insert("target_host_id".into(), Value::String(val));
                     }
                     "--watch" => {
@@ -417,6 +417,12 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 match k.as_str() {
                     "--thread-id" | "--uri" => {
                         args_map.insert("thread_id".into(), Value::String(val));
+                    }
+                    "--host" | "--host-id" | "--target-host-id" => {
+                        args_map.insert("host_id".into(), Value::String(val));
+                    }
+                    "--workspace" | "--workspace-id" | "--shared-workspace-id" => {
+                        args_map.insert("shared_workspace_id".into(), Value::String(val));
                     }
                     "--view" => {
                         args_map.insert("view".into(), Value::String(val));
@@ -474,8 +480,14 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
             for (k, v) in flags {
                 let val = v.unwrap_or_default();
                 match k.as_str() {
-                    "--thread-id" => {
+                    "--thread-id" | "--uri" => {
                         args_map.insert("thread_id".into(), Value::String(val));
+                    }
+                    "--host" | "--host-id" | "--target-host-id" => {
+                        args_map.insert("host_id".into(), Value::String(val));
+                    }
+                    "--workspace" | "--workspace-id" | "--shared-workspace-id" => {
+                        args_map.insert("shared_workspace_id".into(), Value::String(val));
                     }
                     "--message" | "--prompt" => {
                         args_map.insert("message".into(), Value::String(val));
@@ -556,8 +568,14 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                         top_request_id = Some(val.clone());
                         args_map.insert("request_id".into(), Value::String(val));
                     }
-                    "--thread-id" => {
+                    "--thread-id" | "--uri" => {
                         args_map.insert("thread_id".into(), Value::String(val));
+                    }
+                    "--host" | "--host-id" | "--target-host-id" => {
+                        args_map.insert("host_id".into(), Value::String(val));
+                    }
+                    "--workspace" | "--workspace-id" | "--shared-workspace-id" => {
+                        args_map.insert("shared_workspace_id".into(), Value::String(val));
                     }
                     "--reason" => {
                         args_map.insert("reason".into(), Value::String(val));
@@ -596,6 +614,12 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 match k.as_str() {
                     "--thread-id" | "--target-thread-id" | "--uri" => {
                         args_map.insert("target_thread_id".into(), Value::String(val));
+                    }
+                    "--host" | "--host-id" | "--target-host-id" => {
+                        args_map.insert("host_id".into(), Value::String(val));
+                    }
+                    "--workspace" | "--workspace-id" | "--shared-workspace-id" => {
+                        args_map.insert("shared_workspace_id".into(), Value::String(val));
                     }
                     "--notify-thread-id" | "--notify" => {
                         args_map.insert("notify_thread_id".into(), Value::String(val));
@@ -716,12 +740,12 @@ fn print_usage() {
             "  -h, --help               Show this help\n",
             "  -V, --version            Show version\n\n",
             "SUBCOMMANDS:\n",
-            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--workspace-id <id>] [--target-host-id <id>] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
-            "  thread read    --thread-id <id|uri> [--view result|messages] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
-            "  thread send    --thread-id <id> --message <text>\n",
+            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--workspace <id>] [--host <id>] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
+            "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
+            "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
             "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
-            "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--reason <text>]\n",
-            "  thread watch   --thread-id <id|uri> [--notify-thread-id <id>] [--watch-timeout-ms <ms>] [--delegation-id <id>]\n",
+            "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
+            "  thread watch   --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--watch-timeout-ms <ms>] [--delegation-id <id>]\n",
             "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n"
         )
     );
@@ -1182,6 +1206,62 @@ mod tests {
                 assert_eq!(args["target_thread_id"], json!("child-1"));
                 assert_eq!(args["include_terminal"], json!(true));
                 assert_eq!(args["limit"], json!(10));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let remote_delegate = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--host",
+            "wb-remote-b",
+            "--workspace",
+            "sws-b-main",
+            "--prompt",
+            "Run remote build",
+            "--request-id",
+            "req-remote-1",
+            "--watch",
+        ]))
+        .expect("parse remote delegate start");
+        match remote_delegate.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "delegate_start");
+                assert_eq!(args["target_host_id"], json!("wb-remote-b"));
+                assert_eq!(args["workspace_id"], json!("sws-b-main"));
+                assert_eq!(args["request_id"], json!("req-remote-1"));
+                assert_eq!(args["watch"], json!(true));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let remote_read = parse_args(&to_args(&[
+            "thread",
+            "read",
+            "--host",
+            "wb-remote-b",
+            "--workspace",
+            "sws-b-main",
+            "--thread-id",
+            "thr-remote-9",
+            "--view",
+            "messages",
+            "--limit",
+            "5",
+        ]))
+        .expect("parse remote thread read");
+        match remote_read.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "thread_read");
+                assert_eq!(args["host_id"], json!("wb-remote-b"));
+                assert_eq!(args["shared_workspace_id"], json!("sws-b-main"));
+                assert_eq!(args["thread_id"], json!("thr-remote-9"));
+                assert_eq!(args["view"], json!("messages"));
+                assert_eq!(args["limit"], json!(5));
             }
             other => panic!("unexpected action: {other:?}"),
         }

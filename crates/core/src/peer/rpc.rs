@@ -1,0 +1,538 @@
+//! Symmetric length-prefixed Peer RPC wire framing and typed method contracts (`M6-04`/`M6-05`).
+//!
+//! Runs directly over any authenticated `AsyncRead + AsyncWrite + Unpin` stream (M6 Tailscale
+//! direct mTLS streams and M7 Relay WSS tunnel mTLS streams share the exact same framing layer).
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use super::PeerError;
+use crate::delegation::{DelegationPhase, DelegationRecord, compute_payload_hash};
+use crate::model::{
+    HarnessKind, SequencedTranscriptItem, ThinkingLevel, ThreadReference, ThreadRunState,
+    ThreadSummary, TranscriptPage, TurnMetrics,
+};
+use crate::watch::WatchTerminalOutcome;
+
+/// Hard upper bound for a single Peer RPC frame payload (4 MiB).
+pub const MAX_PEER_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+pub const METHOD_LIST_SHARED_WORKSPACES: &str = "list_shared_workspaces";
+pub const METHOD_LIST_THREADS: &str = "list_threads";
+pub const METHOD_READ_THREAD: &str = "read_thread";
+pub const METHOD_DELEGATE_START: &str = "delegate_start";
+pub const METHOD_DELEGATE_RECONCILE: &str = "delegate_reconcile";
+pub const METHOD_DELEGATE_STATUS: &str = "delegate_status";
+pub const METHOD_THREAD_SEND: &str = "thread_send";
+pub const METHOD_THREAD_CANCEL: &str = "thread_cancel";
+pub const METHOD_WATCH_REGISTER: &str = "watch_register";
+pub const METHOD_WATCH_TERMINAL_CALLBACK: &str = "watch_terminal_callback";
+pub const METHOD_SUBSCRIBE_THREAD_VIEW: &str = "subscribe_thread_view";
+pub const METHOD_UNSUBSCRIBE_THREAD_VIEW: &str = "unsubscribe_thread_view";
+pub const METHOD_THREAD_TRANSCRIPT_SNAPSHOT: &str = "thread_transcript_snapshot";
+/// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_view`
+/// against `CoreWorker` and capture the initial snapshot.
+pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
+
+/// Computes the canonical remote delegation `payload_hash` shared between caller and callee.
+pub fn canonical_remote_delegate_payload_hash(
+    shared_workspace_id: &str,
+    harness: HarnessKind,
+    prompt: &str,
+) -> String {
+    let canonical = json!({
+        "shared_workspace_id": shared_workspace_id.trim(),
+        "harness": harness.code(),
+        "prompt": prompt,
+    })
+    .to_string();
+    compute_payload_hash(&canonical)
+}
+
+/// Structured RPC error returned across the Peer RPC wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRpcError {
+    pub status_code: u16,
+    pub code: String,
+    pub message: String,
+}
+
+impl PeerRpcError {
+    pub fn new(status_code: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status_code,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self::new(503, "remote_host_offline", message)
+    }
+}
+
+impl fmt::Display for PeerRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} {}] {}", self.status_code, self.code, self.message)
+    }
+}
+
+impl std::error::Error for PeerRpcError {}
+
+impl From<PeerError> for PeerRpcError {
+    fn from(value: PeerError) -> Self {
+        match value {
+            PeerError::TrustRejected(msg) => Self::new(403, "trust_rejected", msg),
+            PeerError::InvalidInput(msg) => Self::new(400, "invalid_input", msg),
+            other => Self::transport(other.to_string()),
+        }
+    }
+}
+
+/// Multiplexed full-duplex Peer RPC wire frame sent over a length-prefixed mTLS stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PeerRpcFrame {
+    Request {
+        id: u64,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
+    Response {
+        id: u64,
+        ok: bool,
+        status_code: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+    },
+    Event {
+        event: PeerPushEvent,
+    },
+}
+
+/// Asynchronous server-to-client push frame carried on the same mTLS stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+pub enum PeerPushEvent {
+    ThreadViewUpdate {
+        subscription_id: u64,
+        host_id: String,
+        thread_id: String,
+        update: RemoteThreadViewUpdate,
+    },
+    ThreadViewLagged {
+        subscription_id: u64,
+        host_id: String,
+        thread_id: String,
+        missed_from_seq: u64,
+    },
+    WatchTerminal {
+        callback: WatchTerminalCallbackParams,
+    },
+}
+
+/// Incremental live view event pushed for an actively subscribed remote thread (`M6-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "update_type", rename_all = "snake_case")]
+pub enum RemoteThreadViewUpdate {
+    TranscriptItemAppended {
+        item: Box<SequencedTranscriptItem>,
+    },
+    TranscriptItemUpserted {
+        item: Box<SequencedTranscriptItem>,
+    },
+    StreamTextDelta {
+        item_id: String,
+        delta: String,
+    },
+    ReasoningDelta {
+        item_id: String,
+        delta: String,
+        is_summary: bool,
+    },
+    ToolOutputDelta {
+        item_id: String,
+        delta: String,
+    },
+    ThreadStateUpdated {
+        state: ThreadRunState,
+        turn_metrics: TurnMetrics,
+    },
+    ThreadTitleUpdated {
+        title: String,
+    },
+    TurnMetricsUpdated {
+        turn_metrics: TurnMetrics,
+    },
+}
+
+/// Writes one bounded 4-byte big-endian length-prefixed JSON [`PeerRpcFrame`].
+pub async fn write_rpc_frame<W>(writer: &mut W, frame: &PeerRpcFrame) -> Result<(), PeerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let payload = serde_json::to_vec(frame)
+        .map_err(|err| PeerError::InvalidInput(format!("failed to encode PeerRpcFrame: {err}")))?;
+    if payload.is_empty() || payload.len() > MAX_PEER_RPC_FRAME_BYTES {
+        return Err(PeerError::InvalidInput(format!(
+            "PeerRpcFrame size {} out of bounds (1..={MAX_PEER_RPC_FRAME_BYTES})",
+            payload.len()
+        )));
+    }
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| PeerError::InvalidInput("PeerRpcFrame length overflow".into()))?;
+    writer.write_all(&len_u32.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads one bounded 4-byte big-endian length-prefixed JSON [`PeerRpcFrame`].
+/// Returns `Ok(None)` on clean EOF before the next frame header.
+pub async fn read_rpc_frame<R>(reader: &mut R) -> Result<Option<PeerRpcFrame>, PeerError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(PeerError::Io(err.to_string())),
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_PEER_RPC_FRAME_BYTES {
+        return Err(PeerError::InvalidInput(format!(
+            "incoming PeerRpcFrame length {len} exceeds allowed bounds (1..={MAX_PEER_RPC_FRAME_BYTES})"
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    let frame: PeerRpcFrame = serde_json::from_slice(&buf)
+        .map_err(|err| PeerError::InvalidInput(format!("malformed PeerRpcFrame JSON: {err}")))?;
+    Ok(Some(frame))
+}
+
+/// Safe public descriptor of an enabled shared workspace (never exposes local filesystem paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSharedWorkspaceInfo {
+    pub shared_workspace_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSharedWorkspacesResponse {
+    pub host_id: String,
+    pub workspaces: Vec<RemoteSharedWorkspaceInfo>,
+}
+
+/// Lightweight summary of a thread residing on a remote paired host (`M6-04`/`M6-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteThreadSummary {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub harness: HarnessKind,
+    pub state: ThreadRunState,
+    pub updated_label: String,
+    pub updated_at_ms: i64,
+    pub total_transcript_items: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_phase: Option<DelegationPhase>,
+    #[serde(default)]
+    pub pending_interaction_count: usize,
+}
+
+impl RemoteThreadSummary {
+    pub fn from_local_summary(
+        host_id: &str,
+        shared_workspace_id: &str,
+        summary: &ThreadSummary,
+    ) -> Self {
+        Self {
+            host_id: host_id.to_string(),
+            shared_workspace_id: shared_workspace_id.to_string(),
+            thread_id: summary.id.clone(),
+            title: summary.title.clone(),
+            harness: summary.harness,
+            state: summary.state.clone(),
+            updated_label: summary.updated_label.clone(),
+            updated_at_ms: summary.updated_at_ms,
+            total_transcript_items: summary.total_transcript_items,
+            parent_thread_id: summary.parent_thread_id.clone(),
+            delegation_request_id: summary.delegation_request_id.clone(),
+            delegation_phase: summary.delegation_phase,
+            pending_interaction_count: summary.pending_interactions.len(),
+        }
+    }
+
+    pub fn canonical_uri(&self) -> String {
+        format!("thread://{}/{}", self.host_id, self.thread_id)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRemoteThreadsParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRemoteThreadsResponse {
+    pub host_id: String,
+    pub threads: Vec<RemoteThreadSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRemoteThreadParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    #[serde(default = "default_read_view")]
+    pub view: String,
+    #[serde(default)]
+    pub before_seq: Option<i64>,
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+fn default_read_view() -> String {
+    "result".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteDelegateStartParams {
+    pub request_id: String,
+    #[serde(default)]
+    pub payload_hash: Option<String>,
+    pub shared_workspace_id: String,
+    pub harness: HarnessKind,
+    pub prompt: String,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub references: Vec<ThreadReference>,
+    #[serde(default)]
+    pub watch: bool,
+    #[serde(default)]
+    pub watch_timeout_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDelegateStartResponse {
+    pub host_id: String,
+    pub deduplicated: bool,
+    pub delegation: DelegationRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteDelegateReconcileParams {
+    pub request_id: String,
+    pub payload_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDelegateReconcileResponse {
+    pub host_id: String,
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<DelegationRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteDelegateStatusParams {
+    #[serde(default)]
+    pub delegation_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteThreadSendParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteThreadCancelParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    #[serde(default)]
+    pub delegation_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteWatchRegisterParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub target_thread_id: String,
+    pub notify_thread_id: String,
+    #[serde(default)]
+    pub delegation_request_id: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteWatchRegisterResponse {
+    pub host_id: String,
+    pub watch_id: String,
+    pub target_thread_id: String,
+    pub already_terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<WatchTerminalOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_cursor_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchTerminalCallbackParams {
+    pub target_thread_id: String,
+    pub notify_thread_id: String,
+    #[serde(default)]
+    pub delegation_request_id: Option<String>,
+    pub outcome: WatchTerminalOutcome,
+    #[serde(default)]
+    pub result_cursor_seq: Option<i64>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscribeThreadViewParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    #[serde(default)]
+    pub tail_limit: Option<usize>,
+    #[serde(default)]
+    pub queue_capacity: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeThreadViewResponse {
+    pub host_id: String,
+    pub subscription_id: u64,
+    pub thread: RemoteThreadSummary,
+    pub snapshot: TranscriptPage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsubscribeThreadViewParams {
+    pub subscription_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadTranscriptSnapshotParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    #[serde(default)]
+    pub before_seq: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Optional active subscription ID whose server-side `Lagged` marker should be acknowledged
+    /// after returning this resync snapshot (`M6-05`).
+    #[serde(default)]
+    pub ack_subscription_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuthorizedThreadViewSnapshot {
+    pub host_id: String,
+    pub thread: RemoteThreadSummary,
+    pub snapshot: TranscriptPage,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rpc_frame_roundtrip_and_size_bound_enforced() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let req = PeerRpcFrame::Request {
+            id: 7,
+            method: METHOD_LIST_SHARED_WORKSPACES.into(),
+            params: json!({}),
+        };
+        write_rpc_frame(&mut client, &req).await.expect("write frame");
+        let decoded = read_rpc_frame(&mut server)
+            .await
+            .expect("read frame")
+            .expect("some frame");
+        assert_eq!(decoded, req);
+
+        // Oversized length prefix must be rejected before allocation.
+        let oversized = ((MAX_PEER_RPC_FRAME_BYTES as u32) + 1).to_be_bytes();
+        client.write_all(&oversized).await.unwrap();
+        client.flush().await.unwrap();
+        let err = read_rpc_frame(&mut server)
+            .await
+            .expect_err("oversized frame must fail");
+        assert!(matches!(err, PeerError::InvalidInput(_)));
+    }
+}

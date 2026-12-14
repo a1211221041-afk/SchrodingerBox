@@ -149,6 +149,66 @@ pub enum ControlRequest {
         command: SessionControlCommand,
         arguments: Value,
     },
+    /// Authenticated remote Peer RPC request dispatched over mTLS (`M6-04`/`M6-05`).
+    PeerRpcCall {
+        caller_host_id: String,
+        method: String,
+        params: Value,
+    },
+}
+
+/// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerRpcControlReply {
+    pub ok: bool,
+    pub status_code: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+impl PeerRpcControlReply {
+    pub fn ok(result: Value) -> Self {
+        Self {
+            ok: true,
+            status_code: 200,
+            error_code: None,
+            error_message: None,
+            result: Some(result),
+        }
+    }
+
+    pub fn err(
+        status_code: u16,
+        error_code: impl Into<String>,
+        error_message: impl Into<String>,
+    ) -> Self {
+        Self {
+            ok: false,
+            status_code,
+            error_code: Some(error_code.into()),
+            error_message: Some(error_message.into()),
+            result: None,
+        }
+    }
+
+    pub fn err_with_result(
+        status_code: u16,
+        error_code: impl Into<String>,
+        error_message: impl Into<String>,
+        result: Value,
+    ) -> Self {
+        Self {
+            ok: false,
+            status_code,
+            error_code: Some(error_code.into()),
+            error_message: Some(error_message.into()),
+            result: Some(result),
+        }
+    }
 }
 
 /// Typed reply returned strictly over the caller's dedicated `oneshot` channel.
@@ -164,6 +224,7 @@ pub enum ControlResponse {
     Watches(Vec<WatchRecord>),
     WatchesUpdated(Vec<WatchRecord>),
     SessionToolResult(SessionToolReply),
+    PeerRpcResult(PeerRpcControlReply),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

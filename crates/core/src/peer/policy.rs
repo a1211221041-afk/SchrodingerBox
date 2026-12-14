@@ -96,6 +96,17 @@ impl PeerPolicyRejection {
         }
     }
 
+    pub fn thread_not_shared(thread_id: &str) -> Self {
+        Self {
+            status_code: 403,
+            code: "workspace_not_shared".into(),
+            reason: format!(
+                "thread '{thread_id}' does not belong to an enabled shared workspace"
+            ),
+            rejected_field: Some("thread_id".into()),
+        }
+    }
+
     pub fn forbidden_field(field_path: String) -> Self {
         Self {
             status_code: 403,
@@ -186,6 +197,8 @@ pub struct RemoteThreadReadRequest {
     #[serde(default)]
     pub after_seq: Option<i64>,
     #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
     pub max_bytes: Option<usize>,
 }
 
@@ -261,9 +274,15 @@ fn audit_json_value_for_forbidden_fields(
     Ok(())
 }
 
+/// Recursively audits any remote JSON payload against [`FORBIDDEN_REMOTE_FIELDS`]
+/// BEFORE typed deserialization (`M6-03`/`M6-04`).
+pub fn audit_remote_json_value(value: &Value) -> Result<(), PeerPolicyRejection> {
+    audit_json_value_for_forbidden_fields(value, "")
+}
+
 /// Validates that an opaque identifier (`shared_workspace_id`, `request_id`, `thread_id`) contains
 /// no filesystem path syntax, drive prefixes, UNC paths, traversal segments, or control chars.
-pub(crate) fn validate_opaque_remote_id(
+pub fn validate_opaque_remote_id(
     field_name: &str,
     raw: &str,
 ) -> Result<String, PeerPolicyRejection> {

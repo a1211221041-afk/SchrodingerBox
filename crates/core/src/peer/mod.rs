@@ -19,6 +19,10 @@ pub mod identity;
 pub mod mtls;
 pub mod pairing;
 pub mod policy;
+pub mod remote_view;
+pub mod rpc;
+pub mod runtime;
+pub mod service;
 pub mod tailnet;
 
 use std::fmt;
@@ -41,8 +45,36 @@ pub use pairing::{
 };
 pub use policy::{
     AuthorizedRemoteAction, AuthorizedRemoteRequest, FORBIDDEN_REMOTE_FIELDS, PeerPolicyRejection,
-    RemoteDelegateRequest, RemotePeerRequest, RemoteThreadReadRequest,
-    authorize_remote_request_json, dispatch_authorized_remote_request,
+    RemoteDelegateRequest, RemotePeerRequest, RemoteThreadReadRequest, audit_remote_json_value,
+    authorize_remote_request_json, dispatch_authorized_remote_request, validate_opaque_remote_id,
+};
+pub use remote_view::{
+    ActiveRemoteThreadView, RemoteHostThreadsPage, RemoteHostViewManager, RemoteResyncReason,
+    RemoteViewPushOutcome, RemoteViewSubscriptionRef, is_strictly_ascending_unique,
+    merge_transcript_items_by_seq,
+};
+pub use rpc::{
+    ListRemoteThreadsParams, ListRemoteThreadsResponse, ListSharedWorkspacesResponse,
+    MAX_PEER_RPC_FRAME_BYTES, METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START,
+    METHOD_DELEGATE_STATUS, METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREADS,
+    METHOD_READ_THREAD, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
+    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_WATCH_REGISTER,
+    METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
+    ReadRemoteThreadParams, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
+    RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
+    RemoteSharedWorkspaceInfo, RemoteThreadCancelParams, RemoteThreadSendParams,
+    RemoteThreadSummary, RemoteThreadViewUpdate, RemoteWatchRegisterParams,
+    RemoteWatchRegisterResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
+    ThreadTranscriptSnapshotParams, UnsubscribeThreadViewParams, WatchTerminalCallbackParams,
+    canonical_remote_delegate_payload_hash, read_rpc_frame, write_rpc_frame,
+};
+pub use runtime::{
+    ActiveRemoteStreamHandle, PeerNetworkRuntime, PeerRuntimeShared, RemoteViewStreamSignal,
+    connect_peer_endpoints, send_watch_terminal_callback, spawn_remote_thread_stream_task,
+};
+pub use service::{
+    PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics, accept_and_serve_stream,
+    serve_mtls_stream,
 };
 pub use tailnet::{
     PeerBindError, bind_peer_tcp_listener, discover_local_interface_tailnet_ips,

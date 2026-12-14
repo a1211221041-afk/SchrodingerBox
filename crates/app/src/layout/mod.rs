@@ -1337,6 +1337,13 @@ impl WorkbenchShell {
                 self.store.set_shared_workspaces(workspaces);
                 true
             }
+            CoreEvent::PeerServerStarted { .. }
+            | CoreEvent::RemoteHostThreadsLoaded(_)
+            | CoreEvent::RemoteThreadOpened { .. }
+            | CoreEvent::RemoteThreadUpdated { .. }
+            | CoreEvent::RemoteThreadResynced { .. }
+            | CoreEvent::RemoteThreadClosed { .. }
+            | CoreEvent::RemoteDelegationsReconciled { .. } => true,
             CoreEvent::Error { operation, message } => {
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true

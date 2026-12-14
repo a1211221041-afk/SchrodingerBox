@@ -264,6 +264,14 @@ pub struct WorkbenchDb {
     schema_version: i64,
 }
 
+/// Paginated thread summaries strictly scoped to enabled shared workspaces (`M6-04`/`M6-05`).
+#[derive(Debug, Clone)]
+pub struct SharedWorkspaceThreadsPage {
+    pub threads: Vec<(String, ThreadSummary)>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
 impl WorkbenchDb {
     /// Opens (or creates) a file-backed SQLite database, creating parent directories if missing,
     /// enabling WAL mode + foreign keys, and applying pending schema migrations.
@@ -1344,6 +1352,49 @@ impl WorkbenchDb {
         self.build_transcript_page(thread_id, items, total_items)
     }
 
+    /// Loads up to `limit` newer transcript items strictly following `after_seq` (`item_seq > after_seq`,
+    /// ordered chronologically ascending) for incremental snapshot resynchronization (`M6-05`).
+    pub fn load_transcript_after(
+        &self,
+        thread_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<TranscriptPage, StoreError> {
+        let limit = limit.max(1);
+        let total_items: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq > ?2
+             ORDER BY item_seq ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![thread_id, after_seq, (limit + 1) as i64], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut items = Vec::new();
+        let mut has_more_after = false;
+        for row in rows {
+            let (item_seq, json) = row?;
+            if items.len() >= limit {
+                has_more_after = true;
+                break;
+            }
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            items.push(SequencedTranscriptItem { item_seq, item });
+        }
+
+        let mut page = self.build_transcript_page(thread_id, items, total_items)?;
+        page.has_more = has_more_after;
+        Ok(page)
+    }
+
     fn build_transcript_page(
         &self,
         thread_id: &str,
@@ -2420,6 +2471,163 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Resolves the enabled shared workspace whitelist entry backing `project_id`, if any (`M6-04`).
+    pub fn resolve_authorized_shared_workspace_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<AuthorizedSharedWorkspace>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT sw.shared_workspace_id, p.id, p.name, p.path
+                 FROM shared_workspaces sw
+                 INNER JOIN projects p ON p.id = sw.project_id
+                 WHERE sw.project_id = ?1 AND sw.enabled = 1",
+                params![project_id.trim()],
+                |row| {
+                    Ok(AuthorizedSharedWorkspace {
+                        shared_workspace_id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        project_name: row.get(2)?,
+                        local_path: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists all currently enabled shared workspaces joined with their local project metadata (`M6-04`).
+    pub fn list_authorized_shared_workspaces(
+        &self,
+    ) -> Result<Vec<AuthorizedSharedWorkspace>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sw.shared_workspace_id, p.id, p.name, p.path
+             FROM shared_workspaces sw
+             INNER JOIN projects p ON p.id = sw.project_id
+             WHERE sw.enabled = 1
+             ORDER BY sw.updated_at_ms DESC, sw.shared_workspace_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AuthorizedSharedWorkspace {
+                shared_workspace_id: row.get(0)?,
+                project_id: row.get(1)?,
+                project_name: row.get(2)?,
+                local_path: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Paginates lightweight thread summaries strictly scoped to enabled shared workspaces (`M6-04`/`M6-05`).
+    ///
+    /// - When `shared_workspace_id` is `Some`, filters strictly to that enabled shared workspace.
+    /// - When `shared_workspace_id` is `None`, returns threads across all enabled shared workspaces
+    ///   (NEVER exposing threads from unshared or disabled projects).
+    /// - Cursor pagination orders by `(updated_at_ms DESC, id ASC)` using cursor `"<updated_at_ms>:<id>"`.
+    pub fn list_shared_workspace_threads(
+        &self,
+        shared_workspace_id: Option<&str>,
+        search: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<SharedWorkspaceThreadsPage, StoreError> {
+        let limit = limit.clamp(1, 100);
+        let sw_filter = shared_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let search_trimmed = search.map(str::trim).filter(|s| !s.is_empty());
+        let like_pattern = search_trimmed.map(|q| format!("%{}%", escape_like_pattern(q)));
+
+        let parsed_cursor: Option<(i64, String)> = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                let Some((ts_str, id_str)) = raw.split_once(':') else {
+                    return Err(StoreError::InvalidInput(format!(
+                        "invalid thread pagination cursor '{raw}'"
+                    )));
+                };
+                let ts = ts_str.parse::<i64>().map_err(|_| {
+                    StoreError::InvalidInput(format!("invalid cursor timestamp in '{raw}'"))
+                })?;
+                if id_str.is_empty() {
+                    return Err(StoreError::InvalidInput(format!(
+                        "invalid cursor thread id in '{raw}'"
+                    )));
+                }
+                Some((ts, id_str.to_string()))
+            }
+        };
+
+        let cursor_ts = parsed_cursor.as_ref().map(|(ts, _)| *ts);
+        let cursor_id = parsed_cursor.as_ref().map(|(_, id)| id.as_str());
+
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                t.pending_interactions_json, t.elapsed_secs,
+                t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                t.has_unread_changes,
+                t.parent_thread_id,
+                t.delegation_request_id,
+                (SELECT dr.phase
+                 FROM delegation_requests dr
+                 WHERE (t.delegation_request_id IS NOT NULL
+                        AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
+                    OR dr.child_thread_id = t.id
+                 ORDER BY dr.updated_at_ms DESC
+                 LIMIT 1),
+                sw.shared_workspace_id
+             FROM threads t
+             INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
+             WHERE (?1 IS NULL OR sw.shared_workspace_id = ?1)
+               AND (?2 IS NULL OR t.title LIKE ?2 ESCAPE '\\' COLLATE NOCASE)
+               AND (?3 IS NULL OR (t.updated_at_ms < ?3 OR (t.updated_at_ms = ?3 AND t.id > ?4)))
+             ORDER BY t.updated_at_ms DESC, t.id ASC
+             LIMIT ?5",
+        )?;
+
+        let rows = stmt.query_map(
+            params![sw_filter, like_pattern, cursor_ts, cursor_id, (limit + 1) as i64],
+            |row| {
+                let summary = parse_thread_summary_row(row, now_ms)?;
+                let shared_ws_id: String = row.get(19)?;
+                Ok((shared_ws_id, summary))
+            },
+        )?;
+
+        let mut items = Vec::new();
+        let mut has_more = false;
+        for row in rows {
+            let entry = row?;
+            if items.len() >= limit {
+                has_more = true;
+                break;
+            }
+            items.push(entry);
+        }
+
+        let next_cursor = if has_more {
+            items
+                .last()
+                .map(|(_, s)| format!("{}:{}", s.updated_at_ms, s.id))
+        } else {
+            None
+        };
+
+        Ok(SharedWorkspaceThreadsPage {
+            threads: items,
+            next_cursor,
+            has_more,
+        })
     }
 
     /// Loads cold-start metadata snapshot: projects, first page of lightweight thread summaries,

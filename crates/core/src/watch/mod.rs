@@ -658,6 +658,82 @@ pub fn settle_armed_watches_for_target(
     Ok(settled)
 }
 
+/// Atomically transitions all `Armed` watches observing remote `(target_host_id, target_thread_id)`
+/// to `PendingDelivery` when a cross-host `watch_terminal_callback` arrives (`M6-04`).
+pub fn settle_armed_watches_for_remote_target(
+    db: &mut WorkbenchDb,
+    target_host_id: &str,
+    target_thread_id: &str,
+    outcome: WatchTerminalOutcome,
+    result_cursor_seq: Option<i64>,
+    failure_reason: Option<&str>,
+    now_ms: i64,
+) -> Result<Vec<WatchRecord>, WatchError> {
+    let host = target_host_id.trim();
+    let tid = target_thread_id.trim();
+    let normalized_reason = normalize_optional(failure_reason);
+    let tx = db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let ids = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM delegation_watches
+             WHERE target_host_id = ?1 AND target_thread_id = ?2 AND state = 'armed'
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![host, tid], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out
+    };
+    if ids.is_empty() {
+        tx.commit()?;
+        return Ok(Vec::new());
+    }
+
+    let mut settled = Vec::with_capacity(ids.len());
+    for id in ids {
+        tx.execute(
+            "UPDATE delegation_watches
+             SET state = 'pending_delivery',
+                 terminal_outcome = ?1,
+                 result_cursor_seq = COALESCE(?2, result_cursor_seq),
+                 failure_reason = COALESCE(?3, failure_reason),
+                 updated_at_ms = ?4
+             WHERE id = ?5 AND state = 'armed'",
+            params![
+                outcome.code(),
+                result_cursor_seq,
+                normalized_reason,
+                now_ms,
+                id,
+            ],
+        )?;
+        if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
+            append_watch_journal_in_tx(
+                &tx,
+                Some(&rec.notify_thread_id),
+                "watch.remote_settled_pending_delivery",
+                serde_json::json!({
+                    "watch_id": rec.id,
+                    "target_host_id": rec.target_host_id,
+                    "target_thread_id": rec.target_thread_id,
+                    "terminal_outcome": outcome.code(),
+                    "result_cursor_seq": rec.result_cursor_seq,
+                    "failure_reason": rec.failure_reason,
+                }),
+                now_ms,
+            )?;
+            settled.push(rec);
+        }
+    }
+    tx.commit()?;
+    Ok(settled)
+}
+
 /// Atomically claims all `PendingDelivery` watches for `notify_thread_id` by transitioning them
 /// to `Delivering` so they can be coalesced into a single `SubmitOrigin::WatchWake` submission.
 pub fn claim_pending_watches_for_parent(

@@ -96,6 +96,34 @@ pub fn parse_thread_reference_target(raw: &str) -> Result<ParsedThreadTarget, St
     })
 }
 
+/// Resolves a thread target from tool arguments accepting `thread_id`/`target_thread_id`/`uri`
+/// combined with an optional explicit `host_id`/`target_host_id` override (`M6-04`).
+pub fn resolve_thread_target_with_optional_host(
+    arguments: &Value,
+) -> Result<ParsedThreadTarget, String> {
+    let raw_target = non_empty_str_arg(arguments, "thread_id")
+        .or_else(|| non_empty_str_arg(arguments, "target_thread_id"))
+        .or_else(|| non_empty_str_arg(arguments, "uri"))
+        .ok_or_else(|| {
+            "missing non-empty 'thread_id' (raw ID or thread:// URI)".to_string()
+        })?;
+    let mut parsed = parse_thread_reference_target(&raw_target)?;
+    let explicit_host = non_empty_str_arg(arguments, "host_id")
+        .or_else(|| non_empty_str_arg(arguments, "target_host_id"))
+        .filter(|h| !h.eq_ignore_ascii_case("local"));
+    if let Some(explicit) = explicit_host {
+        if let Some(ref uri_host) = parsed.host_id
+            && uri_host != &explicit
+        {
+            return Err(format!(
+                "conflicting host_id '{explicit}' vs URI host '{uri_host}'"
+            ));
+        }
+        parsed.host_id = Some(explicit);
+    }
+    Ok(parsed)
+}
+
 /// Formats a prompt with lightweight, on-demand thread reference hints (`M4-09`).
 ///
 /// Strictly:
@@ -256,22 +284,29 @@ fn handle_delegate_start(
     };
 
     let workspace_id = non_empty_str_arg(arguments, "workspace_id")
+        .or_else(|| non_empty_str_arg(arguments, "shared_workspace_id"))
         .unwrap_or_else(|| caller.workspace_id.clone());
-    let target_host_id = non_empty_str_arg(arguments, "target_host_id");
+    let target_host_id = non_empty_str_arg(arguments, "target_host_id")
+        .or_else(|| non_empty_str_arg(arguments, "host_id"))
+        .filter(|h| !h.eq_ignore_ascii_case("local"));
 
     // Validate optional watch arguments upfront before registering delegation.
     if let Err(msg) = parse_delegate_watch_option(arguments) {
         return invalid_arg_error(caller, &msg);
     }
 
-    let canonical_payload = json!({
-        "workspace_id": workspace_id,
-        "harness": harness.code(),
-        "target_host_id": target_host_id,
-        "prompt": prompt,
-    })
-    .to_string();
-    let payload_hash = compute_payload_hash(&canonical_payload);
+    let payload_hash = if target_host_id.is_some() {
+        crate::peer::canonical_remote_delegate_payload_hash(&workspace_id, harness, &prompt)
+    } else {
+        let canonical_payload = json!({
+            "workspace_id": workspace_id,
+            "harness": harness.code(),
+            "target_host_id": target_host_id,
+            "prompt": prompt,
+        })
+        .to_string();
+        compute_payload_hash(&canonical_payload)
+    };
 
     // Strictly use verified protocol-bound caller identity; never read caller_* from `arguments`.
     let req = RegisterDelegationRequest {
@@ -406,19 +441,7 @@ fn handle_thread_read(
     arguments: &Value,
     now_ms: i64,
 ) -> CodexDynamicToolCallResponse {
-    let raw_target = match non_empty_str_arg(arguments, "thread_id")
-        .or_else(|| non_empty_str_arg(arguments, "uri"))
-    {
-        Some(v) => v,
-        None => {
-            return invalid_arg_error(
-                caller,
-                "thread_read requires non-empty string 'thread_id' (raw ID or thread:// URI)",
-            );
-        }
-    };
-
-    let parsed_target = match parse_thread_reference_target(&raw_target) {
+    let parsed_target = match resolve_thread_target_with_optional_host(arguments) {
         Ok(t) => t,
         Err(msg) => return invalid_arg_error(caller, &msg),
     };

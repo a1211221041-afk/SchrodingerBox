@@ -667,10 +667,17 @@ impl PeerMtlsConnector {
         let connector = TlsConnector::from(config);
         let server_name = peer_server_name(expected_host_id)?;
 
-        let tls = connector
-            .connect(server_name, stream)
-            .await
-            .map_err(|err| PeerError::TrustRejected(format!("mTLS client handshake failed: {err}")))?;
+        let tls = connector.connect(server_name, stream).await.map_err(|err| {
+            let is_tls_error = err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<TlsError>())
+                .is_some();
+            if is_tls_error {
+                PeerError::TrustRejected(format!("mTLS client handshake failed: {err}"))
+            } else {
+                PeerError::Io(format!("mTLS client transport failed during handshake: {err}"))
+            }
+        })?;
 
         let peer = self
             .trust_store

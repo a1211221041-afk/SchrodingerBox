@@ -27,6 +27,7 @@ pub use tools::{
     MAX_THREAD_READ_MESSAGES_MAX_BYTES, MAX_THREAD_READ_RESULT_MAX_BYTES, ParsedThreadTarget,
     VerifiedToolCaller, execute_dynamic_tool_call, format_prompt_with_thread_references,
     parse_delegate_watch_option, parse_thread_reference_target,
+    resolve_thread_target_with_optional_host,
 };
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
