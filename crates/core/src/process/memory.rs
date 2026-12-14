@@ -1,14 +1,17 @@
-//! Zero-subprocess Windows native Private Working Set sampler (M0-12).
+//! Zero-subprocess Windows native Private Working Set & process-tree sampler (M0-12 & M1-03).
 //!
-//! Reads the current process's genuine `PrivateWorkingSetSize` directly via Win32
-//! `kernel32!K32GetProcessMemoryInfo` with `PROCESS_MEMORY_COUNTERS_EX2` (verified
-//! against Windows SDK `10.0.26100.0/um/Psapi.h`), falling back to `K32QueryWorkingSet`
-//! non-shared resident page summation on older Windows builds where `EX2` is unavailable.
+//! Reads genuine `PrivateWorkingSetSize` directly via Win32 `kernel32!K32GetProcessMemoryInfo`
+//! with `PROCESS_MEMORY_COUNTERS_EX2` (verified against Windows SDK `10.0.26100.0/um/Psapi.h`),
+//! both for the current `app.exe` process and for any external PID inside a managed Job Object
+//! (opened with `PROCESS_QUERY_LIMITED_INFORMATION`). Falls back to `K32QueryWorkingSet`
+//! non-shared resident page summation for the current process on older Windows builds.
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Point-in-time memory sample for a single OS process (all values in raw bytes).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessMemorySample {
     pub pid: u32,
     /// Genuine OS private working set (`PrivateWorkingSetSize`, matches Task Manager / PerfMon).
@@ -20,7 +23,7 @@ pub struct ProcessMemorySample {
     /// Private committed virtual memory (`PrivateUsage`).
     pub private_commit_bytes: u64,
     /// Exact OS API path used to acquire this reading.
-    pub sampled_via: &'static str,
+    pub sampled_via: String,
 }
 
 impl ProcessMemorySample {
@@ -77,6 +80,129 @@ impl ProcessMemorySample {
     }
 }
 
+/// Aggregated private working set telemetry across `app.exe`, the active Codex root process,
+/// and all other child/grandchild processes inside the Windows Job Object (e.g. local MCP servers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessTreeTelemetry {
+    pub app_pid: u32,
+    pub app_private_ws_bytes: u64,
+    pub codex_pid: Option<u32>,
+    pub codex_private_ws_bytes: u64,
+    pub other_children_private_ws_bytes: u64,
+    pub total_private_ws_bytes: u64,
+    pub peak_total_private_ws_bytes: u64,
+    pub alive_child_processes: usize,
+    pub alive_child_pids: Vec<u32>,
+    /// Number of Job PIDs that exited mid-sample or denied query access (safely skipped).
+    pub skipped_pids: usize,
+}
+
+impl ProcessTreeTelemetry {
+    pub const fn app_private_ws_kib(&self) -> u64 {
+        self.app_private_ws_bytes / 1024
+    }
+
+    pub const fn codex_private_ws_kib(&self) -> u64 {
+        self.codex_private_ws_bytes / 1024
+    }
+
+    pub const fn other_children_private_ws_kib(&self) -> u64 {
+        self.other_children_private_ws_bytes / 1024
+    }
+
+    pub const fn harness_total_private_ws_kib(&self) -> u64 {
+        self.codex_private_ws_bytes
+            .saturating_add(self.other_children_private_ws_bytes)
+            / 1024
+    }
+
+    pub const fn total_private_ws_kib(&self) -> u64 {
+        self.total_private_ws_bytes / 1024
+    }
+
+    pub const fn peak_total_private_ws_kib(&self) -> u64 {
+        self.peak_total_private_ws_bytes / 1024
+    }
+}
+
+/// Stateful sampler tracking the monotonic historical peak across the full managed process tree.
+#[derive(Debug, Default, Clone)]
+pub struct ProcessTreeSampler {
+    peak_total_private_ws_bytes: u64,
+}
+
+impl ProcessTreeSampler {
+    pub const fn new() -> Self {
+        Self {
+            peak_total_private_ws_bytes: 0,
+        }
+    }
+
+    pub const fn peak_total_private_ws_bytes(&self) -> u64 {
+        self.peak_total_private_ws_bytes
+    }
+
+    /// Samples `app.exe` and every PID in `job_pids`, attributing `codex_root_pid` separately from
+    /// other descendants (e.g. MCP servers / tool children). Any PID that exits concurrently or
+    /// refuses `OpenProcess` is safely counted in `skipped_pids` without panicking.
+    pub fn sample(
+        &mut self,
+        codex_root_pid: Option<u32>,
+        job_pids: &[u32],
+    ) -> Result<ProcessTreeTelemetry, MemorySampleError> {
+        let app_sample = sample_current_process_memory()?;
+        let app_pid = app_sample.pid;
+        let app_private_ws_bytes = app_sample.private_working_set_bytes;
+
+        let mut codex_private_ws_bytes = 0u64;
+        let mut other_children_private_ws_bytes = 0u64;
+        let mut skipped_pids = 0usize;
+        let mut seen = Vec::with_capacity(job_pids.len());
+
+        for &pid in job_pids {
+            if pid == 0 || pid == app_pid || seen.contains(&pid) {
+                continue;
+            }
+            seen.push(pid);
+            match sample_process_memory(pid) {
+                Ok(sample) => {
+                    if Some(pid) == codex_root_pid {
+                        codex_private_ws_bytes =
+                            codex_private_ws_bytes.saturating_add(sample.private_working_set_bytes);
+                    } else {
+                        other_children_private_ws_bytes = other_children_private_ws_bytes
+                            .saturating_add(sample.private_working_set_bytes);
+                    }
+                }
+                Err(_) => {
+                    skipped_pids = skipped_pids.saturating_add(1);
+                }
+            }
+        }
+
+        let total_private_ws_bytes = app_private_ws_bytes
+            .saturating_add(codex_private_ws_bytes)
+            .saturating_add(other_children_private_ws_bytes);
+        self.peak_total_private_ws_bytes =
+            self.peak_total_private_ws_bytes.max(total_private_ws_bytes);
+
+        let reported_codex_pid = codex_root_pid.filter(|pid| seen.contains(pid));
+
+        Ok(ProcessTreeTelemetry {
+            app_pid,
+            app_private_ws_bytes,
+            codex_pid: reported_codex_pid,
+            codex_private_ws_bytes,
+            other_children_private_ws_bytes,
+            total_private_ws_bytes,
+            peak_total_private_ws_bytes: self.peak_total_private_ws_bytes,
+            alive_child_processes: seen.len(),
+            alive_child_pids: seen,
+            skipped_pids,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySampleError {
     pub message: String,
@@ -105,6 +231,25 @@ pub fn sample_current_process_memory() -> Result<ProcessMemorySample, MemorySamp
     }
 }
 
+/// Samples genuine Private Working Set for an arbitrary OS PID using
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `K32GetProcessMemoryInfo(EX2)`.
+pub fn sample_process_memory(pid: u32) -> Result<ProcessMemorySample, MemorySampleError> {
+    if pid == std::process::id() {
+        return sample_current_process_memory();
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::sample_external_process_memory_win32(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Err(MemorySampleError {
+            message: "external process memory sampling is only implemented for Windows".to_string(),
+        })
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::ffi::c_void;
@@ -113,6 +258,7 @@ mod windows_impl {
     use super::{MemorySampleError, ProcessMemorySample};
 
     const ERROR_BAD_LENGTH: u32 = 24;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     /// Bit 8 (`Shared : 1`) inside `PSAPI_WORKING_SET_BLOCK`.
     const PSAPI_WS_BLOCK_SHARED_BIT: usize = 1usize << 8;
 
@@ -169,6 +315,12 @@ mod windows_impl {
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentProcessId() -> u32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetLastError() -> u32;
         fn GetSystemInfo(lp_system_info: *mut SystemInfo);
         fn K32GetProcessMemoryInfo(
@@ -179,14 +331,54 @@ mod windows_impl {
         fn K32QueryWorkingSet(process: *mut c_void, pv: *mut c_void, cb: u32) -> i32;
     }
 
+    struct OwnedHandle(*mut c_void);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     pub(super) fn sample_current_process_memory_win32()
     -> Result<ProcessMemorySample, MemorySampleError> {
         // SAFETY: `GetCurrentProcess` and `GetCurrentProcessId` are thread-safe kernel32 calls.
         let handle = unsafe { GetCurrentProcess() };
         let pid = unsafe { GetCurrentProcessId() };
+        sample_handle_memory_win32(handle, pid, true)
+    }
 
+    pub(super) fn sample_external_process_memory_win32(
+        pid: u32,
+    ) -> Result<ProcessMemorySample, MemorySampleError> {
+        if pid == 0 {
+            return Err(MemorySampleError {
+                message: "cannot sample PID 0".to_string(),
+            });
+        }
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(MemorySampleError {
+                message: format!(
+                    "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, pid={pid}) failed with Win32 error {err}"
+                ),
+            });
+        }
+        let guard = OwnedHandle(raw);
+        sample_handle_memory_win32(guard.0, pid, false)
+    }
+
+    fn sample_handle_memory_win32(
+        handle: *mut c_void,
+        pid: u32,
+        allow_query_working_set_fallback: bool,
+    ) -> Result<ProcessMemorySample, MemorySampleError> {
         // Fast path: Windows 10/11 `PROCESS_MEMORY_COUNTERS_EX2` reports `PrivateWorkingSetSize`
-        // directly in a single kernel call with zero heap allocations.
+        // directly in a single kernel call (works with PROCESS_QUERY_LIMITED_INFORMATION).
         let mut ex2: ProcessMemoryCountersEx2 = unsafe { zeroed() };
         ex2.cb = size_of::<ProcessMemoryCountersEx2>() as u32;
         let ok = unsafe {
@@ -199,12 +391,11 @@ mod windows_impl {
                 working_set_bytes: ex2.working_set_size as u64,
                 peak_working_set_bytes: ex2.peak_working_set_size as u64,
                 private_commit_bytes: ex2.private_usage as u64,
-                sampled_via: "K32GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)",
+                sampled_via: "K32GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)".to_string(),
             });
         }
 
-        // Fallback path for older Windows 10 builds lacking `PROCESS_MEMORY_COUNTERS_EX2`:
-        // query `PROCESS_MEMORY_COUNTERS_EX` plus private page count via `K32QueryWorkingSet`.
+        // Fallback path for older Windows 10 builds lacking `PROCESS_MEMORY_COUNTERS_EX2`.
         let mut ex: ProcessMemoryCountersEx = unsafe { zeroed() };
         ex.cb = size_of::<ProcessMemoryCountersEx>() as u32;
         let ex_ok = unsafe {
@@ -213,18 +404,31 @@ mod windows_impl {
         if ex_ok == 0 {
             let err = unsafe { GetLastError() };
             return Err(MemorySampleError {
-                message: format!("K32GetProcessMemoryInfo failed with Win32 error {err}"),
+                message: format!(
+                    "K32GetProcessMemoryInfo(pid={pid}) failed with Win32 error {err}"
+                ),
             });
         }
 
-        let private_ws_bytes = query_private_working_set_via_pages(handle)?;
+        if allow_query_working_set_fallback {
+            let private_ws_bytes = query_private_working_set_via_pages(handle)?;
+            return Ok(ProcessMemorySample {
+                pid,
+                private_working_set_bytes: private_ws_bytes,
+                working_set_bytes: ex.working_set_size as u64,
+                peak_working_set_bytes: ex.peak_working_set_size as u64,
+                private_commit_bytes: ex.private_usage as u64,
+                sampled_via: "K32QueryWorkingSet".to_string(),
+            });
+        }
+
         Ok(ProcessMemorySample {
             pid,
-            private_working_set_bytes: private_ws_bytes,
+            private_working_set_bytes: ex.working_set_size.min(ex.private_usage) as u64,
             working_set_bytes: ex.working_set_size as u64,
             peak_working_set_bytes: ex.peak_working_set_size as u64,
             private_commit_bytes: ex.private_usage as u64,
-            sampled_via: "K32QueryWorkingSet",
+            sampled_via: "K32GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX)".to_string(),
         })
     }
 
@@ -303,6 +507,24 @@ mod tests {
 
         let json = sample.to_json_object();
         assert!(json.contains("\"private_working_set_mib\""));
-        assert!(json.contains(sample.sampled_via));
+        assert!(json.contains(&sample.sampled_via));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_tree_sampler_safely_skips_inaccessible_or_dead_pids_without_panicking() {
+        let mut sampler = ProcessTreeSampler::new();
+        // PID 4 (System) or huge bogus PID cannot be opened with limited query info or does not exist.
+        let telemetry = sampler
+            .sample(Some(u32::MAX - 3), &[u32::MAX - 3, u32::MAX - 7])
+            .expect("sampler must gracefully skip dead/inaccessible PIDs");
+        assert!(telemetry.app_private_ws_bytes > 0);
+        assert_eq!(telemetry.skipped_pids, 2);
+        assert_eq!(telemetry.codex_private_ws_bytes, 0);
+        assert_eq!(telemetry.other_children_private_ws_bytes, 0);
+        assert_eq!(
+            telemetry.total_private_ws_bytes,
+            telemetry.app_private_ws_bytes
+        );
     }
 }

@@ -320,6 +320,9 @@ fn render_info_tab(
     let ws_name = workspace.map(|w| w.name.as_str()).unwrap_or("未选择工作区");
     let ws_path = workspace.map(|w| w.path.as_str()).unwrap_or("-");
     let harness_label = active_thread.map(|t| t.harness.label()).unwrap_or("Codex");
+    let native_session_label = active_thread
+        .and_then(|t| t.native_session_id.as_deref())
+        .unwrap_or("未建立");
     let item_count = active_thread.map_or(0, |t| t.transcript.len());
     let (changed_files, changed_add, changed_del) = active_thread
         .map(ThreadSummary::confirmed_diff_totals)
@@ -440,11 +443,20 @@ fn render_info_tab(
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
-                                .child(format!(
-                                    "{} · 活跃子进程 {}",
-                                    MemoryReadings::format_mib(readings.tree_peak_kib),
-                                    readings.active_harness_processes
-                                )),
+                                .child(if readings.active_harness_processes > 0 {
+                                    format!(
+                                        "当前 {} · 峰值 {} · {} 进程",
+                                        MemoryReadings::format_mib(readings.tree_current_kib),
+                                        MemoryReadings::format_mib(readings.tree_peak_kib),
+                                        readings.active_harness_processes
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · 活跃子进程 {}",
+                                        MemoryReadings::format_mib(readings.tree_peak_kib),
+                                        readings.active_harness_processes
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -512,6 +524,12 @@ fn render_info_tab(
                 )
                 .child(info_kv_row(theme, "工作区", ws_name.to_string(), false))
                 .child(info_kv_row(theme, "本地路径", ws_path.to_string(), true))
+                .child(info_kv_row(
+                    theme,
+                    "原生会话",
+                    native_session_label.to_string(),
+                    true,
+                ))
                 .child(info_kv_row(
                     theme,
                     "转录条目",

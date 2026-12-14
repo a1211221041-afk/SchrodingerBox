@@ -123,10 +123,13 @@ impl WorkbenchShell {
         layout.right_panel_tab = config.initial_tab;
 
         let (mut store, core_handle) = if let Some(db_path) = automation.resolved_db_path() {
-            let handle = CoreRuntime::spawn_file(db_path, CoreRuntimeConfig::default());
+            let runtime_cfg =
+                CoreRuntimeConfig::default().with_codex_auto(automation.codex_path.clone());
+            let handle = CoreRuntime::spawn_file(db_path, runtime_cfg);
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
+            let _ = handle.try_send(UiCommand::SampleMemoryTelemetry);
             (WorkbenchStore::empty_for_persistence(), Some(handle))
         } else {
             (automation.scenario.build_store(), None)
@@ -648,18 +651,23 @@ impl WorkbenchShell {
                 user_item,
                 created_new_thread,
             } => {
+                let target_thread_id = thread.id.clone();
                 let new_idx =
                     self.store
                         .apply_prompt_submitted(thread, user_item, created_new_thread);
+                let is_active_target = created_new_thread
+                    || self.store.active_thread_id.as_deref() == Some(target_thread_id.as_str());
                 if created_new_thread {
                     self.transcript
                         .reset_for_thread(self.store.active_thread(), None);
-                } else if let Some(idx) = new_idx {
+                } else if is_active_target && let Some(idx) = new_idx {
                     self.transcript.on_user_message_appended(idx);
                 }
                 self.layout.set_sidebar_nav(self.store.nav_tab);
-                self.composer_textarea
-                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                if is_active_target {
+                    self.composer_textarea
+                        .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                }
                 true
             }
             CoreEvent::TurnStopped {
@@ -714,6 +722,79 @@ impl WorkbenchShell {
                 }
                 false
             }
+            CoreEvent::ModelsLoaded { harness, models } => {
+                self.store.apply_models_loaded(harness, models);
+                true
+            }
+            CoreEvent::MemoryTelemetryUpdated(telemetry) => {
+                self.store.apply_memory_telemetry(&telemetry);
+                true
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state,
+                turn_metrics,
+            } => {
+                self.store
+                    .apply_thread_state_updated(&thread_id, state, turn_metrics);
+                true
+            }
+            CoreEvent::TurnMetricsUpdated {
+                thread_id,
+                turn_metrics,
+            } => {
+                self.store
+                    .apply_turn_metrics_updated(&thread_id, turn_metrics);
+                true
+            }
+            CoreEvent::TranscriptItemUpserted { thread_id, item } => {
+                if matches!(item.item, TranscriptItem::AssistantMessage { .. }) {
+                    self.flush_pending_stream_deltas(true, cx);
+                }
+                if let Some(res) = self.store.apply_transcript_item_upserted(&thread_id, item)
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                true
+            }
+            CoreEvent::StreamTextDelta {
+                thread_id,
+                item_id,
+                delta,
+            } => {
+                self.enqueue_stream_delta(&thread_id, &item_id, &delta, cx);
+                false
+            }
+            CoreEvent::ReasoningDelta {
+                thread_id,
+                item_id,
+                delta,
+                is_summary,
+            } => {
+                if let Some(res) = self
+                    .store
+                    .apply_reasoning_delta(&thread_id, &item_id, &delta, is_summary)
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                true
+            }
+            CoreEvent::ToolOutputDelta {
+                thread_id,
+                item_id,
+                delta,
+            } => {
+                if let Some(res) = self
+                    .store
+                    .apply_tool_output_delta(&thread_id, &item_id, &delta)
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                true
+            }
             CoreEvent::Error { operation, message } => {
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
@@ -723,6 +804,10 @@ impl WorkbenchShell {
     }
 
     pub fn refresh_memory_sample(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SampleMemoryTelemetry);
+            return;
+        }
         if let Ok(sample) = sample_current_process_memory() {
             self.store
                 .memory_readings
@@ -732,12 +817,25 @@ impl WorkbenchShell {
     }
 
     fn refresh_memory_sample_if_changed(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SampleMemoryTelemetry);
+            return;
+        }
         if let Ok(sample) = sample_current_process_memory() {
             let kib = sample.private_working_set_kib();
             if self.store.memory_readings.app_private_ws_kib != Some(kib) {
                 self.store.memory_readings.update_app_private_ws_kib(kib);
                 cx.notify();
             }
+        }
+    }
+
+    pub fn refresh_codex_models(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::RefreshModels {
+                harness: HarnessKind::Codex,
+            });
+            cx.notify();
         }
     }
 

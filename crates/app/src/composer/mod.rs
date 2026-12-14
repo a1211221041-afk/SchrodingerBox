@@ -477,10 +477,46 @@ fn render_model_popover(
             div()
                 .px(px(8.))
                 .py(px(4.))
-                .text_size(px(theme.typo.caption_size))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_faint)
-                .child("选择模型"),
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_faint)
+                        .child("选择模型"),
+                )
+                .child(
+                    div()
+                        .id("btn-refresh-codex-models")
+                        .px(px(6.))
+                        .h(px(20.))
+                        .rounded(theme.r_xs)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_codex_models(cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            svg()
+                                .path(IconName::RotateCcw.path())
+                                .size(px(10.))
+                                .text_color(theme.text_faint),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.text_faint)
+                                .child("同步 Codex"),
+                        ),
+                ),
         )
         .children(models.iter().map(|opt| {
             let is_selected = selected_id == Some(opt.id.as_str());

@@ -244,6 +244,18 @@ impl WorkbenchDb {
         Ok(project)
     }
 
+    /// Fetches a persisted project's local directory path by `project_id`.
+    pub fn get_project_path(&self, project_id: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT path FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     /// Lists all persisted local workspace projects ordered by most recently active first.
     pub fn list_projects(&self, now_ms: i64) -> Result<Vec<WorkspaceProject>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -438,6 +450,65 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
+    /// Updates a thread's run state and turn metrics in SQLite, returning the refreshed metadata.
+    pub fn update_thread_state_and_metrics(
+        &mut self,
+        thread_id: &str,
+        state: &ThreadRunState,
+        metrics: &TurnMetrics,
+        now_ms: i64,
+    ) -> Result<Option<ThreadSummary>, StoreError> {
+        let (status_kind, status_summary) = encode_thread_run_state(state);
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET status_kind = ?1,
+                 status_summary = ?2,
+                 elapsed_secs = ?3,
+                 context_used_tokens = ?4,
+                 context_window_tokens = ?5,
+                 updated_at_ms = ?6
+             WHERE id = ?7",
+            params![
+                status_kind,
+                status_summary,
+                metrics.elapsed_secs.map(|v| v as i64),
+                metrics.context_used_tokens.map(|v| v as i64),
+                metrics.context_window_tokens.map(|v| v as i64),
+                now_ms,
+                thread_id,
+            ],
+        )?;
+        if rows == 0 {
+            return Ok(None);
+        }
+        self.get_thread_metadata(thread_id, now_ms)
+    }
+
+    /// Updates only a thread's measured turn metrics (`elapsed_secs`, context tokens) in SQLite.
+    pub fn update_thread_turn_metrics(
+        &mut self,
+        thread_id: &str,
+        metrics: &TurnMetrics,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET elapsed_secs = ?1,
+                 context_used_tokens = ?2,
+                 context_window_tokens = ?3,
+                 updated_at_ms = ?4
+             WHERE id = ?5",
+            params![
+                metrics.elapsed_secs.map(|v| v as i64),
+                metrics.context_used_tokens.map(|v| v as i64),
+                metrics.context_window_tokens.map(|v| v as i64),
+                now_ms,
+                thread_id,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Performs paginated SQLite title & inbox search returning lightweight [`ThreadSummary`] rows
     /// (zero transcript items loaded).
     pub fn search_threads(
@@ -626,6 +697,108 @@ impl WorkbenchDb {
             params![payload_json, thread_id, item.id()],
         )?;
         Ok(rows > 0)
+    }
+
+    /// Inserts or updates a transcript item by `(thread_id, item_id)` inside a single transaction,
+    /// automatically offloading oversized tool outputs/Diffs into `payload_blobs`.
+    pub fn upsert_transcript_item(
+        &mut self,
+        thread_id: &str,
+        item: &TranscriptItem,
+        now_ms: i64,
+    ) -> Result<(SequencedTranscriptItem, Option<PayloadBlobMeta>), StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing_seq: Option<i64> = tx
+            .query_row(
+                "SELECT item_seq FROM transcript_items WHERE thread_id = ?1 AND item_id = ?2",
+                params![thread_id, item.id()],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let (stored_item, offloaded_blob) = split_oversized_tool_payload(item);
+        let item_kind = transcript_item_kind(&stored_item);
+        let payload_json = serde_json::to_string(&stored_item)?;
+
+        let item_seq = if let Some(seq) = existing_seq {
+            tx.execute(
+                "UPDATE transcript_items
+                 SET item_kind = ?1, payload_json = ?2
+                 WHERE thread_id = ?3 AND item_seq = ?4",
+                params![item_kind, payload_json, thread_id, seq],
+            )?;
+            seq
+        } else {
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(item_seq), 0) + 1
+                 FROM transcript_items
+                 WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO transcript_items (
+                    thread_id, item_seq, item_id, item_kind, payload_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    thread_id,
+                    next_seq,
+                    stored_item.id(),
+                    item_kind,
+                    payload_json,
+                    now_ms,
+                ],
+            )?;
+            next_seq
+        };
+
+        let mut blob_meta = None;
+        if let Some((kind, full_content)) = offloaded_blob {
+            let byte_len = full_content.len();
+            let line_count = count_text_lines(&full_content);
+            tx.execute(
+                "INSERT INTO payload_blobs (
+                    item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(item_id) DO UPDATE SET
+                    thread_id = excluded.thread_id,
+                    kind = excluded.kind,
+                    content = excluded.content,
+                    byte_len = excluded.byte_len,
+                    line_count = excluded.line_count,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    stored_item.id(),
+                    thread_id,
+                    kind.code(),
+                    full_content,
+                    byte_len as i64,
+                    line_count as i64,
+                    now_ms,
+                ],
+            )?;
+            blob_meta = Some(PayloadBlobMeta {
+                item_id: stored_item.id().to_string(),
+                thread_id: thread_id.to_string(),
+                kind,
+                byte_len,
+                line_count,
+            });
+        }
+
+        tx.execute(
+            "UPDATE threads SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, thread_id],
+        )?;
+        tx.commit()?;
+
+        Ok((
+            SequencedTranscriptItem {
+                item_seq,
+                item: stored_item,
+            },
+            blob_meta,
+        ))
     }
 
     /// Loads only the tail page (default [`DEFAULT_TRANSCRIPT_PAGE_SIZE`] = 40 items) for `thread_id`.

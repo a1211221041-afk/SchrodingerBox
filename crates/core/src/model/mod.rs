@@ -1855,6 +1855,205 @@ impl WorkbenchStore {
         }
     }
 
+    /// Replaces the model catalog entries belonging to `harness` with fresh models reported by
+    /// the live Harness server (`model/list`), keeping other harnesses' models intact.
+    pub fn apply_models_loaded(&mut self, harness: HarnessKind, models: Vec<ModelOption>) {
+        if models.is_empty() {
+            return;
+        }
+        let others: Vec<ModelOption> = self
+            .available_models
+            .iter()
+            .filter(|m| m.harness != harness)
+            .cloned()
+            .collect();
+        let mut merged = models;
+        merged.extend(others);
+        let keep_selected = merged.iter().any(|m| m.id == self.selected_model_id);
+        if !keep_selected
+            && let Some(first) = merged.iter().find(|m| m.harness == harness).or(merged.first())
+        {
+            self.selected_model_id = first.id.clone();
+        }
+        self.available_models = merged;
+    }
+
+    /// Applies a full Windows Job Object process-tree memory sample from `CoreRuntime`.
+    pub fn apply_memory_telemetry(&mut self, telemetry: &crate::process::ProcessTreeTelemetry) {
+        self.memory_readings.apply_process_tree_telemetry(telemetry);
+    }
+
+    /// Updates a thread's run state and measured turn metrics after confirmation from `CoreRuntime`.
+    pub fn apply_thread_state_updated(
+        &mut self,
+        thread_id: &str,
+        state: ThreadRunState,
+        turn_metrics: TurnMetrics,
+    ) {
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            thread.state = state;
+            thread.turn_metrics = turn_metrics;
+            thread.updated_label = "刚刚".into();
+        }
+    }
+
+    /// Updates a thread's live turn metrics (`elapsed_secs`, context tokens) for the 11 DIP status row.
+    pub fn apply_turn_metrics_updated(&mut self, thread_id: &str, turn_metrics: TurnMetrics) {
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            thread.turn_metrics = turn_metrics;
+        }
+    }
+
+    /// Inserts or updates a finalized/started transcript item from `CoreRuntime` by `item.id()`.
+    pub fn apply_transcript_item_upserted(
+        &mut self,
+        thread_id: &str,
+        seq_item: SequencedTranscriptItem,
+    ) -> Option<StreamApplyResult> {
+        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
+        if !thread.transcript_loaded {
+            thread.total_transcript_items = thread.total_transcript_items.max(seq_item.item_seq.max(0) as usize);
+            thread.updated_label = "刚刚".into();
+            return None;
+        }
+
+        if let Some(index) = thread
+            .transcript
+            .iter()
+            .rposition(|existing| existing.id() == seq_item.item.id())
+        {
+            let preserved_expanded = match &thread.transcript[index] {
+                TranscriptItem::ToolCall(prev) => prev.expanded,
+                _ => false,
+            };
+            let mut next = seq_item.item;
+            if let TranscriptItem::ToolCall(rec) = &mut next {
+                rec.expanded = preserved_expanded;
+            }
+            thread.transcript[index] = next;
+            thread.updated_label = "刚刚".into();
+            Some(StreamApplyResult::UpdatedExisting { index })
+        } else {
+            let index = thread.transcript.len();
+            thread.transcript.push(seq_item.item);
+            thread.total_transcript_items = thread
+                .total_transcript_items
+                .saturating_add(1)
+                .max(thread.transcript.len());
+            if thread.earliest_loaded_seq.is_none() {
+                thread.earliest_loaded_seq = Some(seq_item.item_seq);
+            }
+            thread.updated_label = "刚刚".into();
+            Some(StreamApplyResult::AppendedNew { index })
+        }
+    }
+
+    /// Appends a streaming reasoning delta (`summaryTextDelta` or `textDelta`) to the matching
+    /// reasoning card in `thread_id`, creating the collapsible card on demand if needed.
+    pub fn apply_reasoning_delta(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        delta: &str,
+        is_summary: bool,
+    ) -> Option<StreamApplyResult> {
+        if delta.is_empty() {
+            return None;
+        }
+        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
+        if !thread.transcript_loaded {
+            return None;
+        }
+        if let Some(index) = thread
+            .transcript
+            .iter()
+            .rposition(|item| item.id() == item_id)
+            && let TranscriptItem::ToolCall(rec) = &mut thread.transcript[index]
+        {
+            if let ToolPayload::Text { detail } = &mut rec.payload {
+                detail.push_str(delta);
+            }
+            if is_summary {
+                let latest_line = match &rec.payload {
+                    ToolPayload::Text { detail } => detail
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_string()),
+                    _ => None,
+                };
+                if let Some(line) = latest_line {
+                    rec.summary = format!("思考：{line}");
+                    if thread.state.is_running() {
+                        thread.state = ThreadRunState::Running {
+                            action_summary: rec.summary.clone(),
+                        };
+                    }
+                }
+            }
+            thread.updated_label = "刚刚".into();
+            return Some(StreamApplyResult::UpdatedExisting { index });
+        }
+
+        let summary = if is_summary && !delta.trim().is_empty() {
+            format!("思考：{}", delta.trim())
+        } else {
+            "正在思考…".to_string()
+        };
+        let index = thread.transcript.len();
+        thread.transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+            id: item_id.to_string(),
+            category: ToolCategory::Agent,
+            tool_name: "reasoning".to_string(),
+            summary: summary.clone(),
+            status: ToolStatus::Running,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Text {
+                detail: delta.to_string(),
+            },
+            expanded: false,
+        }));
+        if thread.state.is_running() && is_summary {
+            thread.state = ThreadRunState::Running {
+                action_summary: summary,
+            };
+        }
+        thread.updated_label = "刚刚".into();
+        Some(StreamApplyResult::AppendedNew { index })
+    }
+
+    /// Appends a streaming tool output delta (`commandExecution/outputDelta` or `fileChange/outputDelta`)
+    /// to the matching running tool card in `thread_id`.
+    pub fn apply_tool_output_delta(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        delta: &str,
+    ) -> Option<StreamApplyResult> {
+        if delta.is_empty() {
+            return None;
+        }
+        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
+        if !thread.transcript_loaded {
+            return None;
+        }
+        let index = thread
+            .transcript
+            .iter()
+            .rposition(|item| item.id() == item_id)?;
+        if let TranscriptItem::ToolCall(rec) = &mut thread.transcript[index] {
+            match &mut rec.payload {
+                ToolPayload::Command { output, .. } => output.push_str(delta),
+                ToolPayload::Text { detail } => detail.push_str(delta),
+                _ => return None,
+            }
+            thread.updated_label = "刚刚".into();
+            return Some(StreamApplyResult::UpdatedExisting { index });
+        }
+        None
+    }
+
     pub fn select_workspace(&mut self, workspace_id: &str) -> bool {
         if self.workspaces.iter().any(|w| w.id == workspace_id) {
             self.active_workspace_id = workspace_id.to_string();

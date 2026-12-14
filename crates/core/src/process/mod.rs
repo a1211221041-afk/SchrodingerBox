@@ -1,7 +1,16 @@
-//! Native OS process telemetry and future managed-process primitives (M0-12+).
-//!
-//! Currently implements zero-subprocess Windows private working set sampling.
+//! Native OS process telemetry, Windows Job Object managed process trees, and
+//! local Harness binary discovery (M0-12 & M1-03).
 
+pub mod discovery;
+pub mod job;
 pub mod memory;
 
-pub use memory::{ProcessMemorySample, sample_current_process_memory};
+pub use discovery::{
+    CodexBinarySource, DiscoveredCodexBinary, discover_codex_binary,
+    discover_codex_binary_detailed,
+};
+pub use job::{JobError, ManagedProcessTree, ProcessJob};
+pub use memory::{
+    MemorySampleError, ProcessMemorySample, ProcessTreeSampler, ProcessTreeTelemetry,
+    sample_current_process_memory, sample_process_memory,
+};

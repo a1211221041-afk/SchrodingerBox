@@ -4,6 +4,7 @@
 //! logic strictly decoupled from the GPUI presentation layer.
 
 pub mod command;
+pub mod harness;
 pub mod layout;
 pub mod model;
 pub mod process;

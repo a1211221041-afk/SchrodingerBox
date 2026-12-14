@@ -692,14 +692,17 @@ impl InteractionCard {
     }
 }
 
-/// Structured process memory readings displayed on the right panel "信息" big-number cards (M0-11).
+/// Structured process memory readings displayed on the right panel "信息" big-number cards (M0-11 & M1-03).
 ///
 /// Uses explicit `Option<u64>` (in KiB) so unmeasured states render cleanly as
 /// "0 进程 / 待采样" without fabricating placeholder metrics.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MemoryReadings {
     pub app_private_ws_kib: Option<u64>,
+    pub codex_private_ws_kib: Option<u64>,
+    pub other_children_private_ws_kib: Option<u64>,
     pub harness_private_ws_kib: Option<u64>,
+    pub tree_current_kib: Option<u64>,
     pub tree_peak_kib: Option<u64>,
     pub active_harness_processes: usize,
 }
@@ -708,7 +711,10 @@ impl MemoryReadings {
     pub const fn unmeasured() -> Self {
         Self {
             app_private_ws_kib: None,
+            codex_private_ws_kib: None,
+            other_children_private_ws_kib: None,
             harness_private_ws_kib: None,
+            tree_current_kib: None,
             tree_peak_kib: None,
             active_harness_processes: 0,
         }
@@ -717,7 +723,35 @@ impl MemoryReadings {
     pub fn update_app_private_ws_kib(&mut self, kib: u64) {
         self.app_private_ws_kib = Some(kib);
         let total = kib.saturating_add(self.harness_private_ws_kib.unwrap_or(0));
+        self.tree_current_kib = Some(total);
         self.tree_peak_kib = Some(self.tree_peak_kib.map_or(total, |prev| prev.max(total)));
+    }
+
+    /// Applies a full Windows Job Object process-tree telemetry snapshot from `CoreRuntime`.
+    pub fn apply_process_tree_telemetry(
+        &mut self,
+        telemetry: &crate::process::ProcessTreeTelemetry,
+    ) {
+        let app_kib = telemetry.app_private_ws_kib();
+        let codex_kib = telemetry.codex_private_ws_kib();
+        let other_kib = telemetry.other_children_private_ws_kib();
+        let harness_kib = telemetry.harness_total_private_ws_kib();
+        let current_kib = telemetry.total_private_ws_kib();
+        let peak_kib = telemetry.peak_total_private_ws_kib();
+
+        self.app_private_ws_kib = Some(app_kib);
+        self.active_harness_processes = telemetry.alive_child_processes;
+        if telemetry.alive_child_processes > 0 {
+            self.codex_private_ws_kib = Some(codex_kib);
+            self.other_children_private_ws_kib = Some(other_kib);
+            self.harness_private_ws_kib = Some(harness_kib);
+        } else {
+            self.codex_private_ws_kib = None;
+            self.other_children_private_ws_kib = None;
+            self.harness_private_ws_kib = None;
+        }
+        self.tree_current_kib = Some(current_kib);
+        self.tree_peak_kib = Some(self.tree_peak_kib.map_or(peak_kib, |prev| prev.max(peak_kib)));
     }
 
     pub fn format_mib(kib: Option<u64>) -> String {
@@ -743,11 +777,20 @@ impl MemoryReadings {
                 "待采样 · 零常驻 Harness".to_string()
             }
         } else {
-            format!(
-                "私有工作集 {} · 峰值 {}",
-                Self::format_mib(self.harness_private_ws_kib),
-                Self::format_mib(self.tree_peak_kib)
-            )
+            let other_kib = self.other_children_private_ws_kib.unwrap_or(0);
+            if other_kib > 0 {
+                format!(
+                    "Codex {} + 子进程 {}",
+                    Self::format_mib(self.codex_private_ws_kib),
+                    Self::format_mib(Some(other_kib)),
+                )
+            } else {
+                format!(
+                    "私有工作集 {} · 峰值 {}",
+                    Self::format_mib(self.harness_private_ws_kib),
+                    Self::format_mib(self.tree_peak_kib)
+                )
+            }
         }
     }
 }
@@ -812,5 +855,48 @@ diff --git a/queries/init.sql b/queries/init.sql
         readings.update_app_private_ws_kib(42_000);
         assert_eq!(readings.app_private_ws_kib, Some(42_000));
         assert_eq!(readings.tree_peak_kib, Some(48_128));
+    }
+
+    #[test]
+    fn memory_readings_applies_full_process_tree_telemetry_and_recovers_after_exit() {
+        let mut readings = MemoryReadings::unmeasured();
+        let active = crate::process::ProcessTreeTelemetry {
+            app_pid: 100,
+            app_private_ws_bytes: 20 * 1024 * 1024,
+            codex_pid: Some(200),
+            codex_private_ws_bytes: 18 * 1024 * 1024,
+            other_children_private_ws_bytes: 4 * 1024 * 1024,
+            total_private_ws_bytes: 42 * 1024 * 1024,
+            peak_total_private_ws_bytes: 42 * 1024 * 1024,
+            alive_child_processes: 2,
+            alive_child_pids: vec![200, 201],
+            skipped_pids: 0,
+        };
+        readings.apply_process_tree_telemetry(&active);
+        assert_eq!(readings.active_harness_processes, 2);
+        assert_eq!(readings.harness_headline(), "2 进程");
+        assert!(readings.harness_subtitle().contains("Codex 18.0 MiB"));
+        assert!(readings.harness_subtitle().contains("子进程 4.0 MiB"));
+        assert_eq!(readings.tree_current_kib, Some(42 * 1024));
+        assert_eq!(readings.tree_peak_kib, Some(42 * 1024));
+
+        let idle_after = crate::process::ProcessTreeTelemetry {
+            app_pid: 100,
+            app_private_ws_bytes: 19 * 1024 * 1024,
+            codex_pid: None,
+            codex_private_ws_bytes: 0,
+            other_children_private_ws_bytes: 0,
+            total_private_ws_bytes: 19 * 1024 * 1024,
+            peak_total_private_ws_bytes: 42 * 1024 * 1024,
+            alive_child_processes: 0,
+            alive_child_pids: Vec::new(),
+            skipped_pids: 0,
+        };
+        readings.apply_process_tree_telemetry(&idle_after);
+        assert_eq!(readings.active_harness_processes, 0);
+        assert_eq!(readings.tree_current_kib, Some(19 * 1024));
+        assert_eq!(readings.tree_peak_kib, Some(42 * 1024));
+        assert_eq!(readings.harness_headline(), "0 进程");
+        assert_eq!(readings.harness_subtitle(), "零常驻 Harness / MCP");
     }
 }

@@ -30,6 +30,7 @@ pub struct AutomationConfig {
     pub scenario: ReplayScenario,
     pub scenario_explicit: bool,
     pub db_path: Option<PathBuf>,
+    pub codex_path: Option<PathBuf>,
     pub replay_stream: bool,
     pub sample_memory_out: Option<PathBuf>,
     pub replay_bench_out: Option<PathBuf>,
@@ -44,6 +45,7 @@ impl Default for AutomationConfig {
             scenario: ReplayScenario::DefaultWorkbench,
             scenario_explicit: false,
             db_path: None,
+            codex_path: None,
             replay_stream: false,
             sample_memory_out: None,
             replay_bench_out: None,
@@ -108,6 +110,14 @@ impl AutomationConfig {
                     if let Some(val) = args.get(i + 1) {
                         if !val.trim().is_empty() {
                             cfg.db_path = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--codex-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.codex_path = Some(PathBuf::from(val));
                         }
                         i += 1;
                     }
@@ -307,15 +317,24 @@ mod tests {
         assert!(resolved.ends_with(PathBuf::from("gpui-harness-workbench").join("workbench.db"))
             || resolved.ends_with("workbench.db"));
 
-        // Explicit --db-path overrides default and enables SQLite persistence.
-        let custom_args: Vec<String> = ["--db-path", r"D:\Temp\custom-workbench.db"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        // Explicit --db-path & --codex-path override defaults.
+        let custom_args: Vec<String> = [
+            "--db-path",
+            r"D:\Temp\custom-workbench.db",
+            "--codex-path",
+            r"D:\Tools\codex.exe",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let custom_cfg = AutomationConfig::parse_args(&custom_args);
         assert_eq!(
             custom_cfg.resolved_db_path(),
             Some(PathBuf::from(r"D:\Temp\custom-workbench.db"))
+        );
+        assert_eq!(
+            custom_cfg.codex_path,
+            Some(PathBuf::from(r"D:\Tools\codex.exe"))
         );
 
         // Explicit --scenario stays in zero-process M0 replay mode.
