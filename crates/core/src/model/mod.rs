@@ -2159,6 +2159,18 @@ impl WorkbenchStore {
         }
     }
 
+    /// Updates a thread's title after confirmation from `CoreRuntime` (e.g. agy `session.info`).
+    pub fn apply_thread_title_updated(&mut self, thread_id: &str, title: String) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            thread.title = trimmed.to_string();
+            thread.updated_label = "刚刚".into();
+        }
+    }
+
     /// Updates a thread's persisted `native_session_file` (e.g. Pi JSONL v3 `.jsonl`).
     pub fn apply_native_session_file_updated(
         &mut self,

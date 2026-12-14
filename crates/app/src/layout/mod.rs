@@ -136,7 +136,8 @@ impl WorkbenchShell {
         let (mut store, core_handle) = if let Some(ref db_path) = resolved_db_path {
             let runtime_cfg = CoreRuntimeConfig::default()
                 .with_codex_auto(automation.codex_path.clone())
-                .with_pi_auto(automation.pi_path.clone());
+                .with_pi_auto(automation.pi_path.clone())
+                .with_agy_auto(automation.agy_path.clone());
             let handle = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
@@ -777,6 +778,11 @@ impl WorkbenchShell {
                     .apply_native_session_file_updated(&thread_id, native_session_file);
                 true
             }
+            CoreEvent::ThreadTitleUpdated { thread_id, title } => {
+                self.store.apply_thread_title_updated(&thread_id, title);
+                true
+            }
+            CoreEvent::SessionModeUpdated { .. } => false,
             CoreEvent::PromptSubmitted {
                 thread,
                 user_item,

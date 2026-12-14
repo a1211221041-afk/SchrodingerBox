@@ -33,6 +33,7 @@ pub struct AutomationConfig {
     pub db_path: Option<PathBuf>,
     pub codex_path: Option<PathBuf>,
     pub pi_path: Option<PathBuf>,
+    pub agy_path: Option<PathBuf>,
     pub replay_stream: bool,
     pub sample_memory_out: Option<PathBuf>,
     pub replay_bench_out: Option<PathBuf>,
@@ -55,6 +56,7 @@ impl Default for AutomationConfig {
             db_path: None,
             codex_path: None,
             pi_path: None,
+            agy_path: None,
             replay_stream: false,
             sample_memory_out: None,
             replay_bench_out: None,
@@ -144,6 +146,14 @@ impl AutomationConfig {
                     if let Some(val) = args.get(i + 1) {
                         if !val.trim().is_empty() {
                             cfg.pi_path = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--agy-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.agy_path = Some(PathBuf::from(val));
                         }
                         i += 1;
                     }
@@ -405,7 +415,7 @@ mod tests {
         assert!(resolved.ends_with(PathBuf::from("gpui-harness-workbench").join("workbench.db"))
             || resolved.ends_with("workbench.db"));
 
-        // Explicit --db-path, --codex-path & --pi-path override defaults.
+        // Explicit --db-path, --codex-path, --pi-path & --agy-path override defaults.
         let custom_args: Vec<String> = [
             "--db-path",
             r"D:\Temp\custom-workbench.db",
@@ -413,6 +423,8 @@ mod tests {
             r"D:\Tools\codex.exe",
             "--pi-path",
             r"D:\Tools\pi.cmd",
+            "--agy-path",
+            r"D:\Tools\agy.EXE",
         ]
         .into_iter()
         .map(String::from)
@@ -429,6 +441,10 @@ mod tests {
         assert_eq!(
             custom_cfg.pi_path,
             Some(PathBuf::from(r"D:\Tools\pi.cmd"))
+        );
+        assert_eq!(
+            custom_cfg.agy_path,
+            Some(PathBuf::from(r"D:\Tools\agy.EXE"))
         );
 
         // Explicit --scenario stays in zero-process M0 replay mode.

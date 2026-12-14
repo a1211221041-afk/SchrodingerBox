@@ -565,6 +565,26 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
+    /// Updates a thread's title in SQLite (used by agy ACP `session_info_update`).
+    pub fn update_thread_title(
+        &mut self,
+        thread_id: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET title = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![trimmed, now_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Persists or updates a thread's native Harness session identifier (for M1-03/04 cold resume).
     pub fn update_thread_native_session(
         &mut self,

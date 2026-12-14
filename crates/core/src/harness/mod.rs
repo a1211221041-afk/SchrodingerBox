@@ -1,5 +1,6 @@
-//! Local Harness protocol adapters (`M1-04` Codex app-server stdio core; `M2-01` Pi RPC stdio core; reserved for agy).
+//! Local Harness protocol adapters (`M1-04` Codex app-server stdio core; `M2-01` Pi RPC stdio core; `M3-01` agy ACP stdio core).
 
+pub mod agy;
 pub mod codex;
 pub mod pi;
 
@@ -94,6 +95,29 @@ pub fn thinking_level_from_pi(raw: &str) -> Option<ThinkingLevel> {
         "off" => Some(ThinkingLevel::Off),
         "minimal" | "low" => Some(ThinkingLevel::Low),
         "medium" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" | "max" => Some(ThinkingLevel::Max),
+        _ => None,
+    }
+}
+
+/// Maps workbench [`ThinkingLevel`] to agy ACP `thought_level` config option values.
+pub const fn agy_thought_level_str(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Max => "xhigh",
+    }
+}
+
+/// Parses agy ACP `thought_level` values (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+pub fn thinking_level_from_agy(raw: &str) -> Option<ThinkingLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(ThinkingLevel::Off),
+        "minimal" | "low" => Some(ThinkingLevel::Low),
+        "medium" | "med" => Some(ThinkingLevel::Medium),
         "high" => Some(ThinkingLevel::High),
         "xhigh" | "max" => Some(ThinkingLevel::Max),
         _ => None,

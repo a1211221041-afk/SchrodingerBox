@@ -6,7 +6,8 @@ pub mod job;
 pub mod memory;
 
 pub use discovery::{
-    CodexBinarySource, DiscoveredCodexBinary, DiscoveredPiBinary, PiBinarySource,
+    AgyBinarySource, CodexBinarySource, DiscoveredAgyBinary, DiscoveredCodexBinary,
+    DiscoveredPiBinary, PiBinarySource, discover_agy_binary, discover_agy_binary_detailed,
     discover_codex_binary, discover_codex_binary_detailed, discover_pi_binary,
     discover_pi_binary_detailed,
 };

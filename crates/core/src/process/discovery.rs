@@ -1,4 +1,5 @@
-//! Automatic locators for local Harness binaries (`codex.exe` for `M1-03` and `pi` for `M2-01`).
+//! Automatic locators for local Harness binaries (`codex.exe` for `M1-03`, `pi` for `M2-01`,
+//! and `agy.EXE` for `M3-01`).
 //!
 //! Codex resolution precedence:
 //! 1. Explicit override path (`--codex-path` / config override)
@@ -15,6 +16,13 @@
 //! 3. `PATH` lookup for `pi.exe` / `pi.cmd` / `pi.bat` (or `pi` on non-Windows)
 //! 4. `%APPDATA%\npm\pi.cmd` / `pi.exe`
 //! 5. `%USERPROFILE%\.local\bin\pi.exe` / `pi.cmd`
+//!
+//! agy resolution precedence (`M3-01`):
+//! 1. Explicit override path (`--agy-path` / config override)
+//! 2. `WORKBENCH_AGY_PATH` environment variable
+//! 3. `PATH` lookup for `agy.EXE` / `agy.exe` / `agy.cmd` / `agy.bat` (or `agy` on non-Windows)
+//! 4. `%LOCALAPPDATA%\agy\bin\agy.EXE` / `agy.exe`
+//! 5. `%USERPROFILE%\.local\bin\agy.exe` / `agy.EXE`
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -279,6 +287,144 @@ fn pi_npm_candidates() -> &'static [&'static str] {
         &["pi.cmd", "pi.exe", "pi.bat"]
     } else {
         &["pi"]
+    }
+}
+
+/// Origin describing how a local `agy` binary was located (`M3-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyBinarySource {
+    ExplicitOverride,
+    EnvOverride,
+    PathLookup,
+    LocalAppData,
+    UserLocalBin,
+}
+
+impl AgyBinarySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitOverride => "override",
+            Self::EnvOverride => "WORKBENCH_AGY_PATH",
+            Self::PathLookup => "PATH",
+            Self::LocalAppData => "%LOCALAPPDATA%\\agy\\bin",
+            Self::UserLocalBin => "%USERPROFILE%\\.local\\bin",
+        }
+    }
+}
+
+/// Discovered `agy` executable path paired with its resolution source (`M3-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredAgyBinary {
+    pub path: PathBuf,
+    pub source: AgyBinarySource,
+}
+
+/// Discovers the best available local `agy` binary according to M3-01 precedence.
+pub fn discover_agy_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    discover_agy_binary_detailed(override_path).map(|found| found.path)
+}
+
+/// Discovers the best available local `agy` binary together with its discovery source.
+pub fn discover_agy_binary_detailed(override_path: Option<&Path>) -> Option<DiscoveredAgyBinary> {
+    let env_override = std::env::var_os("WORKBENCH_AGY_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let user_profile = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    discover_agy_with_inputs(
+        override_path,
+        env_override.as_deref(),
+        path_var.as_deref(),
+        local_appdata.as_deref(),
+        user_profile.as_deref(),
+    )
+}
+
+fn discover_agy_with_inputs(
+    override_path: Option<&Path>,
+    env_override: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&Path>,
+    user_profile: Option<&Path>,
+) -> Option<DiscoveredAgyBinary> {
+    // 1. Explicit override (`--agy-path` / config)
+    if let Some(p) = override_path
+        && p.is_file()
+    {
+        return Some(DiscoveredAgyBinary {
+            path: p.to_path_buf(),
+            source: AgyBinarySource::ExplicitOverride,
+        });
+    }
+
+    // 2. `WORKBENCH_AGY_PATH`
+    if let Some(p) = env_override
+        && p.is_file()
+    {
+        return Some(DiscoveredAgyBinary {
+            path: p.to_path_buf(),
+            source: AgyBinarySource::EnvOverride,
+        });
+    }
+
+    // 3. `PATH` lookup
+    if let Some(found) = find_any_in_path(path_var, agy_path_candidates()) {
+        return Some(DiscoveredAgyBinary {
+            path: found,
+            source: AgyBinarySource::PathLookup,
+        });
+    }
+
+    // 4. `%LOCALAPPDATA%\agy\bin\agy.EXE` / `agy.exe`
+    if let Some(local_dir) = local_appdata {
+        let bin_dir = local_dir.join("agy").join("bin");
+        for name in agy_local_appdata_candidates() {
+            let candidate = bin_dir.join(name);
+            if candidate.is_file() {
+                return Some(DiscoveredAgyBinary {
+                    path: candidate,
+                    source: AgyBinarySource::LocalAppData,
+                });
+            }
+        }
+    }
+
+    // 5. `%USERPROFILE%\.local\bin\agy.EXE` / `agy.exe`
+    if let Some(home) = user_profile {
+        let local_bin = home.join(".local").join("bin");
+        for name in agy_path_candidates() {
+            let candidate = local_bin.join(name);
+            if candidate.is_file() {
+                return Some(DiscoveredAgyBinary {
+                    path: candidate,
+                    source: AgyBinarySource::UserLocalBin,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn agy_path_candidates() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["agy.EXE", "agy.exe", "agy.cmd", "agy.bat"]
+    } else {
+        &["agy"]
+    }
+}
+
+fn agy_local_appdata_candidates() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["agy.EXE", "agy.exe"]
+    } else {
+        &["agy"]
     }
 }
 
@@ -818,6 +964,106 @@ mod tests {
         assert!(discover_pi_with_inputs(None, None, None, None, None).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_discovery_follows_strict_precedence_override_env_path_and_localappdata() {
+        let root = std::env::temp_dir().join(format!(
+            "gpui-workbench-agy-discovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let override_bin = root.join("override").join("agy.EXE");
+        let env_bin = root.join("env").join("agy.EXE");
+        let path_dir = root.join("path_bin");
+        let path_bin = path_dir.join(if cfg!(windows) { "agy.EXE" } else { "agy" });
+        let local_appdata = root.join("LocalAppData");
+        let local_agy = local_appdata
+            .join("agy")
+            .join("bin")
+            .join(if cfg!(windows) { "agy.EXE" } else { "agy" });
+        let profile_dir = root.join("UserProfile");
+        let user_local_bin = profile_dir
+            .join(".local")
+            .join("bin")
+            .join(if cfg!(windows) { "agy.EXE" } else { "agy" });
+
+        for p in [
+            &override_bin,
+            &env_bin,
+            &path_bin,
+            &local_agy,
+            &user_local_bin,
+        ] {
+            touch_file(p);
+        }
+
+        let path_env = OsString::from(path_dir.as_os_str());
+
+        let r1 = discover_agy_with_inputs(
+            Some(&override_bin),
+            Some(&env_bin),
+            Some(&path_env),
+            Some(&local_appdata),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r1.source, AgyBinarySource::ExplicitOverride);
+        assert_eq!(r1.path, override_bin);
+
+        let r2 = discover_agy_with_inputs(
+            None,
+            Some(&env_bin),
+            Some(&path_env),
+            Some(&local_appdata),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r2.source, AgyBinarySource::EnvOverride);
+        assert_eq!(r2.path, env_bin);
+
+        let r3 = discover_agy_with_inputs(
+            None,
+            None,
+            Some(&path_env),
+            Some(&local_appdata),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r3.source, AgyBinarySource::PathLookup);
+        assert_eq!(r3.path, path_bin);
+
+        let r4 = discover_agy_with_inputs(
+            None,
+            None,
+            None,
+            Some(&local_appdata),
+            Some(&profile_dir),
+        )
+        .unwrap();
+        assert_eq!(r4.source, AgyBinarySource::LocalAppData);
+        assert_eq!(r4.path, local_agy);
+
+        let r5 = discover_agy_with_inputs(None, None, None, None, Some(&profile_dir)).unwrap();
+        assert_eq!(r5.source, AgyBinarySource::UserLocalBin);
+        assert_eq!(r5.path, user_local_bin);
+
+        assert!(discover_agy_with_inputs(None, None, None, None, None).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_machine_discovery_finds_installed_agy_binary() {
+        let found = discover_agy_binary_detailed(None);
+        assert!(
+            found.is_some(),
+            "expected local Windows machine to discover installed agy.EXE"
+        );
+        let found = found.unwrap();
+        assert!(found.path.is_file());
     }
 
     #[cfg(windows)]

@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 
 use flume::{Receiver, Selector, Sender, TrySendError};
 
+use crate::harness::agy::{
+    AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
+    AgyLaunchConfig, AgyModesState, AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate,
+    build_agy_tool_call_record, project_agy_config_options, resolve_agy_model_config_target,
+    resolve_agy_thought_level_target,
+};
 use crate::harness::codex::{
     CodexClient, CodexEvent, CodexLaunchConfig, CodexServerRequest, CodexThreadItem,
     CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest, TurnStartRequest,
@@ -67,6 +73,17 @@ pub struct PiSessionLaunchRequest {
 pub type PiClientFactory =
     Arc<dyn Fn(&PiSessionLaunchRequest) -> Result<PiClient, HarnessError> + Send + Sync>;
 
+/// Per-session launch parameters passed to [`AgyClientFactory`] (`M3-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgySessionLaunchRequest {
+    pub local_thread_id: String,
+    pub cwd: Option<PathBuf>,
+}
+
+/// Factory used by [`CoreRuntime`] to spawn one isolated [`AgyClient`] per agy session (`M3-01`).
+pub type AgyClientFactory =
+    Arc<dyn Fn(&AgySessionLaunchRequest) -> Result<AgyClient, HarnessError> + Send + Sync>;
+
 /// Controls how [`CoreRuntime`] lazily spawns `codex app-server --stdio`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CoreCodexMode {
@@ -93,6 +110,19 @@ pub enum CorePiMode {
     CustomLaunch(PiLaunchConfig),
 }
 
+/// Controls how [`CoreRuntime`] lazily spawns per-session `agy acp --stdio` processes (`M3-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CoreAgyMode {
+    /// Persistence-only mode: never spawns agy on `SubmitPrompt`.
+    #[default]
+    Disabled,
+    /// Production lazy mode: discovers `agy.EXE` (`--agy-path` -> `WORKBENCH_AGY_PATH` -> `PATH`
+    /// -> `%LOCALAPPDATA%\agy\bin\agy.EXE`) per session on demand.
+    AutoDiscover { override_path: Option<PathBuf> },
+    /// Explicit launch command (for custom binaries or subprocess integration fixtures).
+    CustomLaunch(AgyLaunchConfig),
+}
+
 /// Configuration for [`CoreRuntime`] bounded channel capacities and lazy Harness launch modes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreRuntimeConfig {
@@ -100,6 +130,7 @@ pub struct CoreRuntimeConfig {
     pub event_channel_capacity: usize,
     pub codex_mode: CoreCodexMode,
     pub pi_mode: CorePiMode,
+    pub agy_mode: CoreAgyMode,
     /// Optional automatic idle-reclaim threshold for per-session Pi processes (`M2-04`).
     /// Defaults to 5 minutes (`DEFAULT_PI_IDLE_RECLAIM_TIMEOUT`); set `None` to disable auto reclaim
     /// or a short duration (e.g. 100–200ms) in deterministic tests.
@@ -113,6 +144,7 @@ impl Default for CoreRuntimeConfig {
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             codex_mode: CoreCodexMode::Disabled,
             pi_mode: CorePiMode::Disabled,
+            agy_mode: CoreAgyMode::Disabled,
             pi_idle_reclaim_timeout: Some(DEFAULT_PI_IDLE_RECLAIM_TIMEOUT),
         }
     }
@@ -136,6 +168,16 @@ impl CoreRuntimeConfig {
 
     pub fn with_pi_launch(mut self, launch: PiLaunchConfig) -> Self {
         self.pi_mode = CorePiMode::CustomLaunch(launch);
+        self
+    }
+
+    pub fn with_agy_auto(mut self, override_path: Option<PathBuf>) -> Self {
+        self.agy_mode = CoreAgyMode::AutoDiscover { override_path };
+        self
+    }
+
+    pub fn with_agy_launch(mut self, launch: AgyLaunchConfig) -> Self {
+        self.agy_mode = CoreAgyMode::CustomLaunch(launch);
         self
     }
 
@@ -266,6 +308,11 @@ pub enum UiCommand {
     DismissDisconnectRetry {
         thread_id: String,
     },
+    /// Switches the active ACP operational mode for an agy thread (`session/set_mode`, `M3-01`).
+    SetAgySessionMode {
+        thread_id: String,
+        mode_id: String,
+    },
     Shutdown,
 }
 
@@ -297,6 +344,7 @@ impl UiCommand {
             Self::CheckDisconnectRecovery { .. } => "CheckDisconnectRecovery",
             Self::ConfirmDisconnectRetry { .. } => "ConfirmDisconnectRetry",
             Self::DismissDisconnectRetry { .. } => "DismissDisconnectRetry",
+            Self::SetAgySessionMode { .. } => "SetAgySessionMode",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -339,6 +387,16 @@ pub enum CoreEvent {
     NativeSessionFileUpdated {
         thread_id: String,
         native_session_file: Option<String>,
+    },
+    /// Thread title updated by a Harness (e.g. agy ACP `session_info_update`).
+    ThreadTitleUpdated {
+        thread_id: String,
+        title: String,
+    },
+    /// Operational session mode updated by a Harness (e.g. agy ACP `current_mode_update` / `session/set_mode`).
+    SessionModeUpdated {
+        thread_id: String,
+        mode_id: String,
     },
     PromptSubmitted {
         thread: ThreadSummary,
@@ -790,14 +848,28 @@ impl CoreRuntime {
     pub fn spawn_file(db_path: PathBuf, config: CoreRuntimeConfig) -> CoreHandle {
         let codex_factory = factory_from_mode(&config.codex_mode);
         let pi_factory = pi_factory_from_mode(&config.pi_mode);
-        Self::spawn_inner(DbSource::File(db_path), config, codex_factory, pi_factory)
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
+        Self::spawn_inner(
+            DbSource::File(db_path),
+            config,
+            codex_factory,
+            pi_factory,
+            agy_factory,
+        )
     }
 
     /// Spawns a background core runtime backed by an in-memory SQLite database.
     pub fn spawn_in_memory(config: CoreRuntimeConfig) -> CoreHandle {
         let codex_factory = factory_from_mode(&config.codex_mode);
         let pi_factory = pi_factory_from_mode(&config.pi_mode);
-        Self::spawn_inner(DbSource::InMemory, config, codex_factory, pi_factory)
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
+        Self::spawn_inner(
+            DbSource::InMemory,
+            config,
+            codex_factory,
+            pi_factory,
+            agy_factory,
+        )
     }
 
     /// Spawns a file-backed core runtime with an explicit lazy [`CodexClientFactory`]
@@ -808,7 +880,14 @@ impl CoreRuntime {
         factory: CodexClientFactory,
     ) -> CoreHandle {
         let pi_factory = pi_factory_from_mode(&config.pi_mode);
-        Self::spawn_inner(DbSource::File(db_path), config, Some(factory), pi_factory)
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
+        Self::spawn_inner(
+            DbSource::File(db_path),
+            config,
+            Some(factory),
+            pi_factory,
+            agy_factory,
+        )
     }
 
     /// Spawns a file-backed core runtime with explicit lazy Codex and/or Pi factories.
@@ -818,7 +897,14 @@ impl CoreRuntime {
         codex_factory: Option<CodexClientFactory>,
         pi_factory: Option<PiClientFactory>,
     ) -> CoreHandle {
-        Self::spawn_inner(DbSource::File(db_path), config, codex_factory, pi_factory)
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
+        Self::spawn_inner(
+            DbSource::File(db_path),
+            config,
+            codex_factory,
+            pi_factory,
+            agy_factory,
+        )
     }
 
     /// Spawns an in-memory core runtime with explicit lazy Codex and/or Pi factories.
@@ -827,7 +913,47 @@ impl CoreRuntime {
         codex_factory: Option<CodexClientFactory>,
         pi_factory: Option<PiClientFactory>,
     ) -> CoreHandle {
-        Self::spawn_inner(DbSource::InMemory, config, codex_factory, pi_factory)
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
+        Self::spawn_inner(
+            DbSource::InMemory,
+            config,
+            codex_factory,
+            pi_factory,
+            agy_factory,
+        )
+    }
+
+    /// Spawns a file-backed core runtime with explicit lazy Codex, Pi, and/or agy factories (`M3-01`).
+    pub fn spawn_file_with_all_factories(
+        db_path: PathBuf,
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
+    ) -> CoreHandle {
+        Self::spawn_inner(
+            DbSource::File(db_path),
+            config,
+            codex_factory,
+            pi_factory,
+            agy_factory,
+        )
+    }
+
+    /// Spawns an in-memory core runtime with explicit lazy Codex, Pi, and/or agy factories (`M3-01`).
+    pub fn spawn_in_memory_with_all_factories(
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
+    ) -> CoreHandle {
+        Self::spawn_inner(
+            DbSource::InMemory,
+            config,
+            codex_factory,
+            pi_factory,
+            agy_factory,
+        )
     }
 
     fn spawn_inner(
@@ -835,6 +961,7 @@ impl CoreRuntime {
         config: CoreRuntimeConfig,
         codex_factory: Option<CodexClientFactory>,
         pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
     ) -> CoreHandle {
         let cmd_cap = config.command_channel_capacity.max(1);
         let ev_cap = config.event_channel_capacity.max(1);
@@ -854,6 +981,7 @@ impl CoreRuntime {
                     worker_shared,
                     codex_factory,
                     pi_factory,
+                    agy_factory,
                     pi_idle_reclaim_timeout,
                 );
             })
@@ -911,6 +1039,32 @@ fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
                     launch = launch.with_session_file(session_file);
                 }
                 PiClient::spawn(&launch)
+            }))
+        }
+    }
+}
+
+fn agy_factory_from_mode(mode: &CoreAgyMode) -> Option<AgyClientFactory> {
+    match mode {
+        CoreAgyMode::Disabled => None,
+        CoreAgyMode::AutoDiscover { override_path } => {
+            let override_path = override_path.clone();
+            Some(Arc::new(move |req: &AgySessionLaunchRequest| {
+                let mut launch = AgyLaunchConfig::discover(override_path.as_deref())?;
+                if let Some(ref cwd) = req.cwd {
+                    launch = launch.with_cwd(cwd);
+                }
+                AgyClient::spawn(&launch)
+            }))
+        }
+        CoreAgyMode::CustomLaunch(base) => {
+            let base = base.clone();
+            Some(Arc::new(move |req: &AgySessionLaunchRequest| {
+                let mut launch = base.clone();
+                if let Some(ref cwd) = req.cwd {
+                    launch = launch.with_cwd(cwd);
+                }
+                AgyClient::spawn(&launch)
             }))
         }
     }
@@ -1072,12 +1226,47 @@ struct PendingPiInteraction {
     request: PiExtensionUiRequest,
 }
 
+struct ActiveAgyToolState {
+    item_id: String,
+    update: AgyToolCallUpdate,
+    started_at: Instant,
+}
+
+struct ActiveAgyTurn {
+    in_flight_prompt_ids: HashSet<i64>,
+    started_at: Instant,
+    last_elapsed_secs: u64,
+    last_action_summary: String,
+    turn_metrics: TurnMetrics,
+    active_text_item_id: Option<String>,
+    in_flight_text: String,
+    active_thought_item_id: Option<String>,
+    in_flight_thought: String,
+    tools_by_wire_id: HashMap<String, ActiveAgyToolState>,
+    confirmed_file_changes: Vec<UnifiedDiffFile>,
+}
+
+enum PendingAgyInteractionKind {
+    Permission(Box<AgyPermissionRequest>),
+    Elicitation(Box<AgyElicitationRequest>),
+}
+
+struct PendingAgyInteraction {
+    local_thread_id: String,
+    request_key: String,
+    kind: PendingAgyInteractionKind,
+}
+
 enum WorkerInput {
     Command(Result<UiCommand, flume::RecvError>),
     Codex(Result<CodexEvent, flume::RecvError>),
     Pi {
         thread_id: String,
         event: Result<PiEvent, flume::RecvError>,
+    },
+    Agy {
+        thread_id: String,
+        event: Result<AgyEvent, flume::RecvError>,
     },
     ReclaimDone(Result<ReclaimTeardownOutcome, flume::RecvError>),
     PiReclaimDone {
@@ -1094,6 +1283,15 @@ struct CoreWorker {
     codex_factory: Option<CodexClientFactory>,
     codex_client: Option<CodexClient>,
     pi_factory: Option<PiClientFactory>,
+    agy_factory: Option<AgyClientFactory>,
+    agy_clients: HashMap<String, AgyClient>,
+    agy_session_ids: HashMap<String, String>,
+    agy_config_options: HashMap<String, Vec<AgyConfigOption>>,
+    agy_available_models: HashMap<String, Vec<AgyAvailableModel>>,
+    agy_current_modes: HashMap<String, String>,
+    active_agy_turns: HashMap<String, ActiveAgyTurn>,
+    agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,
+    pending_agy_interactions: HashMap<String, PendingAgyInteraction>,
     pi_idle_reclaim_timeout: Option<Duration>,
     pi_clients: HashMap<String, PiClient>,
     pi_catalog: Vec<PiNativeModel>,
@@ -1187,6 +1385,27 @@ impl CoreWorker {
                 }
             }
         }
+        for agy_client in self.agy_clients.values() {
+            if root_pid.is_none() {
+                root_pid = agy_client.root_pid();
+            }
+            match agy_client.alive_pids() {
+                Ok(alive) => {
+                    for pid in alive {
+                        if !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: "SampleMemoryTelemetry".into(),
+                        message: format!("查询 agy Job Object 存活子进程失败：{}", err.message),
+                    });
+                    return;
+                }
+            }
+        }
         if let Ok(telemetry) = self.memory_sampler.sample(root_pid, &pids) {
             self.last_memory_sample_at = Instant::now();
             self.emit(CoreEvent::MemoryTelemetryUpdated(telemetry));
@@ -1204,6 +1423,16 @@ impl CoreWorker {
         let mut pids = HashSet::new();
         for client in self.pi_clients.values() {
             for pid in client.alive_pids_result()? {
+                pids.insert(pid);
+            }
+        }
+        Ok(pids.len())
+    }
+
+    fn current_agy_alive_child_count(&self) -> Result<usize, crate::process::JobError> {
+        let mut pids = HashSet::new();
+        for client in self.agy_clients.values() {
+            for pid in client.alive_pids()? {
                 pids.insert(pid);
             }
         }
@@ -1458,6 +1687,1187 @@ impl CoreWorker {
         self.pi_aborted_turn_tokens.clear();
         self.active_pi_turns.clear();
         self.pending_pi_interactions.clear();
+    }
+
+    fn shutdown_all_agy(&mut self) {
+        let clients = std::mem::take(&mut self.agy_clients);
+        for (_, mut client) in clients {
+            let _ = client.shutdown(Duration::from_secs(3));
+        }
+        self.agy_session_ids.clear();
+        self.agy_config_options.clear();
+        self.agy_available_models.clear();
+        self.agy_current_modes.clear();
+        self.active_agy_turns.clear();
+        self.agy_aborted_prompt_ids.clear();
+        self.pending_agy_interactions.clear();
+    }
+
+    fn emit_agy_catalog(
+        &self,
+        config_options: &[AgyConfigOption],
+        available_models: &[AgyAvailableModel],
+        fallback_current_model: Option<&str>,
+    ) -> (Option<String>, Option<ThinkingLevel>) {
+        let (models, levels, current_model, current_thinking) =
+            project_agy_config_options(config_options, available_models, fallback_current_model);
+        if !models.is_empty() {
+            self.emit(CoreEvent::ModelsLoaded {
+                harness: HarnessKind::Agy,
+                models,
+            });
+        }
+        if !levels.is_empty() {
+            self.emit(CoreEvent::ThinkingLevelsLoaded {
+                harness: HarnessKind::Agy,
+                levels,
+            });
+        }
+        (current_model, current_thinking)
+    }
+
+    fn sync_agy_thread_config_from_options(
+        &mut self,
+        local_tid: &str,
+        current_model: Option<String>,
+        current_thinking: Option<ThinkingLevel>,
+        now: i64,
+    ) {
+        let Some(meta) = self.db.get_thread_metadata(local_tid, now).ok().flatten() else {
+            return;
+        };
+        let next_model = current_model.or_else(|| meta.model_id.clone());
+        let next_thinking = current_thinking.or(meta.thinking_level);
+        if (next_model != meta.model_id || next_thinking != meta.thinking_level)
+            && self
+                .db
+                .update_thread_config(local_tid, next_model.as_deref(), next_thinking, now)
+                .unwrap_or(false)
+        {
+            self.emit(CoreEvent::ThreadConfigUpdated {
+                thread_id: local_tid.to_string(),
+                model_id: next_model,
+                thinking_level: next_thinking,
+            });
+        }
+    }
+
+    fn ensure_agy_client_for_thread(
+        &mut self,
+        local_tid: &str,
+        workspace_id: &str,
+        now: i64,
+    ) -> Result<String, HarnessError> {
+        if self.agy_clients.contains_key(local_tid)
+            && let Some(sid) = self.agy_session_ids.get(local_tid).cloned()
+        {
+            return Ok(sid);
+        }
+        let Some(ref factory) = self.agy_factory else {
+            return Err(HarnessError::new("agy ACP 适配器未启用"));
+        };
+        let saved_meta = self.db.get_thread_metadata(local_tid, now).ok().flatten();
+        let saved_native_session_id = saved_meta
+            .as_ref()
+            .and_then(|m| m.native_session_id.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let cwd_str = self
+            .db
+            .get_project_path(workspace_id)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| ".".to_string())
+            });
+
+        let req = AgySessionLaunchRequest {
+            local_thread_id: local_tid.to_string(),
+            cwd: Some(PathBuf::from(&cwd_str)),
+        };
+        let mut client = factory(&req)?;
+        if let Err(err) = client.initialize() {
+            let _ = client.shutdown(Duration::from_secs(2));
+            return Err(err);
+        }
+
+        let is_cold_resume = saved_native_session_id.is_some();
+        let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
+            match client.session_load(saved_sid, &cwd_str, &[]) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = client.shutdown(Duration::from_secs(2));
+                    return Err(err);
+                }
+            }
+        } else {
+            match client.session_new(&cwd_str, &[]) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = client.shutdown(Duration::from_secs(2));
+                    return Err(err);
+                }
+            }
+        };
+
+        let mut replayed_title: Option<String> = None;
+        let mut replayed_usage: Option<(u64, u64)> = None;
+        if is_cold_resume {
+            // Drain historical `session/update` frames replayed by ACP `session/load` before
+            // entering the live event loop so SQLite never duplicates prior transcript rows.
+            while let Ok(ev) = client.event_receiver().try_recv() {
+                if let AgyEvent::SessionUpdate { update, .. } = ev {
+                    match update {
+                        AgySessionUpdate::ConfigUpdate { config_options }
+                            if !config_options.is_empty() =>
+                        {
+                            open_res.config_options = config_options;
+                        }
+                        AgySessionUpdate::ModeUpdate { current_mode_id } => {
+                            if let Some(ref mut modes) = open_res.modes {
+                                modes.current_mode_id = Some(current_mode_id);
+                            } else {
+                                open_res.modes = Some(AgyModesState {
+                                    current_mode_id: Some(current_mode_id),
+                                    available_modes: Vec::new(),
+                                });
+                            }
+                        }
+                        AgySessionUpdate::SessionInfo { title } => {
+                            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                                replayed_title = Some(t);
+                            }
+                        }
+                        AgySessionUpdate::UsageContext { used, size } => {
+                            replayed_usage = Some((used, size));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let sid = open_res.session_id.trim().to_string();
+        if sid.is_empty() {
+            let _ = client.shutdown(Duration::from_secs(2));
+            return Err(HarnessError::new("agy ACP 返回了空的 sessionId"));
+        }
+
+        let _ = self
+            .db
+            .update_thread_native_session(local_tid, Some(&sid), now);
+        let _ = self.db.append_journal_event(
+            Some(local_tid),
+            "agy.session.bound",
+            &serde_json::json!({
+                "native_session_id": sid,
+                "cold_resumed": is_cold_resume,
+            })
+            .to_string(),
+            now,
+        );
+        self.emit(CoreEvent::NativeSessionUpdated {
+            thread_id: local_tid.to_string(),
+            native_session_id: Some(sid.clone()),
+        });
+
+        let (current_model, current_thinking) = self.emit_agy_catalog(
+            &open_res.config_options,
+            &open_res.available_models,
+            open_res.current_model_id.as_deref(),
+        );
+        if saved_meta
+            .as_ref()
+            .is_some_and(|m| m.model_id.is_none() && m.thinking_level.is_none())
+        {
+            self.sync_agy_thread_config_from_options(
+                local_tid,
+                current_model,
+                current_thinking,
+                now,
+            );
+        }
+
+        if let Some(ref modes) = open_res.modes
+            && let Some(ref mode_id) = modes.current_mode_id
+            && !mode_id.trim().is_empty()
+        {
+            self.agy_current_modes
+                .insert(local_tid.to_string(), mode_id.clone());
+            self.emit(CoreEvent::SessionModeUpdated {
+                thread_id: local_tid.to_string(),
+                mode_id: mode_id.clone(),
+            });
+        }
+        if let Some(title) = replayed_title
+            && self
+                .db
+                .update_thread_title(local_tid, &title, now)
+                .unwrap_or(false)
+        {
+            self.emit(CoreEvent::ThreadTitleUpdated {
+                thread_id: local_tid.to_string(),
+                title,
+            });
+        }
+        if let Some((used, size)) = replayed_usage {
+            let mut metrics = self
+                .db
+                .get_thread_metadata(local_tid, now)
+                .ok()
+                .flatten()
+                .map(|m| m.turn_metrics)
+                .unwrap_or_else(TurnMetrics::empty);
+            metrics.context_used_tokens = Some(used);
+            if size > 0 {
+                metrics.context_window_tokens = Some(size);
+            }
+            let _ = self.db.update_thread_turn_metrics(local_tid, &metrics, now);
+            self.emit(CoreEvent::TurnMetricsUpdated {
+                thread_id: local_tid.to_string(),
+                turn_metrics: metrics,
+            });
+        }
+
+        self.agy_config_options
+            .insert(local_tid.to_string(), open_res.config_options);
+        self.agy_available_models
+            .insert(local_tid.to_string(), open_res.available_models);
+        self.agy_session_ids
+            .insert(local_tid.to_string(), sid.clone());
+        self.agy_clients.insert(local_tid.to_string(), client);
+        self.sample_and_emit_memory();
+        Ok(sid)
+    }
+
+    fn apply_agy_config_overrides(
+        &mut self,
+        local_tid: &str,
+        sid: &str,
+        desired_model: Option<&str>,
+        desired_thinking: Option<ThinkingLevel>,
+    ) -> Result<(), HarnessError> {
+        if let Some(mid) = desired_model {
+            let current_opts = self
+                .agy_config_options
+                .get(local_tid)
+                .cloned()
+                .unwrap_or_default();
+            if let Some((cfg_id, target_val)) = resolve_agy_model_config_target(&current_opts, mid)
+            {
+                let already_selected = current_opts
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .is_some_and(|o| o.current_value == target_val);
+                if !already_selected
+                    && let Some(client) = self.agy_clients.get(local_tid)
+                {
+                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                    if !updated.is_empty() {
+                        let avail = self
+                            .agy_available_models
+                            .get(local_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.agy_config_options
+                            .insert(local_tid.to_string(), updated.clone());
+                        let _ = self.emit_agy_catalog(&updated, &avail, Some(&target_val));
+                    }
+                }
+            }
+        }
+        if let Some(level) = desired_thinking {
+            let current_opts = self
+                .agy_config_options
+                .get(local_tid)
+                .cloned()
+                .unwrap_or_default();
+            if let Some((cfg_id, target_val)) =
+                resolve_agy_thought_level_target(&current_opts, level)
+            {
+                let already_selected = current_opts
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
+                if !already_selected
+                    && let Some(client) = self.agy_clients.get(local_tid)
+                {
+                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                    if !updated.is_empty() {
+                        let avail = self
+                            .agy_available_models
+                            .get(local_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.agy_config_options
+                            .insert(local_tid.to_string(), updated.clone());
+                        let _ = self.emit_agy_catalog(&updated, &avail, None);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_agy_prompt(
+        &mut self,
+        thread: &ThreadSummary,
+        content: &str,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+    ) {
+        if self.agy_factory.is_none() {
+            return;
+        }
+        let now = unix_epoch_ms();
+
+        // Mid-turn concurrent steering (`M3-01`): ACP supports issuing another `session/prompt`
+        // while an earlier prompt is still active on the same session.
+        if self.active_agy_turns.contains_key(&thread.id)
+            && let (Some(client), Some(sid)) = (
+                self.agy_clients.get(&thread.id),
+                self.agy_session_ids.get(&thread.id).cloned(),
+            )
+        {
+            match client.session_prompt_async(&sid, content) {
+                Ok(req_id) => {
+                    if let Some(turn) = self.active_agy_turns.get_mut(&thread.id) {
+                        turn.in_flight_prompt_ids.insert(req_id);
+                    }
+                    let _ = self.db.append_journal_event(
+                        Some(&thread.id),
+                        "agy.turn.steered",
+                        &serde_json::json!({
+                            "session_id": sid,
+                            "request_id": req_id,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    self.update_agy_running_action_summary(
+                        &thread.id,
+                        "已向 agy 运行中回合注入并发引导…".to_string(),
+                        now,
+                    );
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: "AgySteer".into(),
+                        message: err.message,
+                    });
+                }
+            }
+            return;
+        }
+
+        let setup_res: Result<i64, HarnessError> = (|| {
+            let sid = self.ensure_agy_client_for_thread(&thread.id, &thread.workspace_id, now)?;
+            let refreshed_meta = self
+                .db
+                .get_thread_metadata(&thread.id, now)
+                .ok()
+                .flatten();
+            let effective_model = model_id
+                .clone()
+                .or_else(|| refreshed_meta.as_ref().and_then(|m| m.model_id.clone()))
+                .or_else(|| thread.model_id.clone());
+            let effective_thinking = thinking_level
+                .or_else(|| refreshed_meta.as_ref().and_then(|m| m.thinking_level))
+                .or(thread.thinking_level);
+
+            self.apply_agy_config_overrides(
+                &thread.id,
+                &sid,
+                effective_model.as_deref(),
+                effective_thinking,
+            )?;
+
+            let client = self
+                .agy_clients
+                .get(&thread.id)
+                .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
+            client.session_prompt_async(&sid, content)
+        })();
+
+        match setup_res {
+            Ok(req_id) => {
+                let mut in_flight_prompt_ids = HashSet::new();
+                in_flight_prompt_ids.insert(req_id);
+                let metrics = TurnMetrics {
+                    elapsed_secs: Some(0),
+                    context_used_tokens: thread.turn_metrics.context_used_tokens,
+                    context_window_tokens: thread.turn_metrics.context_window_tokens,
+                };
+                let initial_summary = "agy 正在思考与执行…".to_string();
+                self.active_agy_turns.insert(
+                    thread.id.clone(),
+                    ActiveAgyTurn {
+                        in_flight_prompt_ids,
+                        started_at: Instant::now(),
+                        last_elapsed_secs: 0,
+                        last_action_summary: initial_summary.clone(),
+                        turn_metrics: metrics.clone(),
+                        active_text_item_id: None,
+                        in_flight_text: String::new(),
+                        active_thought_item_id: None,
+                        in_flight_thought: String::new(),
+                        tools_by_wire_id: HashMap::new(),
+                        confirmed_file_changes: Vec::new(),
+                    },
+                );
+                let running = ThreadRunState::Running {
+                    action_summary: initial_summary,
+                };
+                let _ = self
+                    .db
+                    .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread.id.clone(),
+                    state: running,
+                    turn_metrics: metrics,
+                });
+            }
+            Err(err) => {
+                let idle = ThreadRunState::Idle;
+                let _ = self.db.update_thread_state_and_metrics(
+                    &thread.id,
+                    &idle,
+                    &thread.turn_metrics,
+                    now,
+                );
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread.id.clone(),
+                    state: idle,
+                    turn_metrics: thread.turn_metrics.clone(),
+                });
+                self.persist_and_emit_notice(
+                    &thread.id,
+                    "agy-err",
+                    format!("agy 启动/派发失败：{}", err.message),
+                    now,
+                );
+                self.emit(CoreEvent::Error {
+                    operation: "AgySubmitPrompt".into(),
+                    message: err.message,
+                });
+            }
+        }
+    }
+
+    fn update_agy_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .pending_agy_interactions
+            .values()
+            .any(|p| p.local_thread_id == local_tid)
+        {
+            return;
+        }
+        let metrics = if let Some(turn) = self.active_agy_turns.get_mut(local_tid) {
+            if turn.last_action_summary == trimmed {
+                return;
+            }
+            turn.last_action_summary = trimmed.to_string();
+            turn.turn_metrics.clone()
+        } else {
+            self.db
+                .get_thread_metadata(local_tid, now)
+                .ok()
+                .flatten()
+                .map(|m| m.turn_metrics)
+                .unwrap_or_else(TurnMetrics::empty)
+        };
+        let state = ThreadRunState::Running {
+            action_summary: trimmed.to_string(),
+        };
+        let _ = self
+            .db
+            .update_thread_state_and_metrics(local_tid, &state, &metrics, now);
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: local_tid.to_string(),
+            state,
+            turn_metrics: metrics,
+        });
+    }
+
+    fn flush_agy_thought_block(&mut self, local_tid: &str, now: i64) {
+        let pending = self.active_agy_turns.get_mut(local_tid).and_then(|turn| {
+            let item_id = turn.active_thought_item_id.take()?;
+            let text = std::mem::take(&mut turn.in_flight_thought);
+            (!text.trim().is_empty()).then_some((item_id, text))
+        });
+        if let Some((item_id, text)) = pending {
+            let rec = ToolCallRecord {
+                id: item_id,
+                category: ToolCategory::Agent,
+                tool_name: "reasoning".to_string(),
+                summary: "agy 思考过程".to_string(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(text.lines().count()),
+                duration_ms: None,
+                payload: ToolPayload::Text { detail: text },
+                expanded: false,
+            };
+            let item = TranscriptItem::tool_call(rec);
+            if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now)
+            {
+                if let Some(meta) = blob_meta {
+                    self.emit(CoreEvent::PayloadBlobStored { meta });
+                }
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_string(),
+                    item: seq_item,
+                });
+            }
+        }
+    }
+
+    fn flush_agy_text_block(&mut self, local_tid: &str, now: i64) {
+        let pending = self.active_agy_turns.get_mut(local_tid).and_then(|turn| {
+            let item_id = turn.active_text_item_id.take()?;
+            let text = std::mem::take(&mut turn.in_flight_text);
+            (!text.is_empty()).then_some((item_id, text))
+        });
+        if let Some((item_id, text)) = pending {
+            let item = TranscriptItem::assistant(item_id, text, "刚刚", false);
+            if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_string(),
+                    item: seq_item,
+                });
+            }
+        }
+    }
+
+    fn is_stale_agy_stream_event(&self, local_tid: &str) -> bool {
+        !self.active_agy_turns.contains_key(local_tid)
+            && self
+                .agy_aborted_prompt_ids
+                .get(local_tid)
+                .is_some_and(|ids| !ids.is_empty())
+    }
+
+    fn handle_agy_disconnect(
+        &mut self,
+        local_tid: String,
+        reason: String,
+        recent_stderr: Vec<String>,
+        now: i64,
+    ) {
+        if let Some(mut client) = self.agy_clients.remove(&local_tid) {
+            client.clear_pending_server_requests();
+            let _ = client.shutdown(Duration::from_secs(2));
+        }
+        self.agy_session_ids.remove(&local_tid);
+        self.agy_config_options.remove(&local_tid);
+        self.agy_available_models.remove(&local_tid);
+        self.agy_current_modes.remove(&local_tid);
+        self.agy_aborted_prompt_ids.remove(&local_tid);
+        self.flush_agy_thought_block(&local_tid, now);
+        self.flush_agy_text_block(&local_tid, now);
+        let turn_opt = self.active_agy_turns.remove(&local_tid);
+        self.pending_agy_interactions
+            .retain(|_, p| p.local_thread_id != local_tid);
+
+        let settled_ids =
+            self.settle_thread_pending_interactions(&local_tid, "已随 agy 进程断开结清", now);
+        self.settle_running_tools_for_thread(&local_tid, now);
+
+        let metrics = turn_opt
+            .map(|t| t.turn_metrics)
+            .or_else(|| {
+                self.db
+                    .get_thread_metadata(&local_tid, now)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.turn_metrics)
+            })
+            .unwrap_or_else(TurnMetrics::empty);
+        let _ = self.db.update_thread_state_and_metrics(
+            &local_tid,
+            &ThreadRunState::Idle,
+            &metrics,
+            now,
+        );
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: local_tid.clone(),
+            state: ThreadRunState::Idle,
+            turn_metrics: metrics,
+        });
+
+        let suffix = if recent_stderr.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", recent_stderr.join(" ; "))
+        };
+        let settled_note = if settled_ids.is_empty() {
+            String::new()
+        } else {
+            format!("，已自动结清 {} 项挂起交互", settled_ids.len())
+        };
+        let _ = self.db.append_journal_event(
+            Some(&local_tid),
+            "agy.transport.closed",
+            &serde_json::json!({
+                "reason": reason,
+                "settled_interactions": settled_ids.len(),
+            })
+            .to_string(),
+            now,
+        );
+        self.persist_and_emit_notice(
+            &local_tid,
+            "agy-disconnected",
+            format!("agy ACP 进程已退出：{reason}{suffix}{settled_note}"),
+            now,
+        );
+        self.sample_and_emit_memory();
+    }
+
+    fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
+        let now = unix_epoch_ms();
+        match event {
+            AgyEvent::SessionUpdate { update, .. } => match update {
+                AgySessionUpdate::UserText { .. } => {}
+                AgySessionUpdate::AgentThought { text } => {
+                    if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    let fallback_id = if self
+                        .active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.active_thought_item_id.as_ref())
+                        .is_none()
+                    {
+                        Some(self.next_notice_id("agy-thought"))
+                    } else {
+                        None
+                    };
+                    let (item_id, latest_summary) =
+                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            let id = match turn.active_thought_item_id {
+                                Some(ref id) => id.clone(),
+                                None => {
+                                    let new_id = fallback_id.expect("allocated thought id");
+                                    turn.active_thought_item_id = Some(new_id.clone());
+                                    new_id
+                                }
+                            };
+                            turn.in_flight_thought.push_str(&text);
+                            let summary = turn
+                                .in_flight_thought
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| format!("思考：{}", l.trim()));
+                            (id, summary)
+                        } else {
+                            let id = fallback_id.unwrap_or_else(|| self.next_notice_id("agy-thought"));
+                            let summary = (!text.trim().is_empty())
+                                .then(|| format!("思考：{}", text.trim()));
+                            (id, summary)
+                        };
+                    if let Some(summary) = latest_summary {
+                        self.update_agy_running_action_summary(&local_tid, summary, now);
+                    }
+                    self.emit(CoreEvent::ReasoningDelta {
+                        thread_id: local_tid,
+                        item_id,
+                        delta: text,
+                        is_summary: false,
+                    });
+                }
+                AgySessionUpdate::AgentText { text } => {
+                    if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    self.flush_agy_thought_block(&local_tid, now);
+                    let fallback_id = if self
+                        .active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.active_text_item_id.as_ref())
+                        .is_none()
+                    {
+                        Some(self.next_notice_id("agy-msg"))
+                    } else {
+                        None
+                    };
+                    let item_id = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                        let id = match turn.active_text_item_id {
+                            Some(ref id) => id.clone(),
+                            None => {
+                                let new_id = fallback_id.expect("allocated msg id");
+                                turn.active_text_item_id = Some(new_id.clone());
+                                new_id
+                            }
+                        };
+                        turn.in_flight_text.push_str(&text);
+                        id
+                    } else {
+                        fallback_id.unwrap_or_else(|| self.next_notice_id("agy-msg"))
+                    };
+                    self.emit(CoreEvent::StreamTextDelta {
+                        thread_id: local_tid,
+                        item_id,
+                        delta: text,
+                    });
+                }
+                AgySessionUpdate::ToolCall(incoming) | AgySessionUpdate::ToolUpdate(incoming) => {
+                    if self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    self.flush_agy_thought_block(&local_tid, now);
+                    self.flush_agy_text_block(&local_tid, now);
+
+                    let wire_id = incoming.tool_call_id.clone();
+                    let fallback_cwd = self
+                        .db
+                        .get_thread_metadata(&local_tid, now)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten());
+
+                    let needs_tool_id = self
+                        .active_agy_turns
+                        .get(&local_tid)
+                        .is_none_or(|t| !t.tools_by_wire_id.contains_key(&wire_id));
+                    let allocated_tool_id =
+                        needs_tool_id.then(|| self.next_notice_id("agy-tool"));
+                    let (item_id, merged_update, duration_ms) =
+                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            if let Some(existing) = turn.tools_by_wire_id.get_mut(&wire_id) {
+                                existing.update.merge_from(incoming);
+                                let dur = (!existing.update.tool_status().is_running())
+                                    .then(|| existing.started_at.elapsed().as_millis() as u64);
+                                (existing.item_id.clone(), existing.update.clone(), dur)
+                            } else {
+                                let new_item_id = allocated_tool_id.expect("allocated tool id");
+                                let dur = (!incoming.tool_status().is_running()).then_some(0);
+                                let state = ActiveAgyToolState {
+                                    item_id: new_item_id.clone(),
+                                    update: incoming.clone(),
+                                    started_at: Instant::now(),
+                                };
+                                turn.tools_by_wire_id.insert(wire_id, state);
+                                (new_item_id, incoming, dur)
+                            }
+                        } else {
+                            let new_item_id = allocated_tool_id
+                                .unwrap_or_else(|| self.next_notice_id("agy-tool"));
+                            let dur = (!incoming.tool_status().is_running()).then_some(0);
+                            (new_item_id, incoming, dur)
+                        };
+
+                    let (record, confirmed_changes) = build_agy_tool_call_record(
+                        &item_id,
+                        &merged_update,
+                        fallback_cwd.as_deref(),
+                        duration_ms,
+                    );
+                    if record.status.is_running() {
+                        self.update_agy_running_action_summary(
+                            &local_tid,
+                            merged_update.running_action_summary(),
+                            now,
+                        );
+                    }
+                    let t_item = TranscriptItem::tool_call(record);
+                    if let Ok((seq_item, blob_meta)) =
+                        self.db.upsert_transcript_item(&local_tid, &t_item, now)
+                    {
+                        if let Some(meta) = blob_meta {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item: seq_item,
+                        });
+                    }
+                    if !confirmed_changes.is_empty() {
+                        let (merged, changed) = if let Some(turn) =
+                            self.active_agy_turns.get_mut(&local_tid)
+                        {
+                            let next = merge_confirmed_diff_files(
+                                &turn.confirmed_file_changes,
+                                &confirmed_changes,
+                            );
+                            let diff_changed = turn.confirmed_file_changes != next;
+                            turn.confirmed_file_changes = next.clone();
+                            (next, diff_changed)
+                        } else {
+                            let existing = self
+                                .db
+                                .load_thread_turn_changes(&local_tid)
+                                .unwrap_or_default();
+                            let next = merge_confirmed_diff_files(&existing, &confirmed_changes);
+                            let diff_changed = existing != next;
+                            (next, diff_changed)
+                        };
+                        if changed && !merged.is_empty() {
+                            let _ = self.db.update_thread_turn_changes(
+                                &local_tid,
+                                &merged,
+                                Some(true),
+                                now,
+                            );
+                            self.emit(CoreEvent::TurnChangesUpdated {
+                                thread_id: local_tid,
+                                changes: merged,
+                            });
+                        }
+                    }
+                }
+                AgySessionUpdate::UsageContext { used, size } => {
+                    let metrics = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                        turn.turn_metrics.context_used_tokens = Some(used);
+                        if size > 0 {
+                            turn.turn_metrics.context_window_tokens = Some(size);
+                        }
+                        turn.turn_metrics.clone()
+                    } else {
+                        let mut existing = self
+                            .db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.turn_metrics)
+                            .unwrap_or_else(TurnMetrics::empty);
+                        existing.context_used_tokens = Some(used);
+                        if size > 0 {
+                            existing.context_window_tokens = Some(size);
+                        }
+                        existing
+                    };
+                    let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
+                    self.emit(CoreEvent::TurnMetricsUpdated {
+                        thread_id: local_tid,
+                        turn_metrics: metrics,
+                    });
+                }
+                AgySessionUpdate::ConfigUpdate { config_options } => {
+                    if !config_options.is_empty() {
+                        let avail = self
+                            .agy_available_models
+                            .get(&local_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.agy_config_options
+                            .insert(local_tid.clone(), config_options.clone());
+                        let (current_model, current_thinking) =
+                            self.emit_agy_catalog(&config_options, &avail, None);
+                        self.sync_agy_thread_config_from_options(
+                            &local_tid,
+                            current_model,
+                            current_thinking,
+                            now,
+                        );
+                    }
+                }
+                AgySessionUpdate::ModeUpdate { current_mode_id } => {
+                    if !current_mode_id.trim().is_empty() {
+                        self.agy_current_modes
+                            .insert(local_tid.clone(), current_mode_id.clone());
+                        let _ = self.db.append_journal_event(
+                            Some(&local_tid),
+                            "agy.mode.updated",
+                            &serde_json::json!({ "mode_id": current_mode_id }).to_string(),
+                            now,
+                        );
+                        self.emit(CoreEvent::SessionModeUpdated {
+                            thread_id: local_tid,
+                            mode_id: current_mode_id,
+                        });
+                    }
+                }
+                AgySessionUpdate::SessionInfo { title } => {
+                    if let Some(title) = title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                        && self
+                            .db
+                            .update_thread_title(&local_tid, &title, now)
+                            .unwrap_or(false)
+                    {
+                        let _ = self.db.append_journal_event(
+                            Some(&local_tid),
+                            "agy.session.info",
+                            &serde_json::json!({ "title": title }).to_string(),
+                            now,
+                        );
+                        self.emit(CoreEvent::ThreadTitleUpdated {
+                            thread_id: local_tid,
+                            title,
+                        });
+                    }
+                }
+            },
+            AgyEvent::PermissionRequested(req) => {
+                if self.is_stale_agy_stream_event(&local_tid) {
+                    if let Some(client) = self.agy_clients.get(&local_tid) {
+                        let _ = client.reply_server_request(
+                            &req.request_key,
+                            AgyPermissionRequest::cancel_response(),
+                        );
+                    }
+                    return;
+                }
+                self.flush_agy_thought_block(&local_tid, now);
+                self.flush_agy_text_block(&local_tid, now);
+                let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
+                    self.active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.tools_by_wire_id.get(wid))
+                        .map(|st| st.item_id.clone())
+                });
+                let interaction_id = self.next_notice_id("agy-ui");
+                let (card, pending_ref) =
+                    req.to_interaction_card(interaction_id.clone(), related_tool_id);
+                let transcript_item =
+                    TranscriptItem::interaction(format!("item-{interaction_id}"), card);
+                match self.db.record_pending_interaction(
+                    &local_tid,
+                    &transcript_item,
+                    pending_ref,
+                    now,
+                ) {
+                    Ok(Some((updated_thread, seq_item))) => {
+                        self.pending_agy_interactions.insert(
+                            interaction_id,
+                            PendingAgyInteraction {
+                                local_thread_id: local_tid,
+                                request_key: req.request_key.clone(),
+                                kind: PendingAgyInteractionKind::Permission(req),
+                            },
+                        );
+                        self.emit(CoreEvent::InteractionRequested {
+                            updated_thread,
+                            item: seq_item,
+                        });
+                    }
+                    Ok(None) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyPermissionRequest::cancel_response(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyPermissionRequest::cancel_response(),
+                            );
+                        }
+                        self.emit(CoreEvent::Error {
+                            operation: "AgyPermissionRequested".into(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            AgyEvent::ElicitationRequested(req) => {
+                if self.is_stale_agy_stream_event(&local_tid) {
+                    if let Some(client) = self.agy_clients.get(&local_tid) {
+                        let _ = client.reply_server_request(
+                            &req.request_key,
+                            AgyElicitationRequest::cancel_response(),
+                        );
+                    }
+                    return;
+                }
+                self.flush_agy_thought_block(&local_tid, now);
+                self.flush_agy_text_block(&local_tid, now);
+                let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
+                    self.active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.tools_by_wire_id.get(wid))
+                        .map(|st| st.item_id.clone())
+                });
+                let interaction_id = self.next_notice_id("agy-ui");
+                let (card, pending_ref) =
+                    req.to_interaction_card(interaction_id.clone(), related_tool_id);
+                let transcript_item =
+                    TranscriptItem::interaction(format!("item-{interaction_id}"), card);
+                match self.db.record_pending_interaction(
+                    &local_tid,
+                    &transcript_item,
+                    pending_ref,
+                    now,
+                ) {
+                    Ok(Some((updated_thread, seq_item))) => {
+                        self.pending_agy_interactions.insert(
+                            interaction_id,
+                            PendingAgyInteraction {
+                                local_thread_id: local_tid,
+                                request_key: req.request_key.clone(),
+                                kind: PendingAgyInteractionKind::Elicitation(req),
+                            },
+                        );
+                        self.emit(CoreEvent::InteractionRequested {
+                            updated_thread,
+                            item: seq_item,
+                        });
+                    }
+                    Ok(None) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyElicitationRequest::cancel_response(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyElicitationRequest::cancel_response(),
+                            );
+                        }
+                        self.emit(CoreEvent::Error {
+                            operation: "AgyElicitationRequested".into(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            AgyEvent::ServerRequestRejected { method, reason, .. } => {
+                let notice_text =
+                    format!("暂未支持的 agy 双向请求 `{method}`（已返回 -32601）：{reason}");
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.server_request.rejected",
+                    &serde_json::json!({
+                        "method": method,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.persist_and_emit_notice(
+                    &local_tid,
+                    "agy-srvreq-unsupported",
+                    notice_text,
+                    now,
+                );
+            }
+            AgyEvent::PromptCompleted {
+                request_id,
+                stop_reason,
+                usage,
+                error,
+                ..
+            } => {
+                if let Some(aborted) = self.agy_aborted_prompt_ids.get_mut(&local_tid)
+                    && aborted.remove(&request_id)
+                {
+                    if aborted.is_empty() {
+                        self.agy_aborted_prompt_ids.remove(&local_tid);
+                    }
+                    return;
+                }
+
+                if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                    turn.in_flight_prompt_ids.remove(&request_id);
+                    if let Some(ref u) = usage
+                        && turn.turn_metrics.context_used_tokens.is_none()
+                        && let Some(tokens) = u.total_tokens.or(u.input_tokens)
+                    {
+                        turn.turn_metrics.context_used_tokens = Some(tokens);
+                    }
+                    if !turn.in_flight_prompt_ids.is_empty() {
+                        return;
+                    }
+                }
+
+                self.flush_agy_thought_block(&local_tid, now);
+                self.flush_agy_text_block(&local_tid, now);
+                let finished_turn = self.active_agy_turns.remove(&local_tid);
+
+                let mut metrics = finished_turn
+                    .as_ref()
+                    .map(|t| t.turn_metrics.clone())
+                    .or_else(|| {
+                        self.db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.turn_metrics)
+                    })
+                    .unwrap_or_else(TurnMetrics::empty);
+                if let Some(ref turn) = finished_turn {
+                    metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
+                }
+
+                let is_cancelled = stop_reason == "cancelled";
+                let had_error = error.is_some();
+                if is_cancelled || had_error {
+                    self.settle_running_tools_for_thread(&local_tid, now);
+                }
+
+                let has_pending_interactions = self
+                    .db
+                    .get_thread_metadata(&local_tid, now)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|meta| meta.has_pending_interactions());
+                let final_state = if has_pending_interactions {
+                    ThreadRunState::NeedsAttention
+                } else if is_cancelled || had_error {
+                    ThreadRunState::Idle
+                } else {
+                    ThreadRunState::Completed
+                };
+
+                let _ = self.db.update_thread_state_and_metrics(
+                    &local_tid,
+                    &final_state,
+                    &metrics,
+                    now,
+                );
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.turn.completed",
+                    &serde_json::json!({
+                        "request_id": request_id,
+                        "stop_reason": stop_reason,
+                        "had_error": had_error,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: local_tid.clone(),
+                    state: final_state,
+                    turn_metrics: metrics,
+                });
+
+                if let Some(err) = error {
+                    self.persist_and_emit_notice(
+                        &local_tid,
+                        "agy-turn-failed",
+                        format!("agy 回合失败：{}", err.message),
+                        now,
+                    );
+                    self.emit(CoreEvent::Error {
+                        operation: "AgyTurn".into(),
+                        message: err.message,
+                    });
+                }
+                self.sample_and_emit_memory();
+            }
+            AgyEvent::TransportClosed {
+                reason,
+                recent_stderr,
+            } => {
+                self.handle_agy_disconnect(local_tid, reason, recent_stderr, now);
+            }
+        }
     }
 
     fn refresh_pi_catalog_from(&mut self, client: &PiClient) {
@@ -3289,6 +4699,36 @@ impl CoreWorker {
             self.handle_pi_reclaim_idle_process(now);
             return;
         }
+        if harness == HarnessKind::Agy {
+            let alive = self.current_agy_alive_child_count().unwrap_or_else(|_| {
+                self.agy_clients
+                    .values()
+                    .filter(|c| c.root_pid().is_some())
+                    .count()
+            });
+            let running = !self.agy_clients.is_empty();
+            let message = if running {
+                format!(
+                    "agy ACP 进程运行中（存活子进程 {alive}；后台保活与空闲回收门禁将在 M3-04 启用）"
+                )
+            } else {
+                "当前无活跃 agy ACP 进程（后台保活与空闲回收门禁将在 M3-04 启用）".to_string()
+            };
+            self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+                harness,
+                thread_id: None,
+                phase: ReclaimPhase::Idle,
+                process_running: running,
+                alive_child_processes: alive,
+                blockers: Vec::new(),
+                message,
+                last_resume_latency_ms: None,
+                last_resumed_session_id: None,
+                queued_prompts: 0,
+                auto_triggered: false,
+            }));
+            return;
+        }
         if harness != HarnessKind::Codex {
             self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
                 harness,
@@ -3493,6 +4933,14 @@ impl CoreWorker {
                 metrics_updates.push((local_tid.clone(), turn.turn_metrics.clone()));
             }
         }
+        for (local_tid, turn) in &mut self.active_agy_turns {
+            let elapsed = turn.started_at.elapsed().as_secs();
+            if elapsed > turn.last_elapsed_secs {
+                turn.last_elapsed_secs = elapsed;
+                turn.turn_metrics.elapsed_secs = Some(elapsed);
+                metrics_updates.push((local_tid.clone(), turn.turn_metrics.clone()));
+            }
+        }
         for (tid, metrics) in metrics_updates {
             let _ = self.db.update_thread_turn_metrics(&tid, &metrics, now);
             self.emit(CoreEvent::TurnMetricsUpdated {
@@ -3503,7 +4951,9 @@ impl CoreWorker {
 
         self.check_pi_auto_idle_reclaim(now);
 
-        if (self.codex_client.is_some() || !self.pi_clients.is_empty())
+        if (self.codex_client.is_some()
+            || !self.pi_clients.is_empty()
+            || !self.agy_clients.is_empty())
             && self.last_memory_sample_at.elapsed() >= ACTIVE_MEMORY_POLL_INTERVAL
         {
             self.sample_and_emit_memory();
@@ -4198,6 +5648,24 @@ impl CoreWorker {
                     }
                     self.touch_pi_activity(&pending.local_thread_id);
                 }
+                if let Some(pending) = self.pending_agy_interactions.remove(&interaction_id)
+                    && let Some(client) = self.agy_clients.get(&pending.local_thread_id)
+                {
+                    let reply = match &pending.kind {
+                        PendingAgyInteractionKind::Permission(req) => {
+                            req.build_response(&resolution)
+                        }
+                        PendingAgyInteractionKind::Elicitation(req) => {
+                            req.build_response(&resolution)
+                        }
+                    };
+                    if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: format!("写回 agy ACP 双向请求响应失败：{}", err.message),
+                        });
+                    }
+                }
                 self.emit(CoreEvent::InteractionResolved {
                     updated_thread,
                     interaction_id,
@@ -4212,6 +5680,7 @@ impl CoreWorker {
                     client.cancel_pending_server_request(&pending.request_key);
                 }
                 let _ = self.pending_pi_interactions.remove(&interaction_id);
+                let _ = self.pending_agy_interactions.remove(&interaction_id);
             }
             Err(err) => self.emit(CoreEvent::Error {
                 operation: op.to_string(),
@@ -5220,6 +6689,15 @@ impl CoreWorker {
                                     );
                                 }
                             }
+                        } else if effective_harness == HarnessKind::Agy
+                            && self.agy_factory.is_some()
+                        {
+                            self.dispatch_agy_prompt(
+                                &submitted_thread,
+                                &content,
+                                model_id,
+                                thinking_level,
+                            );
                         }
                     }
                     Err(err) => self.emit(CoreEvent::Error {
@@ -5232,6 +6710,7 @@ impl CoreWorker {
             UiCommand::StopTurn { thread_id } => {
                 let active_turn = self.active_turns.remove(&thread_id);
                 let active_pi_turn = self.active_pi_turns.remove(&thread_id);
+                let active_agy_turn = self.active_agy_turns.remove(&thread_id);
                 // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
                 let removed_codex_queued = self
                     .codex_lifecycle
@@ -5301,6 +6780,27 @@ impl CoreWorker {
                             .respond_extension_ui(pending.request.build_cancel_response());
                     }
                 }
+                let pending_agy_ids: Vec<String> = self
+                    .pending_agy_interactions
+                    .iter()
+                    .filter(|(_, p)| p.local_thread_id == thread_id)
+                    .map(|(iid, _)| iid.clone())
+                    .collect();
+                for interaction_id in &pending_agy_ids {
+                    if let Some(pending) = self.pending_agy_interactions.remove(interaction_id)
+                        && let Some(client) = self.agy_clients.get(&thread_id)
+                    {
+                        let cancel = match &pending.kind {
+                            PendingAgyInteractionKind::Permission(_) => {
+                                AgyPermissionRequest::cancel_response()
+                            }
+                            PendingAgyInteractionKind::Elicitation(_) => {
+                                AgyElicitationRequest::cancel_response()
+                            }
+                        };
+                        let _ = client.reply_server_request(&pending.request_key, cancel);
+                    }
+                }
                 if let Some(ref turn) = active_turn
                     && let Some(ref client) = self.codex_client
                     && client
@@ -5325,10 +6825,29 @@ impl CoreWorker {
                     }
                     self.touch_pi_activity(&thread_id);
                 }
+                if let Some(client) = self.agy_clients.get(&thread_id) {
+                    let _ = client.cancel_all_pending_server_requests();
+                    if active_agy_turn.is_some() || !pending_agy_ids.is_empty() {
+                        if let Some(ref stopped_agy) = active_agy_turn {
+                            let aborted = self
+                                .agy_aborted_prompt_ids
+                                .entry(thread_id.clone())
+                                .or_default();
+                            aborted.extend(stopped_agy.in_flight_prompt_ids.iter().copied());
+                        }
+                        if let Some(sid) = self.agy_session_ids.get(&thread_id) {
+                            let _ = client.session_cancel(sid);
+                        }
+                    }
+                }
+                if active_agy_turn.is_some() {
+                    self.settle_running_tools_for_thread(&thread_id, now);
+                }
                 let settled =
                     self.settle_thread_pending_interactions(&thread_id, "已随回合取消结清", now);
                 let force_stop = active_turn.is_some()
                     || active_pi_turn.is_some()
+                    || active_agy_turn.is_some()
                     || !settled.is_empty()
                     || removed_queued > 0;
                 match self.db.stop_turn_with_force(&thread_id, force_stop, now) {
@@ -5456,6 +6975,102 @@ impl CoreWorker {
                             }),
                         }
                     }
+                } else if harness == HarnessKind::Agy {
+                    if let Some(live_tid) = self.agy_config_options.keys().next().cloned() {
+                        let opts = self
+                            .agy_config_options
+                            .get(&live_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        let avail = self
+                            .agy_available_models
+                            .get(&live_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        let _ = self.emit_agy_catalog(&opts, &avail, None);
+                    } else if let Some(ref factory) = self.agy_factory {
+                        let cwd = std::env::current_dir().ok();
+                        let cwd_str = cwd
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| ".".to_string());
+                        let req = AgySessionLaunchRequest {
+                            local_thread_id: "__agy-catalog-probe__".to_string(),
+                            cwd,
+                        };
+                        match factory(&req) {
+                            Ok(mut probe) => {
+                                let res = probe
+                                    .initialize()
+                                    .and_then(|_| probe.session_new(&cwd_str, &[]));
+                                let _ = probe.shutdown(Duration::from_secs(2));
+                                match res {
+                                    Ok(open_res) => {
+                                        let _ = self.emit_agy_catalog(
+                                            &open_res.config_options,
+                                            &open_res.available_models,
+                                            open_res.current_model_id.as_deref(),
+                                        );
+                                    }
+                                    Err(err) => self.emit(CoreEvent::Error {
+                                        operation: op.to_string(),
+                                        message: err.message,
+                                    }),
+                                }
+                            }
+                            Err(err) => self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: err.message,
+                            }),
+                        }
+                    }
+                }
+                return;
+            }
+            UiCommand::SetAgySessionMode { thread_id, mode_id } => {
+                let Some(thread) = self
+                    .db
+                    .get_thread_metadata(&thread_id, now)
+                    .ok()
+                    .flatten()
+                else {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!("thread '{thread_id}' not found"),
+                    });
+                    return;
+                };
+                if thread.harness != HarnessKind::Agy || self.agy_factory.is_none() {
+                    return;
+                }
+                let res = self
+                    .ensure_agy_client_for_thread(&thread.id, &thread.workspace_id, now)
+                    .and_then(|sid| {
+                        let client = self
+                            .agy_clients
+                            .get(&thread.id)
+                            .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
+                        client.session_set_mode(&sid, &mode_id)
+                    });
+                match res {
+                    Ok(()) => {
+                        self.agy_current_modes
+                            .insert(thread.id.clone(), mode_id.clone());
+                        let _ = self.db.append_journal_event(
+                            Some(&thread.id),
+                            "agy.mode.set",
+                            &serde_json::json!({ "mode_id": mode_id }).to_string(),
+                            now,
+                        );
+                        self.emit(CoreEvent::SessionModeUpdated {
+                            thread_id: thread.id,
+                            mode_id,
+                        });
+                    }
+                    Err(err) => self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: err.message,
+                    }),
                 }
                 return;
             }
@@ -5627,6 +7242,16 @@ impl CoreWorker {
                         if applied_live_pi {
                             self.touch_pi_activity(&thread_id);
                         }
+                        if !self.active_agy_turns.contains_key(&thread_id)
+                            && let Some(sid) = self.agy_session_ids.get(&thread_id).cloned()
+                        {
+                            let _ = self.apply_agy_config_overrides(
+                                &thread_id,
+                                &sid,
+                                model_id.as_deref(),
+                                thinking_level,
+                            );
+                        }
                         Some(CoreEvent::ThreadConfigUpdated {
                             thread_id,
                             model_id,
@@ -5687,6 +7312,7 @@ impl CoreWorker {
             | UiCommand::SampleMemoryTelemetry
             | UiCommand::ReclaimIdleProcess { .. }
             | UiCommand::PreparePiSession { .. }
+            | UiCommand::SetAgySessionMode { .. }
             | UiCommand::CheckDisconnectRecovery { .. }
             | UiCommand::ConfirmDisconnectRetry { .. }
             | UiCommand::DismissDisconnectRetry { .. }
@@ -5751,6 +7377,7 @@ fn is_transport_disconnect_error(err: &HarnessError) -> bool {
         || msg.contains("failed to enqueue rpc request")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     source: DbSource,
     cmd_rx: Receiver<UiCommand>,
@@ -5758,6 +7385,7 @@ fn run_worker_loop(
     shared: Arc<SharedChannelState>,
     codex_factory: Option<CodexClientFactory>,
     pi_factory: Option<PiClientFactory>,
+    agy_factory: Option<AgyClientFactory>,
     pi_idle_reclaim_timeout: Option<Duration>,
 ) {
     let seq_gen = SeqGenerator::new();
@@ -5789,6 +7417,15 @@ fn run_worker_loop(
         codex_factory,
         codex_client: None,
         pi_factory,
+        agy_factory,
+        agy_clients: HashMap::new(),
+        agy_session_ids: HashMap::new(),
+        agy_config_options: HashMap::new(),
+        agy_available_models: HashMap::new(),
+        agy_current_modes: HashMap::new(),
+        active_agy_turns: HashMap::new(),
+        agy_aborted_prompt_ids: HashMap::new(),
+        pending_agy_interactions: HashMap::new(),
         pi_idle_reclaim_timeout,
         pi_clients: HashMap::new(),
         pi_catalog: Vec::new(),
@@ -5829,6 +7466,7 @@ fn run_worker_loop(
         let input = if worker.reclaim_done_rx.is_none()
             && worker.codex_client.is_none()
             && worker.pi_clients.is_empty()
+            && worker.agy_clients.is_empty()
             && worker.pi_reclaim_done_rxs.is_empty()
         {
             // Zero-polling idle wait when no Harness process has been lazily started.
@@ -5843,6 +7481,11 @@ fn run_worker_loop(
                 .map(CodexClient::clone_event_receiver);
             let pi_rxs: Vec<(String, Receiver<PiEvent>)> = worker
                 .pi_clients
+                .iter()
+                .map(|(tid, client)| (tid.clone(), client.event_receiver().clone()))
+                .collect();
+            let agy_rxs: Vec<(String, Receiver<AgyEvent>)> = worker
+                .agy_clients
                 .iter()
                 .map(|(tid, client)| (tid.clone(), client.event_receiver().clone()))
                 .collect();
@@ -5880,6 +7523,13 @@ fn run_worker_loop(
                     event: res,
                 });
             }
+            for (tid, rx) in &agy_rxs {
+                let tid_owned = tid.clone();
+                selector = selector.recv(rx, move |res| WorkerInput::Agy {
+                    thread_id: tid_owned.clone(),
+                    event: res,
+                });
+            }
             for (tid, rx) in &pi_reclaim_rxs {
                 let tid_owned = tid.clone();
                 selector = selector.recv(rx, move |res| WorkerInput::PiReclaimDone {
@@ -5896,6 +7546,7 @@ fn run_worker_loop(
                 worker.flush_drafts();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
+                worker.shutdown_all_agy();
                 worker.emit(CoreEvent::ShutdownComplete);
                 break;
             }
@@ -5926,6 +7577,23 @@ fn run_worker_loop(
                 worker.handle_pi_disconnect(
                     thread_id,
                     "Pi 事件通道意外断开".to_string(),
+                    Vec::new(),
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::Agy {
+                thread_id,
+                event: Ok(ev),
+            }) => {
+                worker.handle_agy_event(thread_id, ev);
+            }
+            Some(WorkerInput::Agy {
+                thread_id,
+                event: Err(_),
+            }) => {
+                worker.handle_agy_disconnect(
+                    thread_id,
+                    "agy 事件通道意外断开".to_string(),
                     Vec::new(),
                     unix_epoch_ms(),
                 );
@@ -5975,6 +7643,7 @@ fn run_worker_loop(
             worker.flush_drafts();
             worker.shutdown_codex();
             worker.shutdown_all_pi();
+            worker.shutdown_all_agy();
             worker.emit(CoreEvent::ShutdownComplete);
             break;
         }
@@ -13017,6 +14686,1103 @@ mod tests {
             _ => false,
         });
         assert!(!stale_leaked, "stale aborted turn content must not pollute transcript");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume() {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m3-01-agy-e2e-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-agy-m3-01");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+        let agy_dir = dir.join("agy-state");
+        let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, true);
+
+        let spawned_jobs: Arc<Mutex<Vec<Arc<crate::process::ProcessJob>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let make_agy_factory = |agy_dir: PathBuf,
+                                workspace: PathBuf,
+                                jobs: Arc<Mutex<Vec<Arc<crate::process::ProcessJob>>>>|
+         -> AgyClientFactory {
+            Arc::new(move |req: &AgySessionLaunchRequest| {
+                let (cfg, _) = create_fake_agy_launch_config(
+                    &agy_dir,
+                    req.cwd.as_deref().unwrap_or(&workspace),
+                    true,
+                );
+                let client = AgyClient::spawn(&cfg)?;
+                if let Some(job) = client.job() {
+                    jobs.lock().unwrap().push(job);
+                }
+                Ok(client)
+            })
+        };
+
+        // Session 1: full projection, mode switch, config option update, mid-turn concurrent steer.
+        let handle = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            None,
+            Some(make_agy_factory(
+                agy_dir.clone(),
+                workspace.clone(),
+                Arc::clone(&spawned_jobs),
+            )),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "FULL_PROJECTION".into(),
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-4-hydrogen".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            })
+            .unwrap();
+
+        let mut thread_id = String::new();
+        let mut native_sid = String::new();
+        let mut saw_models = false;
+        let mut saw_levels = false;
+        let mut saw_title = None;
+        let mut saw_mode = None;
+        let mut saw_reasoning_delta = String::new();
+        let mut saw_text_delta = String::new();
+        let mut saw_confirmed_diff = Vec::new();
+        let mut saw_usage_metrics = TurnMetrics::empty();
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => {
+                    assert_eq!(thread.harness, HarnessKind::Agy);
+                    thread_id = thread.id;
+                }
+                CoreEvent::NativeSessionUpdated {
+                    thread_id: t,
+                    native_session_id: Some(sid),
+                } if t == thread_id => {
+                    native_sid = sid;
+                }
+                CoreEvent::ModelsLoaded {
+                    harness: HarnessKind::Agy,
+                    models,
+                } => {
+                    if models.iter().any(|m| m.id == "gemini-4-neon")
+                        && models.iter().any(|m| m.id == "gemini-4-hydrogen")
+                    {
+                        saw_models = true;
+                    }
+                }
+                CoreEvent::ThinkingLevelsLoaded {
+                    harness: HarnessKind::Agy,
+                    levels,
+                } => {
+                    if levels.contains(&ThinkingLevel::High) && levels.contains(&ThinkingLevel::Max)
+                    {
+                        saw_levels = true;
+                    }
+                }
+                CoreEvent::ThreadTitleUpdated {
+                    thread_id: t,
+                    title,
+                } if t == thread_id => {
+                    saw_title = Some(title);
+                }
+                CoreEvent::SessionModeUpdated {
+                    thread_id: t,
+                    mode_id,
+                } if t == thread_id => {
+                    saw_mode = Some(mode_id);
+                }
+                CoreEvent::ReasoningDelta {
+                    thread_id: t,
+                    delta,
+                    ..
+                } if t == thread_id => {
+                    saw_reasoning_delta.push_str(&delta);
+                }
+                CoreEvent::StreamTextDelta {
+                    thread_id: t,
+                    delta,
+                    ..
+                } if t == thread_id => {
+                    saw_text_delta.push_str(&delta);
+                }
+                CoreEvent::TurnChangesUpdated {
+                    thread_id: t,
+                    changes,
+                } if t == thread_id => {
+                    saw_confirmed_diff = changes;
+                }
+                CoreEvent::TurnMetricsUpdated {
+                    thread_id: t,
+                    turn_metrics,
+                } if t == thread_id => {
+                    if turn_metrics.context_used_tokens.is_some() {
+                        saw_usage_metrics = turn_metrics;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+
+        assert!(!thread_id.is_empty());
+        assert!(native_sid.starts_with("agy-sess-"), "got {native_sid}");
+        assert!(saw_models, "agy model catalog must be projected");
+        assert!(saw_levels, "agy thought_level options must be projected");
+        assert_eq!(saw_title.as_deref(), Some("ACP 投影验证会话"));
+        assert_eq!(saw_mode.as_deref(), Some("plan"));
+        assert!(saw_reasoning_delta.contains("Step 1: inspect files."));
+        assert!(
+            saw_text_delta.contains("Hello from agy (gemini-4-hydrogen/xhigh)!"),
+            "got text: {saw_text_delta}"
+        );
+        assert_eq!(saw_confirmed_diff.len(), 1);
+        assert_eq!(saw_confirmed_diff[0].path, "src/main.rs");
+        assert!(saw_confirmed_diff[0].confirmed);
+        assert_eq!(saw_usage_metrics.context_used_tokens, Some(12800));
+        assert_eq!(saw_usage_metrics.context_window_tokens, Some(1_000_000));
+
+        // Switch session mode via `session/set_mode` and config via `UpdateThreadConfig`.
+        handle
+            .try_send(UiCommand::SetAgySessionMode {
+                thread_id: thread_id.clone(),
+                mode_id: "auto".into(),
+            })
+            .unwrap();
+        let mut switched_auto = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !switched_auto {
+            if let CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+                && mode_id == "auto"
+            {
+                switched_auto = true;
+            }
+        }
+        assert!(switched_auto, "session/set_mode must emit SessionModeUpdated");
+
+        handle
+            .try_send(UiCommand::UpdateThreadConfig {
+                thread_id: thread_id.clone(),
+                model_id: Some("gemini-4-neon".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ThreadConfigUpdated {
+                thread_id: t,
+                model_id,
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+                && model_id.as_deref() == Some("gemini-4-neon")
+            {
+                break;
+            }
+        }
+
+        // Mid-turn concurrent steering (`WAIT_FOR_STEER` + `STEER:focus-now`).
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(thread_id.clone()),
+                content: "WAIT_FOR_STEER".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_initial_partial = false;
+        while Instant::now() < deadline && !saw_initial_partial {
+            if let CoreEvent::StreamTextDelta {
+                thread_id: t,
+                delta,
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && t == thread_id
+                && delta.contains("Initial partial")
+            {
+                saw_initial_partial = true;
+            }
+        }
+        assert!(saw_initial_partial);
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(thread_id.clone()),
+                content: "STEER:focus-now".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let mut steered_reply = String::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        steered_reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+        assert!(
+            steered_reply.contains("[steered:focus-now]"),
+            "concurrent steer must complete in-flight turn, got: {steered_reply}"
+        );
+
+        handle.shutdown();
+
+        // Verify Job Object 1 drained completely to zero surviving PIDs (including grandchild).
+        {
+            let jobs = spawned_jobs.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert!(
+                jobs[0].alive_pids().unwrap().is_empty(),
+                "first agy Job Object must have 0 survivors after shutdown"
+            );
+        }
+
+        // Session 2: cold restart on the same SQLite DB -> `session/load` with original native_sid.
+        let handle2 = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            None,
+            Some(make_agy_factory(
+                agy_dir.clone(),
+                workspace.clone(),
+                Arc::clone(&spawned_jobs),
+            )),
+        );
+        let mut guard2 = EventSeqGuard::new();
+        handle2
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "冷续原会话校验".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut resumed_reply = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match wait_event(&handle2, &mut guard2).event {
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        resumed_reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+        assert!(
+            resumed_reply.contains(&format!("AGY_ECHO({native_sid}): 冷续原会话校验")),
+            "cold resume must load exact original native_session_id, got: {resumed_reply}"
+        );
+
+        handle2.shutdown();
+        {
+            let jobs = spawned_jobs.lock().unwrap();
+            assert_eq!(jobs.len(), 2);
+            assert!(jobs[1].alive_pids().unwrap().is_empty());
+        }
+
+        // Verify wire log recorded `session/new` once and `session/load` once with original sid.
+        let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+        let new_count = wire_log
+            .lines()
+            .filter(|l| l.contains("\"method\":\"session/new\""))
+            .count();
+        let load_count = wire_log
+            .lines()
+            .filter(|l| l.contains("\"method\":\"session/load\"") && l.contains(&native_sid))
+            .count();
+        assert_eq!(new_count, 1, "session/new should run only on initial turn");
+        assert_eq!(
+            load_count, 1,
+            "cold restart must call session/load with original native_session_id"
+        );
+
+        // Verify SQLite persisted title, no duplicated `[replayed history]`, and all distinct items.
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let meta = db
+            .get_thread_metadata(&thread_id, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.title, "ACP 投影验证会话");
+        assert_eq!(meta.native_session_id.as_deref(), Some(native_sid.as_str()));
+        let tail = db.load_transcript_tail(&thread_id, 60).unwrap();
+        let leaked_replay = tail.items.iter().any(|s| match &s.item {
+            TranscriptItem::AssistantMessage { content, .. } => {
+                content.contains("[replayed history]")
+            }
+            _ => false,
+        });
+        assert!(
+            !leaked_replay,
+            "session/load history replay must be drained and never duplicated in SQLite"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_02_agy_permission_elicitation_single_reply_unknown_32601_and_reused_peer_id_cold_restart()
+    {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+        use crate::model::InteractionPayload;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m3-02-agy-bidir-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-agy-m3-02");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+        let agy_dir = dir.join("agy-state");
+        let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+        let make_agy_factory = |agy_dir: PathBuf, workspace: PathBuf| -> AgyClientFactory {
+            Arc::new(move |req: &AgySessionLaunchRequest| {
+                let (cfg, _) = create_fake_agy_launch_config(
+                    &agy_dir,
+                    req.cwd.as_deref().unwrap_or(&workspace),
+                    false,
+                );
+                AgyClient::spawn(&cfg)
+            })
+        };
+
+        let handle = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            None,
+            Some(make_agy_factory(agy_dir.clone(), workspace.clone())),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "PERMISSION_AND_ELICIT_AND_UNKNOWN".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut thread_id = String::new();
+        let mut saw_unknown_notice = false;
+        let mut first_perm_interaction_id = String::new();
+        let mut resolved_interactions = 0usize;
+        let mut final_reply = String::new();
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+                CoreEvent::TranscriptItemAppended {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::SystemNotice { content, .. } = item.item
+                        && content.contains("custom/unsupported_probe")
+                        && content.contains("-32601")
+                    {
+                        saw_unknown_notice = true;
+                    }
+                }
+                CoreEvent::InteractionRequested {
+                    updated_thread,
+                    item,
+                } if updated_thread.id == thread_id => {
+                    assert_eq!(updated_thread.state, ThreadRunState::NeedsAttention);
+                    assert_eq!(updated_thread.pending_interactions.len(), 1);
+                    if let TranscriptItem::Interaction { card, .. } = item.item {
+                        assert!(
+                            card.id.starts_with("agy-ui-"),
+                            "interaction_id must use globally unique agy-ui prefix, got {}",
+                            card.id
+                        );
+                        match card.payload {
+                            InteractionPayload::Approval(ref detail) => {
+                                assert_eq!(detail.command.as_deref(), Some("cargo check"));
+                                assert!(
+                                    detail
+                                        .reason
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .contains("Allow session (allow_session)"),
+                                    "permission card must preserve advertised options"
+                                );
+                                first_perm_interaction_id = card.id.clone();
+                                // Intentionally send DUPLICATE approval commands to prove atomic single reply!
+                                handle
+                                    .try_send(UiCommand::ResolveApproval {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: card.id.clone(),
+                                        approved: true,
+                                        note: None,
+                                    })
+                                    .unwrap();
+                                handle
+                                    .try_send(UiCommand::ResolveApproval {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: card.id,
+                                        approved: true,
+                                        note: None,
+                                    })
+                                    .unwrap();
+                            }
+                            InteractionPayload::Question(ref detail) => {
+                                if detail.multi_select {
+                                    handle
+                                        .try_send(UiCommand::ResolveQuestion {
+                                            thread_id: thread_id.clone(),
+                                            interaction_id: card.id,
+                                            selected_options: vec![
+                                                "opt-0".into(),
+                                                "opt-1".into(),
+                                            ],
+                                            free_text: None,
+                                        })
+                                        .unwrap();
+                                } else if !detail.options.is_empty() {
+                                    handle
+                                        .try_send(UiCommand::ResolveQuestion {
+                                            thread_id: thread_id.clone(),
+                                            interaction_id: card.id,
+                                            selected_options: vec!["opt-1".into()],
+                                            free_text: Some("custom-note".into()),
+                                        })
+                                        .unwrap();
+                                } else {
+                                    handle
+                                        .try_send(UiCommand::ResolveQuestion {
+                                            thread_id: thread_id.clone(),
+                                            interaction_id: card.id,
+                                            selected_options: Vec::new(),
+                                            free_text: Some("v1.5.30".into()),
+                                        })
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    }
+                }
+                CoreEvent::InteractionResolved { updated_thread, .. }
+                    if updated_thread.id == thread_id =>
+                {
+                    resolved_interactions += 1;
+                    assert_eq!(updated_thread.pending_interactions.len(), 0);
+                }
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        final_reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+
+        assert!(saw_unknown_notice, "unknown ACP request must leave transcript notice");
+        assert_eq!(
+            resolved_interactions, 4,
+            "permission + 3 elicitations must each resolve strictly once"
+        );
+        assert!(final_reply.contains("\"unknownCode\":-32601"), "got: {final_reply}");
+        assert!(final_reply.contains("\"optionId\":\"allow-once\""), "got: {final_reply}");
+        assert!(final_reply.contains("\"profile\":\"release\""), "got: {final_reply}");
+        assert!(
+            final_reply.contains("\"profile_other\":\"custom-note\""),
+            "got: {final_reply}"
+        );
+        assert!(
+            final_reply.contains("\"features\":[\"telemetry\",\"cache\"]"),
+            "got: {final_reply}"
+        );
+        assert!(final_reply.contains("\"tag\":\"v1.5.30\""), "got: {final_reply}");
+
+        // Verify wire log proves duplicate ResolveApproval produced strictly 1 reply for peer id 101!
+        let wire_log = std::fs::read_to_string(&log_path).expect("read wire log");
+        let id_101_replies: Vec<&str> = wire_log
+            .lines()
+            .filter(|l| l.contains("\"event\":\"client_reply_count\"") && l.contains("\"id\":101"))
+            .collect();
+        assert_eq!(
+            id_101_replies.len(),
+            1,
+            "peer request id 101 must receive strictly ONE wire reply despite duplicate clicks: {id_101_replies:?}"
+        );
+        assert!(id_101_replies[0].contains("\"count\":1"));
+
+        handle.shutdown();
+
+        // Cold restart on SAME SQLite DB and trigger `REUSED_PEER_ID_PERM` (reuses peer request id 101 & toolCallId call-1!).
+        let handle2 = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            None,
+            Some(make_agy_factory(agy_dir, workspace)),
+        );
+        let mut guard2 = EventSeqGuard::new();
+        handle2
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "REUSED_PEER_ID_PERM".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut second_perm_interaction_id = String::new();
+        let mut reused_reply = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match wait_event(&handle2, &mut guard2).event {
+                CoreEvent::InteractionRequested {
+                    updated_thread,
+                    item,
+                } if updated_thread.id == thread_id => {
+                    if let TranscriptItem::Interaction { card, .. } = item.item {
+                        second_perm_interaction_id = card.id.clone();
+                        handle2
+                            .try_send(UiCommand::ResolveApproval {
+                                thread_id: thread_id.clone(),
+                                interaction_id: card.id,
+                                approved: false,
+                                note: Some("deny on restart".into()),
+                            })
+                            .unwrap();
+                    }
+                }
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        reused_reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+
+        assert!(!second_perm_interaction_id.is_empty());
+        assert_ne!(
+            first_perm_interaction_id, second_perm_interaction_id,
+            "cold restart with reused peer request ID 101 must allocate a distinct global interaction_id"
+        );
+        assert!(
+            reused_reply.contains("\"optionId\":\"reject-once\""),
+            "rejected permission must write back reject_once optionId, got: {reused_reply}"
+        );
+
+        handle2.shutdown();
+
+        // Verify ALL 5 interaction cards coexist cleanly in SQLite without UNIQUE conflicts.
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let tail = db.load_transcript_tail(&thread_id, 60).unwrap();
+        let interaction_ids: Vec<&str> = tail
+            .items
+            .iter()
+            .filter_map(|s| match &s.item {
+                TranscriptItem::Interaction { card, .. } => Some(card.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(interaction_ids.len(), 5, "all 5 interaction cards must survive cold restart");
+        assert!(interaction_ids.contains(&first_perm_interaction_id.as_str()));
+        assert!(interaction_ids.contains(&second_perm_interaction_id.as_str()));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexistence() {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+        use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m3-coexist-settle-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-three-harness");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+        let pi_dir = dir.join("pi-state");
+        let agy_dir = dir.join("agy-state");
+        let (_, agy_log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+        // Codex mock factory (in-memory std::io::pipe)
+        let codex_factory: CodexClientFactory = Arc::new(move || {
+            use std::io::{BufRead as _, BufReader, Write as _};
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(c2s_read);
+                let mut writer = s2c_write;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let v: serde_json::Value = match serde_json::from_str(line.trim()) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            line.clear();
+                            continue;
+                        }
+                    };
+                    let id = v.get("id").cloned();
+                    let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let resp = serde_json::json!({"id": id, "result": {"userAgent": "codex-mock"}});
+                            let _ = writeln!(writer, "{resp}");
+                        }
+                        "thread/start" => {
+                            let resp = serde_json::json!({"id": id, "result": {"thread": {"id": "codex-coexist-1"}}});
+                            let _ = writeln!(writer, "{resp}");
+                        }
+                        "turn/start" => {
+                            let resp = serde_json::json!({"id": id, "result": {"turn": {"id": "turn-c1", "status": "inProgress"}}});
+                            let _ = writeln!(writer, "{resp}");
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                serde_json::json!({"method": "turn/started", "params": {"threadId": "codex-coexist-1", "turn": {"id": "turn-c1"}}})
+                            );
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                serde_json::json!({
+                                    "method": "item/completed",
+                                    "params": {
+                                        "threadId": "codex-coexist-1",
+                                        "turnId": "turn-c1",
+                                        "item": {"id": "msg-c1", "type": "agentMessage", "text": "CODEX_COEXIST_OK"}
+                                    }
+                                })
+                            );
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                serde_json::json!({"method": "turn/completed", "params": {"threadId": "codex-coexist-1", "turn": {"id": "turn-c1", "status": "completed"}}})
+                            );
+                        }
+                        _ => {}
+                    }
+                    let _ = writer.flush();
+                    line.clear();
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let pi_dir_c = pi_dir.clone();
+        let ws_pi = workspace.clone();
+        let pi_factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+            let (cfg, _) = create_fake_pi_launch_config(
+                &pi_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_pi),
+                req.session_file.as_deref(),
+                false,
+            );
+            PiClient::spawn(&cfg)
+        });
+
+        let agy_dir_c = agy_dir.clone();
+        let ws_agy = workspace.clone();
+        let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_agy),
+                false,
+            );
+            AgyClient::spawn(&cfg)
+        });
+
+        let handle = CoreRuntime::spawn_file_with_all_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            Some(codex_factory),
+            Some(pi_factory),
+            Some(agy_factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        let mut store = WorkbenchStore::empty_for_persistence();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, projects } => {
+                let id = project.id.clone();
+                store.apply_workspace_opened(project, projects);
+                id
+            }
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        // 1. Verify Codex + Pi + agy coexistence in one runtime & store!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "codex ping".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let mut codex_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } if thread.harness == HarnessKind::Codex => {
+                    codex_tid = thread.id;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if thread_id == codex_tid => break,
+                _ => {}
+            }
+        }
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "pi ping".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let mut pi_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } if thread.harness == HarnessKind::Pi => {
+                    pi_tid = thread.id;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if thread_id == pi_tid => break,
+                _ => {}
+            }
+        }
+
+        // Verify store switches cleanly between all 3 Harnesses and exposes each Harness's model scope.
+        store.set_new_thread_harness(HarnessKind::Agy);
+        assert_eq!(store.active_harness(), HarnessKind::Agy);
+        assert!(
+            store
+                .active_available_models()
+                .iter()
+                .all(|m| m.harness == HarnessKind::Agy)
+        );
+        store.set_new_thread_harness(HarnessKind::Pi);
+        assert_eq!(store.active_harness(), HarnessKind::Pi);
+        store.set_new_thread_harness(HarnessKind::Codex);
+        assert_eq!(store.active_harness(), HarnessKind::Codex);
+
+        // 2. agy `HOLD_PENDING_FOR_CANCEL` -> `StopTurn` must send `session/cancel`, settle card,
+        //    zero inbox count, and allow an immediate follow-up turn to complete cleanly.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "HOLD_PENDING_FOR_CANCEL".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut agy_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } if thread.harness == HarnessKind::Agy => {
+                    agy_tid = thread.id;
+                }
+                CoreEvent::InteractionRequested { updated_thread, .. }
+                    if updated_thread.id == agy_tid =>
+                {
+                    assert_eq!(updated_thread.pending_interactions.len(), 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: agy_tid.clone(),
+            })
+            .unwrap();
+        let mut saw_settled_on_stop = false;
+        let mut saw_turn_stopped = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !(saw_settled_on_stop && saw_turn_stopped) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InteractionResolved {
+                    updated_thread,
+                    resolution,
+                    ..
+                } if updated_thread.id == agy_tid => {
+                    assert!(matches!(resolution, InteractionResolution::Settled { .. }));
+                    assert_eq!(updated_thread.pending_interactions.len(), 0);
+                    saw_settled_on_stop = true;
+                }
+                CoreEvent::TurnStopped { updated_thread, .. } if updated_thread.id == agy_tid => {
+                    assert_eq!(updated_thread.state, ThreadRunState::Idle);
+                    assert_eq!(updated_thread.pending_interactions.len(), 0);
+                    saw_turn_stopped = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_settled_on_stop && saw_turn_stopped);
+
+        // Follow-up turn on the same agy thread after StopTurn must succeed cleanly!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(agy_tid.clone()),
+                content: "取消后新回合验证".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let mut followup_reply = String::new();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == agy_tid => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        followup_reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == agy_tid => break,
+                _ => {}
+            }
+        }
+        assert!(
+            followup_reply.contains("取消后新回合验证"),
+            "follow-up turn after StopTurn must succeed, got: {followup_reply}"
+        );
+
+        // 3. agy `CRASH_WHILE_PENDING` -> unexpected process exit must auto-settle pending
+        //    permission card, zero inbox count, write audit notice, and leave Codex & Pi untouched!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(agy_tid.clone()),
+                content: "CRASH_WHILE_PENDING".into(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+
+        let mut saw_crash_pending = false;
+        let mut saw_crash_settled = false;
+        let mut saw_crash_notice = false;
+        let mut saw_crash_idle = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline
+            && !(saw_crash_pending && saw_crash_settled && saw_crash_notice && saw_crash_idle)
+        {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InteractionRequested { updated_thread, .. }
+                    if updated_thread.id == agy_tid =>
+                {
+                    assert_eq!(updated_thread.pending_interactions.len(), 1);
+                    saw_crash_pending = true;
+                }
+                CoreEvent::InteractionResolved {
+                    updated_thread,
+                    resolution,
+                    ..
+                } if updated_thread.id == agy_tid => {
+                    assert!(matches!(resolution, InteractionResolution::Settled { .. }));
+                    assert_eq!(updated_thread.pending_interactions.len(), 0);
+                    saw_crash_settled = true;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Idle,
+                    ..
+                } if t == agy_tid && saw_crash_pending => {
+                    saw_crash_idle = true;
+                }
+                CoreEvent::TranscriptItemAppended {
+                    thread_id: t,
+                    item,
+                } if t == agy_tid => {
+                    if let TranscriptItem::SystemNotice { content, .. } = item.item
+                        && content.contains("agy ACP 进程已退出")
+                        && content.contains("自动结清")
+                    {
+                        saw_crash_notice = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_crash_pending && saw_crash_settled && saw_crash_notice && saw_crash_idle,
+            "crash auto-settle incomplete: pending={saw_crash_pending} settled={saw_crash_settled} notice={saw_crash_notice} idle={saw_crash_idle}"
+        );
+
+        // Prove coexisting Codex and Pi threads remain healthy & unaffected after agy crash!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(pi_tid.clone()),
+                content: "pi still alive after agy crash".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let mut pi_after_crash_ok = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !pi_after_crash_ok {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&handle, &mut guard).event
+                && t == pi_tid
+            {
+                pi_after_crash_ok = true;
+            }
+        }
+        assert!(
+            pi_after_crash_ok,
+            "coexisting Pi thread must stay alive after agy crash"
+        );
+
+        // Verify `session/cancel` hit wire log during StopTurn.
+        let wire_log = std::fs::read_to_string(&agy_log_path).expect("read agy wire log");
+        assert!(
+            wire_log.contains("\"event\":\"session_cancel\""),
+            "StopTurn must send ACP session/cancel notification on wire"
+        );
+
+        handle.shutdown();
+
+        // Confirm SQLite inbox pending count is strictly 0 across all threads.
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let inbox = db.search_threads("", true, 0, 50, unix_epoch_ms()).unwrap();
+        assert_eq!(
+            inbox.total_matches, 0,
+            "all pending interactions must be settled after StopTurn and agy crash"
+        );
+        let codex_meta = db
+            .get_thread_metadata(&codex_tid, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(codex_meta.state, ThreadRunState::Completed);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

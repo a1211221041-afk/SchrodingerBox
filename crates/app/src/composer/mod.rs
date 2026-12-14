@@ -135,7 +135,7 @@ pub fn render_composer_card(
     let model_label = props
         .selected_model
         .map(|m| m.label.as_str())
-        .unwrap_or("GPT-5.3 Codex");
+        .unwrap_or_else(|| props.active_harness.label());
     let model_open = props.open_menu == Some(ComposerPopupMenu::Model);
     let thinking_open = props.open_menu == Some(ComposerPopupMenu::Thinking);
     let shortcut_hint = if props.is_composing {

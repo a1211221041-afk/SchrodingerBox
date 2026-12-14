@@ -305,72 +305,77 @@ pub fn render_sidebar(
                         )
                         .child(inbox_count_pill(theme, pending_total, inbox_active)),
                 )
-                // Quick dual-Harness new-thread pills (`Codex` / `Pi`, M2-02)
+                // Quick three-Harness new-thread pills (`Codex` / `Pi` / `agy`, M3-01)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.))
-                        .children([HarnessKind::Codex, HarnessKind::Pi].into_iter().map(
-                            |target| {
-                                let is_active_new = store.active_thread_id.is_none()
-                                    && store.selected_new_thread_harness == target;
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "btn-sidebar-new-{}",
-                                        target.code()
-                                    )))
-                                    .flex_1()
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .rounded(theme.r_sm)
-                                    .cursor_pointer()
-                                    .bg(if is_active_new {
-                                        theme.accent_soft
-                                    } else {
-                                        theme.inset
-                                    })
-                                    .border_1()
-                                    .border_color(if is_active_new {
-                                        theme.brand.opacity(0.45)
-                                    } else {
-                                        theme.line
-                                    })
-                                    .hover(|s| s.bg(theme.hover))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_new_thread_with_harness(
-                                            None, target, window, cx,
-                                        );
-                                    }))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        svg()
-                                            .path(IconName::Plus.path())
-                                            .size(px(11.))
-                                            .text_color(if is_active_new {
-                                                theme.accent_ink
-                                            } else {
-                                                theme.text_faint
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(if is_active_new {
-                                                theme.accent_ink
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(format!("新建 {}", target.label())),
-                                    )
-                            },
-                        )),
+                        .gap(px(5.))
+                        .children(
+                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                                .into_iter()
+                                .map(|target| {
+                                    let is_active_new = store.active_thread_id.is_none()
+                                        && store.selected_new_thread_harness == target;
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-sidebar-new-{}",
+                                            target.code()
+                                        )))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .h(px(26.))
+                                        .px(px(6.))
+                                        .rounded(theme.r_sm)
+                                        .cursor_pointer()
+                                        .bg(if is_active_new {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.inset
+                                        })
+                                        .border_1()
+                                        .border_color(if is_active_new {
+                                            theme.brand.opacity(0.45)
+                                        } else {
+                                            theme.line
+                                        })
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_new_thread_with_harness(
+                                                None, target, window, cx,
+                                            );
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(3.))
+                                        .child(
+                                            svg()
+                                                .path(IconName::Plus.path())
+                                                .size(px(10.5))
+                                                .flex_shrink_0()
+                                                .text_color(if is_active_new {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.text_faint
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if is_active_new {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .truncate()
+                                                .child(target.label()),
+                                        )
+                                }),
+                        ),
                 ),
         )
         // Scrollable main body: Threads tree or Projects manager
@@ -751,22 +756,25 @@ fn render_thread_row(
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .child(
+                .child({
+                    let (badge_bg, badge_border, badge_fg) = match thread.harness {
+                        HarnessKind::Pi => {
+                            (theme.accent_soft, theme.brand.opacity(0.35), theme.accent_ink)
+                        }
+                        HarnessKind::Agy => (
+                            theme.good.opacity(0.14),
+                            theme.good.opacity(0.38),
+                            theme.good_ink,
+                        ),
+                        HarnessKind::Codex => (theme.inset, theme.line, theme.text_faint),
+                    };
                     div()
                         .px(px(4.))
                         .h(px(15.))
                         .rounded(theme.r_xs)
-                        .bg(if thread.harness == HarnessKind::Pi {
-                            theme.accent_soft
-                        } else {
-                            theme.inset
-                        })
+                        .bg(badge_bg)
                         .border_1()
-                        .border_color(if thread.harness == HarnessKind::Pi {
-                            theme.brand.opacity(0.35)
-                        } else {
-                            theme.line
-                        })
+                        .border_color(badge_border)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
@@ -774,14 +782,10 @@ fn render_thread_row(
                             div()
                                 .text_size(px(9.5))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if thread.harness == HarnessKind::Pi {
-                                    theme.accent_ink
-                                } else {
-                                    theme.text_faint
-                                })
+                                .text_color(badge_fg)
                                 .child(thread.harness.label()),
-                        ),
-                )
+                        )
+                })
                 .child(
                     div()
                         .flex_1()

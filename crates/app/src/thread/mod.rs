@@ -700,7 +700,15 @@ fn render_thread_header(
     let has_pending = active_thread.is_some_and(ThreadSummary::has_pending_interactions);
     let is_running = active_thread.is_some_and(|t| t.state.is_running());
     let harness_label = active_harness.label();
-    let is_pi = active_harness == HarnessKind::Pi;
+    let (badge_bg, badge_border, badge_fg) = match active_harness {
+        HarnessKind::Pi => (theme.accent_soft, theme.brand.opacity(0.4), theme.accent_ink),
+        HarnessKind::Agy => (
+            theme.good.opacity(0.14),
+            theme.good.opacity(0.4),
+            theme.good_ink,
+        ),
+        HarnessKind::Codex => (theme.raised, theme.line, theme.text_muted),
+    };
 
     div()
         .id("workbench-thread-header")
@@ -774,17 +782,9 @@ fn render_thread_header(
                         .px(px(7.))
                         .h(px(20.))
                         .rounded(theme.r_xs)
-                        .bg(if is_pi {
-                            theme.accent_soft
-                        } else {
-                            theme.raised
-                        })
+                        .bg(badge_bg)
                         .border_1()
-                        .border_color(if is_pi {
-                            theme.brand.opacity(0.4)
-                        } else {
-                            theme.line
-                        })
+                        .border_color(badge_border)
                         .flex()
                         .flex_row()
                         .items_center()
@@ -803,11 +803,7 @@ fn render_thread_header(
                             div()
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if is_pi {
-                                    theme.accent_ink
-                                } else {
-                                    theme.text_muted
-                                })
+                                .text_color(badge_fg)
                                 .child(harness_label.to_string()),
                         ),
                 ),
@@ -955,7 +951,7 @@ fn render_empty_state(
                                 .child("选择目标 Harness 与本地工作区，输入第一条任务开始新会话"),
                         ),
                 )
-                // Target Harness segmented pill selector (`Codex` / `Pi`, M2-02)
+                // Target Harness segmented pill selector (`Codex` / `Pi` / `agy`, M3-01)
                 .child(
                     div()
                         .p(px(3.))
@@ -967,8 +963,10 @@ fn render_empty_state(
                         .flex_row()
                         .items_center()
                         .gap(px(4.))
-                        .children([HarnessKind::Codex, HarnessKind::Pi].into_iter().map(
-                            |target| {
+                        .children(
+                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                                .into_iter()
+                                .map(|target| {
                                 let selected = active_harness == target;
                                 div()
                                     .id(SharedString::from(format!(
@@ -1017,8 +1015,8 @@ fn render_empty_state(
                                             })
                                             .child(target.label()),
                                     )
-                            },
-                        )),
+                                }),
+                        ),
                 )
                 // Local workspace selector pills
                 .child(

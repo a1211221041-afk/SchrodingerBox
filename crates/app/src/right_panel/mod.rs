@@ -791,8 +791,10 @@ fn render_idle_reclaim_card(
 ) -> impl IntoElement {
     let is_reclaiming = report.phase == ReclaimPhase::Reclaiming;
     let harness_running = match target_harness {
-        HarnessKind::Pi => report.process_running || report.alive_child_processes > 0,
-        _ => report.process_running || active_harness_processes > 0,
+        HarnessKind::Pi | HarnessKind::Agy => {
+            report.process_running || report.alive_child_processes > 0
+        }
+        HarnessKind::Codex => report.process_running || active_harness_processes > 0,
     };
     let (status_color, status_text_color, status_label) = match report.phase {
         ReclaimPhase::Reclaiming => (theme.caution, theme.caution_ink, "回收中"),
@@ -823,12 +825,22 @@ fn render_idle_reclaim_card(
                 "Pi 托管 {} 个子进程 · 支持空闲自动回收门禁与手动触发",
                 report.alive_child_processes
             ),
-            _ => format!("当前托管 {active_harness_processes} 个子进程，可随时检验安全门禁并手动回收"),
+            HarnessKind::Agy => format!(
+                "agy ACP 托管 {} 个子进程（后台保活与回收门禁将在 M3-04 启用）",
+                report.alive_child_processes
+            ),
+            HarnessKind::Codex => {
+                format!("当前托管 {active_harness_processes} 个子进程，可随时检验安全门禁并手动回收")
+            }
         }
     } else {
         match target_harness {
             HarnessKind::Pi => "零常驻 Pi 进程 · 空闲达阈值自动回收，发消息时冷续原会话".to_string(),
-            _ => "零常驻子进程 · 首次发送任务时按需冷启或恢复".to_string(),
+            HarnessKind::Agy => {
+                "零常驻 agy 进程 · 首次发送任务按需拉起 agy acp --stdio 或 session/load 冷续"
+                    .to_string()
+            }
+            HarnessKind::Codex => "零常驻子进程 · 首次发送任务时按需冷启或恢复".to_string(),
         }
     };
     let visible_blockers = report.blockers.iter().take(4).collect::<Vec<_>>();
@@ -945,7 +957,8 @@ fn render_idle_reclaim_card(
                                 } else {
                                     match target_harness {
                                         HarnessKind::Pi => "手动回收 Pi",
-                                        _ => "手动回收空闲进程",
+                                        HarnessKind::Agy => "刷新 agy 状态",
+                                        HarnessKind::Codex => "手动回收空闲进程",
                                     }
                                 }),
                         ),
