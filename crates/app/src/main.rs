@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod composer;
 mod layout;
 mod right_panel;
 mod sidebar;
 mod theme;
 mod thread;
+#[allow(clippy::collapsible_if)]
 mod window;
 
 use gpui::AppContext as _;
@@ -22,9 +24,13 @@ icon_assets!(
         Activity,
         ArrowUp,
         Bot,
+        Check,
+        CircleAlert,
         CircleCheck,
         FileText,
         Folder,
+        FolderOpen,
+        FolderPlus,
         GitCompare,
         Globe,
         Hand,
@@ -40,6 +46,8 @@ icon_assets!(
         Pencil,
         Plus,
         Search,
+        ShieldAlert,
+        Sparkles,
         Sun,
         Terminal,
         WindowClose,
@@ -64,7 +72,7 @@ fn main() {
         let launch_cfg = config.clone();
         cx.spawn(async move |cx| {
             cx.open_window(options, move |window, cx| {
-                let shell = cx.new(|_| WorkbenchShell::new(&launch_cfg));
+                let shell = cx.new(|cx| WorkbenchShell::new(&launch_cfg, window, cx));
                 cx.new(|cx| Root::new(shell, window, cx))
             })
             .await

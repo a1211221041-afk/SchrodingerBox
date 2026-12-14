@@ -4,4 +4,5 @@
 //! logic strictly decoupled from the GPUI presentation layer.
 
 pub mod layout;
+pub mod model;
 pub mod theme;

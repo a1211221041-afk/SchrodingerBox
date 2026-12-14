@@ -69,22 +69,8 @@ impl RightPanelTab {
     }
 }
 
-/// Active bottom capsule navigation item in the left sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SidebarNavSection {
-    #[default]
-    Threads,
-    Projects,
-}
-
-impl SidebarNavSection {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Threads => "线程",
-            Self::Projects => "项目",
-        }
-    }
-}
+/// Active bottom capsule navigation item in the left sidebar (unified with `model::SidebarNavTab`).
+pub use crate::model::SidebarNavTab as SidebarNavSection;
 
 /// Window frame chrome strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,6 +119,34 @@ pub struct LayoutMetrics {
     pub right_panel_resizable: bool,
     pub controls_slot: WindowControlsSlot,
     pub show_right_panel_close_x: bool,
+}
+
+/// Computes the maximum usable right-panel width for the current viewport and sidebar state,
+/// matching `compute_layout`'s effective cap (`min(70% viewport, remaining space after MAIN_MIN_WIDTH)`).
+pub fn max_right_panel_width(viewport_width: f32, sidebar_open: bool) -> f32 {
+    let vw = if viewport_width.is_finite() && viewport_width > 0.0 {
+        viewport_width
+    } else {
+        1280.0
+    };
+    let sidebar_width = if !sidebar_open {
+        0.0
+    } else if vw >= SIDEBAR_WIDE_BREAKPOINT {
+        SIDEBAR_WIDE_WIDTH
+    } else {
+        SIDEBAR_COMPACT_WIDTH
+    };
+    let inner_width = (vw - OUTER_GAP * 2.0).max(0.0);
+    let left_footprint = if sidebar_open {
+        sidebar_width + OUTER_GAP
+    } else {
+        0.0
+    };
+    let thread_and_right_space = (inner_width - left_footprint).max(0.0);
+    let cap_70 = RIGHT_PANEL_MIN_WIDTH.max((vw * RIGHT_PANEL_MAX_VIEWPORT_RATIO).floor());
+    let max_with_main_protected = (thread_and_right_space - MAIN_MIN_WIDTH - OUTER_GAP)
+        .max(RIGHT_PANEL_FLOOR_WIDTH);
+    cap_70.min(max_with_main_protected).round()
 }
 
 /// Clamps the user-desired right panel width to `[360, max(360, floor(viewport * 0.70))]`.
@@ -200,9 +214,8 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
         (0.0, false)
     } else {
         let clamped_desired = clamp_right_panel_desired_width(input.right_panel_desired_width, vw);
-        let max_with_main_protected = (thread_and_right_space - MAIN_MIN_WIDTH - OUTER_GAP)
-            .max(RIGHT_PANEL_FLOOR_WIDTH);
-        let effective = clamped_desired.min(max_with_main_protected).round();
+        let max_avail = max_right_panel_width(vw, sidebar_visible);
+        let effective = clamped_desired.min(max_avail).round();
         let resizable = thread_and_right_space >= MAIN_MIN_WIDTH + OUTER_GAP + RIGHT_PANEL_MIN_WIDTH;
         (effective, resizable)
     };
@@ -287,6 +300,19 @@ impl LayoutState {
 
     pub fn set_right_panel_width(&mut self, width: f32, viewport_width: f32) {
         self.right_panel_desired_width = clamp_right_panel_desired_width(width, viewport_width);
+    }
+
+    /// Updates right-panel width during live drag, clamping to the effective maximum available
+    /// width from `compute_layout` so dragging past the left bound never creates a retreat dead zone.
+    pub fn drag_right_panel_width(&mut self, width: f32, viewport_width: f32) {
+        let max_avail = max_right_panel_width(viewport_width, self.sidebar_open);
+        let min_avail = RIGHT_PANEL_MIN_WIDTH.min(max_avail);
+        let candidate = if width.is_finite() {
+            width
+        } else {
+            RIGHT_PANEL_DEFAULT_WIDTH
+        };
+        self.right_panel_desired_width = candidate.clamp(min_avail, max_avail).round();
     }
 
     pub fn set_right_panel_tab(&mut self, tab: RightPanelTab) {
@@ -417,5 +443,33 @@ mod tests {
         assert_eq!(m.sidebar_width, 288.0);
         assert_eq!(m.right_panel_width, 420.0);
         assert_eq!(m.main_width, 700.0);
+    }
+
+    #[test]
+    fn drag_right_panel_width_clamps_to_effective_max_without_retreat_dead_zone() {
+        let mut state = LayoutState::new(WindowChromeMode::Custom);
+        // 1440 viewport with 288 sidebar open: available max right width is 760 DIP
+        // (1440 - 16 outer - 288 sidebar - 8 gap - 360 main_min - 8 gap = 760).
+        let expected_max = 760.0;
+        assert_eq!(max_right_panel_width(1440.0, true), expected_max);
+
+        // Dragging far past the left limit clamps desired width directly to 760 (not 1008).
+        state.drag_right_panel_width(1200.0, 1440.0);
+        assert_eq!(state.right_panel_desired_width, expected_max);
+        assert_eq!(state.metrics(1440.0, 860.0).right_panel_width, expected_max);
+
+        // Pulling right by 10 DIP immediately shrinks without any dead zone.
+        state.drag_right_panel_width(expected_max - 10.0, 1440.0);
+        assert_eq!(state.right_panel_desired_width, expected_max - 10.0);
+        assert_eq!(
+            state.metrics(1440.0, 860.0).right_panel_width,
+            expected_max - 10.0
+        );
+
+        // Collapsing the sidebar raises the available cap up to 70% of viewport (1008 DIP).
+        state.toggle_sidebar();
+        assert_eq!(max_right_panel_width(1440.0, false), 1008.0);
+        state.drag_right_panel_width(1200.0, 1440.0);
+        assert_eq!(state.right_panel_desired_width, 1008.0);
     }
 }

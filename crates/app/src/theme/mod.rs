@@ -93,6 +93,7 @@ pub struct GpuiTheme {
     pub good: Hsla,
     pub good_ink: Hsla,
     pub caution: Hsla,
+    #[allow(dead_code)]
     pub caution_ink: Hsla,
     pub bad: Hsla,
 
@@ -214,6 +215,7 @@ impl GpuiTheme {
         Hsla::from(rgb(self.palette.category_color(category)))
     }
 
+    #[allow(dead_code)]
     pub fn category_tile_bg(&self, category: ToolCategory) -> Hsla {
         let alpha = match self.mode {
             ThemeMode::Light => 0.12,
@@ -233,13 +235,27 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
         .try_global::<GpuiTheme>()
         .map(|t| t.fonts.clone())
         .unwrap_or_else(|| FontConfig::detect(cx));
-    cx.set_global(GpuiTheme::new(mode, fonts));
+    let gpui_theme = GpuiTheme::new(mode, fonts);
+    let fg = gpui_theme.text;
+    let muted = gpui_theme.text_faint;
+    let brand = gpui_theme.brand;
+    let selection = gpui_theme.accent_soft;
+    let ui_font_family = gpui_theme.fonts.ui_font.family.clone();
+    cx.set_global(gpui_theme);
 
     let component_mode = match mode {
         ThemeMode::Dark => gpui_component::ThemeMode::Dark,
         ThemeMode::Light => gpui_component::ThemeMode::Light,
     };
     gpui_component::Theme::change(component_mode, None, cx);
+
+    let comp = gpui_component::Theme::global_mut(cx);
+    comp.colors.foreground = fg;
+    comp.colors.muted_foreground = muted;
+    comp.colors.caret = brand;
+    comp.colors.ring = brand;
+    comp.colors.selection = selection;
+    comp.font_family = ui_font_family;
 }
 
 #[cfg(test)]

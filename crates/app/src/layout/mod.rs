@@ -4,19 +4,21 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled,
-    Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, CursorStyle, Entity, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 use workbench_core::layout::{
-    LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab, SidebarNavSection,
+    LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
+use workbench_core::model::{SidebarNavTab, WorkbenchStore};
 use workbench_core::theme::ThemeMode;
 
 use crate::right_panel::render_right_panel;
-use crate::sidebar::render_sidebar;
+use crate::sidebar::{SidebarRenderProps, render_sidebar};
 use crate::theme::{GpuiTheme, apply_theme_mode};
-use crate::thread::render_thread_sheet;
+use crate::thread::{ThreadSheetProps, render_thread_sheet};
 use crate::window::LaunchConfig;
 
 const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
@@ -30,22 +32,87 @@ struct TabSlideAnim {
 pub struct WorkbenchShell {
     theme_mode: ThemeMode,
     layout: LayoutState,
+    store: WorkbenchStore,
+    search_input: Entity<InputState>,
+    workspace_path_input: Entity<InputState>,
+    composer_textarea: Entity<TextareaState>,
     resizing_right: bool,
     tab_anim: Option<TabSlideAnim>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl WorkbenchShell {
-    pub fn new(config: &LaunchConfig) -> Self {
+    pub fn new(config: &LaunchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut layout = LayoutState::new(config.chrome_mode);
         layout.sidebar_open = !config.sidebar_collapsed;
         layout.right_panel_override = config.right_panel_override;
         layout.right_panel_tab = config.initial_tab;
 
+        let store = WorkbenchStore::with_demo_data();
+
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("按标题搜索会话…")
+                .clean_on_escape()
+        });
+        let workspace_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r"输入本地路径，如 D:\Projects\demo")
+                .clean_on_escape()
+        });
+        let composer_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入任务或指令…")
+                .auto_grow(2, 6)
+                .submit_on_enter(true)
+        });
+
+        let subscriptions = vec![
+            cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = state.read(cx).value().to_string();
+                    this.store.set_search_query(query);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(
+                &workspace_path_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.submit_local_workspace(window, cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &composer_textarea,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let text = state.read(cx).value().to_string();
+                        let active_id = this.store.active_thread_id.clone();
+                        this.store.set_draft(active_id.as_deref(), text);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        this.submit_composer(window, cx);
+                    }
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    _ => {}
+                },
+            ),
+        ];
+
         Self {
             theme_mode: config.theme,
             layout,
+            store,
+            search_input,
+            workspace_path_input,
+            composer_textarea,
             resizing_right: false,
             tab_anim: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -79,11 +146,96 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub fn set_sidebar_nav(&mut self, nav: SidebarNavSection, cx: &mut Context<Self>) {
-        if self.layout.sidebar_nav != nav {
+    pub fn set_sidebar_nav(&mut self, nav: SidebarNavTab, cx: &mut Context<Self>) {
+        if self.store.nav_tab != nav {
+            self.store.set_nav_tab(nav);
             self.layout.set_sidebar_nav(nav);
             cx.notify();
         }
+    }
+
+    pub fn toggle_inbox_filter(&mut self, cx: &mut Context<Self>) {
+        self.store.toggle_inbox_filter();
+        self.layout.set_sidebar_nav(self.store.nav_tab);
+        cx.notify();
+    }
+
+    pub fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.set_search_query("");
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn clear_sidebar_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.clear_filters();
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn start_new_thread(
+        &mut self,
+        workspace_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.start_new_thread(workspace_id.as_deref());
+        self.layout.set_sidebar_nav(self.store.nav_tab);
+        self.sync_composer_from_store_draft(window, cx);
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn select_thread(
+        &mut self,
+        thread_id: String,
+        focus_interaction_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store
+            .select_thread(&thread_id, focus_interaction_id.as_deref())
+        {
+            self.sync_composer_from_store_draft(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn select_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        if self.store.select_workspace(&workspace_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn submit_local_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.workspace_path_input.read(cx).value().to_string();
+        if self.store.open_local_workspace(&raw).is_some() {
+            self.workspace_path_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.composer_textarea.read(cx).value().to_string();
+        if self.store.submit_message(&raw).is_some() {
+            self.layout.set_sidebar_nav(self.store.nav_tab);
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+            cx.notify();
+        }
+    }
+
+    fn sync_composer_from_store_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self
+            .store
+            .draft_for(self.store.active_thread_id.as_deref())
+            .to_string();
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
     }
 
     pub fn select_right_tab(
@@ -119,6 +271,27 @@ impl WorkbenchShell {
         }
     }
 
+    fn on_shell_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && event.keystroke.key.eq_ignore_ascii_case("k")
+        {
+            if !self.layout.sidebar_open {
+                self.layout.sidebar_open = true;
+            }
+            self.store.set_nav_tab(SidebarNavTab::Threads);
+            self.layout.set_sidebar_nav(SidebarNavTab::Threads);
+            self.search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        }
+    }
+
     fn on_resizer_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -145,8 +318,9 @@ impl WorkbenchShell {
         let vw = f32::from(window.viewport_size().width);
         let pointer_x = f32::from(event.position.x);
         // Right sheet sits `OUTER_GAP` inside the right window edge.
+        // Clamp against `compute_layout`'s effective maximum right width to prevent retreat dead zones.
         let desired_width = vw - OUTER_GAP - pointer_x;
-        self.layout.set_right_panel_width(desired_width, vw);
+        self.layout.drag_right_panel_width(desired_width, vw);
         cx.notify();
     }
 
@@ -186,6 +360,11 @@ impl Render for WorkbenchShell {
         let theme = cx.global::<GpuiTheme>().clone();
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
+        let can_send = !self.composer_textarea.read(cx).value().trim().is_empty();
+        let store_snapshot = self.store.clone();
+        let search_input = self.search_input.clone();
+        let workspace_path_input = self.workspace_path_input.clone();
+        let composer_textarea = self.composer_textarea.clone();
 
         div()
             .id("workbench-shell-root")
@@ -198,6 +377,7 @@ impl Render for WorkbenchShell {
             .flex_row()
             .overflow_hidden()
             .when(resizing, |el| el.cursor(CursorStyle::ResizeLeftRight))
+            .on_key_down(cx.listener(Self::on_shell_key_down))
             .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
@@ -205,20 +385,30 @@ impl Render for WorkbenchShell {
             .when(metrics.sidebar_visible, |root| {
                 root.child(render_sidebar(
                     &theme,
-                    metrics.sidebar_width,
-                    chrome_mode,
-                    self.layout.sidebar_nav,
+                    SidebarRenderProps {
+                        width: metrics.sidebar_width,
+                        chrome_mode,
+                        store: &store_snapshot,
+                        search_input: &search_input,
+                        workspace_path_input: &workspace_path_input,
+                    },
+                    window,
                     cx,
                 ))
                 .child(div().w(px(metrics.outer_gap)).h_full().flex_shrink_0())
             })
-            // Center conversation paper sheet
+            // Center conversation paper sheet (empty state or active thread)
             .child(render_thread_sheet(
                 &theme,
-                &metrics,
-                chrome_mode,
-                vw,
-                vh,
+                ThreadSheetProps {
+                    metrics: &metrics,
+                    chrome_mode,
+                    store: &store_snapshot,
+                    composer: &composer_textarea,
+                    can_send,
+                    viewport_width: vw,
+                    viewport_height: vh,
+                },
                 window,
                 cx,
             ))
