@@ -1,13 +1,30 @@
 //! Deterministic zero-process M0 replay fixtures, 60 token/s streaming generator,
 //! and frame-time / delta-to-paint latency statistics (M0-12).
 
-use crate::model::{ThreadRunState, TranscriptItem, WorkbenchStore};
+use std::path::Path;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    DiffHunk, HarnessKind, PayloadBlobKind, ThinkingLevel, ThreadRunState, ThreadSummary,
+    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TurnMetrics, UnifiedDiffFile,
+    WorkbenchStore, WorkspaceProject,
+};
 use crate::process::ProcessMemorySample;
+use crate::store::{StoreError, WorkbenchDb, unix_epoch_ms};
+use crate::theme::ToolCategory;
 
 /// Target token streaming rate for M0 red-team validation (`prototype-plan.md §4`).
 pub const DEFAULT_REPLAY_TOKENS_PER_SEC: u32 = 60;
 /// Default token count for automated 60 token/s streaming benchmarks (~3.0 seconds).
 pub const DEFAULT_BENCH_TOKEN_COUNT: usize = 180;
+/// Default thread count for M1-10 long-history memory stress benchmark (`prototype-plan.md §4`).
+pub const DEFAULT_STRESS_THREAD_COUNT: usize = 50;
+/// Default transcript items per thread for M1-10 stress benchmark (50 × 2,000 = 100,000 items).
+pub const DEFAULT_STRESS_ITEMS_PER_THREAD: usize = 2000;
+/// Minimum byte length required for each offloaded large unified Diff blob in `payload_blobs`.
+pub const STRESS_LARGE_DIFF_MIN_BYTES: usize = 16 * 1024;
 
 /// Deterministic zero-Harness replay scenarios covering every M0 visual & functional state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -395,6 +412,373 @@ pub fn scenario_has_running_active_thread(scenario: ReplayScenario) -> bool {
     )
 }
 
+/// Summary emitted after generating an M1-10 SQLite stress dataset (default 50 × 2,000 = 100,000 items).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StressDbReport {
+    pub db_path: String,
+    pub workspace_count: usize,
+    pub thread_count: usize,
+    pub items_per_thread: usize,
+    pub total_transcript_items: usize,
+    pub large_diff_blob_count: usize,
+    pub min_large_diff_blob_bytes: usize,
+    pub generation_ms: u64,
+    pub db_file_size_bytes: u64,
+}
+
+impl StressDbReport {
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Complete real-process telemetry report emitted by `workbench.exe --stress-m1-out` (`M1-10`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct M1StressBenchReport {
+    pub db_path: String,
+    pub stress_generated_inline: bool,
+    pub thread_count: usize,
+    pub total_transcript_items: usize,
+    pub initial_resident_transcript_threads: usize,
+    pub threads_switched: usize,
+    pub diffs_expanded: usize,
+    pub diff_blob_bytes_loaded: Vec<usize>,
+    pub max_resident_transcript_threads: usize,
+    pub final_resident_transcript_threads: usize,
+    pub final_cached_payload_slices: usize,
+    pub reclaim_phase: String,
+    pub reclaim_message: String,
+    pub job_alive_child_processes: usize,
+    pub settle_secs: u64,
+    pub target_idle_private_ws_mib: f64,
+    pub cold_start_memory: ProcessMemorySample,
+    pub peak_memory: ProcessMemorySample,
+    pub settled_memory: ProcessMemorySample,
+    pub cold_start_private_ws_mib: f64,
+    pub peak_private_ws_mib: f64,
+    pub settled_private_ws_mib: f64,
+    pub within_100_mib_target: bool,
+    pub job_zero_children_verified: bool,
+}
+
+impl M1StressBenchReport {
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Generates a deterministic SQLite stress database at `db_path` with `thread_count` sessions
+/// × `items_per_thread` transcript items (default 50 × 2,000 = 100,000 rows) in a single
+/// transaction, including multiple >16 KiB multi-file unified Diffs offloaded to `payload_blobs`.
+pub fn generate_stress_sqlite_db(
+    db_path: &Path,
+    thread_count: usize,
+    items_per_thread: usize,
+) -> Result<StressDbReport, StoreError> {
+    if thread_count == 0 || items_per_thread == 0 {
+        return Err(StoreError::InvalidInput(
+            "thread_count and items_per_thread must both be >= 1".into(),
+        ));
+    }
+
+    let started_at = Instant::now();
+    // Ensure fresh deterministic DB without stale WAL/SHM remnants.
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = if suffix.is_empty() {
+            db_path.to_path_buf()
+        } else {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            std::path::PathBuf::from(os)
+        };
+        if candidate.exists() {
+            let _ = std::fs::remove_file(&candidate);
+        }
+    }
+
+    let mut db = WorkbenchDb::open(db_path)?;
+    let now_ms = unix_epoch_ms();
+    let workspace_specs = [
+        ("ws-stress-01", r"D:\WorkSpace\Stress\gpui-workbench-core"),
+        ("ws-stress-02", r"D:\WorkSpace\Stress\codex-protocol-engine"),
+        ("ws-stress-03", r"D:\WorkSpace\Stress\sqlite-blob-paginator"),
+        ("ws-stress-04", r"D:\WorkSpace\Stress\windows-job-supervisor"),
+        ("ws-stress-05", r"D:\WorkSpace\Stress\diff-renderer-lab"),
+    ];
+    let projects: Vec<(WorkspaceProject, i64)> = workspace_specs
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, path))| {
+            (
+                WorkspaceProject::from_local_path(*id, path),
+                now_ms - (idx as i64) * 60_000,
+            )
+        })
+        .collect();
+
+    let mut threads = Vec::with_capacity(thread_count);
+    for t_idx in 0..thread_count {
+        let ws = &projects[t_idx % projects.len()].0;
+        let updated_at_ms = now_ms - (t_idx as i64) * 30_000;
+        threads.push(ThreadSummary {
+            id: format!("thr-stress-{:03}", t_idx + 1),
+            workspace_id: ws.id.clone(),
+            title: format!("压测会话 #{:02} · 长历史分页与大 Diff 内存回收验证", t_idx + 1),
+            harness: HarnessKind::Codex,
+            native_session_id: Some(format!("codex-stress-session-{:03}", t_idx + 1)),
+            model_id: Some("gpt-6-luna".to_string()),
+            thinking_level: Some(ThinkingLevel::High),
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".to_string(),
+            updated_at_ms,
+            turn_metrics: TurnMetrics {
+                elapsed_secs: Some(18 + (t_idx as u64 % 25)),
+                context_used_tokens: Some(42_000 + (t_idx as u64) * 512),
+                context_window_tokens: Some(200_000),
+            },
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: items_per_thread,
+            earliest_loaded_seq: None,
+            has_older_history: true,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+        });
+    }
+
+    let mut large_diff_blob_count = 0usize;
+    let mut min_large_diff_blob_bytes = usize::MAX;
+    let tail_diff_seq = items_per_thread.saturating_sub(2).max(1);
+    let mid_diff_seq = (items_per_thread >= 200).then_some(items_per_thread / 2);
+
+    db.bulk_seed_stress_dataset(&projects, &threads, |writer, t_idx, thread| {
+        let base_ts = thread.updated_at_ms - (items_per_thread as i64) * 100;
+        let tail_diff_raw = build_large_stress_unified_diff(t_idx, "tail");
+        let tail_diff_files = UnifiedDiffFile::parse_multi_file_unified_diff(&tail_diff_raw, true);
+        let tail_preview_files = build_compact_diff_preview(&tail_diff_files);
+
+        for seq in 1..=items_per_thread {
+            let item_ts = base_ts + (seq as i64) * 100;
+            if seq == tail_diff_seq {
+                let item_id = format!("stress-diff-tail-{:03}", t_idx + 1);
+                let tool = TranscriptItem::tool_call(ToolCallRecord {
+                    id: item_id.clone(),
+                    category: ToolCategory::Edit,
+                    tool_name: "edit".to_string(),
+                    summary: format!(
+                        "重构压测模块 #{:02}（多文件大 Diff · {:.1} KiB，展开按需加载）",
+                        t_idx + 1,
+                        (tail_diff_raw.len() as f64) / 1024.0
+                    ),
+                    status: ToolStatus::Succeeded,
+                    line_count: None,
+                    duration_ms: Some(340),
+                    payload: ToolPayload::Diff {
+                        files: tail_preview_files.clone(),
+                    },
+                    expanded: false,
+                });
+                writer.insert_item(&thread.id, seq as i64, &tool, item_ts)?;
+                writer.insert_blob(
+                    &item_id,
+                    &thread.id,
+                    PayloadBlobKind::UnifiedDiff,
+                    &tail_diff_raw,
+                    item_ts,
+                )?;
+                large_diff_blob_count += 1;
+                min_large_diff_blob_bytes = min_large_diff_blob_bytes.min(tail_diff_raw.len());
+                continue;
+            }
+
+            if mid_diff_seq == Some(seq) {
+                let mid_diff_raw = build_large_stress_unified_diff(t_idx, "mid");
+                let mid_diff_files =
+                    UnifiedDiffFile::parse_multi_file_unified_diff(&mid_diff_raw, true);
+                let mid_preview_files = build_compact_diff_preview(&mid_diff_files);
+                let item_id = format!("stress-diff-mid-{:03}", t_idx + 1);
+                let tool = TranscriptItem::tool_call(ToolCallRecord {
+                    id: item_id.clone(),
+                    category: ToolCategory::Edit,
+                    tool_name: "edit".to_string(),
+                    summary: format!(
+                        "历史大补丁 #{:02}（{:.1} KiB，已外置 payload_blobs）",
+                        t_idx + 1,
+                        (mid_diff_raw.len() as f64) / 1024.0
+                    ),
+                    status: ToolStatus::Succeeded,
+                    line_count: None,
+                    duration_ms: Some(410),
+                    payload: ToolPayload::Diff {
+                        files: mid_preview_files,
+                    },
+                    expanded: false,
+                });
+                writer.insert_item(&thread.id, seq as i64, &tool, item_ts)?;
+                writer.insert_blob(
+                    &item_id,
+                    &thread.id,
+                    PayloadBlobKind::UnifiedDiff,
+                    &mid_diff_raw,
+                    item_ts,
+                )?;
+                large_diff_blob_count += 1;
+                min_large_diff_blob_bytes = min_large_diff_blob_bytes.min(mid_diff_raw.len());
+                continue;
+            }
+
+            let item = match seq % 4 {
+                1 => TranscriptItem::user(
+                    format!("s-{:03}-u-{seq}", t_idx + 1),
+                    format!(
+                        "请核对会话 #{:02} 第 {seq} 轮的虚拟化滚动锚点、SQLite 分页与缓存回收指标。",
+                        t_idx + 1
+                    ),
+                    "14:00",
+                ),
+                2 => TranscriptItem::tool_call(ToolCallRecord {
+                    id: format!("s-{:03}-t-{seq}", t_idx + 1),
+                    category: if seq % 8 == 2 {
+                        ToolCategory::Read
+                    } else {
+                        ToolCategory::Exec
+                    },
+                    tool_name: if seq % 8 == 2 {
+                        "read".to_string()
+                    } else {
+                        "bash".to_string()
+                    },
+                    summary: format!("检查模块 #{:02} · 步骤 #{seq}", t_idx + 1),
+                    status: ToolStatus::Succeeded,
+                    line_count: Some(48),
+                    duration_ms: Some(85),
+                    payload: if seq % 8 == 2 {
+                        ToolPayload::ReadResult {
+                            path: format!("crates/core/src/module_{:02}.rs", t_idx + 1),
+                            line_range: Some("L1-L48".to_string()),
+                            preview: format!(
+                                "pub fn check_step_{seq}() -> bool {{ true }} // thread {:02}",
+                                t_idx + 1
+                            ),
+                        }
+                    } else {
+                        ToolPayload::Command {
+                            command: format!("cargo test -p workbench-core step_{seq}"),
+                            output: format!("test step_{seq} ... ok (0.01s)"),
+                            exit_code: Some(0),
+                            cwd: Some(r"D:\WorkSpace\Stress\gpui-workbench-core".to_string()),
+                        }
+                    },
+                    expanded: false,
+                }),
+                3 => TranscriptItem::assistant(
+                    format!("s-{:03}-a-{seq}", t_idx + 1),
+                    format!(
+                        "已完成第 **{seq}** 轮核验（会话 #{:02}）：`evict_inactive_thread_caches` 仅保留当前活跃线程尾页，其余历史与大 Diff 保持按需读取。",
+                        t_idx + 1
+                    ),
+                    "14:01",
+                    false,
+                ),
+                _ => TranscriptItem::assistant(
+                    format!("s-{:03}-c-{seq}", t_idx + 1),
+                    format!(
+                        "```rust\npub const STRESS_THREAD_{}_STEP_{seq}: usize = {seq};\n```",
+                        t_idx + 1
+                    ),
+                    "14:02",
+                    false,
+                ),
+            };
+            writer.insert_item(&thread.id, seq as i64, &item, item_ts)?;
+        }
+        Ok(())
+    })?;
+
+    drop(db);
+    let db_file_size_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    if min_large_diff_blob_bytes == usize::MAX {
+        min_large_diff_blob_bytes = 0;
+    }
+
+    Ok(StressDbReport {
+        db_path: db_path.to_string_lossy().replace('\\', "/"),
+        workspace_count: projects.len(),
+        thread_count,
+        items_per_thread,
+        total_transcript_items: thread_count.saturating_mul(items_per_thread),
+        large_diff_blob_count,
+        min_large_diff_blob_bytes,
+        generation_ms: started_at.elapsed().as_millis() as u64,
+        db_file_size_bytes,
+    })
+}
+
+fn build_large_stress_unified_diff(thread_idx: usize, tag: &str) -> String {
+    let mut out = String::with_capacity(24 * 1024);
+    for file_idx in 0..2 {
+        let rel_path = format!(
+            "crates/core/src/stress_{tag}_t{:03}_f{}.rs",
+            thread_idx + 1,
+            file_idx + 1
+        );
+        out.push_str(&format!("diff --git a/{rel_path} b/{rel_path}\n"));
+        out.push_str(&format!("--- a/{rel_path}\n"));
+        out.push_str(&format!("+++ b/{rel_path}\n"));
+        let line_pairs = 68usize;
+        let old_lines = line_pairs * 2 + 1;
+        let new_lines = line_pairs * 2 + 1;
+        out.push_str(&format!(
+            "@@ -1,{old_lines} +1,{new_lines} @@ impl StressCacheEvictionT{:03}F{} {{\n",
+            thread_idx + 1,
+            file_idx + 1
+        ));
+        out.push_str(" pub fn verify_eviction_and_blob_slice_budget(limit: usize) -> usize {\n");
+        for i in 0..line_pairs {
+            out.push_str(&format!(
+                "-    let legacy_slot_{i:03} = cached_resident_bytes(thread_{:03}, file_{}, {i}); // before eviction\n",
+                thread_idx + 1,
+                file_idx + 1
+            ));
+            out.push_str(&format!(
+                "+    let paged_slot_{i:03} = read_payload_slice_on_demand(thread_{:03}, file_{}, {i}, limit);\n",
+                thread_idx + 1,
+                file_idx + 1
+            ));
+        }
+        out.push_str(" }\n");
+    }
+    debug_assert!(
+        out.len() > STRESS_LARGE_DIFF_MIN_BYTES,
+        "generated stress diff must exceed 16 KiB, got {} bytes",
+        out.len()
+    );
+    out
+}
+
+fn build_compact_diff_preview(files: &[UnifiedDiffFile]) -> Vec<UnifiedDiffFile> {
+    files
+        .iter()
+        .map(|f| UnifiedDiffFile {
+            path: f.path.clone(),
+            hunks: f
+                .hunks
+                .iter()
+                .take(1)
+                .map(|h| DiffHunk {
+                    header: h.header.clone(),
+                    lines: h.lines.iter().take(8).cloned().collect(),
+                })
+                .collect(),
+            additions: f.additions,
+            deletions: f.deletions,
+            confirmed: f.confirmed,
+        })
+        .collect()
+}
+
 fn indent_json(json: &str, spaces: usize) -> String {
     let prefix = " ".repeat(spaces);
     let mut lines = json.lines();
@@ -524,5 +908,158 @@ mod tests {
         assert!(json.contains("\"scenario\": \"running\""));
         assert!(json.contains("\"p50_ms\": 20.000"));
         assert!(json.contains("\"memory_peak_private_ws_mib\": 52.00"));
+    }
+
+    #[test]
+    fn generate_stress_sqlite_db_creates_50x2000_dataset_with_large_diffs_and_evicts_caches_on_switch()
+    {
+        use crate::model::{
+            DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, PayloadSliceRange,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m110-stress-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("stress-50x2000.db");
+
+        let report = generate_stress_sqlite_db(
+            &db_path,
+            DEFAULT_STRESS_THREAD_COUNT,
+            DEFAULT_STRESS_ITEMS_PER_THREAD,
+        )
+        .expect("50x2000 stress DB generation succeeds");
+        assert_eq!(report.thread_count, 50);
+        assert_eq!(report.items_per_thread, 2000);
+        assert_eq!(report.total_transcript_items, 100_000);
+        assert!(
+            report.large_diff_blob_count >= 50,
+            "expected >= 50 large diff blobs, got {}",
+            report.large_diff_blob_count
+        );
+        assert!(
+            report.min_large_diff_blob_bytes > STRESS_LARGE_DIFF_MIN_BYTES,
+            "expected every large diff blob > 16 KiB, got {} bytes",
+            report.min_large_diff_blob_bytes
+        );
+        assert!(report.db_file_size_bytes > 0);
+
+        // Cold open via WorkbenchDb + WorkbenchStore -> zero transcripts resident initially.
+        let db = WorkbenchDb::open(&db_path).expect("reopen stress DB");
+        let snapshot = db
+            .load_initial_snapshot(DEFAULT_THREAD_SEARCH_PAGE_SIZE, unix_epoch_ms())
+            .expect("load initial snapshot");
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.apply_initial_snapshot(snapshot);
+        assert_eq!(store.threads.len(), 50);
+        assert_eq!(
+            store.threads.iter().filter(|t| t.transcript_loaded).count(),
+            0
+        );
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .map(|t| t.total_transcript_items)
+                .sum::<usize>(),
+            100_000
+        );
+
+        // Switch 10 threads & expand 5 large Diffs (>16 KiB from payload_blobs), verifying cache eviction.
+        let targets: Vec<String> = store.threads.iter().take(10).map(|t| t.id.clone()).collect();
+        let mut diffs_expanded = 0usize;
+        for (idx, tid) in targets.iter().enumerate() {
+            assert!(store.select_thread(tid, None));
+            if idx > 0 {
+                let prev_tid = &targets[idx - 1];
+                let prev = store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == *prev_tid)
+                    .expect("previous thread summary kept");
+                assert!(
+                    !prev.transcript_loaded && prev.transcript.is_empty(),
+                    "select_thread must immediately evict previous thread's transcript cache"
+                );
+                assert!(
+                    store.payload_slices.is_empty(),
+                    "select_thread must evict previous thread's loaded Diff payload slices"
+                );
+            }
+            let meta = db
+                .get_thread_metadata(tid, unix_epoch_ms())
+                .unwrap()
+                .unwrap();
+            let tail = db
+                .load_transcript_tail(tid, DEFAULT_TRANSCRIPT_PAGE_SIZE)
+                .unwrap();
+            assert_eq!(tail.items.len(), DEFAULT_TRANSCRIPT_PAGE_SIZE);
+            assert!(tail.has_more);
+            assert!(
+                tail.payload_blobs
+                    .iter()
+                    .any(|b| b.kind == PayloadBlobKind::UnifiedDiff
+                        && b.byte_len > STRESS_LARGE_DIFF_MIN_BYTES),
+                "thread {tid} tail page must expose a >16 KiB UnifiedDiff blob meta"
+            );
+
+            let _ = store.apply_thread_tail_page(meta, tail, None);
+            assert_eq!(
+                store.threads.iter().filter(|t| t.transcript_loaded).count(),
+                1,
+                "at most 1 thread transcript may stay resident after thread switch"
+            );
+
+            if diffs_expanded < 5 {
+                let blob_item_id = store
+                    .payload_blob_metas
+                    .values()
+                    .find(|m| {
+                        m.thread_id == *tid
+                            && m.kind == PayloadBlobKind::UnifiedDiff
+                            && m.byte_len > STRESS_LARGE_DIFF_MIN_BYTES
+                    })
+                    .expect("large diff blob meta present")
+                    .item_id
+                    .clone();
+                let slice = db
+                    .read_payload_slice(
+                        &blob_item_id,
+                        PayloadSliceRange::Bytes {
+                            offset: 0,
+                            limit: 32 * 1024,
+                        },
+                    )
+                    .unwrap()
+                    .expect("read large diff blob slice");
+                assert!(slice.total_bytes > STRESS_LARGE_DIFF_MIN_BYTES);
+                assert!(store.apply_payload_slice(slice).is_some());
+
+                let active = store.active_thread().unwrap();
+                let expanded_tool = active
+                    .transcript
+                    .iter()
+                    .find_map(|it| match it {
+                        TranscriptItem::ToolCall(rec) if rec.id == blob_item_id => Some(rec),
+                        _ => None,
+                    })
+                    .expect("diff tool record present");
+                let (additions, deletions) = expanded_tool
+                    .diff_stats()
+                    .expect("parsed multi-file unified diff stats");
+                assert!(
+                    additions > 100 && deletions > 100,
+                    "expected >100 additions & deletions from >16 KiB diff, got +{additions} -{deletions}"
+                );
+                diffs_expanded += 1;
+            }
+        }
+        assert_eq!(diffs_expanded, 5);
+        // After switching through threads 5..10 (which did not load payload slices), earlier slices were evicted.
+        assert!(store.payload_slices.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

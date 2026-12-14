@@ -17,6 +17,7 @@ use gpui_kit_assets::IconName;
 use workbench_core::layout::{
     LayoutMetrics, THREAD_HEADER_HEIGHT, WindowChromeMode, WindowControlsSlot,
 };
+use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
     MarkdownBlock, ScrollAnchorState, ScrollCommand, SelectionBlockKey, StreamApplyResult,
     StreamDeltaBatcher, ThreadRunState, ThreadSummary, TranscriptItem, TranscriptSelection,
@@ -443,6 +444,8 @@ pub fn render_thread_sheet(
             ))
         })
         .when_some(active_thread, |sheet, thread| {
+            let disconnect_banner = store.disconnect_banner_for(&thread.id).cloned();
+            let active_tid = thread.id.clone();
             sheet
                 .child(render_thread_transcript_body(
                     theme,
@@ -467,6 +470,17 @@ pub fn render_thread_sheet(
                             div()
                                 .w_full()
                                 .max_w(px(760.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .when_some(disconnect_banner, |dock, banner| {
+                                    dock.child(render_disconnect_recovery_banner(
+                                        theme,
+                                        &active_tid,
+                                        &banner,
+                                        cx,
+                                    ))
+                                })
                                 .child(render_composer_card(
                                     theme,
                                     ComposerCardProps {
@@ -490,6 +504,174 @@ pub fn render_thread_sheet(
                         ),
                 )
         })
+}
+
+fn render_disconnect_recovery_banner(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    banner: &DisconnectBannerState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let (title, reason, prompt_text, primary_label, is_retry_prompt) = match banner {
+        DisconnectBannerState::PendingCheck {
+            prompt_text,
+            reason,
+            ..
+        } => (
+            "Codex 连接已断开 · 未自动重发",
+            reason.as_str(),
+            prompt_text.as_str(),
+            "核对并恢复",
+            false,
+        ),
+        DisconnectBannerState::RetryPrompt {
+            prompt_text,
+            reason,
+        } => (
+            "原生记录未包含本次回合 · 是否重试发送？",
+            reason.as_str(),
+            prompt_text.as_str(),
+            "重试发送",
+            true,
+        ),
+    };
+
+    let preview_line = prompt_text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(prompt_text)
+        .trim();
+    let mut preview_chars = preview_line.chars();
+    let preview: String = preview_chars.by_ref().take(68).collect();
+    let preview = if preview_chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    };
+
+    let primary_tid = thread_id.to_string();
+    let dismiss_tid = thread_id.to_string();
+
+    div()
+        .id("disconnect-recovery-banner")
+        .w_full()
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(theme.r_lg)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.caution.opacity(0.55))
+        .shadow(theme.sh_xs.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::CircleAlert.path())
+                                .size(px(14.))
+                                .text_color(theme.caution),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(title),
+                        ),
+                )
+                .when(!preview.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(format!("待确认提问：{preview}")),
+                    )
+                })
+                .when(!reason.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .truncate()
+                            .child(reason.to_string()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("btn-disconnect-recovery-primary")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(theme.r_md)
+                        .cursor_pointer()
+                        .bg(theme.brand)
+                        .hover(|s| s.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_retry_prompt {
+                                this.confirm_disconnect_retry(primary_tid.clone(), cx);
+                            } else {
+                                this.check_disconnect_recovery(primary_tid.clone(), cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.brand_fg)
+                                .child(primary_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-disconnect-recovery-dismiss")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(theme.r_md)
+                        .cursor_pointer()
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_disconnect_retry(dismiss_tid.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .text_color(theme.text_muted)
+                                .child("放弃"),
+                        ),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]

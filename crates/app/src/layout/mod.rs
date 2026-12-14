@@ -20,15 +20,18 @@ use workbench_core::command::{
 use workbench_core::layout::{
     LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
-use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
+use workbench_core::lifecycle::{DisconnectBannerState, ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    HarnessKind, InteractionPayload, PayloadSliceRange, SelectionBlockKey, SidebarNavTab,
-    StreamBatchFlush, ThinkingLevel, TranscriptItem, TranscriptSelection, WorkbenchStore,
-    decide_composer_enter_action,
+    HarnessKind, InteractionPayload, PayloadBlobKind, PayloadSliceRange, SelectionBlockKey,
+    SidebarNavTab, StreamBatchFlush, ThinkingLevel, TranscriptItem, TranscriptSelection,
+    WorkbenchStore, decide_composer_enter_action,
 };
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
-use workbench_core::replay::{ReplayBenchStats, ReplayScenario, StreamReplayGenerator};
+use workbench_core::replay::{
+    M1StressBenchReport, ReplayBenchStats, ReplayScenario, STRESS_LARGE_DIFF_MIN_BYTES,
+    StreamReplayGenerator,
+};
 use workbench_core::theme::ThemeMode;
 
 use crate::AutomationConfig;
@@ -95,6 +98,9 @@ pub struct WorkbenchShell {
     search_debounce_task: Option<Task<()>>,
     pending_history_anchor: Option<(String, Option<(String, f32)>)>,
     last_core_error: Option<String>,
+    initial_state_loaded: bool,
+    reclaim_reports_seen: u64,
+    memory_reports_seen: u64,
     search_input: Entity<InputState>,
     workspace_path_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
@@ -125,10 +131,11 @@ impl WorkbenchShell {
             .or_else(|| automation.scenario.default_right_panel_override());
         layout.right_panel_tab = config.initial_tab;
 
-        let (mut store, core_handle) = if let Some(db_path) = automation.resolved_db_path() {
+        let resolved_db_path = automation.resolved_db_path();
+        let (mut store, core_handle) = if let Some(ref db_path) = resolved_db_path {
             let runtime_cfg =
                 CoreRuntimeConfig::default().with_codex_auto(automation.codex_path.clone());
-            let handle = CoreRuntime::spawn_file(db_path, runtime_cfg);
+            let handle = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
@@ -267,8 +274,9 @@ impl WorkbenchShell {
             }
         }
 
-        let is_one_shot_automation =
-            automation.sample_memory_out.is_some() || automation.replay_bench_out.is_some();
+        let is_one_shot_automation = automation.sample_memory_out.is_some()
+            || automation.replay_bench_out.is_some()
+            || automation.stress_m1_out.is_some();
 
         let memory_poll_task = if is_one_shot_automation {
             None
@@ -319,6 +327,9 @@ impl WorkbenchShell {
             search_debounce_task: None,
             pending_history_anchor: None,
             last_core_error: None,
+            initial_state_loaded: false,
+            reclaim_reports_seen: 0,
+            memory_reports_seen: 0,
             search_input,
             workspace_path_input,
             composer_textarea,
@@ -335,7 +346,17 @@ impl WorkbenchShell {
             _subscriptions: subscriptions,
         };
 
-        if let Some(out_path) = automation.replay_bench_out.clone() {
+        if let Some(out_path) = automation.stress_m1_out.clone() {
+            let db_path = resolved_db_path.unwrap_or_default();
+            shell.spawn_automated_m1_stress(
+                db_path,
+                automation.stress_generate,
+                automation.settle_secs,
+                out_path,
+                window,
+                cx,
+            );
+        } else if let Some(out_path) = automation.replay_bench_out.clone() {
             shell.spawn_automated_replay_bench(
                 automation.scenario,
                 automation.bench_tokens,
@@ -584,6 +605,7 @@ impl WorkbenchShell {
         match event {
             CoreEvent::InitialStateLoaded(snapshot) => {
                 self.store.apply_initial_snapshot(snapshot);
+                self.initial_state_loaded = true;
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -793,10 +815,48 @@ impl WorkbenchShell {
             }
             CoreEvent::MemoryTelemetryUpdated(telemetry) => {
                 self.store.apply_memory_telemetry(&telemetry);
+                self.memory_reports_seen = self.memory_reports_seen.saturating_add(1);
                 true
             }
             CoreEvent::ProcessReclaimUpdated(report) => {
                 self.store.apply_process_reclaim_updated(report);
+                self.reclaim_reports_seen = self.reclaim_reports_seen.saturating_add(1);
+                true
+            }
+            CoreEvent::DisconnectCheckPending {
+                thread_id,
+                native_session_id,
+                prompt_text,
+                expected_turn_id,
+                reason,
+            } => {
+                self.store.set_disconnect_banner(
+                    thread_id,
+                    DisconnectBannerState::PendingCheck {
+                        native_session_id,
+                        prompt_text,
+                        expected_turn_id,
+                        reason,
+                    },
+                );
+                true
+            }
+            CoreEvent::DisconnectRetryPrompt {
+                thread_id,
+                prompt_text,
+                reason,
+            } => {
+                self.store.set_disconnect_banner(
+                    thread_id,
+                    DisconnectBannerState::RetryPrompt {
+                        prompt_text,
+                        reason,
+                    },
+                );
+                true
+            }
+            CoreEvent::DisconnectRecoveryResolved { thread_id, .. } => {
+                self.store.clear_disconnect_banner(&thread_id);
                 true
             }
             CoreEvent::ThreadStateUpdated {
@@ -934,6 +994,320 @@ impl WorkbenchShell {
                 queued_prompts: 0,
             });
         cx.notify();
+    }
+
+    pub fn check_disconnect_recovery(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CheckDisconnectRecovery { thread_id });
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_disconnect_retry(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ConfirmDisconnectRetry { thread_id });
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_disconnect_retry(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::DismissDisconnectRetry { thread_id });
+        } else {
+            self.store.clear_disconnect_banner(&thread_id);
+        }
+        cx.notify();
+    }
+
+    fn spawn_automated_m1_stress(
+        &mut self,
+        db_path: PathBuf,
+        stress_generated_inline: bool,
+        settle_secs: u64,
+        out_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replay_stream_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            // 1. Wait for CoreRuntime cold-start InitialStateLoaded snapshot (zero transcripts loaded).
+            let load_deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let loaded = weak
+                    .update(cx, |this, _| this.initial_state_loaded)
+                    .unwrap_or(false);
+                if loaded || Instant::now() >= load_deadline {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+
+            // Allow initial GPUI Direct3D swapchain + DirectWrite layout to settle.
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+
+            let cold_start_memory = sample_current_process_memory()
+                .expect("failed to sample cold-start Windows Private Working Set");
+            let mut peak_memory = cold_start_memory.clone();
+
+            let Ok((
+                thread_count,
+                total_transcript_items,
+                initial_resident_transcript_threads,
+                target_thread_ids,
+            )) = weak.update(cx, |this, _| {
+                let count = this.store.threads.len();
+                let total_items: usize = this
+                    .store
+                    .threads
+                    .iter()
+                    .map(|t| t.total_transcript_items)
+                    .sum();
+                let resident = this
+                    .store
+                    .threads
+                    .iter()
+                    .filter(|t| t.transcript_loaded)
+                    .count();
+                let targets: Vec<String> = this
+                    .store
+                    .threads
+                    .iter()
+                    .take(10)
+                    .map(|t| t.id.clone())
+                    .collect();
+                (count, total_items, resident, targets)
+            }) else {
+                return;
+            };
+
+            let mut threads_switched = 0usize;
+            let mut diffs_expanded = 0usize;
+            let mut diff_blob_bytes_loaded: Vec<usize> = Vec::new();
+            let mut max_resident_transcript_threads = initial_resident_transcript_threads;
+
+            // 2. Sequentially switch across 10 different threads (verifying old cache eviction on
+            //    every switch) and expand 5 >16 KiB unified Diffs loaded on-demand from payload_blobs.
+            for tid in target_thread_ids {
+                if weak
+                    .update_in(cx, |this, window, cx| {
+                        this.select_thread(tid.clone(), None, window, cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+
+                let select_deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let ready = weak
+                        .update(cx, |this, _| {
+                            this.store.active_thread().is_some_and(|t| {
+                                t.id == tid && t.transcript_loaded && !t.transcript.is_empty()
+                            })
+                        })
+                        .unwrap_or(false);
+                    if ready || Instant::now() >= select_deadline {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+
+                // Allow GPUI to lay out & paint the switched thread's virtualized tail page.
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                threads_switched += 1;
+                if let Ok(resident_now) = weak.update(cx, |this, _| {
+                    this.store
+                        .threads
+                        .iter()
+                        .filter(|t| t.transcript_loaded)
+                        .count()
+                }) {
+                    max_resident_transcript_threads =
+                        max_resident_transcript_threads.max(resident_now);
+                }
+                if let Ok(sample) = sample_current_process_memory()
+                    && sample.private_working_set_bytes > peak_memory.private_working_set_bytes
+                {
+                    peak_memory = sample;
+                }
+
+                if diffs_expanded < 5 {
+                    let candidate_tool_id = weak
+                        .update(cx, |this, _| {
+                            let thread = this.store.active_thread()?;
+                            thread.transcript.iter().find_map(|item| {
+                                if let TranscriptItem::ToolCall(rec) = item
+                                    && !rec.expanded
+                                    && let Some(meta) = this.store.payload_blob_meta(&rec.id)
+                                    && meta.kind == PayloadBlobKind::UnifiedDiff
+                                    && meta.byte_len >= STRESS_LARGE_DIFF_MIN_BYTES
+                                {
+                                    Some(rec.id.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .ok()
+                        .flatten();
+
+                    if let Some(tool_id) = candidate_tool_id {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.toggle_tool_call(tid.clone(), tool_id.clone(), cx);
+                        });
+
+                        let blob_deadline = Instant::now() + Duration::from_secs(10);
+                        let loaded_bytes = loop {
+                            let bytes = weak
+                                .update(cx, |this, _| {
+                                    this.store
+                                        .payload_slices
+                                        .get(&tool_id)
+                                        .map(|s| s.total_bytes)
+                                })
+                                .ok()
+                                .flatten();
+                            if bytes.is_some() || Instant::now() >= blob_deadline {
+                                break bytes;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(20))
+                                .await;
+                        };
+
+                        // Allow GPUI to render the expanded >16 KiB colored Diff hunks.
+                        cx.background_executor()
+                            .timer(Duration::from_millis(160))
+                            .await;
+
+                        if let Some(bytes) = loaded_bytes {
+                            diffs_expanded += 1;
+                            diff_blob_bytes_loaded.push(bytes);
+                        }
+                        if let Ok(sample) = sample_current_process_memory()
+                            && sample.private_working_set_bytes
+                                > peak_memory.private_working_set_bytes
+                        {
+                            peak_memory = sample;
+                        }
+                    }
+                }
+            }
+
+            // 3. Execute idle reclaim check & sample Job Object child process count (= 0).
+            let Ok((before_reclaim, before_mem)) = weak.update(cx, |this, cx| {
+                let r = this.reclaim_reports_seen;
+                let m = this.memory_reports_seen;
+                this.reclaim_idle_codex_process(cx);
+                this.refresh_memory_sample(cx);
+                (r, m)
+            }) else {
+                return;
+            };
+            let reclaim_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let done = weak
+                    .update(cx, |this, _| {
+                        this.reclaim_reports_seen > before_reclaim
+                            && this.memory_reports_seen > before_mem
+                    })
+                    .unwrap_or(false);
+                if done || Instant::now() >= reclaim_deadline {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+
+            // 4. Post-reclaim idle settle window (`--settle-secs`, 120s full / 15s fast CI).
+            cx.background_executor()
+                .timer(Duration::from_secs(settle_secs))
+                .await;
+
+            // Final Job Object & memory telemetry confirmation after settle window.
+            let before_final_mem = weak
+                .update(cx, |this, cx| {
+                    let m = this.memory_reports_seen;
+                    this.refresh_memory_sample(cx);
+                    m
+                })
+                .unwrap_or(0);
+            let final_mem_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let done = weak
+                    .update(cx, |this, _| this.memory_reports_seen > before_final_mem)
+                    .unwrap_or(false);
+                if done || Instant::now() >= final_mem_deadline {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+
+            let settled_memory = sample_current_process_memory()
+                .expect("failed to sample settled Windows Private Working Set");
+            if settled_memory.private_working_set_bytes > peak_memory.private_working_set_bytes {
+                peak_memory = settled_memory.clone();
+            }
+
+            let _ = weak.update(cx, |this, cx| {
+                let final_resident = this
+                    .store
+                    .threads
+                    .iter()
+                    .filter(|t| t.transcript_loaded)
+                    .count();
+                let final_slices = this.store.payload_slices.len();
+                let job_alive_child_processes = this
+                    .store
+                    .memory_readings
+                    .active_harness_processes
+                    .max(this.store.process_reclaim.alive_child_processes);
+                let cold_mib = cold_start_memory.private_working_set_mib();
+                let peak_mib = peak_memory.private_working_set_mib();
+                let settled_mib = settled_memory.private_working_set_mib();
+                let target_mib = 100.0;
+
+                let report = M1StressBenchReport {
+                    db_path: db_path.to_string_lossy().replace('\\', "/"),
+                    stress_generated_inline,
+                    thread_count,
+                    total_transcript_items,
+                    initial_resident_transcript_threads,
+                    threads_switched,
+                    diffs_expanded,
+                    diff_blob_bytes_loaded,
+                    max_resident_transcript_threads,
+                    final_resident_transcript_threads: final_resident,
+                    final_cached_payload_slices: final_slices,
+                    reclaim_phase: this.store.process_reclaim.phase.label().to_string(),
+                    reclaim_message: this.store.process_reclaim.message.clone(),
+                    job_alive_child_processes,
+                    settle_secs,
+                    target_idle_private_ws_mib: target_mib,
+                    cold_start_memory,
+                    peak_memory,
+                    settled_memory,
+                    cold_start_private_ws_mib: (cold_mib * 100.0).round() / 100.0,
+                    peak_private_ws_mib: (peak_mib * 100.0).round() / 100.0,
+                    settled_private_ws_mib: (settled_mib * 100.0).round() / 100.0,
+                    within_100_mib_target: settled_mib <= target_mib,
+                    job_zero_children_verified: job_alive_child_processes == 0,
+                };
+                write_json_report(&out_path, &report.to_json_pretty());
+                cx.quit();
+            });
+        }));
     }
 
     fn spawn_automated_memory_sample(

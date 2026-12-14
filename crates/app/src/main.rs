@@ -16,7 +16,8 @@ use gpui::AppContext as _;
 use gpui_component::Root;
 use gpui_kit_assets::icon_assets;
 use workbench_core::replay::{
-    DEFAULT_BENCH_TOKEN_COUNT, DEFAULT_REPLAY_TOKENS_PER_SEC, ReplayScenario,
+    DEFAULT_BENCH_TOKEN_COUNT, DEFAULT_REPLAY_TOKENS_PER_SEC, DEFAULT_STRESS_ITEMS_PER_THREAD,
+    DEFAULT_STRESS_THREAD_COUNT, ReplayScenario, generate_stress_sqlite_db,
 };
 
 use crate::layout::WorkbenchShell;
@@ -34,7 +35,13 @@ pub struct AutomationConfig {
     pub replay_stream: bool,
     pub sample_memory_out: Option<PathBuf>,
     pub replay_bench_out: Option<PathBuf>,
+    pub stress_m1_out: Option<PathBuf>,
+    pub stress_generate: bool,
+    pub stress_generate_only: bool,
+    pub stress_threads: usize,
+    pub stress_items_per_thread: usize,
     pub settle_ms: u64,
+    pub settle_secs: u64,
     pub bench_tokens: usize,
     pub bench_tokens_per_sec: u32,
 }
@@ -49,7 +56,13 @@ impl Default for AutomationConfig {
             replay_stream: false,
             sample_memory_out: None,
             replay_bench_out: None,
+            stress_m1_out: None,
+            stress_generate: false,
+            stress_generate_only: false,
+            stress_threads: DEFAULT_STRESS_THREAD_COUNT,
+            stress_items_per_thread: DEFAULT_STRESS_ITEMS_PER_THREAD,
             settle_ms: 1500,
+            settle_secs: 120,
             bench_tokens: DEFAULT_BENCH_TOKEN_COUNT,
             bench_tokens_per_sec: DEFAULT_REPLAY_TOKENS_PER_SEC,
         }
@@ -81,6 +94,9 @@ impl AutomationConfig {
     pub fn resolved_db_path(&self) -> Option<PathBuf> {
         if let Some(ref explicit) = self.db_path {
             return Some(explicit.clone());
+        }
+        if self.stress_m1_out.is_some() || self.stress_generate || self.stress_generate_only {
+            return Some(default_sqlite_db_path());
         }
         if self.scenario_explicit
             || self.replay_stream
@@ -141,10 +157,48 @@ impl AutomationConfig {
                         i += 1;
                     }
                 }
+                "--stress-m1-out" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if !val.trim().is_empty() {
+                            cfg.stress_m1_out = Some(PathBuf::from(val));
+                        }
+                        i += 1;
+                    }
+                }
+                "--stress-generate" => {
+                    cfg.stress_generate = true;
+                }
+                "--stress-generate-only" => {
+                    cfg.stress_generate_only = true;
+                }
+                "--stress-threads" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cfg.stress_threads = n.clamp(1, 500);
+                        }
+                        i += 1;
+                    }
+                }
+                "--stress-items" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cfg.stress_items_per_thread = n.clamp(1, 20_000);
+                        }
+                        i += 1;
+                    }
+                }
                 "--settle-ms" => {
                     if let Some(val) = args.get(i + 1) {
                         if let Ok(ms) = val.parse::<u64>() {
                             cfg.settle_ms = ms.clamp(100, 30_000);
+                        }
+                        i += 1;
+                    }
+                }
+                "--settle-secs" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(secs) = val.parse::<u64>() {
+                            cfg.settle_secs = secs.clamp(1, 600);
                         }
                         i += 1;
                     }
@@ -231,6 +285,30 @@ icon_assets!(
 fn main() {
     let config = LaunchConfig::from_env_and_args();
     let automation = AutomationConfig::from_args();
+
+    if automation.stress_generate || automation.stress_generate_only {
+        let db_path = automation
+            .resolved_db_path()
+            .expect("M1 stress generator requires a SQLite DB path");
+        let report = generate_stress_sqlite_db(
+            &db_path,
+            automation.stress_threads,
+            automation.stress_items_per_thread,
+        )
+        .expect("failed to generate M1 stress SQLite database");
+        if automation.stress_generate_only {
+            if let Some(ref out_path) = automation.stress_m1_out {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(out_path, report.to_json_pretty())
+                    .expect("failed to write stress DB generation report");
+            }
+            return;
+        }
+    }
 
     let app = gpui_platform::application().with_assets(WorkbenchIcons);
     app.run(move |cx| {
@@ -345,5 +423,39 @@ mod tests {
         let replay_cfg = AutomationConfig::parse_args(&replay_args);
         assert!(replay_cfg.scenario_explicit);
         assert_eq!(replay_cfg.resolved_db_path(), None);
+    }
+
+    #[test]
+    fn cli_parses_m1_stress_flags_and_resolves_db_path() {
+        let args: Vec<String> = [
+            "--db-path",
+            r"D:\Temp\stress-50x2000.db",
+            "--stress-generate",
+            "--stress-threads",
+            "50",
+            "--stress-items",
+            "2000",
+            "--settle-secs",
+            "15",
+            "--stress-m1-out",
+            ".workorders/011/m1-memory-bench.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cfg = AutomationConfig::parse_args(&args);
+        assert!(cfg.stress_generate);
+        assert!(!cfg.stress_generate_only);
+        assert_eq!(cfg.stress_threads, 50);
+        assert_eq!(cfg.stress_items_per_thread, 2000);
+        assert_eq!(cfg.settle_secs, 15);
+        assert_eq!(
+            cfg.stress_m1_out,
+            Some(PathBuf::from(".workorders/011/m1-memory-bench.json"))
+        );
+        assert_eq!(
+            cfg.resolved_db_path(),
+            Some(PathBuf::from(r"D:\Temp\stress-50x2000.db"))
+        );
     }
 }

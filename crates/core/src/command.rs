@@ -22,9 +22,11 @@ use crate::harness::codex::{
 };
 use crate::harness::{HarnessError, codex_reasoning_effort};
 use crate::lifecycle::{
-    BackgroundTasksState, ProcessLifecycleQueue, ProcessReclaimReport, PromptEnqueueAction,
-    ReclaimDecision, ReclaimPhase, ReclaimTransition, SessionReclaimSnapshot,
-    evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
+    BackgroundTasksState, DisconnectReconcileOutcome, PendingDisconnectCheck,
+    ProcessLifecycleQueue, ProcessReclaimReport, PromptEnqueueAction, ReclaimDecision,
+    ReclaimPhase, ReclaimTransition, SessionReclaimSnapshot, evaluate_shared_process_reclaim,
+    format_reclaim_blockers_summary, parse_codex_thread_read_turns,
+    reconcile_disconnect_against_native_turns,
 };
 use crate::model::{
     HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind,
@@ -192,6 +194,19 @@ pub enum UiCommand {
     ReclaimIdleProcess {
         harness: HarnessKind,
     },
+    /// Reconnects to Codex and queries `thread/read(includeTurns: true)` to verify whether an
+    /// interrupted/disconnected prompt was already accepted by native history (`M1-09`).
+    CheckDisconnectRecovery {
+        thread_id: String,
+    },
+    /// Explicitly resends the unconfirmed prompt after `thread/read` confirmed it was not recorded (`M1-09`).
+    ConfirmDisconnectRetry {
+        thread_id: String,
+    },
+    /// Dismisses a pending disconnect check or retry prompt without resending (`M1-09`).
+    DismissDisconnectRetry {
+        thread_id: String,
+    },
     Shutdown,
 }
 
@@ -219,6 +234,9 @@ impl UiCommand {
             Self::RefreshModels { .. } => "RefreshModels",
             Self::SampleMemoryTelemetry => "SampleMemoryTelemetry",
             Self::ReclaimIdleProcess { .. } => "ReclaimIdleProcess",
+            Self::CheckDisconnectRecovery { .. } => "CheckDisconnectRecovery",
+            Self::ConfirmDisconnectRetry { .. } => "ConfirmDisconnectRetry",
+            Self::DismissDisconnectRetry { .. } => "DismissDisconnectRetry",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -298,6 +316,27 @@ pub enum CoreEvent {
     MemoryTelemetryUpdated(ProcessTreeTelemetry),
     /// Manual idle-reclaim gate evaluation, teardown progress, and cold-resume latency (`M1-08`).
     ProcessReclaimUpdated(ProcessReclaimReport),
+    /// Emitted when an in-flight turn suffers an abnormal disconnect; awaits `thread/read` check (`M1-09`).
+    DisconnectCheckPending {
+        thread_id: String,
+        native_session_id: String,
+        prompt_text: String,
+        expected_turn_id: Option<String>,
+        reason: String,
+    },
+    /// Emitted after `thread/read` confirms native history does NOT contain the disconnected turn;
+    /// UI presents explicit "重试发送 / 放弃" controls (`M1-09`).
+    DisconnectRetryPrompt {
+        thread_id: String,
+        prompt_text: String,
+        reason: String,
+    },
+    /// Emitted when disconnect recovery finishes (either synced from native history, retried, or dismissed).
+    DisconnectRecoveryResolved {
+        thread_id: String,
+        accepted_by_native: bool,
+        message: String,
+    },
     /// Live run state + turn metrics transition persisted to SQLite.
     ThreadStateUpdated {
         thread_id: String,
@@ -811,6 +850,9 @@ fn flush_coalesced_drafts(
 struct ActiveCodexTurn {
     native_thread_id: String,
     turn_id: String,
+    prompt_text: String,
+    model_id: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
     started_at: Instant,
     last_elapsed_secs: u64,
     last_action_summary: String,
@@ -869,6 +911,9 @@ struct CoreWorker {
     attached_native_threads: HashSet<String>,
     active_turns: HashMap<String, ActiveCodexTurn>,
     pending_server_requests: HashMap<String, PendingCodexServerRequest>,
+    pending_disconnect_checks: HashMap<String, PendingDisconnectCheck>,
+    pending_disconnect_retries: HashMap<String, PendingDisconnectCheck>,
+    last_completed_turn_ids: HashMap<String, String>,
     memory_sampler: ProcessTreeSampler,
     last_memory_sample_at: Instant,
     notice_seq: u64,
@@ -890,11 +935,16 @@ impl CoreWorker {
 
     fn sample_and_emit_memory(&mut self) {
         let (root_pid, pids) = match self.codex_client.as_ref() {
-            Some(client) => {
-                let root = client.root_pid();
-                let alive = client.alive_pids().unwrap_or_default();
-                (root, alive)
-            }
+            Some(client) => match client.alive_pids() {
+                Ok(alive) => (client.root_pid(), alive),
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: "SampleMemoryTelemetry".into(),
+                        message: format!("查询 Job Object 存活子进程失败：{}", err.message),
+                    });
+                    return;
+                }
+            },
             None => (None, Vec::new()),
         };
         if let Ok(telemetry) = self.memory_sampler.sample(root_pid, &pids) {
@@ -903,21 +953,41 @@ impl CoreWorker {
         }
     }
 
-    fn current_codex_alive_child_count(&self) -> usize {
-        self.codex_client
-            .as_ref()
-            .and_then(|client| client.alive_pids().ok())
-            .map_or(0, |pids| pids.len())
+    fn current_codex_alive_child_count(&self) -> Result<usize, crate::process::JobError> {
+        match self.codex_client.as_ref() {
+            Some(client) => client.alive_pids().map(|pids| pids.len()),
+            None => Ok(0),
+        }
     }
 
-    fn emit_reclaim_report(&self, phase: ReclaimPhase, blockers: Vec<crate::lifecycle::ReclaimBlocker>, message: String) {
+    fn emit_reclaim_report(
+        &self,
+        phase: ReclaimPhase,
+        blockers: Vec<crate::lifecycle::ReclaimBlocker>,
+        message: String,
+    ) {
+        let (alive_child_processes, final_message) = match self.current_codex_alive_child_count() {
+            Ok(count) => (count, message),
+            Err(err) => {
+                let fallback = usize::from(
+                    self.codex_client
+                        .as_ref()
+                        .and_then(CodexClient::root_pid)
+                        .is_some(),
+                );
+                (
+                    fallback,
+                    format!("{message}（查询 Job Object 失败：{}）", err.message),
+                )
+            }
+        };
         self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
             harness: HarnessKind::Codex,
             phase,
             process_running: self.codex_client.is_some() || self.codex_lifecycle.is_reclaiming(),
-            alive_child_processes: self.current_codex_alive_child_count(),
+            alive_child_processes,
             blockers,
-            message,
+            message: final_message,
             last_resume_latency_ms: self.last_resume_latency_ms,
             last_resumed_session_id: self.last_resumed_session_id.clone(),
             queued_prompts: self.codex_lifecycle.queued_prompt_count(),
@@ -965,6 +1035,11 @@ impl CoreWorker {
     }
 
     fn ensure_codex_client(&mut self) -> Result<&CodexClient, HarnessError> {
+        if self.codex_lifecycle.is_reclaiming() {
+            return Err(HarnessError::new(
+                "Codex 空闲回收正在进行中，等待旧进程完全退出后再操作",
+            ));
+        }
         if self.codex_client.is_none() {
             let Some(ref factory) = self.codex_factory else {
                 return Err(HarnessError::new("Codex 适配器未启用"));
@@ -1184,18 +1259,9 @@ impl CoreWorker {
                         let started = Instant::now();
                         client.clear_pending_server_requests();
                         let shutdown_res = client.shutdown(Duration::from_secs(3));
-                        let remaining_pids = job
-                            .as_ref()
-                            .and_then(|j| j.alive_pids().ok())
-                            .unwrap_or_default();
-                        let (ok, error) = match shutdown_res {
-                            Ok(()) if remaining_pids.is_empty() => (true, None),
-                            Ok(()) => (
-                                false,
-                                Some(format!("Job Object 仍有存活子进程：{remaining_pids:?}")),
-                            ),
-                            Err(err) => (false, Some(err.message)),
-                        };
+                        let alive_pids_res = job.as_ref().map(|j| j.alive_pids());
+                        let (ok, remaining_pids, error) =
+                            evaluate_reclaim_teardown_result(shutdown_res, alive_pids_res);
                         let _ = tx.send(ReclaimTeardownOutcome {
                             ok,
                             remaining_pids,
@@ -1346,6 +1412,9 @@ impl CoreWorker {
             cold_resume_info: Option<(String, u64)>,
         }
 
+        let mut established_native_tid: Option<String> = thread.native_session_id.clone();
+        let mut turn_start_attempted = false;
+
         let setup_res: Result<CodexTurnDispatch, HarnessError> = (|| {
             let existing_native = thread.native_session_id.clone();
             let already_attached = existing_native
@@ -1353,7 +1422,6 @@ impl CoreWorker {
                 .is_some_and(|id| self.attached_native_threads.contains(id));
 
             let _ = self.ensure_codex_client()?;
-            self.codex_hosted_threads.insert(thread.id.clone());
             let mut cold_resume_info: Option<(String, u64)> = None;
             let native_tid = match existing_native {
                 Some(native_id) if already_attached => native_id,
@@ -1398,6 +1466,11 @@ impl CoreWorker {
                     started.thread_id
                 }
             };
+            // R-010: register as hosted only after `thread/start` or `thread/resume` succeeds
+            // so a failed first thread start never leaves an unpersisted thread blocking reclaim.
+            self.codex_hosted_threads.insert(thread.id.clone());
+            established_native_tid = Some(native_tid.clone());
+            turn_start_attempted = true;
 
             let client = self.codex_client.as_ref().expect("codex client ready");
             let turn = client.turn_start(&TurnStartRequest {
@@ -1453,6 +1526,9 @@ impl CoreWorker {
                     ActiveCodexTurn {
                         native_thread_id: native_tid,
                         turn_id,
+                        prompt_text: content.to_string(),
+                        model_id: effective_model,
+                        thinking_level: effective_thinking,
                         started_at: Instant::now(),
                         last_elapsed_secs: 0,
                         last_action_summary: initial_summary.clone(),
@@ -1489,6 +1565,55 @@ impl CoreWorker {
                     state: idle,
                     turn_metrics: thread.turn_metrics.clone(),
                 });
+                // M1-09: if stdio disconnected while `turn/start` was in flight, never blindly
+                // auto-resend; record a `PendingDisconnectCheck` so `thread/read` reconciles first.
+                if turn_start_attempted
+                    && is_transport_disconnect_error(&err)
+                    && let Some(native_tid) = established_native_tid
+                {
+                    let check = PendingDisconnectCheck {
+                        thread_id: thread.id.clone(),
+                        native_session_id: native_tid.clone(),
+                        prompt_text: content.to_string(),
+                        expected_turn_id: None,
+                        prior_turn_id: self.last_completed_turn_ids.get(&thread.id).cloned(),
+                        model_id: effective_model,
+                        thinking_level: effective_thinking,
+                        disconnect_reason: err.message.clone(),
+                    };
+                    self.pending_disconnect_checks
+                        .insert(thread.id.clone(), check);
+                    let _ = self.db.append_journal_event(
+                        Some(&thread.id),
+                        "codex.disconnect.check_pending",
+                        &serde_json::json!({
+                            "native_session_id": native_tid,
+                            "expected_turn_id": serde_json::Value::Null,
+                            "reason": err.message,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "codex-disconnect-check",
+                        format!(
+                            "Codex 在派发回合途中连接断开（{}），未自动重发；请点击「核对并恢复」查询原生记录确认是否已受理。",
+                            err.message
+                        ),
+                        now,
+                    );
+                    self.emit(CoreEvent::DisconnectCheckPending {
+                        thread_id: thread.id.clone(),
+                        native_session_id: native_tid,
+                        prompt_text: content.to_string(),
+                        expected_turn_id: None,
+                        reason: err.message,
+                    });
+                    self.shutdown_codex();
+                    self.sample_and_emit_memory();
+                    return;
+                }
                 let notice = TranscriptItem::system_notice(
                     self.next_notice_id("codex-err"),
                     format!("Codex 启动/派发失败：{}", err.message),
@@ -1574,12 +1699,15 @@ impl CoreWorker {
             format!("（{}）", recent_stderr.join(" ; "))
         };
 
+        let full_reason = format!("{reason}{suffix}");
+        let mut pending_checks_to_emit = Vec::new();
+
         for local_tid in affected_threads {
             let settled_ids =
                 self.settle_thread_pending_interactions(&local_tid, "已随进程断开结清", now);
             self.settle_running_tools_for_thread(&local_tid, now);
-            let metrics = remaining_turns
-                .get(&local_tid)
+            let turn_opt = remaining_turns.get(&local_tid);
+            let metrics = turn_opt
                 .map(|t| t.turn_metrics.clone())
                 .or_else(|| {
                     self.db
@@ -1605,20 +1733,308 @@ impl CoreWorker {
             } else {
                 format!("，已自动结清 {} 项挂起交互", settled_ids.len())
             };
-            self.persist_and_emit_notice(
-                &local_tid,
-                "codex-disconnected",
-                format!("Codex 连接已关闭：{reason}{suffix}{settled_note}"),
-                now,
-            );
+
+            // M1-09: record an in-flight turn for `thread/read` native reconciliation instead
+            // of blindly auto-resending after abnormal process exit / stdio EOF.
+            if let Some(turn) = turn_opt
+                && !turn.native_thread_id.trim().is_empty()
+                && !turn.prompt_text.trim().is_empty()
+            {
+                let check = PendingDisconnectCheck {
+                    thread_id: local_tid.clone(),
+                    native_session_id: turn.native_thread_id.clone(),
+                    prompt_text: turn.prompt_text.clone(),
+                    expected_turn_id: (!turn.turn_id.trim().is_empty())
+                        .then(|| turn.turn_id.clone()),
+                    prior_turn_id: self.last_completed_turn_ids.get(&local_tid).cloned(),
+                    model_id: turn.model_id.clone(),
+                    thinking_level: turn.thinking_level,
+                    disconnect_reason: full_reason.clone(),
+                };
+                self.pending_disconnect_checks
+                    .insert(local_tid.clone(), check.clone());
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "codex.disconnect.check_pending",
+                    &serde_json::json!({
+                        "native_session_id": check.native_session_id,
+                        "expected_turn_id": check.expected_turn_id,
+                        "reason": full_reason,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.persist_and_emit_notice(
+                    &local_tid,
+                    "codex-disconnected",
+                    format!(
+                        "Codex 连接已关闭：{full_reason}{settled_note}。未自动重发本次回合，请点击「核对并恢复」查询原生记录确认状态。"
+                    ),
+                    now,
+                );
+                pending_checks_to_emit.push(check);
+            } else {
+                self.persist_and_emit_notice(
+                    &local_tid,
+                    "codex-disconnected",
+                    format!("Codex 连接已关闭：{full_reason}{settled_note}"),
+                    now,
+                );
+            }
         }
         self.shutdown_codex();
+        for check in pending_checks_to_emit {
+            self.emit(CoreEvent::DisconnectCheckPending {
+                thread_id: check.thread_id,
+                native_session_id: check.native_session_id,
+                prompt_text: check.prompt_text,
+                expected_turn_id: check.expected_turn_id,
+                reason: check.disconnect_reason,
+            });
+        }
         self.sample_and_emit_memory();
         self.emit_reclaim_report(
             ReclaimPhase::Idle,
             Vec::new(),
             "Codex 进程已退出".to_string(),
         );
+    }
+
+    fn handle_check_disconnect_recovery(&mut self, thread_id: String, now: i64) {
+        let Some(check) = self.pending_disconnect_checks.get(&thread_id).cloned() else {
+            return;
+        };
+        if self.codex_lifecycle.is_reclaiming() {
+            self.emit(CoreEvent::Error {
+                operation: "CheckDisconnectRecovery".into(),
+                message: "Codex 空闲回收正在进行中，请等待旧进程完全退出后再核对原生记录"
+                    .to_string(),
+            });
+            return;
+        }
+
+        let read_res = self
+            .ensure_codex_client()
+            .and_then(|client| client.thread_read(&check.native_session_id, true));
+
+        let raw_thread = match read_res {
+            Ok(val) => val,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: "CheckDisconnectRecovery".into(),
+                    message: format!("查询 Codex 原生记录失败：{}", err.message),
+                });
+                return;
+            }
+        };
+
+        let native_turns = parse_codex_thread_read_turns(&raw_thread);
+        match reconcile_disconnect_against_native_turns(&check, &native_turns) {
+            DisconnectReconcileOutcome::AlreadyAccepted {
+                matched_turn_id,
+                turn_status,
+                missing_items,
+                duration_ms,
+                error_message,
+            } => {
+                self.pending_disconnect_checks.remove(&thread_id);
+                self.pending_disconnect_retries.remove(&thread_id);
+                self.last_completed_turn_ids
+                    .insert(thread_id.clone(), matched_turn_id.clone());
+
+                let mut synced_count = 0usize;
+                for item in missing_items {
+                    if let Ok((seq_item, blob_meta)) =
+                        self.db.upsert_transcript_item(&thread_id, &item, now)
+                    {
+                        synced_count += 1;
+                        if let Some(meta) = blob_meta {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: thread_id.clone(),
+                            item: seq_item,
+                        });
+                    }
+                }
+
+                let mut metrics = self
+                    .db
+                    .get_thread_metadata(&thread_id, now)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.turn_metrics)
+                    .unwrap_or_else(TurnMetrics::empty);
+                if let Some(ms) = duration_ms {
+                    metrics.elapsed_secs = Some(ms.div_ceil(1000));
+                }
+                let final_state = match turn_status {
+                    CodexTurnStatus::Completed => ThreadRunState::Completed,
+                    _ => ThreadRunState::Idle,
+                };
+                let _ = self
+                    .db
+                    .update_thread_state_and_metrics(&thread_id, &final_state, &metrics, now);
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread_id.clone(),
+                    state: final_state,
+                    turn_metrics: metrics,
+                });
+
+                let mut notice_text = if synced_count > 0 {
+                    format!(
+                        "原生记录已受理本次回合，已跳过重复发送（已同步 {synced_count} 条缺失结果）。"
+                    )
+                } else {
+                    "原生记录已受理本次回合，已跳过重复发送。".to_string()
+                };
+                if let Some(err_msg) = error_message.filter(|m| !m.trim().is_empty()) {
+                    notice_text.push_str(&format!("（原生回合状态异常：{err_msg}）"));
+                }
+                let _ = self.db.append_journal_event(
+                    Some(&thread_id),
+                    "codex.disconnect.reconciled",
+                    &serde_json::json!({
+                        "matched_turn_id": matched_turn_id,
+                        "synced_items": synced_count,
+                        "accepted_by_native": true,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.persist_and_emit_notice(
+                    &thread_id,
+                    "codex-recovery-accepted",
+                    notice_text.clone(),
+                    now,
+                );
+                self.emit(CoreEvent::DisconnectRecoveryResolved {
+                    thread_id,
+                    accepted_by_native: true,
+                    message: notice_text,
+                });
+            }
+            DisconnectReconcileOutcome::NotFound { reason } => {
+                self.pending_disconnect_checks.remove(&thread_id);
+                let prompt_text = check.prompt_text.clone();
+                self.pending_disconnect_retries
+                    .insert(thread_id.clone(), check);
+                let _ = self.db.append_journal_event(
+                    Some(&thread_id),
+                    "codex.disconnect.retry_prompted",
+                    &serde_json::json!({
+                        "reason": reason,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.persist_and_emit_notice(
+                    &thread_id,
+                    "codex-recovery-not-found",
+                    format!("核对原生记录未查到本次回合：{reason}。请确认是否重试发送或放弃。"),
+                    now,
+                );
+                self.emit(CoreEvent::DisconnectRetryPrompt {
+                    thread_id,
+                    prompt_text,
+                    reason,
+                });
+            }
+        }
+    }
+
+    fn handle_confirm_disconnect_retry(&mut self, thread_id: String, now: i64) {
+        let Some(check) = self
+            .pending_disconnect_retries
+            .remove(&thread_id)
+            .or_else(|| self.pending_disconnect_checks.remove(&thread_id))
+        else {
+            return;
+        };
+        let Some(thread) = self
+            .db
+            .get_thread_metadata(&thread_id, now)
+            .ok()
+            .flatten()
+        else {
+            self.emit(CoreEvent::Error {
+                operation: "ConfirmDisconnectRetry".into(),
+                message: format!("thread '{thread_id}' not found"),
+            });
+            return;
+        };
+
+        self.emit(CoreEvent::DisconnectRecoveryResolved {
+            thread_id: thread_id.clone(),
+            accepted_by_native: false,
+            message: "用户已确认重试发送".to_string(),
+        });
+        self.persist_and_emit_notice(
+            &thread_id,
+            "codex-recovery-retry",
+            "已按用户确认重试发送断连前的未受理消息…".to_string(),
+            now,
+        );
+
+        let queued_prompt = QueuedCodexPrompt {
+            thread: thread.clone(),
+            content: check.prompt_text,
+            model_id: check.model_id,
+            thinking_level: check.thinking_level,
+            submitted_at: Instant::now(),
+        };
+        match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
+            PromptEnqueueAction::DispatchNow(prompt) => {
+                self.dispatch_codex_prompt(
+                    &prompt.thread,
+                    &prompt.content,
+                    prompt.model_id,
+                    prompt.thinking_level,
+                    prompt.submitted_at,
+                );
+            }
+            PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                let waiting_state = ThreadRunState::Running {
+                    action_summary: "等待空闲进程回收完成，即将重试发送…".to_string(),
+                };
+                let metrics = thread.turn_metrics.clone();
+                let _ = self.db.update_thread_state_and_metrics(
+                    &thread.id,
+                    &waiting_state,
+                    &metrics,
+                    now,
+                );
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread.id,
+                    state: waiting_state,
+                    turn_metrics: metrics,
+                });
+                self.emit_reclaim_report(
+                    ReclaimPhase::Reclaiming,
+                    Vec::new(),
+                    format!("回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"),
+                );
+            }
+        }
+    }
+
+    fn handle_dismiss_disconnect_retry(&mut self, thread_id: String, now: i64) {
+        let had_pending = self.pending_disconnect_checks.remove(&thread_id).is_some()
+            | self.pending_disconnect_retries.remove(&thread_id).is_some();
+        if !had_pending {
+            return;
+        }
+        self.persist_and_emit_notice(
+            &thread_id,
+            "codex-recovery-dismissed",
+            "已放弃重试发送断连前的未确认消息。".to_string(),
+            now,
+        );
+        self.emit(CoreEvent::DisconnectRecoveryResolved {
+            thread_id,
+            accepted_by_native: false,
+            message: "已放弃重试发送".to_string(),
+        });
     }
 
     fn handle_resolve_interaction_command(
@@ -2156,6 +2572,10 @@ impl CoreWorker {
                 self.compacting_threads.remove(&local_tid);
                 self.interrupting_turns.remove(&local_tid);
                 self.active_background_tasks.remove(&local_tid);
+                if !turn_id.trim().is_empty() {
+                    self.last_completed_turn_ids
+                        .insert(local_tid.clone(), turn_id.clone());
+                }
                 let mut metrics = finished_turn
                     .as_ref()
                     .map(|t| t.turn_metrics.clone())
@@ -2543,6 +2963,21 @@ impl CoreWorker {
                 ) {
                     Ok((thread, user_item, created_new_thread)) => {
                         let submitted_thread = thread.clone();
+                        let had_stale_recovery = self
+                            .pending_disconnect_checks
+                            .remove(&submitted_thread.id)
+                            .is_some()
+                            | self
+                                .pending_disconnect_retries
+                                .remove(&submitted_thread.id)
+                                .is_some();
+                        if had_stale_recovery {
+                            self.emit(CoreEvent::DisconnectRecoveryResolved {
+                                thread_id: submitted_thread.id.clone(),
+                                accepted_by_native: false,
+                                message: "已发起新回合，旧断连核对已清除".to_string(),
+                            });
+                        }
                         self.emit(CoreEvent::PromptSubmitted {
                             thread,
                             user_item,
@@ -2603,6 +3038,24 @@ impl CoreWorker {
             }
             UiCommand::StopTurn { thread_id } => {
                 let active_turn = self.active_turns.remove(&thread_id);
+                // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
+                let removed_queued = self
+                    .codex_lifecycle
+                    .remove_queued_prompts(|p| p.thread.id == thread_id);
+                if removed_queued > 0 {
+                    let remaining = self.codex_lifecycle.queued_prompt_count();
+                    self.emit_reclaim_report(
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        if remaining == 0 {
+                            "已取消回收暂存消息，继续等待旧进程归零…".to_string()
+                        } else {
+                            format!(
+                                "已取消当前会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                            )
+                        },
+                    );
+                }
                 let pending_ids: Vec<String> = self
                     .pending_server_requests
                     .iter()
@@ -2630,7 +3083,8 @@ impl CoreWorker {
                 }
                 let settled =
                     self.settle_thread_pending_interactions(&thread_id, "已随回合取消结清", now);
-                let force_stop = active_turn.is_some() || !settled.is_empty();
+                let force_stop =
+                    active_turn.is_some() || !settled.is_empty() || removed_queued > 0;
                 match self.db.stop_turn_with_force(&thread_id, force_stop, now) {
                     Ok(Some((updated_thread, outcome, notice_item))) => {
                         self.emit(CoreEvent::TurnStopped {
@@ -2704,6 +3158,18 @@ impl CoreWorker {
             }
             UiCommand::RefreshModels { harness } => {
                 if harness == HarnessKind::Codex {
+                    // R-010: never bypass the serial lifecycle queue during an in-flight reclaim.
+                    if self.codex_lifecycle.is_reclaiming() {
+                        let msg =
+                            "Codex 空闲回收正在进行中，暂不可刷新模型列表，请待旧进程退出后再试"
+                                .to_string();
+                        self.emit_reclaim_report(ReclaimPhase::Reclaiming, Vec::new(), msg.clone());
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: msg,
+                        });
+                        return;
+                    }
                     match self
                         .ensure_codex_client()
                         .and_then(CodexClient::list_all_models)
@@ -2730,6 +3196,18 @@ impl CoreWorker {
             }
             UiCommand::ReclaimIdleProcess { harness } => {
                 self.handle_reclaim_idle_process(harness, now);
+                return;
+            }
+            UiCommand::CheckDisconnectRecovery { thread_id } => {
+                self.handle_check_disconnect_recovery(thread_id, now);
+                return;
+            }
+            UiCommand::ConfirmDisconnectRetry { thread_id } => {
+                self.handle_confirm_disconnect_retry(thread_id, now);
+                return;
+            }
+            UiCommand::DismissDisconnectRetry { thread_id } => {
+                self.handle_dismiss_disconnect_retry(thread_id, now);
                 return;
             }
             _ => {}
@@ -2905,6 +3383,9 @@ impl CoreWorker {
             | UiCommand::RefreshModels { .. }
             | UiCommand::SampleMemoryTelemetry
             | UiCommand::ReclaimIdleProcess { .. }
+            | UiCommand::CheckDisconnectRecovery { .. }
+            | UiCommand::ConfirmDisconnectRetry { .. }
+            | UiCommand::DismissDisconnectRetry { .. }
             | UiCommand::Shutdown => Ok(None),
         };
 
@@ -2917,6 +3398,53 @@ impl CoreWorker {
             }),
         }
     }
+}
+
+fn evaluate_reclaim_teardown_result(
+    shutdown_res: Result<(), HarnessError>,
+    alive_pids_res: Option<Result<Vec<u32>, crate::process::JobError>>,
+) -> (bool, Vec<u32>, Option<String>) {
+    match shutdown_res {
+        Err(err) => {
+            let (rem, detail) = match alive_pids_res {
+                Some(Ok(pids)) => (pids, err.message),
+                Some(Err(job_err)) => (
+                    Vec::new(),
+                    format!("{}；且核对 Job Object 失败：{}", err.message, job_err.message),
+                ),
+                None => (Vec::new(), err.message),
+            };
+            (false, rem, Some(detail))
+        }
+        Ok(()) => match alive_pids_res {
+            None => (true, Vec::new(), None),
+            Some(Ok(pids)) if pids.is_empty() => (true, Vec::new(), None),
+            Some(Ok(pids)) => (
+                false,
+                pids.clone(),
+                Some(format!("Job Object 仍有存活子进程：{pids:?}")),
+            ),
+            Some(Err(job_err)) => (
+                false,
+                Vec::new(),
+                Some(format!(
+                    "核对 Job Object 存活子进程失败，无法确认已归零：{}",
+                    job_err.message
+                )),
+            ),
+        },
+    }
+}
+
+fn is_transport_disconnect_error(err: &HarnessError) -> bool {
+    if err.rpc_code.is_some() {
+        return false;
+    }
+    let msg = err.message.as_str();
+    msg.contains("codex transport closed")
+        || msg.contains("codex stdio closed")
+        || msg.contains("codex stdio client is shut down")
+        || msg.contains("failed to enqueue rpc request")
 }
 
 fn run_worker_loop(
@@ -2967,6 +3495,9 @@ fn run_worker_loop(
         attached_native_threads: HashSet::new(),
         active_turns: HashMap::new(),
         pending_server_requests: HashMap::new(),
+        pending_disconnect_checks: HashMap::new(),
+        pending_disconnect_retries: HashMap::new(),
+        last_completed_turn_ids: HashMap::new(),
         memory_sampler: ProcessTreeSampler::new(),
         last_memory_sample_at: Instant::now(),
         notice_seq: 0,
@@ -6089,6 +6620,1651 @@ mod tests {
             .unwrap();
         assert!(!meta.has_unread_changes);
         assert!(db.load_thread_turn_changes(&local_tid).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m109_disconnect_thread_read_skips_resend_when_native_accepted() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m109-accepted-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let turn_starts_on_second = Arc::new(AtomicUsize::new(0));
+        let thread_read_calls = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+
+        let spawn_count_f = Arc::clone(&spawn_count);
+        let turn_starts_2_f = Arc::clone(&turn_starts_on_second);
+        let thread_read_f = Arc::clone(&thread_read_calls);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let nth = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let turn_starts_2 = Arc::clone(&turn_starts_2_f);
+            let read_log = Arc::clone(&thread_read_f);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-m109-thr-acc" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            if nth == 1 {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "turn-acc-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": { "threadId": "codex-m109-thr-acc", "turn": { "id": "turn-acc-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                // Simulate abrupt process crash / stdout EOF mid-turn (no turn/completed!).
+                                break;
+                            } else {
+                                turn_starts_2.fetch_add(1, Ordering::SeqCst);
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "turn-dup-forbidden", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                            }
+                        }
+                        "thread/read" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            let inc = msg["params"]["includeTurns"].as_bool().unwrap_or(false);
+                            read_log.lock().unwrap().push((tid.clone(), inc));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "thread": {
+                                            "id": tid,
+                                            "turns": [
+                                                {
+                                                    "id": "turn-acc-1",
+                                                    "status": "completed",
+                                                    "durationMs": 320,
+                                                    "items": [
+                                                        {
+                                                            "id": "u-acc-1",
+                                                            "type": "userMessage",
+                                                            "content": [{ "type": "text", "text": "验证断连后原生已受理防重发" }]
+                                                        },
+                                                        {
+                                                            "id": "a-acc-1",
+                                                            "type": "agentMessage",
+                                                            "text": "原生会话已实际完成本次回答，同步补齐缺失内容。"
+                                                        }
+                                                    ]
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\m109-accepted".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: None,
+                content: "验证断连后原生已受理防重发".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut local_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::DisconnectCheckPending {
+                    thread_id,
+                    native_session_id,
+                    prompt_text,
+                    expected_turn_id,
+                    ..
+                } => {
+                    assert_eq!(thread_id, local_tid);
+                    assert_eq!(native_session_id, "codex-m109-thr-acc");
+                    assert_eq!(prompt_text, "验证断连后原生已受理防重发");
+                    assert_eq!(expected_turn_id.as_deref(), Some("turn-acc-1"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Crucial invariant: zero silent auto-resend / zero automatic second spawn!
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // User triggers "核对并恢复" -> calls `thread/read(includeTurns: true)`.
+        handle
+            .try_send(UiCommand::CheckDisconnectRecovery {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+
+        let mut synced_agent_text = None;
+        let mut saw_skip_notice = false;
+        let mut saw_resolved = false;
+        while !saw_resolved {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::DisconnectRetryPrompt { .. } => {
+                    panic!("must NOT prompt retry when native thread/read already accepted turn");
+                }
+                CoreEvent::TranscriptItemUpserted { item, .. } => {
+                    if item.item.id() == "a-acc-1" {
+                        synced_agent_text = item.item.copyable_message_text().map(str::to_string);
+                    }
+                }
+                CoreEvent::TranscriptItemAppended { item, .. } => {
+                    if let TranscriptItem::SystemNotice { content, .. } = item.item
+                        && content.contains("原生记录已受理本次回合，已跳过重复发送")
+                    {
+                        saw_skip_notice = true;
+                    }
+                }
+                CoreEvent::DisconnectRecoveryResolved {
+                    thread_id,
+                    accepted_by_native,
+                    ..
+                } => {
+                    assert_eq!(thread_id, local_tid);
+                    assert!(accepted_by_native);
+                    saw_resolved = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            turn_starts_on_second.load(Ordering::SeqCst),
+            0,
+            "must NEVER resend turn/start when native thread/read already contains the turn"
+        );
+        assert_eq!(
+            thread_read_calls.lock().unwrap().as_slice(),
+            &[("codex-m109-thr-acc".to_string(), true)]
+        );
+        assert_eq!(
+            synced_agent_text.as_deref(),
+            Some("原生会话已实际完成本次回答，同步补齐缺失内容。")
+        );
+        assert!(saw_skip_notice);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m109_disconnect_not_found_prompts_retry_confirm_and_dismiss() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m109-retry-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let retry_turn_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let spawn_count_f = Arc::clone(&spawn_count);
+        let retry_inputs_f = Arc::clone(&retry_turn_inputs);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let nth = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let retry_inputs = Arc::clone(&retry_inputs_f);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-m109-thr-retry" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "thread/resume" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": tid }, "model": "gpt-6-luna" }
+                                }),
+                            );
+                        }
+                        "thread/read" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            let turns = if nth == 2 {
+                                serde_json::json!([])
+                            } else {
+                                // Only turn-retry-1 completed earlier; turn-dismiss-2 was NOT persisted!
+                                serde_json::json!([
+                                    {
+                                        "id": "turn-retry-1",
+                                        "status": "completed",
+                                        "items": [
+                                            {
+                                                "id": "u-r1",
+                                                "type": "userMessage",
+                                                "content": [{ "type": "text", "text": "第一轮断连待重试消息" }]
+                                            }
+                                        ]
+                                    }
+                                ])
+                            };
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": tid, "turns": turns } }
+                                }),
+                            );
+                        }
+                        "turn/start" => {
+                            let text = msg["params"]["input"][0]["text"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            if nth == 1 {
+                                // Crash right as turn/start arrives (never replies to turn/start!).
+                                break;
+                            } else if nth == 2 {
+                                retry_inputs.lock().unwrap().push(text.clone());
+                                if text == "第一轮断连待重试消息" {
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "id": id.unwrap(),
+                                            "result": { "turn": { "id": "turn-retry-1", "status": "inProgress", "items": [] } }
+                                        }),
+                                    );
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "method": "turn/started",
+                                            "params": { "threadId": "codex-m109-thr-retry", "turn": { "id": "turn-retry-1", "status": "inProgress", "items": [] } }
+                                        }),
+                                    );
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "method": "item/completed",
+                                            "params": {
+                                                "threadId": "codex-m109-thr-retry",
+                                                "turnId": "turn-retry-1",
+                                                "item": { "id": "a-retry-1", "type": "agentMessage", "text": "显式确认重试成功！" }
+                                            }
+                                        }),
+                                    );
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "method": "turn/completed",
+                                            "params": {
+                                                "threadId": "codex-m109-thr-retry",
+                                                "turn": { "id": "turn-retry-1", "status": "completed", "items": [], "durationMs": 55 }
+                                            }
+                                        }),
+                                    );
+                                } else {
+                                    // Second prompt disconnects mid-turn for Dismiss branch verification.
+                                    send(
+                                        &mut w,
+                                        serde_json::json!({
+                                            "id": id.unwrap(),
+                                            "result": { "turn": { "id": "turn-dismiss-2", "status": "inProgress", "items": [] } }
+                                        }),
+                                    );
+                                    break;
+                                }
+                            } else {
+                                retry_inputs.lock().unwrap().push(text);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\m109-retry".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        // 1. Prompt disconnects while `turn/start` is in flight -> DisconnectCheckPending (expected_turn_id = None).
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "第一轮断连待重试消息".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut local_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::DisconnectCheckPending {
+                    expected_turn_id, ..
+                } => {
+                    assert_eq!(expected_turn_id, None);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // 2. CheckDisconnectRecovery -> thread/read finds empty turns -> emits DisconnectRetryPrompt (NO resend yet!).
+        handle
+            .try_send(UiCommand::CheckDisconnectRecovery {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::DisconnectRetryPrompt {
+                thread_id,
+                prompt_text,
+                reason,
+            } = wait_event(&handle, &mut guard).event
+            {
+                assert_eq!(thread_id, local_tid);
+                assert_eq!(prompt_text, "第一轮断连待重试消息");
+                assert!(!reason.is_empty());
+                break;
+            }
+        }
+        assert!(retry_turn_inputs.lock().unwrap().is_empty());
+
+        // 3. Explicit user confirmation (`ConfirmDisconnectRetry`) -> resumes & sends original prompt once!
+        handle
+            .try_send(UiCommand::ConfirmDisconnectRetry {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&handle, &mut guard).event
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            retry_turn_inputs.lock().unwrap().as_slice(),
+            &["第一轮断连待重试消息".to_string()]
+        );
+
+        // 4. Trigger second disconnect and exercise explicit `DismissDisconnectRetry` (zero resend).
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid.clone()),
+                content: "第二轮断连后用户选择放弃".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::DisconnectCheckPending { .. }
+            ) {
+                break;
+            }
+        }
+        handle
+            .try_send(UiCommand::CheckDisconnectRecovery {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::DisconnectRetryPrompt { .. }
+            ) {
+                break;
+            }
+        }
+        handle
+            .try_send(UiCommand::DismissDisconnectRetry {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::DisconnectRecoveryResolved {
+                accepted_by_native, ..
+            } = wait_event(&handle, &mut guard).event
+            {
+                assert!(!accepted_by_native);
+                break;
+            }
+        }
+
+        // Confirm no duplicate resend happened on dismiss, and SQLite has exactly 2 UserMessages total.
+        assert_eq!(retry_turn_inputs.lock().unwrap().len(), 2);
+        handle.shutdown();
+
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let tail = db.load_transcript_tail(&local_tid, 40).unwrap();
+        let user_msgs: Vec<_> = tail
+            .items
+            .iter()
+            .filter(|s| matches!(s.item, TranscriptItem::UserMessage { .. }))
+            .collect();
+        assert_eq!(
+            user_msgs.len(),
+            2,
+            "ConfirmDisconnectRetry must not duplicate UserMessage rows in SQLite"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m109_rejecting_command_and_file_approvals_allows_subsequent_turn_start() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m109-reject-next-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let decisions_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let turns_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let decisions_f = Arc::clone(&decisions_seen);
+        let turns_f = Arc::clone(&turns_seen);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let decisions = Arc::clone(&decisions_f);
+            let turns = Arc::clone(&turns_f);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut turn_num = 0usize;
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    if msg.get("method").is_none() && msg.get("result").is_some() {
+                        let req_id = msg["id"].as_i64().unwrap_or(0);
+                        let decision = msg["result"]["decision"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        decisions.lock().unwrap().push(format!("{req_id}:{decision}"));
+                        if req_id == 401 {
+                            // After command approval rejected, ask for file change approval next.
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": 402,
+                                    "method": "item/fileChange/requestApproval",
+                                    "params": {
+                                        "threadId": "codex-m109-reject",
+                                        "turnId": "turn-rej-1",
+                                        "itemId": "edit-402",
+                                        "reason": "write Cargo.toml"
+                                    }
+                                }),
+                            );
+                        } else if req_id == 402 {
+                            // After file change approval rejected, finish turn 1 cleanly.
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-m109-reject",
+                                        "turn": { "id": "turn-rej-1", "status": "completed", "items": [], "durationMs": 40 }
+                                    }
+                                }),
+                            );
+                        }
+                        continue;
+                    }
+
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-m109-reject" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            turn_num += 1;
+                            let text = msg["params"]["input"][0]["text"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            turns.lock().unwrap().push(text);
+                            let turn_id = format!("turn-rej-{turn_num}");
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": { "threadId": "codex-m109-reject", "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            if turn_num == 1 {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": 401,
+                                        "method": "item/commandExecution/requestApproval",
+                                        "params": {
+                                            "threadId": "codex-m109-reject",
+                                            "turnId": "turn-rej-1",
+                                            "itemId": "cmd-401",
+                                            "command": "rm -rf build"
+                                        }
+                                    }),
+                                );
+                            } else {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "item/completed",
+                                        "params": {
+                                            "threadId": "codex-m109-reject",
+                                            "turnId": turn_id,
+                                            "item": { "id": "a-rej-2", "type": "agentMessage", "text": "拒绝审批后第二轮正常执行完成。" }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": "codex-m109-reject",
+                                            "turn": { "id": turn_id, "status": "completed", "items": [], "durationMs": 30 }
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\m109-reject".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "第一轮触发命令和文件审批".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut local_tid = String::new();
+        let cmd_iid = loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::InteractionRequested { item, .. } => {
+                    break item.item.interaction_id().unwrap().to_string();
+                }
+                _ => {}
+            }
+        };
+
+        // Reject command approval -> wait for file change approval.
+        handle
+            .try_send(UiCommand::ResolveApproval {
+                thread_id: local_tid.clone(),
+                interaction_id: cmd_iid,
+                approved: false,
+                note: Some("拒绝危险命令".into()),
+            })
+            .unwrap();
+
+        let file_iid = loop {
+            if let CoreEvent::InteractionRequested { item, .. } =
+                wait_event(&handle, &mut guard).event
+            {
+                break item.item.interaction_id().unwrap().to_string();
+            }
+        };
+
+        // Reject file change approval -> wait for turn 1 completion.
+        handle
+            .try_send(UiCommand::ResolveApproval {
+                thread_id: local_tid.clone(),
+                interaction_id: file_iid,
+                approved: false,
+                note: Some("拒绝改文件".into()),
+            })
+            .unwrap();
+
+        loop {
+            if let CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&handle, &mut guard).event
+            {
+                break;
+            }
+        }
+
+        // Now send Turn 2 on the same thread -> must dispatch `turn/start` cleanly!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid.clone()),
+                content: "拒绝后继续发出下一轮".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut saw_turn2_answer = false;
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TranscriptItemUpserted { item, .. } if item.item.id() == "a-rej-2" => {
+                    saw_turn2_answer = true;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } if saw_turn2_answer => break,
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            decisions_seen.lock().unwrap().as_slice(),
+            &["401:decline".to_string(), "402:decline".to_string()]
+        );
+        assert_eq!(
+            turns_seen.lock().unwrap().as_slice(),
+            &[
+                "第一轮触发命令和文件审批".to_string(),
+                "拒绝后继续发出下一轮".to_string()
+            ]
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m109_stop_turn_interrupt_allows_subsequent_turn_start() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m109-stop-next-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let interrupted_turns = Arc::new(Mutex::new(Vec::<String>::new()));
+        let turns_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let interrupted_f = Arc::clone(&interrupted_turns);
+        let turns_f = Arc::clone(&turns_seen);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let interrupted = Arc::clone(&interrupted_f);
+            let turns = Arc::clone(&turns_f);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut turn_num = 0usize;
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-m109-stop" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            turn_num += 1;
+                            let text = msg["params"]["input"][0]["text"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            turns.lock().unwrap().push(text);
+                            let turn_id = format!("turn-stop-{turn_num}");
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": { "threadId": "codex-m109-stop", "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            if turn_num == 1 {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "item/agentMessage/delta",
+                                        "params": { "threadId": "codex-m109-stop", "turnId": "turn-stop-1", "itemId": "a-stop-1", "delta": "正在输出…" }
+                                    }),
+                                );
+                            } else {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "item/completed",
+                                        "params": {
+                                            "threadId": "codex-m109-stop",
+                                            "turnId": turn_id,
+                                            "item": { "id": "a-stop-2", "type": "agentMessage", "text": "停止中断后下一轮正常完成！" }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": "codex-m109-stop",
+                                            "turn": { "id": turn_id, "status": "completed", "items": [], "durationMs": 25 }
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        "turn/interrupt" => {
+                            let tid = msg["params"]["turnId"].as_str().unwrap().to_string();
+                            interrupted.lock().unwrap().push(tid.clone());
+                            send(&mut w, serde_json::json!({ "id": id.unwrap(), "result": {} }));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-m109-stop",
+                                        "turn": { "id": tid, "status": "interrupted", "items": [], "durationMs": 15 }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\m109-stop".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "第一轮将被手动停止".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut local_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::StreamTextDelta { .. } => break,
+                _ => {}
+            }
+        }
+
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        let mut saw_stopped = false;
+        let mut saw_idle = false;
+        while !(saw_stopped && saw_idle) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TurnStopped { .. } => saw_stopped = true,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Idle,
+                    ..
+                } => saw_idle = true,
+                _ => {}
+            }
+        }
+
+        // Send Turn 2 immediately after StopTurn -> must work cleanly!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid),
+                content: "停止后再发第二轮".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut saw_turn2_answer = false;
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TranscriptItemUpserted { item, .. } if item.item.id() == "a-stop-2" => {
+                    saw_turn2_answer = true;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } if saw_turn2_answer => break,
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            interrupted_turns.lock().unwrap().as_slice(),
+            &["turn-stop-1".to_string()]
+        );
+        assert_eq!(
+            turns_seen.lock().unwrap().as_slice(),
+            &[
+                "第一轮将被手动停止".to_string(),
+                "停止后再发第二轮".to_string()
+            ]
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m109_restart_same_sqlite_resumes_original_native_session_id() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m109-restart-resume-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        // --- Session 1: Create thread, start native session "codex-restart-sess-99", complete turn 1, shutdown. ---
+        let factory1: CodexClientFactory = Arc::new(|| {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-restart-sess-99" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-s1-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/completed",
+                                    "params": {
+                                        "threadId": "codex-restart-sess-99",
+                                        "turnId": "turn-s1-1",
+                                        "item": { "id": "a-s1-1", "type": "agentMessage", "text": "重启前第一轮回复。" }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-restart-sess-99",
+                                        "turn": { "id": "turn-s1-1", "status": "completed", "items": [], "durationMs": 40 }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle1 = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory1,
+        );
+        let mut guard1 = EventSeqGuard::new();
+        handle1
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\m109-restart".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle1, &mut guard1).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+        handle1
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "重启前第一轮提问".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+        let mut local_tid = String::new();
+        loop {
+            match wait_event(&handle1, &mut guard1).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        handle1.shutdown();
+
+        // --- Session 2: Reopen exact same SQLite DB -> zero spawns on LoadInitialState / SelectThread,
+        //     then SubmitPrompt resumes "codex-restart-sess-99" via `thread/resume` (never `thread/start`)! ---
+        let spawns_s2 = Arc::new(AtomicUsize::new(0));
+        let resumed_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let started_count_s2 = Arc::new(AtomicUsize::new(0));
+        let spawns_s2_f = Arc::clone(&spawns_s2);
+        let resumed_f = Arc::clone(&resumed_ids);
+        let started_f = Arc::clone(&started_count_s2);
+
+        let factory2: CodexClientFactory = Arc::new(move || {
+            spawns_s2_f.fetch_add(1, Ordering::SeqCst);
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let resumed = Arc::clone(&resumed_f);
+            let started = Arc::clone(&started_f);
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => {
+                            started.fetch_add(1, Ordering::SeqCst);
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": "unexpected-new-thread" }, "model": "gpt-6-luna" }
+                                }),
+                            );
+                        }
+                        "thread/resume" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            resumed.lock().unwrap().push(tid.clone());
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": tid }, "model": "gpt-6-luna" }
+                                }),
+                            );
+                        }
+                        "turn/start" => {
+                            let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                            assert_eq!(tid, "codex-restart-sess-99");
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-s2-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/completed",
+                                    "params": {
+                                        "threadId": tid,
+                                        "turnId": "turn-s2-1",
+                                        "item": { "id": "a-s2-1", "type": "agentMessage", "text": "重启后原会话续聊成功！" }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": tid,
+                                        "turn": { "id": "turn-s2-1", "status": "completed", "items": [], "durationMs": 35 }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle2 = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory2,
+        );
+        let mut guard2 = EventSeqGuard::new();
+
+        handle2
+            .try_send(UiCommand::LoadInitialState {
+                thread_page_size: 20,
+            })
+            .unwrap();
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::InitialStateLoaded(snap) => {
+                assert_eq!(snap.threads_page.threads.len(), 1);
+                assert_eq!(snap.threads_page.threads[0].id, local_tid);
+                assert_eq!(
+                    snap.threads_page.threads[0].native_session_id.as_deref(),
+                    Some("codex-restart-sess-99")
+                );
+            }
+            other => panic!("expected InitialStateLoaded, got {other:?}"),
+        }
+        assert_eq!(spawns_s2.load(Ordering::SeqCst), 0);
+
+        handle2
+            .try_send(UiCommand::SelectThread {
+                thread_id: local_tid.clone(),
+                tail_limit: 40,
+            })
+            .unwrap();
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::ThreadSelected { tail_page, .. } => {
+                assert!(tail_page.items.iter().any(|s| s.item.id() == "a-s1-1"));
+            }
+            other => panic!("expected ThreadSelected, got {other:?}"),
+        }
+        assert_eq!(spawns_s2.load(Ordering::SeqCst), 0);
+
+        handle2
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid),
+                content: "重启后继续聊原会话".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut saw_s2_reply = false;
+        loop {
+            match wait_event(&handle2, &mut guard2).event {
+                CoreEvent::TranscriptItemUpserted { item, .. } if item.item.id() == "a-s2-1" => {
+                    saw_s2_reply = true;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } if saw_s2_reply => break,
+                _ => {}
+            }
+        }
+
+        assert_eq!(spawns_s2.load(Ordering::SeqCst), 1);
+        assert_eq!(started_count_s2.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            resumed_ids.lock().unwrap().as_slice(),
+            &["codex-restart-sess-99".to_string()]
+        );
+
+        handle2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_r010_reclaim_guards_refresh_models_stop_turn_queued_failed_start_and_job_err() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. R-010: `alive_pids()` Err during reclaim teardown must fail explicitly, never silently become empty!
+        let (ok, rem, err) = evaluate_reclaim_teardown_result(
+            Ok(()),
+            Some(Err(crate::process::JobError {
+                message: "Win32 QueryInformationJobObject error 6".into(),
+            })),
+        );
+        assert!(!ok);
+        assert!(rem.is_empty());
+        assert!(
+            err.as_deref()
+                .is_some_and(|m| m.contains("核对 Job Object 存活子进程失败")),
+            "expected explicit JobError detail, got {err:?}"
+        );
+
+        // 2. Live CoreRuntime test covering:
+        //    - Failed `thread/start` must NOT pollute `codex_hosted_threads` (subsequent reclaim succeeds)
+        //    - During `Reclaiming`, `RefreshModels` is rejected without spawning a 2nd Codex process
+        //    - During `Reclaiming`, `StopTurn` drops that thread's queued prompt so post-reclaim does NOT spawn!
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-r010-guards-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let (eof_reached_tx, eof_reached_rx) = flume::bounded::<()>(1);
+        let (release_eof_tx, release_eof_rx) = flume::bounded::<()>(1);
+        let spawn_count_f = Arc::clone(&spawn_count);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let nth = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let eof_tx = eof_reached_tx.clone();
+            let rel_rx = release_eof_rx.clone();
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut thread_start_calls = 0usize;
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        if nth == 1 {
+                            let _ = eof_tx.send(());
+                            let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => {
+                            thread_start_calls += 1;
+                            if thread_start_calls == 1 {
+                                // First thread/start fails with RPC error -> must NOT stick in codex_hosted_threads!
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "error": { "code": -32000, "message": "simulated thread/start failure" }
+                                    }),
+                                );
+                            } else {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "thread": { "id": "codex-r010-ok-1" }, "model": "gpt-6-luna" }
+                                    }),
+                                );
+                            }
+                        }
+                        "turn/start" => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-r010-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-r010-ok-1",
+                                        "turn": { "id": "turn-r010-1", "status": "completed", "items": [], "durationMs": 20 }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\r010-guards".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        // Step A: Submit prompt on thread 1 whose `thread/start` fails.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "首次建线程失败测试".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::Error { operation, .. } = wait_event(&handle, &mut guard).event
+                && operation == "CodexSubmitPrompt"
+            {
+                break;
+            }
+        }
+
+        // Step B: Submit prompt on thread 2 which succeeds & completes cleanly.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "第二个线程正常完成".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+        let mut ok_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => ok_tid = thread.id,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+
+        // Step C: Trigger ReclaimIdleProcess -> MUST pass (not blocked by failed thread 1!).
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Codex,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            {
+                assert_eq!(
+                    report.phase,
+                    ReclaimPhase::Reclaiming,
+                    "failed thread/start must not block subsequent reclaim: {report:?}"
+                );
+                break;
+            }
+        }
+        eof_reached_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("reclaim must close old server stdin");
+
+        // Step D: During `Reclaiming`, `RefreshModels` MUST be rejected without spawning a 2nd Codex!
+        handle
+            .try_send(UiCommand::RefreshModels {
+                harness: HarnessKind::Codex,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+                && operation == "RefreshModels"
+            {
+                assert!(message.contains("回收"), "{message}");
+                break;
+            }
+        }
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // Step E: Queue a prompt mid-reclaim, then immediately `StopTurn` on that thread ->
+        //         MUST drop the queued prompt so completing reclaim does NOT spawn a 2nd Codex!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(ok_tid.clone()),
+                content: "回收途中发送但随即被停止".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.queued_prompts == 1
+            {
+                break;
+            }
+        }
+
+        handle
+            .try_send(UiCommand::StopTurn { thread_id: ok_tid })
+            .unwrap();
+        let mut saw_queue_dropped = false;
+        let mut saw_turn_stopped = false;
+        while !(saw_queue_dropped && saw_turn_stopped) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ProcessReclaimUpdated(report) if report.queued_prompts == 0 => {
+                    saw_queue_dropped = true;
+                }
+                CoreEvent::TurnStopped { .. } => saw_turn_stopped = true,
+                _ => {}
+            }
+        }
+
+        // Release old server teardown -> finishes cleanly with 0 queued prompts & ZERO 2nd spawn!
+        release_eof_tx.send(()).unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.phase == ReclaimPhase::Reclaimed
+            {
+                assert_eq!(report.queued_prompts, 0);
+                break;
+            }
+        }
+        assert_eq!(
+            spawn_count.load(Ordering::SeqCst),
+            1,
+            "stopped queued prompt must never spawn a fresh Codex process after reclaim"
+        );
+
+        handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

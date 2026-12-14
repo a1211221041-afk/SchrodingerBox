@@ -8,6 +8,7 @@
 //!   zero PIDs and the fresh process resumes the native session.
 
 pub mod reclaim;
+pub mod recovery;
 
 use std::collections::VecDeque;
 
@@ -18,6 +19,10 @@ use crate::model::HarnessKind;
 pub use reclaim::{
     BackgroundTasksState, ReclaimBlocker, ReclaimBlockerKind, ReclaimDecision,
     SessionReclaimSnapshot, evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
+};
+pub use recovery::{
+    DisconnectBannerState, DisconnectReconcileOutcome, NativeTurnRecord, PendingDisconnectCheck,
+    parse_codex_thread_read_turns, reconcile_disconnect_against_native_turns,
 };
 
 /// Serial lifecycle state for one shared Harness process tree.
@@ -154,6 +159,19 @@ impl<P> ProcessLifecycleQueue<P> {
                 queued_prompts.into_iter().collect()
             }
             ProcessLifecycleState::Stopped | ProcessLifecycleState::Active => Vec::new(),
+        }
+    }
+
+    /// Drops buffered prompts matching `pred` during `Reclaiming` (e.g. when the user clicks
+    /// Stop on a thread that had a mid-reclaim message queued), returning the number dropped.
+    pub fn remove_queued_prompts(&mut self, pred: impl Fn(&P) -> bool) -> usize {
+        match &mut self.state {
+            ProcessLifecycleState::Reclaiming { queued_prompts } => {
+                let before = queued_prompts.len();
+                queued_prompts.retain(|p| !pred(p));
+                before.saturating_sub(queued_prompts.len())
+            }
+            ProcessLifecycleState::Stopped | ProcessLifecycleState::Active => 0,
         }
     }
 }
@@ -341,9 +359,13 @@ mod tests {
         );
         assert_eq!(queue.queued_prompt_count(), 2);
 
+        // Removing one queued prompt leaves remaining FIFO entries intact.
+        assert_eq!(queue.remove_queued_prompts(|&p| p == "mid-reclaim-1"), 1);
+        assert_eq!(queue.queued_prompt_count(), 1);
+
         let drained = queue.finish_reclaim();
         assert!(queue.is_stopped());
-        assert_eq!(drained, vec!["mid-reclaim-1", "mid-reclaim-2"]);
+        assert_eq!(drained, vec!["mid-reclaim-2"]);
         assert_eq!(queue.queued_prompt_count(), 0);
     }
 }

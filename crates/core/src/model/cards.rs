@@ -555,22 +555,33 @@ impl ToolCallRecord {
                 {
                     *files = parsed_files;
                 } else {
-                    let path = files
-                        .first()
-                        .map(|f| f.path.clone())
-                        .unwrap_or_else(|| self.summary.clone());
                     let confirmed = files.first().is_none_or(|f| f.confirmed);
-                    let parsed = UnifiedDiffFile::from_unified_diff(path, &slice.content, confirmed);
-                    if append {
-                        if let Some(first) = files.first_mut() {
-                            first.hunks.extend(parsed.hunks);
-                            first.additions += parsed.additions;
-                            first.deletions += parsed.deletions;
+                    let multi =
+                        UnifiedDiffFile::parse_multi_file_unified_diff(&slice.content, confirmed);
+                    if !multi.is_empty() {
+                        if append {
+                            files.extend(multi);
                         } else {
-                            files.push(parsed);
+                            *files = multi;
                         }
                     } else {
-                        *files = vec![parsed];
+                        let path = files
+                            .first()
+                            .map(|f| f.path.clone())
+                            .unwrap_or_else(|| self.summary.clone());
+                        let parsed =
+                            UnifiedDiffFile::from_unified_diff(path, &slice.content, confirmed);
+                        if append {
+                            if let Some(first) = files.first_mut() {
+                                first.hunks.extend(parsed.hunks);
+                                first.additions += parsed.additions;
+                                first.deletions += parsed.deletions;
+                            } else {
+                                files.push(parsed);
+                            }
+                        } else {
+                            *files = vec![parsed];
+                        }
                     }
                 }
             }

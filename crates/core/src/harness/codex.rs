@@ -190,7 +190,7 @@ pub enum CodexTurnStatus {
 }
 
 impl CodexTurnStatus {
-    fn from_wire(raw: &str) -> Self {
+    pub fn from_wire(raw: &str) -> Self {
         match raw {
             "completed" => Self::Completed,
             "interrupted" => Self::Interrupted,
@@ -225,6 +225,7 @@ pub struct CodexFileChange {
 pub enum CodexThreadItem {
     UserMessage {
         id: String,
+        text: String,
     },
     AgentMessage {
         id: String,
@@ -287,7 +288,7 @@ pub enum CodexThreadItem {
 impl CodexThreadItem {
     pub fn id(&self) -> &str {
         match self {
-            Self::UserMessage { id }
+            Self::UserMessage { id, .. }
             | Self::AgentMessage { id, .. }
             | Self::Reasoning { id, .. }
             | Self::CommandExecution { id, .. }
@@ -2726,12 +2727,40 @@ fn parse_codex_model(val: &Value) -> Option<CodexModelInfo> {
     })
 }
 
-fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
+pub fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
     let id = str_field(val, "id")?;
     let item_type = str_field(val, "type")?;
 
     match item_type.as_str() {
-        "userMessage" => Some(CodexThreadItem::UserMessage { id }),
+        "userMessage" => {
+            let text = val
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| {
+                            if let Some(s) = part.as_str() {
+                                return Some(s.to_string());
+                            }
+                            let is_text = part
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .is_none_or(|t| t == "text");
+                            if is_text {
+                                str_field(part, "text")
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| str_field(val, "text"))
+                .unwrap_or_default();
+            Some(CodexThreadItem::UserMessage { id, text })
+        }
         "agentMessage" => Some(CodexThreadItem::AgentMessage {
             id,
             text: str_field(val, "text").unwrap_or_default(),

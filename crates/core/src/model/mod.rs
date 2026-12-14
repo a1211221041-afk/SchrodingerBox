@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::lifecycle::ProcessReclaimReport;
+use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
 use crate::theme::ToolCategory;
 
 /// Default tail / upward page size when loading thread transcripts from SQLite.
@@ -463,6 +463,8 @@ pub struct WorkbenchStore {
     pub filter: SidebarFilter,
     pub memory_readings: MemoryReadings,
     pub process_reclaim: ProcessReclaimReport,
+    /// Per-thread disconnect recovery / explicit retry banners shown above the composer dock (`M1-09`).
+    pub disconnect_banners: BTreeMap<String, DisconnectBannerState>,
     pub available_models: Vec<ModelOption>,
     pub selected_model_id: String,
     pub thinking_level: ThinkingLevel,
@@ -507,6 +509,7 @@ impl WorkbenchStore {
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
+            disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
@@ -541,6 +544,7 @@ impl WorkbenchStore {
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
+            disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
@@ -1152,6 +1156,7 @@ impl WorkbenchStore {
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: ProcessReclaimReport::default(),
+            disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
@@ -1767,6 +1772,20 @@ impl WorkbenchStore {
         created_new_thread: bool,
     ) -> Option<usize> {
         let thread_id = thread_meta.id.clone();
+        let target_workspace_id = thread_meta.workspace_id.clone();
+        // R-010: promote the submitted thread's workspace to the top of `workspaces` to stay
+        // synchronized with SQLite `ORDER BY last_active_at_ms DESC`.
+        if let Some(pos) = self
+            .workspaces
+            .iter()
+            .position(|w| w.id == target_workspace_id)
+        {
+            let mut ws = self.workspaces.remove(pos);
+            ws.last_active_label = "刚刚".to_string();
+            self.workspaces.insert(0, ws);
+        }
+        self.disconnect_banners.remove(&thread_id);
+
         if created_new_thread {
             self.evict_inactive_thread_caches(Some(&thread_id));
             thread_meta.transcript = vec![user_item.item];
@@ -2026,6 +2045,18 @@ impl WorkbenchStore {
     /// Applies a process idle-reclaim gate / cold-resume latency report from `CoreRuntime`.
     pub fn apply_process_reclaim_updated(&mut self, report: ProcessReclaimReport) {
         self.process_reclaim = report;
+    }
+
+    pub fn disconnect_banner_for(&self, thread_id: &str) -> Option<&DisconnectBannerState> {
+        self.disconnect_banners.get(thread_id)
+    }
+
+    pub fn set_disconnect_banner(&mut self, thread_id: String, state: DisconnectBannerState) {
+        self.disconnect_banners.insert(thread_id, state);
+    }
+
+    pub fn clear_disconnect_banner(&mut self, thread_id: &str) {
+        self.disconnect_banners.remove(thread_id);
     }
 
     /// Updates a thread's run state and measured turn metrics after confirmation from `CoreRuntime`.
@@ -3418,5 +3449,67 @@ mod tests {
         assert_eq!(store.active_thread().unwrap().state, ThreadRunState::Idle);
         assert!(store.active_thread().unwrap().pending_interactions.is_empty());
         assert_eq!(store.pending_interaction_count(), pending_before - 2);
+    }
+
+    #[test]
+    fn r010_apply_prompt_submitted_promotes_target_workspace_to_top() {
+        let mut store = WorkbenchStore::with_demo_data();
+        assert_eq!(store.workspaces[0].id, "ws-workbench");
+        assert_eq!(store.workspaces[2].id, "ws-ime-sandbox");
+
+        // 1. Existing thread in non-top workspace promotes that workspace to index 0.
+        let mut target_thread = store
+            .threads
+            .iter()
+            .find(|t| t.workspace_id == "ws-ime-sandbox")
+            .expect("ws-ime-sandbox thread exists")
+            .clone();
+        target_thread.state = ThreadRunState::Running {
+            action_summary: "继续运行".into(),
+        };
+        let user_item = SequencedTranscriptItem {
+            item_seq: 10,
+            item: TranscriptItem::user("u-r010-1", "跨工作区继续发言", "刚刚"),
+        };
+        assert!(store
+            .apply_prompt_submitted(target_thread, user_item, false)
+            .is_some());
+        assert_eq!(store.workspaces[0].id, "ws-ime-sandbox");
+        assert_eq!(store.workspaces[0].last_active_label, "刚刚");
+
+        // 2. Newly created thread in another non-top workspace also promotes it to index 0.
+        let new_thread = ThreadSummary {
+            id: "thr-r010-new".into(),
+            workspace_id: "ws-codex-lab".into(),
+            title: "跨工作区新建会话".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Running {
+                action_summary: "准备派发".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 2_000_000_000_000,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 1,
+            earliest_loaded_seq: Some(1),
+            has_older_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+        };
+        let new_user_item = SequencedTranscriptItem {
+            item_seq: 1,
+            item: TranscriptItem::user("u-r010-2", "在 codex-lab 新建任务", "刚刚"),
+        };
+        assert_eq!(
+            store.apply_prompt_submitted(new_thread, new_user_item, true),
+            Some(0)
+        );
+        assert_eq!(store.workspaces[0].id, "ws-codex-lab");
     }
 }

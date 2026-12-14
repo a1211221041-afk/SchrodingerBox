@@ -1970,6 +1970,148 @@ impl WorkbenchDb {
 
         Ok(Some((updated_thread, resolution)))
     }
+
+    /// Executes a high-throughput single-transaction bulk seed of projects, threads,
+    /// `transcript_items`, and out-of-line `payload_blobs` (`M1-10` 50×2000 stress generator).
+    pub fn bulk_seed_stress_dataset<F>(
+        &mut self,
+        projects: &[(WorkspaceProject, i64)],
+        threads: &[ThreadSummary],
+        mut populate_thread: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(&mut StressBatchWriter<'_, '_>, usize, &ThreadSummary) -> Result<(), StoreError>,
+    {
+        let tx = self.conn.transaction()?;
+        {
+            let mut proj_stmt = tx.prepare(
+                "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (project, active_ms) in projects {
+                proj_stmt.execute(params![
+                    project.id,
+                    project.name,
+                    project.path,
+                    project.short_badge,
+                    active_ms,
+                ])?;
+            }
+
+            let mut thread_stmt = tx.prepare(
+                "INSERT INTO threads (
+                    id, project_id, title, harness, native_session_id,
+                    model_id, thinking_level, status_kind, status_summary,
+                    pending_interactions_json, pending_count,
+                    elapsed_secs, context_used_tokens, context_window_tokens,
+                    created_at_ms, updated_at_ms,
+                    turn_changes_json, has_unread_changes
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9,
+                    '[]', 0,
+                    ?10, ?11, ?12,
+                    ?13, ?13,
+                    ?14, 0
+                 )",
+            )?;
+            for thread in threads {
+                let (status_kind, status_summary) = encode_thread_run_state(&thread.state);
+                let turn_changes_json = serde_json::to_string(&thread.turn_changes)?;
+                thread_stmt.execute(params![
+                    thread.id,
+                    thread.workspace_id,
+                    thread.title,
+                    thread.harness.code(),
+                    thread.native_session_id,
+                    thread.model_id,
+                    thread.thinking_level.map(ThinkingLevel::code),
+                    status_kind,
+                    status_summary,
+                    thread.turn_metrics.elapsed_secs.map(|v| v as i64),
+                    thread.turn_metrics.context_used_tokens.map(|v| v as i64),
+                    thread.turn_metrics.context_window_tokens.map(|v| v as i64),
+                    thread.updated_at_ms,
+                    turn_changes_json,
+                ])?;
+            }
+
+            let mut item_stmt = tx.prepare(
+                "INSERT INTO transcript_items (
+                    thread_id, item_seq, item_id, item_kind, payload_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut blob_stmt = tx.prepare(
+                "INSERT INTO payload_blobs (
+                    item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+
+            let mut writer = StressBatchWriter {
+                item_stmt: &mut item_stmt,
+                blob_stmt: &mut blob_stmt,
+            };
+            for (idx, thread) in threads.iter().enumerate() {
+                populate_thread(&mut writer, idx, thread)?;
+            }
+        }
+        tx.commit()?;
+        // Merge WAL back into the main DB file so cold startup and file size measurements are deterministic.
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        Ok(())
+    }
+}
+
+/// Prepared-statement writer passed to [`WorkbenchDb::bulk_seed_stress_dataset`].
+pub struct StressBatchWriter<'stmt, 'tx> {
+    item_stmt: &'stmt mut rusqlite::Statement<'tx>,
+    blob_stmt: &'stmt mut rusqlite::Statement<'tx>,
+}
+
+impl StressBatchWriter<'_, '_> {
+    pub fn insert_item(
+        &mut self,
+        thread_id: &str,
+        item_seq: i64,
+        item: &TranscriptItem,
+        created_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let item_kind = transcript_item_kind(item);
+        let payload_json = serde_json::to_string(item)?;
+        self.item_stmt.execute(params![
+            thread_id,
+            item_seq,
+            item.id(),
+            item_kind,
+            payload_json,
+            created_at_ms,
+        ])?;
+        Ok(())
+    }
+
+    pub fn insert_blob(
+        &mut self,
+        item_id: &str,
+        thread_id: &str,
+        kind: PayloadBlobKind,
+        content: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let byte_len = content.len() as i64;
+        let line_count = count_text_lines(content) as i64;
+        self.blob_stmt.execute(params![
+            item_id,
+            thread_id,
+            kind.code(),
+            content,
+            byte_len,
+            line_count,
+            updated_at_ms,
+        ])?;
+        Ok(())
+    }
 }
 
 fn insert_transcript_item_in_tx(
