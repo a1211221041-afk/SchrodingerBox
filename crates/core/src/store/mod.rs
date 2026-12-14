@@ -29,6 +29,9 @@ use crate::model::{
     ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
     WorkspaceProject, snap_to_char_boundary,
 };
+use crate::peer::{
+    AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
+};
 
 /// Maximum inline byte budget for tool command output / text / diff previews inside `transcript_items`.
 /// Payloads exceeding this threshold are automatically stored in `payload_blobs` for on-demand slicing.
@@ -196,6 +199,62 @@ pub fn format_relative_time_label(updated_at_ms: i64, now_ms: i64) -> String {
 fn next_unique_id(prefix: &str, now_ms: i64) -> String {
     let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{now_ms:x}-{n}")
+}
+
+type RawPairedPeerRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+);
+
+fn decode_paired_peer_row(row: RawPairedPeerRow) -> Result<PairedPeerRecord, StoreError> {
+    let (
+        host_id,
+        display_name,
+        cert_sha256,
+        endpoints_json,
+        relay_url,
+        paired_at_ms,
+        revoked_int,
+        updated_at_ms,
+    ) = row;
+    let endpoints: Vec<String> = serde_json::from_str(&endpoints_json)?;
+    Ok(PairedPeerRecord {
+        host_id,
+        display_name,
+        cert_sha256,
+        endpoints,
+        relay_url,
+        paired_at_ms,
+        revoked: revoked_int != 0,
+        updated_at_ms,
+    })
+}
+
+fn validate_shared_workspace_id(raw: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(StoreError::InvalidInput(
+            "shared_workspace_id must be between 1 and 128 characters".into(),
+        ));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || trimmed.starts_with('.')
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "shared_workspace_id '{trimmed}' must be an opaque ID without path characters"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Single-owner SQLite database handle managed by the dedicated `CoreRuntime` background thread.
@@ -1998,8 +2057,374 @@ impl WorkbenchDb {
         Ok(enabled)
     }
 
+    /// Inserts or updates a paired remote host in `paired_peers` (`Schema v7`, `M6-01`).
+    pub fn upsert_paired_peer(
+        &mut self,
+        peer: &PairedPeerRecord,
+    ) -> Result<PairedPeerRecord, StoreError> {
+        let host_id = peer.host_id.trim();
+        let display_name = peer.display_name.trim();
+        if host_id.is_empty() {
+            return Err(StoreError::InvalidInput("host_id must not be empty".into()));
+        }
+        if display_name.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "display_name must not be empty".into(),
+            ));
+        }
+        let cert_sha256 = normalize_sha256_hex(&peer.cert_sha256)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let endpoints_json = serde_json::to_string(&peer.endpoints)?;
+        let relay_url = peer
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let revoked_int: i64 = i64::from(peer.revoked);
+
+        self.conn.execute(
+            "INSERT INTO paired_peers (
+                host_id, display_name, cert_sha256, endpoints_json, relay_url,
+                paired_at_ms, revoked, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(host_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                cert_sha256 = excluded.cert_sha256,
+                endpoints_json = excluded.endpoints_json,
+                relay_url = excluded.relay_url,
+                revoked = excluded.revoked,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                host_id,
+                display_name,
+                cert_sha256,
+                endpoints_json,
+                relay_url,
+                peer.paired_at_ms,
+                revoked_int,
+                peer.updated_at_ms
+            ],
+        )?;
+
+        self.get_paired_peer(host_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("paired peer '{host_id}'")))
+    }
+
+    /// Reads one paired peer by `host_id` (`Schema v7`, `M6-01`).
+    pub fn get_paired_peer(&self, host_id: &str) -> Result<Option<PairedPeerRecord>, StoreError> {
+        let host_id = host_id.trim();
+        let row = self
+            .conn
+            .query_row(
+                "SELECT host_id, display_name, cert_sha256, endpoints_json, relay_url,
+                        paired_at_ms, revoked, updated_at_ms
+                 FROM paired_peers
+                 WHERE host_id = ?1",
+                params![host_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(decode_paired_peer_row).transpose()
+    }
+
+    /// Reads one paired peer by its lowercase DER SHA-256 certificate fingerprint (`Schema v7`).
+    pub fn get_paired_peer_by_fingerprint(
+        &self,
+        cert_sha256: &str,
+    ) -> Result<Option<PairedPeerRecord>, StoreError> {
+        let normalized = normalize_sha256_hex(cert_sha256)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT host_id, display_name, cert_sha256, endpoints_json, relay_url,
+                        paired_at_ms, revoked, updated_at_ms
+                 FROM paired_peers
+                 WHERE cert_sha256 = ?1",
+                params![normalized],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(decode_paired_peer_row).transpose()
+    }
+
+    /// Lists paired peers ordered by `updated_at_ms DESC` (`Schema v7`, `M6-01`).
+    pub fn list_paired_peers(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<PairedPeerRecord>, StoreError> {
+        let sql = if include_revoked {
+            "SELECT host_id, display_name, cert_sha256, endpoints_json, relay_url,
+                    paired_at_ms, revoked, updated_at_ms
+             FROM paired_peers
+             ORDER BY revoked ASC, updated_at_ms DESC, host_id ASC"
+        } else {
+            "SELECT host_id, display_name, cert_sha256, endpoints_json, relay_url,
+                    paired_at_ms, revoked, updated_at_ms
+             FROM paired_peers
+             WHERE revoked = 0
+             ORDER BY updated_at_ms DESC, host_id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(decode_paired_peer_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Revokes (`revoked = true`) or restores (`revoked = false`) a paired peer (`Schema v7`).
+    pub fn set_paired_peer_revoked(
+        &mut self,
+        host_id: &str,
+        revoked: bool,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE paired_peers
+             SET revoked = ?1, updated_at_ms = ?2
+             WHERE host_id = ?3",
+            params![i64::from(revoked), now_ms, host_id.trim()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Permanently removes a paired peer row (unpair, `Schema v7`).
+    pub fn remove_paired_peer(&mut self, host_id: &str) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM paired_peers WHERE host_id = ?1",
+            params![host_id.trim()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Enables, disables, or creates a shared workspace whitelist entry mapped to local `project_id`
+    /// (`Schema v7`, `M6-03`).
+    pub fn upsert_shared_workspace(
+        &mut self,
+        project_id: &str,
+        explicit_shared_workspace_id: Option<&str>,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<SharedWorkspaceRecord, StoreError> {
+        let project_id = project_id.trim();
+        if project_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "project_id must not be empty".into(),
+            ));
+        }
+        let project_exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM projects WHERE id = ?1",
+                params![project_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !project_exists {
+            return Err(StoreError::NotFound(format!(
+                "local project '{project_id}' not found"
+            )));
+        }
+
+        if let Some(existing) = self.get_shared_workspace_by_project(project_id)? {
+            if let Some(explicit) = explicit_shared_workspace_id
+                && explicit.trim() != existing.shared_workspace_id
+            {
+                let validated = validate_shared_workspace_id(explicit)?;
+                self.conn.execute(
+                    "UPDATE shared_workspaces
+                     SET shared_workspace_id = ?1, enabled = ?2, updated_at_ms = ?3
+                     WHERE project_id = ?4",
+                    params![validated, i64::from(enabled), now_ms, project_id],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE shared_workspaces
+                     SET enabled = ?1, updated_at_ms = ?2
+                     WHERE project_id = ?3",
+                    params![i64::from(enabled), now_ms, project_id],
+                )?;
+            }
+            return self
+                .get_shared_workspace_by_project(project_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("shared workspace for '{project_id}'")));
+        }
+
+        let shared_workspace_id = match explicit_shared_workspace_id {
+            Some(raw) => validate_shared_workspace_id(raw)?,
+            None => next_unique_id("sws", now_ms),
+        };
+        self.conn.execute(
+            "INSERT INTO shared_workspaces (shared_workspace_id, project_id, enabled, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![shared_workspace_id, project_id, i64::from(enabled), now_ms],
+        )?;
+        self.get_shared_workspace(&shared_workspace_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("shared workspace '{shared_workspace_id}'")))
+    }
+
+    /// Reads one shared workspace whitelist entry by `shared_workspace_id` (`Schema v7`).
+    pub fn get_shared_workspace(
+        &self,
+        shared_workspace_id: &str,
+    ) -> Result<Option<SharedWorkspaceRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT shared_workspace_id, project_id, enabled, updated_at_ms
+                 FROM shared_workspaces
+                 WHERE shared_workspace_id = ?1",
+                params![shared_workspace_id.trim()],
+                |row| {
+                    Ok(SharedWorkspaceRecord {
+                        shared_workspace_id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        enabled: row.get::<_, i64>(2)? != 0,
+                        updated_at_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Reads one shared workspace whitelist entry by local `project_id` (`Schema v7`).
+    pub fn get_shared_workspace_by_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<SharedWorkspaceRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT shared_workspace_id, project_id, enabled, updated_at_ms
+                 FROM shared_workspaces
+                 WHERE project_id = ?1",
+                params![project_id.trim()],
+                |row| {
+                    Ok(SharedWorkspaceRecord {
+                        shared_workspace_id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        enabled: row.get::<_, i64>(2)? != 0,
+                        updated_at_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists shared workspace whitelist entries (`Schema v7`, `M6-03`).
+    pub fn list_shared_workspaces(
+        &self,
+        only_enabled: bool,
+    ) -> Result<Vec<SharedWorkspaceRecord>, StoreError> {
+        let sql = if only_enabled {
+            "SELECT shared_workspace_id, project_id, enabled, updated_at_ms
+             FROM shared_workspaces
+             WHERE enabled = 1
+             ORDER BY updated_at_ms DESC, shared_workspace_id ASC"
+        } else {
+            "SELECT shared_workspace_id, project_id, enabled, updated_at_ms
+             FROM shared_workspaces
+             ORDER BY enabled DESC, updated_at_ms DESC, shared_workspace_id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SharedWorkspaceRecord {
+                shared_workspace_id: row.get(0)?,
+                project_id: row.get(1)?,
+                enabled: row.get::<_, i64>(2)? != 0,
+                updated_at_ms: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Toggles `enabled` on an existing `shared_workspace_id` (`Schema v7`, `M6-03`).
+    pub fn set_shared_workspace_enabled(
+        &mut self,
+        shared_workspace_id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE shared_workspaces
+             SET enabled = ?1, updated_at_ms = ?2
+             WHERE shared_workspace_id = ?3",
+            params![i64::from(enabled), now_ms, shared_workspace_id.trim()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Resolves an enabled `shared_workspace_id` to its backing local project (`Schema v7`, `M6-03`).
+    ///
+    /// Returns `Ok(None)` if the ID is unknown, disabled (`enabled = 0`), or orphaned.
+    pub fn resolve_authorized_shared_workspace(
+        &self,
+        shared_workspace_id: &str,
+    ) -> Result<Option<AuthorizedSharedWorkspace>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT sw.shared_workspace_id, p.id, p.name, p.path
+                 FROM shared_workspaces sw
+                 INNER JOIN projects p ON p.id = sw.project_id
+                 WHERE sw.shared_workspace_id = ?1 AND sw.enabled = 1",
+                params![shared_workspace_id.trim()],
+                |row| {
+                    Ok(AuthorizedSharedWorkspace {
+                        shared_workspace_id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        project_name: row.get(2)?,
+                        local_path: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     /// Loads cold-start metadata snapshot: projects, first page of lightweight thread summaries,
-    /// saved drafts, and persisted preferences (zero transcript rows loaded).
+    /// saved drafts, persisted preferences, paired peers, and shared workspace whitelist
+    /// (zero transcript rows loaded).
     pub fn load_initial_snapshot(
         &self,
         thread_page_size: usize,
@@ -2014,6 +2439,8 @@ impl WorkbenchDb {
             .collect();
         let native_session_files = self.list_thread_native_session_files()?;
         let background_host_mode = self.get_background_host_mode()?;
+        let paired_peers = self.list_paired_peers(true)?;
+        let shared_workspaces = self.list_shared_workspaces(false)?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -2021,6 +2448,9 @@ impl WorkbenchDb {
             draft_payloads,
             native_session_files,
             background_host_mode,
+            local_host_identity: None,
+            paired_peers,
+            shared_workspaces,
         })
     }
 
@@ -4122,11 +4552,11 @@ mod tests {
             .unwrap();
         }
 
-        // Upgrade v5 -> v6: existing rows survive, default background_host_mode is false (DesktopCoupled).
+        // Upgrade v5 -> current (>= v6): existing rows survive, default background_host_mode is false (DesktopCoupled).
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v5 to v6");
-            assert_eq!(db.schema_version(), 6);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 6);
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v5 to current");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 6);
 
             let thread = db
                 .get_thread_metadata("thr-v5", t0 + 1000)
@@ -4151,8 +4581,8 @@ mod tests {
 
         // Cold reopen confirms persistence of background_host_mode = true, then toggle back to false.
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("reopen v6 db (enabled)");
-            assert_eq!(db.schema_version(), 6);
+            let mut db = WorkbenchDb::open(&db_path).expect("reopen migrated db (enabled)");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             assert!(db.get_background_host_mode().unwrap());
             let snap = db.load_initial_snapshot(20, t0 + 3000).unwrap();
             assert!(snap.background_host_mode);
@@ -4163,10 +4593,145 @@ mod tests {
 
         // Cold reopen again confirms false persists.
         {
-            let db = WorkbenchDb::open(&db_path).expect("reopen v6 db (disabled)");
+            let db = WorkbenchDb::open(&db_path).expect("reopen migrated db (disabled)");
             assert!(!db.get_background_host_mode().unwrap());
             let snap = db.load_initial_snapshot(20, t0 + 5000).unwrap();
             assert!(!snap.background_host_mode);
+        }
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn schema_v6_migrates_losslessly_to_v7_and_persists_peers_and_shared_workspaces() {
+        let db_path = temp_db_path("migrate-v6-to-v7");
+        let t0 = 1_750_000_000_000_i64;
+
+        // Seed an authentic Schema v6 database (including app_preferences, without v7 peer tables).
+        {
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1750000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1750000000100);
+                 INSERT INTO schema_migrations VALUES (3, '003_native_session_file', 1750000000200);
+                 INSERT INTO schema_migrations VALUES (4, '004_delegation_state_machine_and_lineage', 1750000000300);
+                 INSERT INTO schema_migrations VALUES (5, '005_delegation_watches', 1750000000400);
+                 INSERT INTO schema_migrations VALUES (6, '006_app_preferences', 1750000000500);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0,
+                    native_session_file TEXT,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    delegation_request_id TEXT
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, references_json TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE delegation_requests (
+                    id TEXT PRIMARY KEY, caller_principal TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                    parent_thread_id TEXT, child_thread_id TEXT, target_host_id TEXT, workspace_id TEXT NOT NULL,
+                    harness TEXT NOT NULL, phase TEXT NOT NULL, native_acceptance_json TEXT, result_cursor_seq INTEGER,
+                    error_message TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (caller_principal, request_id)
+                 );
+                 CREATE TABLE delegation_watches (
+                    id TEXT PRIMARY KEY, delegation_request_id TEXT, target_thread_id TEXT NOT NULL, target_host_id TEXT,
+                    notify_thread_id TEXT NOT NULL, state TEXT NOT NULL, terminal_outcome TEXT, result_cursor_seq INTEGER,
+                    failure_reason TEXT, delivery_acceptance_json TEXT, created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, delivered_at_ms INTEGER
+                 );
+                 CREATE TABLE app_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO projects VALUES ('ws-v6', 'v6-repo', 'D:\\v6-repo', 'V', 1750000000000);
+                 INSERT INTO threads VALUES ('thr-v6', 'ws-v6', 'v6会话', 'codex', 'nat-6', NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1750000000000, 1750000000000, '[]', 0, NULL, NULL, NULL);
+                 INSERT INTO app_preferences VALUES ('background_host_mode', 'true', 1750000000500);",
+            )
+            .unwrap();
+        }
+
+        // Upgrade v6 -> v7: existing rows survive, peer & shared workspace CRUD + revoke/restore work.
+        let fp = "a1b2c3d4".repeat(8);
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v6 to v7");
+            assert_eq!(db.schema_version(), 7);
+            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 7);
+            assert!(db.get_background_host_mode().unwrap());
+            assert_eq!(
+                db.get_thread_metadata("thr-v6", t0 + 1000)
+                    .unwrap()
+                    .expect("v6 thread survived")
+                    .title,
+                "v6会话"
+            );
+
+            let saved_peer = db
+                .upsert_paired_peer(&PairedPeerRecord {
+                    host_id: "wb-office-01".into(),
+                    display_name: "Office Win".into(),
+                    cert_sha256: fp.to_ascii_uppercase(),
+                    endpoints: vec!["100.64.0.22:41234".into()],
+                    relay_url: Some("wss://relay.example.com".into()),
+                    paired_at_ms: t0 + 1000,
+                    revoked: false,
+                    updated_at_ms: t0 + 1000,
+                })
+                .expect("upsert paired peer");
+            assert_eq!(saved_peer.cert_sha256, fp);
+            assert!(!saved_peer.revoked);
+            assert_eq!(
+                db.get_paired_peer_by_fingerprint(&fp).unwrap().unwrap().host_id,
+                "wb-office-01"
+            );
+
+            // Revoke -> excluded from active list, included when include_revoked = true -> restore.
+            assert!(db.set_paired_peer_revoked("wb-office-01", true, t0 + 2000).unwrap());
+            assert!(db.list_paired_peers(false).unwrap().is_empty());
+            assert_eq!(db.list_paired_peers(true).unwrap().len(), 1);
+            assert!(db.list_paired_peers(true).unwrap()[0].revoked);
+
+            assert!(db.set_paired_peer_revoked("wb-office-01", false, t0 + 3000).unwrap());
+            assert_eq!(db.list_paired_peers(false).unwrap().len(), 1);
+
+            // Shared workspace whitelist CRUD & toggle.
+            let sw = db
+                .upsert_shared_workspace("ws-v6", Some("sws-v6-main"), true, t0 + 4000)
+                .expect("enable shared workspace");
+            assert_eq!(sw.shared_workspace_id, "sws-v6-main");
+            assert!(sw.enabled);
+            let resolved = db
+                .resolve_authorized_shared_workspace("sws-v6-main")
+                .unwrap()
+                .expect("enabled shared workspace resolves");
+            assert_eq!(resolved.project_id, "ws-v6");
+            assert_eq!(resolved.local_path, r"D:\v6-repo");
+
+            assert!(db.set_shared_workspace_enabled("sws-v6-main", false, t0 + 5000).unwrap());
+            assert!(
+                db.resolve_authorized_shared_workspace("sws-v6-main")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(db.set_shared_workspace_enabled("sws-v6-main", true, t0 + 6000).unwrap());
+        }
+
+        // Cold reopen confirms v7 tables persist cleanly and unpair removes peer.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("reopen v7 db");
+            assert_eq!(db.schema_version(), 7);
+            let snap = db.load_initial_snapshot(20, t0 + 7000).unwrap();
+            assert_eq!(snap.paired_peers.len(), 1);
+            assert_eq!(snap.shared_workspaces.len(), 1);
+            assert!(snap.shared_workspaces[0].enabled);
+
+            assert!(db.remove_paired_peer("wb-office-01").unwrap());
+            assert!(db.list_paired_peers(true).unwrap().is_empty());
         }
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());

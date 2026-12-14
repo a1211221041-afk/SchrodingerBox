@@ -10,6 +10,7 @@ pub mod harness;
 pub mod layout;
 pub mod lifecycle;
 pub mod model;
+pub mod peer;
 pub mod process;
 pub mod replay;
 pub mod store;

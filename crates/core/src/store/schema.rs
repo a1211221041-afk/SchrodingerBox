@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -165,6 +165,30 @@ CREATE TABLE IF NOT EXISTS app_preferences (
 );
 "#;
 
+const MIGRATION_007_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS paired_peers (
+    host_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    cert_sha256 TEXT NOT NULL UNIQUE,
+    endpoints_json TEXT NOT NULL,
+    relay_url TEXT,
+    paired_at_ms INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_paired_peers_revoked_updated
+    ON paired_peers (revoked, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS shared_workspaces (
+    shared_workspace_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shared_workspaces_enabled
+    ON shared_workspaces (enabled, updated_at_ms DESC);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -259,6 +283,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 6;
+    }
+
+    if current < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_007_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![7_i64, "007_paired_peers_and_shared_workspaces", now_ms],
+        )?;
+        tx.commit()?;
+        current = 7;
     }
 
     Ok(current)

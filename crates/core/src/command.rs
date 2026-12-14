@@ -77,6 +77,10 @@ use crate::model::{
     merge_confirmed_diff_files,
 };
 use crate::theme::ToolCategory;
+use crate::peer::{
+    HostIdentity, HostIdentitySummary, IssuedPairingCode, LivePeerTrustStore, PairedPeerRecord,
+    PairingNonceRegistry, SharedWorkspaceRecord, consume_peer_pairing_code_into_db,
+};
 use crate::process::{ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler, ProcessTreeTelemetry};
 use crate::store::{InteractionResolveAction, WorkbenchDb, unix_epoch_ms};
 use crate::watch::{
@@ -192,6 +196,10 @@ pub struct CoreRuntimeConfig {
     pub agy_wake_expect_timeout: Duration,
     /// Whether `CoreRuntime` starts the local Windows Named Pipe control server (`M4-04`).
     pub enable_control_pipe: bool,
+    /// Optional directory storing the persisted Ed25519 host identity & self-signed X.509 cert (`M6-01`).
+    /// When `None`, file-backed runtimes use `<db_parent>/peer_identity` and in-memory runtimes
+    /// generate an ephemeral identity.
+    pub peer_identity_dir: Option<PathBuf>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -208,6 +216,7 @@ impl Default for CoreRuntimeConfig {
             agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
             agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
             enable_control_pipe: cfg!(windows),
+            peer_identity_dir: None,
         }
     }
 }
@@ -270,6 +279,11 @@ impl CoreRuntimeConfig {
 
     pub fn with_agy_wake_expect_timeout(mut self, timeout: Duration) -> Self {
         self.agy_wake_expect_timeout = timeout;
+        self
+    }
+
+    pub fn with_peer_identity_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.peer_identity_dir = dir;
         self
     }
 }
@@ -412,6 +426,38 @@ pub enum UiCommand {
     SetBackgroundHostMode {
         enabled: bool,
     },
+    /// Reads the local host's Ed25519 `host_id` and DER X.509 `cert_sha256` summary (`M6-01`).
+    GetLocalHostIdentity,
+    /// Generates an out-of-band one-time pairing code (`wbpair1:...`) backed by a single-use nonce (`M6-01`).
+    GeneratePairingCode {
+        display_name: String,
+        endpoints: Vec<String>,
+        relay_url: Option<String>,
+        ttl_ms: Option<i64>,
+    },
+    /// Validates and consumes a remote peer's pairing code into SQLite `paired_peers` (`M6-01`).
+    ConsumePairingCode {
+        code: String,
+    },
+    /// Lists persisted paired remote hosts (`M6-01`).
+    ListPairedPeers {
+        include_revoked: bool,
+    },
+    /// Revokes or restores a paired remote host and refreshes the live mTLS trust store (`M6-01`/`M6-02`).
+    SetPairedPeerRevoked {
+        host_id: String,
+        revoked: bool,
+    },
+    /// Enables or disables a local project in the `shared_workspaces` whitelist (`M6-03`).
+    SetSharedWorkspaceEnabled {
+        project_id: String,
+        shared_workspace_id: Option<String>,
+        enabled: bool,
+    },
+    /// Lists persisted shared workspace whitelist entries (`M6-03`).
+    ListSharedWorkspaces {
+        only_enabled: bool,
+    },
     Shutdown,
 }
 
@@ -446,6 +492,13 @@ impl UiCommand {
             Self::SetAgySessionMode { .. } => "SetAgySessionMode",
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
+            Self::GetLocalHostIdentity => "GetLocalHostIdentity",
+            Self::GeneratePairingCode { .. } => "GeneratePairingCode",
+            Self::ConsumePairingCode { .. } => "ConsumePairingCode",
+            Self::ListPairedPeers { .. } => "ListPairedPeers",
+            Self::SetPairedPeerRevoked { .. } => "SetPairedPeerRevoked",
+            Self::SetSharedWorkspaceEnabled { .. } => "SetSharedWorkspaceEnabled",
+            Self::ListSharedWorkspaces { .. } => "ListSharedWorkspaces",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -615,6 +668,30 @@ pub enum CoreEvent {
     BackgroundHostModeChanged {
         enabled: bool,
     },
+    /// Local host Ed25519 cryptographic identity summary (`M6-01`).
+    LocalHostIdentityLoaded(HostIdentitySummary),
+    /// Newly issued one-time out-of-band pairing code (`M6-01`).
+    PairingCodeGenerated(IssuedPairingCode),
+    /// Remote peer paired and persisted into SQLite `paired_peers` (`M6-01`).
+    PeerPaired {
+        peer: PairedPeerRecord,
+        peers: Vec<PairedPeerRecord>,
+    },
+    /// Snapshot of persisted paired remote hosts (`M6-01`).
+    PairedPeersLoaded(Vec<PairedPeerRecord>),
+    /// Paired peer revocation state updated in SQLite and live mTLS trust store (`M6-01`/`M6-02`).
+    PairedPeerRevocationUpdated {
+        host_id: String,
+        revoked: bool,
+        peers: Vec<PairedPeerRecord>,
+    },
+    /// Shared workspace whitelist entry created or toggled (`M6-03`).
+    SharedWorkspaceUpdated {
+        workspace: SharedWorkspaceRecord,
+        workspaces: Vec<SharedWorkspaceRecord>,
+    },
+    /// Snapshot of persisted shared workspace whitelist entries (`M6-03`).
+    SharedWorkspacesLoaded(Vec<SharedWorkspaceRecord>),
     Error {
         operation: String,
         message: String,
@@ -1195,6 +1272,7 @@ impl CoreRuntime {
         let agy_idle_reclaim_timeout = config.agy_idle_reclaim_timeout;
         let agy_wake_poll_interval = config.agy_wake_poll_interval;
         let agy_wake_expect_timeout = config.agy_wake_expect_timeout;
+        let peer_identity_dir = config.peer_identity_dir.clone();
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
@@ -1237,6 +1315,7 @@ impl CoreRuntime {
                     agy_wake_expect_timeout,
                     control_pipe_name,
                     worker_credentials,
+                    peer_identity_dir,
                 );
             })
             .expect("failed to spawn workbench-core-runtime thread");
@@ -1675,6 +1754,12 @@ struct CoreWorker {
     /// Tracks in-flight `SubmitOrigin::WatchWake` dispatches keyed by parent `notify_thread_id`
     /// awaiting native Harness acceptance proof before transitioning `Delivering -> Delivered` (`M5-02`).
     in_flight_watch_wakes: HashMap<String, InFlightWatchWake>,
+    /// Local host Ed25519 identity + self-signed X.509 certificate (`M6-01`).
+    host_identity: HostIdentity,
+    /// Single-use pairing nonce registry preventing replay/expired pairing consumption (`M6-01`).
+    pairing_nonces: PairingNonceRegistry,
+    /// Live mTLS trust store synchronized with SQLite `paired_peers` (`M6-02`).
+    peer_trust_store: LivePeerTrustStore,
 }
 
 #[derive(Debug, Clone)]
@@ -11451,7 +11536,10 @@ impl CoreWorker {
             UiCommand::LoadInitialState { thread_page_size } => self
                 .db
                 .load_initial_snapshot(thread_page_size, now)
-                .map(|snap| Some(CoreEvent::InitialStateLoaded(snap)))
+                .map(|mut snap| {
+                    snap.local_host_identity = Some(self.host_identity.summary());
+                    Some(CoreEvent::InitialStateLoaded(snap))
+                })
                 .map_err(|e| e.to_string()),
             UiCommand::OpenWorkspace { path } => self
                 .db
@@ -11664,6 +11752,90 @@ impl CoreWorker {
                 .set_background_host_mode(enabled, now)
                 .map(|saved| Some(CoreEvent::BackgroundHostModeChanged { enabled: saved }))
                 .map_err(|e| e.to_string()),
+            UiCommand::GetLocalHostIdentity => Ok(Some(CoreEvent::LocalHostIdentityLoaded(
+                self.host_identity.summary(),
+            ))),
+            UiCommand::GeneratePairingCode {
+                display_name,
+                endpoints,
+                relay_url,
+                ttl_ms,
+            } => self
+                .pairing_nonces
+                .issue_pairing_code(
+                    &self.host_identity,
+                    display_name,
+                    endpoints,
+                    relay_url,
+                    ttl_ms,
+                    now,
+                )
+                .map(|issued| Some(CoreEvent::PairingCodeGenerated(issued)))
+                .map_err(|e| e.to_string()),
+            UiCommand::ConsumePairingCode { code } => consume_peer_pairing_code_into_db(
+                &mut self.db,
+                self.host_identity.host_id(),
+                &code,
+                &self.pairing_nonces,
+                now,
+            )
+            .and_then(|peer| {
+                let _ = self.peer_trust_store.sync_from_db(&self.db)?;
+                let peers = self.db.list_paired_peers(true)?;
+                Ok(Some(CoreEvent::PeerPaired { peer, peers }))
+            })
+            .map_err(|e| e.to_string()),
+            UiCommand::ListPairedPeers { include_revoked } => self
+                .db
+                .list_paired_peers(include_revoked)
+                .map(|peers| Some(CoreEvent::PairedPeersLoaded(peers)))
+                .map_err(|e| e.to_string()),
+            UiCommand::SetPairedPeerRevoked { host_id, revoked } => self
+                .db
+                .set_paired_peer_revoked(&host_id, revoked, now)
+                .map_err(|e| e.to_string())
+                .and_then(|updated| {
+                    if !updated {
+                        return Err(format!("paired peer '{host_id}' not found"));
+                    }
+                    self.peer_trust_store
+                        .sync_from_db(&self.db)
+                        .map_err(|e| e.to_string())?;
+                    let peers = self
+                        .db
+                        .list_paired_peers(true)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(CoreEvent::PairedPeerRevocationUpdated {
+                        host_id,
+                        revoked,
+                        peers,
+                    }))
+                }),
+            UiCommand::SetSharedWorkspaceEnabled {
+                project_id,
+                shared_workspace_id,
+                enabled,
+            } => self
+                .db
+                .upsert_shared_workspace(
+                    &project_id,
+                    shared_workspace_id.as_deref(),
+                    enabled,
+                    now,
+                )
+                .and_then(|workspace| {
+                    let workspaces = self.db.list_shared_workspaces(false)?;
+                    Ok(Some(CoreEvent::SharedWorkspaceUpdated {
+                        workspace,
+                        workspaces,
+                    }))
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::ListSharedWorkspaces { only_enabled } => self
+                .db
+                .list_shared_workspaces(only_enabled)
+                .map(|workspaces| Some(CoreEvent::SharedWorkspacesLoaded(workspaces)))
+                .map_err(|e| e.to_string()),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::StopTurn { .. }
             | UiCommand::ResolveApproval { .. }
@@ -11803,8 +11975,19 @@ fn run_worker_loop(
     agy_wake_expect_timeout: Duration,
     control_pipe_name: Option<String>,
     session_credentials: SessionCredentialRegistry,
+    peer_identity_dir: Option<PathBuf>,
 ) {
     let seq_gen = SeqGenerator::new();
+    let effective_identity_dir = peer_identity_dir.or_else(|| match source {
+        DbSource::File(ref path) => path.parent().map(|p| p.join("peer_identity")),
+        DbSource::InMemory => None,
+    });
+    let host_identity = match effective_identity_dir {
+        Some(ref dir) => HostIdentity::load_or_generate(dir).or_else(|_| HostIdentity::generate_ephemeral()),
+        None => HostIdentity::generate_ephemeral(),
+    }
+    .expect("failed to initialize local Ed25519 host identity");
+
     let db_res = match source {
         DbSource::File(ref path) => WorkbenchDb::open(path),
         DbSource::InMemory => WorkbenchDb::open_in_memory(),
@@ -11836,6 +12019,9 @@ fn run_worker_loop(
     // M5-03 crash/restart watch reconciliation: Delivering -> Undeliverable, already-terminal Armed -> PendingDelivery,
     // interrupted running Armed -> Cancelled(Interrupted), expired Armed -> TimedOut.
     let startup_watch_reconcile = reconcile_watches_on_startup(&mut db, boot_now).ok();
+
+    let peer_trust_store = LivePeerTrustStore::new();
+    let _ = peer_trust_store.sync_from_db(&db);
 
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(64);
 
@@ -11914,6 +12100,9 @@ fn run_worker_loop(
         session_credentials,
         active_delegations_by_child: HashMap::new(),
         in_flight_watch_wakes: HashMap::new(),
+        host_identity,
+        pairing_nonces: PairingNonceRegistry::new(),
+        peer_trust_store,
     };
 
     if let Some(reconcile) = startup_watch_reconcile {
@@ -23255,6 +23444,9 @@ mod tests {
             session_credentials: SessionCredentialRegistry::new(),
             active_delegations_by_child: HashMap::new(),
             in_flight_watch_wakes: HashMap::new(),
+            host_identity: HostIdentity::generate_ephemeral().unwrap(),
+            pairing_nonces: PairingNonceRegistry::new(),
+            peer_trust_store: LivePeerTrustStore::new(),
         };
 
         worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(

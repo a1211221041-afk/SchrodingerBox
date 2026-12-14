@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
+use crate::peer::{HostIdentitySummary, PairedPeerRecord, SharedWorkspaceRecord};
 use crate::process::LifecycleMode;
 use crate::theme::ToolCategory;
 
@@ -256,6 +257,15 @@ pub struct InitialStoreSnapshot {
     /// Persisted user preference for optional close-to-tray background host mode (`M5-04`).
     #[serde(default)]
     pub background_host_mode: bool,
+    /// Local host Ed25519 identity summary (`host_id`, `cert_sha256`, `dns_name`) (`M6-01`).
+    #[serde(default)]
+    pub local_host_identity: Option<HostIdentitySummary>,
+    /// Persisted paired remote hosts (`M6-01`).
+    #[serde(default)]
+    pub paired_peers: Vec<PairedPeerRecord>,
+    /// Persisted shared workspace whitelist entries (`M6-03`).
+    #[serde(default)]
+    pub shared_workspaces: Vec<SharedWorkspaceRecord>,
 }
 
 /// Accounting returned by [`WorkbenchStore::evict_inactive_thread_caches`] for verification and telemetry.
@@ -606,6 +616,12 @@ pub struct WorkbenchStore {
     /// Explicit user toggle for optional close-to-tray background host mode (`M5-04`).
     /// Defaults to `false` (`LifecycleMode::DesktopCoupled`).
     pub background_host_mode: bool,
+    /// Local host cryptographic identity summary loaded from `CoreRuntime` (`M6-01`).
+    pub local_host_identity: Option<HostIdentitySummary>,
+    /// Persisted paired remote peers hydrated from SQLite `paired_peers` (`M6-01`).
+    pub paired_peers: Vec<PairedPeerRecord>,
+    /// Persisted shared workspace whitelist entries hydrated from SQLite `shared_workspaces` (`M6-03`).
+    pub shared_workspaces: Vec<SharedWorkspaceRecord>,
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -652,6 +668,9 @@ impl WorkbenchStore {
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
             workspaces,
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -693,6 +712,9 @@ impl WorkbenchStore {
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
             workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -1330,6 +1352,9 @@ impl WorkbenchStore {
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -1867,7 +1892,22 @@ impl WorkbenchStore {
         self.hydrate_drafts_from_snapshot(&snapshot.drafts, &snapshot.draft_payloads);
         self.native_session_files = snapshot.native_session_files;
         self.background_host_mode = snapshot.background_host_mode;
+        self.local_host_identity = snapshot.local_host_identity;
+        self.paired_peers = snapshot.paired_peers;
+        self.shared_workspaces = snapshot.shared_workspaces;
         self.apply_search_page(snapshot.threads_page, false);
+    }
+
+    pub fn set_local_host_identity(&mut self, identity: HostIdentitySummary) {
+        self.local_host_identity = Some(identity);
+    }
+
+    pub fn set_paired_peers(&mut self, peers: Vec<PairedPeerRecord>) {
+        self.paired_peers = peers;
+    }
+
+    pub fn set_shared_workspaces(&mut self, workspaces: Vec<SharedWorkspaceRecord>) {
+        self.shared_workspaces = workspaces;
     }
 
     /// Returns the effective [`LifecycleMode`] derived from `background_host_mode` (`M5-04`).

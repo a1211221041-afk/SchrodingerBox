@@ -1321,6 +1321,22 @@ impl WorkbenchShell {
                 crate::sync_app_background_host_mode(cx, enabled);
                 true
             }
+            CoreEvent::LocalHostIdentityLoaded(identity) => {
+                self.store.set_local_host_identity(identity);
+                true
+            }
+            CoreEvent::PairingCodeGenerated(_) => true,
+            CoreEvent::PeerPaired { peers, .. }
+            | CoreEvent::PairedPeersLoaded(peers)
+            | CoreEvent::PairedPeerRevocationUpdated { peers, .. } => {
+                self.store.set_paired_peers(peers);
+                true
+            }
+            CoreEvent::SharedWorkspaceUpdated { workspaces, .. }
+            | CoreEvent::SharedWorkspacesLoaded(workspaces) => {
+                self.store.set_shared_workspaces(workspaces);
+                true
+            }
             CoreEvent::Error { operation, message } => {
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
@@ -3110,6 +3126,9 @@ mod tests {
             draft_payloads: BTreeMap::new(),
             native_session_files: BTreeMap::new(),
             background_host_mode: true,
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
         };
         store.apply_initial_snapshot(snap);
         assert!(store.background_host_mode);
