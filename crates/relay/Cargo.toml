@@ -1,0 +1,30 @@
+[package]
+name = "workbench-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal cross-platform opaque WSS relay server with Ed25519 slot authentication and bounded forwarding"
+
+[lib]
+name = "workbench_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "workbench-relay"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+ring.workspace = true
+rustls.workspace = true
+rustls-pemfile = "2"
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-rustls.workspace = true
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake", "connect"] }
+
+[dev-dependencies]
+rcgen.workspace = true
