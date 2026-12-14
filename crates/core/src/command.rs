@@ -28,8 +28,8 @@ use crate::delegation::{
     DelegationListFilter, DelegationPhase, NativeAcceptanceEvidence, VerifiedToolCaller,
     create_manual_retry_attempt, execute_dynamic_tool_call, format_prompt_with_thread_references,
     get_delegation, get_delegation_by_key, list_delegations, mark_accepted, mark_dispatching,
-    mark_terminal, mark_unknown_dispatch, parse_thread_reference_target,
-    reconcile_in_flight_delegations, register_delegation,
+    mark_terminal, mark_unknown_dispatch, parse_delegate_watch_option,
+    parse_thread_reference_target, reconcile_in_flight_delegations, register_delegation,
 };
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
@@ -79,6 +79,15 @@ use crate::model::{
 use crate::theme::ToolCategory;
 use crate::process::{ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler, ProcessTreeTelemetry};
 use crate::store::{InteractionResolveAction, WorkbenchDb, unix_epoch_ms};
+use crate::watch::{
+    InitialTerminalSnapshot, RegisterWatchRequest, TargetSettlementContext, WatchListFilter,
+    WatchState, WatchTerminalOutcome, can_settle_watch_for_target,
+    cancel_undelivered_watches_for_target, claim_pending_watches_for_parent,
+    expire_timed_out_watches, format_watch_wake_message, get_watch, has_active_or_pending_watches,
+    has_armed_watch_for_target, list_pending_notify_thread_ids, list_watches,
+    mark_watches_delivered, mark_watches_undeliverable, reconcile_watches_on_startup,
+    register_watch, revert_delivering_watches_to_pending, settle_armed_watches_for_target,
+};
 
 /// Default bounded capacity for UI -> Core commands.
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -1631,6 +1640,17 @@ struct CoreWorker {
     /// Maps locally spawned delegated `child_thread_id -> delegation_id` for native acceptance
     /// and terminal phase persistence (`M4-10`).
     active_delegations_by_child: HashMap<String, String>,
+    /// Tracks in-flight `SubmitOrigin::WatchWake` dispatches keyed by parent `notify_thread_id`
+    /// awaiting native Harness acceptance proof before transitioning `Delivering -> Delivered` (`M5-02`).
+    in_flight_watch_wakes: HashMap<String, InFlightWatchWake>,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightWatchWake {
+    watch_ids: Vec<String>,
+    harness: HarnessKind,
+    codex_launch_id: Option<u64>,
+    dispatch_attempted: bool,
 }
 
 impl CoreWorker {
@@ -1718,16 +1738,31 @@ impl CoreWorker {
             ControlRequest::CancelDelegation {
                 delegation_id,
                 reason,
-            } => mark_terminal(
-                &mut self.db,
-                &delegation_id,
-                DelegationPhase::Cancelled,
-                None,
-                reason.as_deref(),
-                now,
-            )
-            .map(ControlResponse::DelegationUpdated)
-            .map_err(ControlError::from),
+            } => {
+                let res = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Cancelled,
+                    None,
+                    reason.as_deref(),
+                    now,
+                )
+                .map_err(ControlError::from);
+                if let Ok(ref rec) = res
+                    && let Some(ref child_tid) = rec.child_thread_id
+                {
+                    let cancel_reason = reason
+                        .as_deref()
+                        .unwrap_or("委派已主动取消，未投递 Watch 已清理");
+                    let _ = cancel_undelivered_watches_for_target(
+                        &mut self.db,
+                        child_tid,
+                        cancel_reason,
+                        now,
+                    );
+                }
+                res.map(ControlResponse::DelegationUpdated)
+            }
             ControlRequest::ReconcileInFlightDelegations { reason } => {
                 reconcile_in_flight_delegations(&mut self.db, &reason, now)
                     .map(ControlResponse::ReconciledDelegations)
@@ -1738,6 +1773,27 @@ impl CoreWorker {
                     .map(ControlResponse::DelegationRegistered)
                     .map_err(ControlError::from)
             }
+            ControlRequest::RegisterWatch(req) => self
+                .register_watch_and_maybe_drain(&req, now)
+                .map(ControlResponse::WatchRegistered)
+                .map_err(ControlError::from),
+            ControlRequest::GetWatch { watch_id } => get_watch(&self.db, &watch_id)
+                .map(ControlResponse::Watch)
+                .map_err(ControlError::from),
+            ControlRequest::ListWatches { filter } => list_watches(&self.db, &filter)
+                .map(ControlResponse::Watches)
+                .map_err(ControlError::from),
+            ControlRequest::CancelWatchesForTarget {
+                target_thread_id,
+                reason,
+            } => cancel_undelivered_watches_for_target(
+                &mut self.db,
+                &target_thread_id,
+                reason.as_deref().unwrap_or("目标会话已主动取消"),
+                now,
+            )
+            .map(ControlResponse::WatchesUpdated)
+            .map_err(ControlError::from),
             ControlRequest::ExecuteSessionTool {
                 caller_thread_id,
                 harness,
@@ -1932,11 +1988,49 @@ impl CoreWorker {
         else {
             return resp;
         };
+        let watch_timeout_opt = parse_delegate_watch_option(arguments).ok().flatten();
         if body
             .get("deduplicated")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
         {
+            if let Some(timeout_ms) = watch_timeout_opt
+                && let Some(delegation_val) = body.get("delegation")
+                && let Some(child_tid) = delegation_val
+                    .get("child_thread_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                let del_id = delegation_val
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let req = RegisterWatchRequest {
+                    delegation_request_id: del_id,
+                    target_thread_id: child_tid.to_string(),
+                    target_host_id: delegation_val
+                        .get("target_host_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    notify_thread_id: caller.thread_id.clone(),
+                    timeout_ms: Some(timeout_ms),
+                };
+                match self.register_watch_and_maybe_drain(&req, now) {
+                    Ok(outcome) => {
+                        if let Ok(wval) = serde_json::to_value(outcome.record()) {
+                            body["watch"] = wval;
+                            return CodexDynamicToolCallResponse::ok_json(&body);
+                        }
+                    }
+                    Err(err) => {
+                        body["watch"] = serde_json::json!({
+                            "not_registered": true,
+                            "reason": err.to_string(),
+                        });
+                        return CodexDynamicToolCallResponse::ok_json(&body);
+                    }
+                }
+            }
             return resp;
         }
         let Some(delegation_val) = body.get("delegation") else {
@@ -2037,15 +2131,580 @@ impl CoreWorker {
             origin,
         });
 
+        // M5-02: Register durable watch BEFORE dispatching child prompt so instant completions
+        // never race ahead of watch arming; watch failure never invalidates the delegation.
+        let mut attached_watch_json: Option<serde_json::Value> = None;
+        if let Some(timeout_ms) = watch_timeout_opt {
+            let watch_req = RegisterWatchRequest {
+                delegation_request_id: Some(delegation_id.clone()),
+                target_thread_id: child_thread.id.clone(),
+                target_host_id: None,
+                notify_thread_id: caller.thread_id.clone(),
+                timeout_ms: Some(timeout_ms),
+            };
+            match register_watch(&mut self.db, &watch_req, None, now) {
+                Ok(outcome) => {
+                    attached_watch_json = serde_json::to_value(outcome.record()).ok();
+                }
+                Err(err) => {
+                    attached_watch_json = Some(serde_json::json!({
+                        "not_registered": true,
+                        "reason": err.to_string(),
+                    }));
+                }
+            }
+        }
+
         self.enqueue_and_dispatch_prompt(child_thread, prompt, model_id, thinking_level, now);
 
+        if let Some(wjson) = attached_watch_json {
+            body["watch"] = wjson;
+        }
         if let Ok(Some(latest_record)) = get_delegation(&self.db, &delegation_id)
             && let Ok(val) = serde_json::to_value(&latest_record)
         {
             body["delegation"] = val;
             return CodexDynamicToolCallResponse::ok_json(&body);
         }
+        if body.get("watch").is_some() {
+            return CodexDynamicToolCallResponse::ok_json(&body);
+        }
         resp
+    }
+
+    fn build_target_settlement_context(
+        &mut self,
+        target_thread_id: &str,
+        meta: &ThreadSummary,
+    ) -> TargetSettlementContext {
+        let has_active_foreground_turn = self.active_turns.contains_key(target_thread_id)
+            || self.pending_turn_launches.has_pending(target_thread_id)
+            || self.active_pi_turns.contains_key(target_thread_id)
+            || self.active_agy_turns.contains_key(target_thread_id);
+        let has_pending_interactions = meta.has_pending_interactions()
+            || self
+                .pending_server_requests
+                .values()
+                .any(|p| p.local_thread_id == target_thread_id)
+            || self
+                .pending_pi_interactions
+                .values()
+                .any(|p| p.local_thread_id == target_thread_id)
+            || self
+                .pending_agy_interactions
+                .values()
+                .any(|p| p.local_thread_id == target_thread_id);
+
+        let (agy_detached_tasks, agy_running_subagents, agy_wake_observing, agy_native_status) =
+            if meta.harness == HarnessKind::Agy {
+                let detached = self
+                    .agy_background_trackers
+                    .get(target_thread_id)
+                    .map_or(0, AgyBackgroundTracker::active_task_count);
+                let subagents = self
+                    .agy_background_trackers
+                    .get(target_thread_id)
+                    .map_or(0, AgyBackgroundTracker::running_subagent_count);
+                let observing = self
+                    .agy_wake_observers
+                    .get(target_thread_id)
+                    .is_some_and(AgyWakeObserver::is_observing);
+                let native_sid = self
+                    .agy_session_ids
+                    .get(target_thread_id)
+                    .cloned()
+                    .or_else(|| meta.native_session_id.clone());
+                let native_status = native_sid
+                    .as_deref()
+                    .map(|sid| self.agy_native_reader.read_conversation_status(sid))
+                    .unwrap_or(AgyNativeStatus::Unknown);
+                if let Some(obs) = self.agy_wake_observers.get_mut(target_thread_id) {
+                    obs.set_last_native_status(native_status);
+                }
+                (detached, subagents, observing, native_status)
+            } else {
+                (0, 0, false, AgyNativeStatus::Idle)
+            };
+
+        TargetSettlementContext {
+            harness: meta.harness,
+            has_pending_interactions,
+            has_active_foreground_turn,
+            agy_detached_tasks,
+            agy_running_subagents,
+            agy_wake_observing,
+            agy_native_status,
+        }
+    }
+
+    fn evaluate_initial_terminal_for_watch(
+        &mut self,
+        target_thread_id: &str,
+        now: i64,
+    ) -> Option<InitialTerminalSnapshot> {
+        let meta = self.db.get_thread_metadata(target_thread_id, now).ok().flatten()?;
+        let ctx = self.build_target_settlement_context(target_thread_id, &meta);
+        if ctx.has_pending_interactions || ctx.has_active_foreground_turn {
+            return None;
+        }
+        if let Some(ref del_id) = meta.delegation_request_id
+            && let Ok(Some(del)) = get_delegation(&self.db, del_id)
+            && let Some(outcome) = WatchTerminalOutcome::from_delegation_phase(del.phase)
+        {
+            if meta.harness == HarnessKind::Agy
+                && outcome == WatchTerminalOutcome::Succeeded
+                && !can_settle_watch_for_target(&ctx)
+            {
+                return None;
+            }
+            let cursor = del.result_cursor_seq.or_else(|| {
+                self.db
+                    .read_thread_result(target_thread_id, 64)
+                    .ok()
+                    .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq))
+            });
+            return Some(InitialTerminalSnapshot {
+                outcome,
+                result_cursor_seq: cursor,
+                failure_reason: del.error_message,
+            });
+        }
+        if meta.state == ThreadRunState::Completed && can_settle_watch_for_target(&ctx) {
+            let cursor = self
+                .db
+                .read_thread_result(target_thread_id, 64)
+                .ok()
+                .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+            return Some(InitialTerminalSnapshot {
+                outcome: WatchTerminalOutcome::Succeeded,
+                result_cursor_seq: cursor,
+                failure_reason: None,
+            });
+        }
+        None
+    }
+
+    fn register_watch_and_maybe_drain(
+        &mut self,
+        req: &RegisterWatchRequest,
+        now: i64,
+    ) -> Result<crate::watch::RegisterWatchOutcome, crate::watch::WatchError> {
+        let initial = self.evaluate_initial_terminal_for_watch(&req.target_thread_id, now);
+        let outcome = register_watch(&mut self.db, req, initial.as_ref(), now)?;
+        if outcome.record().state == WatchState::PendingDelivery {
+            let parent_tid = outcome.record().notify_thread_id.clone();
+            self.drain_pending_watches_for_parent(&parent_tid, now);
+            if let Ok(Some(refreshed)) = get_watch(&self.db, &outcome.record().id) {
+                return Ok(if outcome.is_existing() {
+                    crate::watch::RegisterWatchOutcome::Existing(refreshed)
+                } else {
+                    crate::watch::RegisterWatchOutcome::Created(refreshed)
+                });
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn handle_thread_watch_tool(
+        &mut self,
+        caller: &VerifiedToolCaller,
+        arguments: &serde_json::Value,
+        now: i64,
+    ) -> CodexDynamicToolCallResponse {
+        let raw_target = arguments
+            .get("target_thread_id")
+            .or_else(|| arguments.get("thread_id"))
+            .or_else(|| arguments.get("uri"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(raw_target) = raw_target else {
+            return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": 400,
+                "error": "invalid_arguments",
+                "message": "thread_watch requires non-empty 'target_thread_id' or 'thread_id'",
+                "caller_thread_id": caller.thread_id,
+            }));
+        };
+        let parsed = match parse_thread_reference_target(raw_target) {
+            Ok(t) => t,
+            Err(msg) => {
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 400,
+                    "error": "invalid_arguments",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                }));
+            }
+        };
+        let Some(target_meta) = self
+            .db
+            .get_thread_metadata(&parsed.thread_id, now)
+            .ok()
+            .flatten()
+        else {
+            return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": 404,
+                "error": "not_found",
+                "message": format!("target thread '{}' not found", parsed.thread_id),
+                "caller_thread_id": caller.thread_id,
+            }));
+        };
+
+        let notify_thread_id = arguments
+            .get("notify_thread_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| caller.thread_id.clone());
+        let timeout_ms = match arguments
+            .get("timeout_ms")
+            .or_else(|| arguments.get("watch_timeout_ms"))
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => match v.as_i64() {
+                Some(ms) => Some(ms),
+                None => {
+                    return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                        "ok": false,
+                        "status_code": 400,
+                        "error": "invalid_arguments",
+                        "message": "argument 'timeout_ms' must be an integer",
+                        "caller_thread_id": caller.thread_id,
+                    }));
+                }
+            },
+        };
+        let delegation_request_id = arguments
+            .get("delegation_request_id")
+            .or_else(|| arguments.get("delegation_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(target_meta.delegation_request_id);
+
+        let req = RegisterWatchRequest {
+            delegation_request_id,
+            target_thread_id: target_meta.id,
+            target_host_id: parsed.host_id,
+            notify_thread_id,
+            timeout_ms,
+        };
+        match self.register_watch_and_maybe_drain(&req, now) {
+            Ok(outcome) => {
+                let deduplicated = outcome.is_existing();
+                let watch = outcome.record();
+                let already_terminal = watch.terminal_outcome.is_some();
+                CodexDynamicToolCallResponse::ok_json(&serde_json::json!({
+                    "ok": true,
+                    "deduplicated": deduplicated,
+                    "already_terminal": already_terminal,
+                    "caller_thread_id": caller.thread_id,
+                    "watch": watch,
+                }))
+            }
+            Err(err) => CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                "ok": false,
+                "status_code": err.status_code(),
+                "error": err.to_string(),
+                "caller_thread_id": caller.thread_id,
+            })),
+        }
+    }
+
+    fn on_target_thread_terminal(
+        &mut self,
+        target_thread_id: &str,
+        outcome: WatchTerminalOutcome,
+        reason: Option<&str>,
+        now: i64,
+    ) {
+        if !has_armed_watch_for_target(&self.db, target_thread_id) {
+            return;
+        }
+        let Some(meta) = self
+            .db
+            .get_thread_metadata(target_thread_id, now)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let ctx = self.build_target_settlement_context(target_thread_id, &meta);
+        // `needsInput` (pending approvals / questions) NEVER consumes a watch.
+        if ctx.has_pending_interactions {
+            return;
+        }
+        // For agy natural completion, strictly enforce Gate-4 zero + confirmed native Idle.
+        if meta.harness == HarnessKind::Agy
+            && outcome == WatchTerminalOutcome::Succeeded
+            && !can_settle_watch_for_target(&ctx)
+        {
+            return;
+        }
+
+        let result_cursor_seq = self
+            .db
+            .read_thread_result(target_thread_id, 64)
+            .ok()
+            .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+        let Ok(settled) = settle_armed_watches_for_target(
+            &mut self.db,
+            target_thread_id,
+            outcome,
+            result_cursor_seq,
+            reason,
+            now,
+        ) else {
+            return;
+        };
+        if settled.is_empty() {
+            return;
+        }
+        let mut parents: Vec<String> = Vec::new();
+        for w in settled {
+            if !parents.contains(&w.notify_thread_id) {
+                parents.push(w.notify_thread_id);
+            }
+        }
+        for parent_tid in parents {
+            self.drain_pending_watches_for_parent(&parent_tid, now);
+        }
+    }
+
+    fn is_thread_busy_for_watch_wake(&self, thread_id: &str, harness: HarnessKind) -> bool {
+        if self.in_flight_watch_wakes.contains_key(thread_id)
+            || self.active_turns.contains_key(thread_id)
+            || self.pending_turn_launches.has_pending(thread_id)
+            || self.interrupting_turns.contains_key(thread_id)
+            || self.compacting_threads.contains(thread_id)
+            || self.active_pi_turns.contains_key(thread_id)
+            || self.pi_compacting_threads.contains(thread_id)
+            || self
+                .pi_aborted_turn_tokens
+                .get(thread_id)
+                .is_some_and(|q| !q.is_empty())
+            || self.active_agy_turns.contains_key(thread_id)
+            || self
+                .agy_aborted_prompt_ids
+                .get(thread_id)
+                .is_some_and(|s| !s.is_empty())
+            || self
+                .agy_background_trackers
+                .get(thread_id)
+                .is_some_and(AgyBackgroundTracker::has_active_work)
+            || self
+                .agy_wake_observers
+                .get(thread_id)
+                .is_some_and(AgyWakeObserver::is_observing)
+            || self
+                .pending_server_requests
+                .values()
+                .any(|p| p.local_thread_id == thread_id)
+            || self
+                .pending_pi_interactions
+                .values()
+                .any(|p| p.local_thread_id == thread_id)
+            || self
+                .pending_agy_interactions
+                .values()
+                .any(|p| p.local_thread_id == thread_id)
+        {
+            return true;
+        }
+        match harness {
+            HarnessKind::Codex => self.codex_lifecycle.is_reclaiming(),
+            HarnessKind::Pi => self
+                .pi_lifecycles
+                .get(thread_id)
+                .is_some_and(ProcessLifecycleQueue::is_reclaiming),
+            HarnessKind::Agy => self
+                .agy_lifecycles
+                .get(thread_id)
+                .is_some_and(ProcessLifecycleQueue::is_reclaiming),
+        }
+    }
+
+    fn drain_all_pending_watches(&mut self, now: i64) {
+        let Ok(parent_ids) = list_pending_notify_thread_ids(&self.db) else {
+            return;
+        };
+        for parent_tid in parent_ids {
+            self.drain_pending_watches_for_parent(&parent_tid, now);
+        }
+    }
+
+    fn drain_pending_watches_for_parent(&mut self, notify_thread_id: &str, now: i64) {
+        let parent_meta = match self.db.get_thread_metadata(notify_thread_id, now) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                // Parent thread no longer exists -> mark its PendingDelivery watches Undeliverable.
+                if let Ok(pending) = list_watches(
+                    &self.db,
+                    &WatchListFilter {
+                        target_thread_id: None,
+                        notify_thread_id: Some(notify_thread_id.to_string()),
+                        delegation_request_id: None,
+                        state: Some(WatchState::PendingDelivery),
+                        include_terminal: false,
+                        limit: Some(100),
+                    },
+                ) {
+                    let ids: Vec<String> = pending.into_iter().map(|w| w.id).collect();
+                    let _ = mark_watches_undeliverable(
+                        &mut self.db,
+                        &ids,
+                        "被通知父会话已不存在，无法投递 Watch 唤醒",
+                        now,
+                    );
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+
+        if parent_meta.has_pending_interactions()
+            || self.is_thread_busy_for_watch_wake(notify_thread_id, parent_meta.harness)
+        {
+            return;
+        }
+        if !self.has_harness_factory(parent_meta.harness) {
+            return;
+        }
+
+        let Ok(claimed) = claim_pending_watches_for_parent(&mut self.db, notify_thread_id, now)
+        else {
+            return;
+        };
+        if claimed.is_empty() {
+            return;
+        }
+
+        let watch_ids: Vec<String> = claimed.iter().map(|w| w.id.clone()).collect();
+        let items: Vec<(crate::watch::WatchRecord, Option<String>)> = claimed
+            .into_iter()
+            .map(|w| {
+                let title = self
+                    .db
+                    .get_thread_metadata(&w.target_thread_id, now)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.title);
+                (w, title)
+            })
+            .collect();
+        let wake_message = format_watch_wake_message(&items);
+        let origin = SubmitOrigin::WatchWake {
+            watch_ids: watch_ids.clone(),
+        };
+
+        let (submitted_thread, user_item, created_new_thread) = match self.db.submit_prompt(
+            &parent_meta.workspace_id,
+            Some(&parent_meta.id),
+            &wake_message,
+            parent_meta.harness,
+            parent_meta.model_id.as_deref(),
+            parent_meta.thinking_level,
+            &origin,
+            now,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = revert_delivering_watches_to_pending(
+                    &mut self.db,
+                    &watch_ids,
+                    Some(&err.to_string()),
+                    now,
+                );
+                return;
+            }
+        };
+
+        self.in_flight_watch_wakes.insert(
+            submitted_thread.id.clone(),
+            InFlightWatchWake {
+                watch_ids,
+                harness: submitted_thread.harness,
+                codex_launch_id: None,
+                dispatch_attempted: false,
+            },
+        );
+
+        self.emit(CoreEvent::PromptSubmitted {
+            thread: submitted_thread.clone(),
+            user_item,
+            created_new_thread,
+            origin,
+        });
+
+        let model_id = submitted_thread.model_id.clone();
+        let thinking_level = submitted_thread.thinking_level;
+        self.enqueue_and_dispatch_prompt(
+            submitted_thread,
+            wake_message,
+            model_id,
+            thinking_level,
+            now,
+        );
+    }
+
+    fn complete_in_flight_watch_wake_delivered(
+        &mut self,
+        parent_thread_id: &str,
+        evidence: &NativeAcceptanceEvidence,
+        now: i64,
+    ) {
+        let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
+            return;
+        };
+        if let Err(err) = mark_watches_delivered(
+            &mut self.db,
+            &in_flight.watch_ids,
+            in_flight.harness,
+            evidence,
+            now,
+        ) {
+            let _ = mark_watches_undeliverable(
+                &mut self.db,
+                &in_flight.watch_ids,
+                &format!("唤醒已提交但原生受理证据校验失败：{err}"),
+                now,
+            );
+        }
+    }
+
+    fn revert_in_flight_watch_wake_to_pending(
+        &mut self,
+        parent_thread_id: &str,
+        reason: &str,
+        now: i64,
+    ) {
+        let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
+            return;
+        };
+        let _ = revert_delivering_watches_to_pending(
+            &mut self.db,
+            &in_flight.watch_ids,
+            Some(reason),
+            now,
+        );
+    }
+
+    fn fail_in_flight_watch_wake_undeliverable(
+        &mut self,
+        parent_thread_id: &str,
+        reason: &str,
+        now: i64,
+    ) {
+        let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
+            return;
+        };
+        let _ = mark_watches_undeliverable(&mut self.db, &in_flight.watch_ids, reason, now);
     }
 
     fn resolve_active_delegation_id(&self, child_thread_id: &str) -> Option<String> {
@@ -2386,6 +3045,20 @@ impl CoreWorker {
                     &mut self.db,
                     &caller,
                     "thread_read",
+                    arguments,
+                    now,
+                );
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::ThreadWatch => {
+                let resp = self.handle_thread_watch_tool(&caller, arguments, now);
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::ThreadWatches => {
+                let resp = execute_dynamic_tool_call(
+                    &mut self.db,
+                    &caller,
+                    "thread_watches",
                     arguments,
                     now,
                 );
@@ -3772,13 +4445,15 @@ impl CoreWorker {
             return;
         }
 
-        let setup_res: Result<(String, i64), HarnessError> = (|| {
-            let ensure = self.ensure_agy_client_for_thread(
-                &thread.id,
-                &thread.workspace_id,
-                Some(submitted_at),
-                now,
-            )?;
+        let setup_res: Result<(String, i64), (HarnessError, bool)> = (|| {
+            let ensure = self
+                .ensure_agy_client_for_thread(
+                    &thread.id,
+                    &thread.workspace_id,
+                    Some(submitted_at),
+                    now,
+                )
+                .map_err(|err| (err, false))?;
             let sid = ensure.session_id;
             let _ = (ensure.cold_resumed, ensure.resume_latency_ms);
             let refreshed_meta = self
@@ -3799,13 +4474,19 @@ impl CoreWorker {
                 &sid,
                 effective_model.as_deref(),
                 effective_thinking,
-            )?;
+            )
+            .map_err(|err| (err, false))?;
 
             let client = self
                 .agy_clients
                 .get(&thread.id)
-                .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
-            let req_id = client.session_prompt_async(&sid, content)?;
+                .ok_or_else(|| (HarnessError::new("agy ACP 会话进程未就绪"), false))?;
+            if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
+                wake.dispatch_attempted = true;
+            }
+            let req_id = client
+                .session_prompt_async(&sid, content)
+                .map_err(|err| (err, true))?;
             Ok((sid, req_id))
         })();
 
@@ -3841,21 +4522,19 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
-                self.record_delegation_accepted_for_child(
-                    &thread.id,
-                    NativeAcceptanceEvidence::Agy {
-                        session_id: sid,
-                        prompt_rpc_id: req_id,
-                    },
-                    now,
-                );
+                let acceptance = NativeAcceptanceEvidence::Agy {
+                    session_id: sid,
+                    prompt_rpc_id: req_id,
+                };
+                self.complete_in_flight_watch_wake_delivered(&thread.id, &acceptance, now);
+                self.record_delegation_accepted_for_child(&thread.id, acceptance, now);
                 self.emit(CoreEvent::ThreadStateUpdated {
                     thread_id: thread.id.clone(),
                     state: running,
                     turn_metrics: metrics,
                 });
             }
-            Err(err) => {
+            Err((err, attempted)) => {
                 let idle = ThreadRunState::Idle;
                 let _ = self.db.update_thread_state_and_metrics(
                     &thread.id,
@@ -3863,9 +4542,20 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
+                if attempted && is_unknown_acceptance_transport_error(&err) {
+                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
+                } else {
+                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now);
+                }
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
+                    Some(&err.message),
+                    now,
+                );
+                self.on_target_thread_terminal(
+                    &thread.id,
+                    WatchTerminalOutcome::Failed,
                     Some(&err.message),
                     now,
                 );
@@ -4012,6 +4702,24 @@ impl CoreWorker {
         self.flush_agy_thought_block(&local_tid, now);
         self.flush_agy_text_block(&local_tid, now);
         let turn_opt = self.active_agy_turns.remove(&local_tid);
+        let had_active_agy_turn = turn_opt.is_some();
+        if let Some(in_flight) = self.in_flight_watch_wakes.remove(&local_tid) {
+            if in_flight.dispatch_attempted {
+                let _ = mark_watches_undeliverable(
+                    &mut self.db,
+                    &in_flight.watch_ids,
+                    &format!("agy 唤醒派发途中连接断开，受理未知：{reason}"),
+                    now,
+                );
+            } else {
+                let _ = revert_delivering_watches_to_pending(
+                    &mut self.db,
+                    &in_flight.watch_ids,
+                    Some(&reason),
+                    now,
+                );
+            }
+        }
         self.pending_agy_interactions
             .retain(|_, p| p.local_thread_id != local_tid);
 
@@ -4068,6 +4776,20 @@ impl CoreWorker {
             now,
         );
         self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
+        if had_active_agy_turn {
+            self.record_delegation_terminal_for_child(
+                &local_tid,
+                DelegationPhase::Failed,
+                Some(&reason),
+                now,
+            );
+            self.on_target_thread_terminal(
+                &local_tid,
+                WatchTerminalOutcome::Failed,
+                Some(&reason),
+                now,
+            );
+        }
         self.sample_and_emit_memory();
         self.emit_agy_reclaim_report(
             Some(&local_tid),
@@ -4906,6 +5628,12 @@ impl CoreWorker {
                         Some(&err.message),
                         now,
                     );
+                    self.on_target_thread_terminal(
+                        &local_tid,
+                        WatchTerminalOutcome::Failed,
+                        Some(&err.message),
+                        now,
+                    );
                     self.persist_and_emit_notice(
                         &local_tid,
                         "agy-turn-failed",
@@ -4923,13 +5651,33 @@ impl CoreWorker {
                         Some("agy 回合已取消"),
                         now,
                     );
-                } else if !has_active_bg_work && !has_pending_interactions {
-                    self.record_delegation_terminal_for_child(
+                    self.on_target_thread_terminal(
                         &local_tid,
-                        DelegationPhase::Succeeded,
+                        WatchTerminalOutcome::Cancelled,
+                        Some("agy 回合已取消"),
+                        now,
+                    );
+                } else if !has_active_bg_work && !has_pending_interactions {
+                    let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
+                    let gate_ready = !has_armed_watch || native_status == AgyNativeStatus::Idle;
+                    if gate_ready {
+                        self.record_delegation_terminal_for_child(
+                            &local_tid,
+                            DelegationPhase::Succeeded,
+                            None,
+                            now,
+                        );
+                    }
+                    // `on_target_thread_terminal` strictly checks agy Gate-4 (including `Idle`).
+                    self.on_target_thread_terminal(
+                        &local_tid,
+                        WatchTerminalOutcome::Succeeded,
                         None,
                         now,
                     );
+                }
+                if !has_pending_interactions {
+                    self.drain_pending_watches_for_parent(&local_tid, now);
                 }
                 self.sample_and_emit_memory();
             }
@@ -4966,7 +5714,8 @@ impl CoreWorker {
                 .agy_wake_observers
                 .get(&local_tid)
                 .is_some_and(|obs| obs.last_native_status() == AgyNativeStatus::Running);
-            if !has_local_bg && !is_observing && !last_native_running {
+            let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
+            if !has_local_bg && !is_observing && !last_native_running && !has_armed_watch {
                 continue;
             }
             let due = self
@@ -5220,6 +5969,23 @@ impl CoreWorker {
                         turn_metrics: meta.turn_metrics,
                     });
                     self.touch_agy_activity(&local_tid);
+                }
+                if !remaining_bg_work && outcome.native_status == AgyNativeStatus::Idle {
+                    if has_armed_watch {
+                        self.record_delegation_terminal_for_child(
+                            &local_tid,
+                            DelegationPhase::Succeeded,
+                            None,
+                            now,
+                        );
+                        self.on_target_thread_terminal(
+                            &local_tid,
+                            WatchTerminalOutcome::Succeeded,
+                            None,
+                            now,
+                        );
+                    }
+                    self.drain_pending_watches_for_parent(&local_tid, now);
                 }
             }
         }
@@ -5681,13 +6447,10 @@ impl CoreWorker {
         let explicit_model = model_id.clone();
         let explicit_thinking = thinking_level;
 
-        let setup_res: Result<(), HarnessError> = (|| {
-            let ensured = self.ensure_pi_client_for_thread(
-                &thread.id,
-                &thread.workspace_id,
-                now,
-                Some(submitted_at),
-            )?;
+        let setup_res: Result<(), (HarnessError, bool)> = (|| {
+            let ensured = self
+                .ensure_pi_client_for_thread(&thread.id, &thread.workspace_id, now, Some(submitted_at))
+                .map_err(|err| (err, false))?;
             let refreshed_meta = self
                 .db
                 .get_thread_metadata(&thread.id, now)
@@ -5704,7 +6467,7 @@ impl CoreWorker {
             let client = self
                 .pi_clients
                 .get(&thread.id)
-                .ok_or_else(|| HarnessError::new("Pi 会话进程未就绪"))?;
+                .ok_or_else(|| (HarnessError::new("Pi 会话进程未就绪"), false))?;
             // Skip redundant `set_model`/`set_thinking_level` when empty-session cold resume just
             // restored the exact saved config and the caller did not supply an explicit override.
             let should_apply_model = !ensured.empty_config_restored || explicit_model.is_some();
@@ -5715,13 +6478,18 @@ impl CoreWorker {
                 && let Some(ref model_ref) = effective_model
                 && let Some((provider, id)) = split_pi_model_ref(model_ref, &self.pi_catalog)
             {
-                let _ = client.set_model(&provider, &id)?;
+                let _ = client.set_model(&provider, &id).map_err(|err| (err, false))?;
             }
             if should_apply_thinking && let Some(level) = effective_thinking {
-                client.set_thinking_level(pi_thinking_level_str(level))?;
+                client
+                    .set_thinking_level(pi_thinking_level_str(level))
+                    .map_err(|err| (err, false))?;
             }
             let _ = (ensured.resumed_session_id, ensured.resume_latency_ms);
-            client.prompt(content)?;
+            if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
+                wake.dispatch_attempted = true;
+            }
+            client.prompt(content).map_err(|err| (err, true))?;
             Ok(())
         })();
 
@@ -5758,24 +6526,32 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
-                if let Some(meta) = self.db.get_thread_metadata(&thread.id, now).ok().flatten()
-                    && let Some(sid) = meta
-                        .native_session_id
-                        .filter(|s| !s.trim().is_empty())
-                    && let Some(sfile) = self
-                        .db
-                        .get_thread_native_session_file(&thread.id)
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty())
-                {
-                    self.record_delegation_accepted_for_child(
-                        &thread.id,
-                        NativeAcceptanceEvidence::Pi {
+                let pi_acceptance = self
+                    .db
+                    .get_thread_metadata(&thread.id, now)
+                    .ok()
+                    .flatten()
+                    .and_then(|meta| {
+                        let sid = meta.native_session_id.filter(|s| !s.trim().is_empty())?;
+                        let sfile = self
+                            .db
+                            .get_thread_native_session_file(&thread.id)
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())?;
+                        Some(NativeAcceptanceEvidence::Pi {
                             session_id: sid,
                             session_file: sfile,
                             rpc_command_id: None,
-                        },
+                        })
+                    });
+                if let Some(acceptance) = pi_acceptance {
+                    self.complete_in_flight_watch_wake_delivered(&thread.id, &acceptance, now);
+                    self.record_delegation_accepted_for_child(&thread.id, acceptance, now);
+                } else if self.in_flight_watch_wakes.contains_key(&thread.id) {
+                    self.fail_in_flight_watch_wake_undeliverable(
+                        &thread.id,
+                        "Pi RPC 已返回成功但缺少完整 session_id/session_file 原生受理证据，已标为 Undeliverable（未自动重发）",
                         now,
                     );
                 }
@@ -5785,7 +6561,7 @@ impl CoreWorker {
                     turn_metrics: metrics,
                 });
             }
-            Err(err) => {
+            Err((err, attempted)) => {
                 let idle = ThreadRunState::Idle;
                 let _ = self.db.update_thread_state_and_metrics(
                     &thread.id,
@@ -5793,9 +6569,20 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
+                if attempted && is_unknown_acceptance_transport_error(&err) {
+                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
+                } else {
+                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now);
+                }
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
+                    Some(&err.message),
+                    now,
+                );
+                self.on_target_thread_terminal(
+                    &thread.id,
+                    WatchTerminalOutcome::Failed,
                     Some(&err.message),
                     now,
                 );
@@ -5878,6 +6665,24 @@ impl CoreWorker {
         self.pi_compacting_threads.remove(&local_tid);
         self.pi_aborted_turn_tokens.remove(&local_tid);
         let turn_opt = self.active_pi_turns.remove(&local_tid);
+        let had_active_pi_turn = turn_opt.is_some();
+        if let Some(in_flight) = self.in_flight_watch_wakes.remove(&local_tid) {
+            if in_flight.dispatch_attempted {
+                let _ = mark_watches_undeliverable(
+                    &mut self.db,
+                    &in_flight.watch_ids,
+                    &format!("Pi 唤醒派发途中连接断开，受理未知：{reason}"),
+                    now,
+                );
+            } else {
+                let _ = revert_delivering_watches_to_pending(
+                    &mut self.db,
+                    &in_flight.watch_ids,
+                    Some(&reason),
+                    now,
+                );
+            }
+        }
         self.pending_pi_interactions
             .retain(|_, p| p.local_thread_id != local_tid);
 
@@ -5933,6 +6738,20 @@ impl CoreWorker {
             format!("Pi RPC 进程已退出：{reason}{suffix}{settled_note}"),
             now,
         );
+        if had_active_pi_turn {
+            self.record_delegation_terminal_for_child(
+                &local_tid,
+                DelegationPhase::Failed,
+                Some(&reason),
+                now,
+            );
+            self.on_target_thread_terminal(
+                &local_tid,
+                WatchTerminalOutcome::Failed,
+                Some(&reason),
+                now,
+            );
+        }
         self.sample_and_emit_memory();
         self.emit_pi_reclaim_report(
             Some(&local_tid),
@@ -6589,25 +7408,34 @@ impl CoreWorker {
                     .db
                     .update_thread_state_and_metrics(&local_tid, &final_state, &metrics, now);
                 if !has_pending {
-                    let (del_phase, del_err) = if had_error
+                    let (del_phase, watch_outcome, del_err) = if had_error
                         || matches!(stop_reason.as_deref(), Some("error"))
                     {
                         (
                             DelegationPhase::Failed,
+                            WatchTerminalOutcome::Failed,
                             pi_err_notice.as_deref().or(Some("Pi 回合执行失败")),
                         )
                     } else if matches!(stop_reason.as_deref(), Some("aborted")) {
-                        (DelegationPhase::Cancelled, Some("Pi 回合已取消"))
+                        (
+                            DelegationPhase::Cancelled,
+                            WatchTerminalOutcome::Cancelled,
+                            Some("Pi 回合已取消"),
+                        )
                     } else {
-                        (DelegationPhase::Succeeded, None)
+                        (DelegationPhase::Succeeded, WatchTerminalOutcome::Succeeded, None)
                     };
                     self.record_delegation_terminal_for_child(&local_tid, del_phase, del_err, now);
+                    self.on_target_thread_terminal(&local_tid, watch_outcome, del_err, now);
                 }
                 self.emit(CoreEvent::ThreadStateUpdated {
-                    thread_id: local_tid,
+                    thread_id: local_tid.clone(),
                     state: final_state,
                     turn_metrics: metrics,
                 });
+                if !has_pending {
+                    self.drain_pending_watches_for_parent(&local_tid, now);
+                }
             }
             PiEvent::TransportClosed {
                 reason,
@@ -7035,6 +7863,7 @@ impl CoreWorker {
                     pending.submitted_at,
                 );
             }
+            self.drain_pending_watches_for_parent(&tid, now);
         } else {
             let err_msg = outcome
                 .error
@@ -7453,6 +8282,7 @@ impl CoreWorker {
                     pending.submitted_at,
                 );
             }
+            self.drain_pending_watches_for_parent(&tid, now);
         } else {
             let err_msg = outcome
                 .error
@@ -7734,6 +8564,7 @@ impl CoreWorker {
                 pending.submitted_at,
             );
         }
+        self.drain_all_pending_watches(now);
     }
 
     fn tick_timers(&mut self) {
@@ -7772,6 +8603,8 @@ impl CoreWorker {
         }
 
         self.tick_agy_background_and_wake_observers(now);
+        let _ = expire_timed_out_watches(&mut self.db, now);
+        self.drain_all_pending_watches(now);
         self.check_pi_auto_idle_reclaim(now);
         self.check_agy_auto_idle_reclaim(now);
 
@@ -7809,6 +8642,11 @@ impl CoreWorker {
         // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
         // cross-turn interleaving under concurrent dispatch or rapid retries.
         if self.pending_turn_launches.has_pending(&thread.id) {
+            self.revert_in_flight_watch_wake_to_pending(
+                &thread.id,
+                "父会话已有正在启动的 Codex 回合",
+                now,
+            );
             self.persist_and_emit_notice(
                 &thread.id,
                 "codex-launch-guard",
@@ -7841,6 +8679,11 @@ impl CoreWorker {
         {
             Ok(token) => token,
             Err(_) => {
+                self.revert_in_flight_watch_wake_to_pending(
+                    &thread.id,
+                    "父会话已有正在启动的 Codex 回合",
+                    now,
+                );
                 self.persist_and_emit_notice(
                     &thread.id,
                     "codex-launch-guard",
@@ -7850,6 +8693,9 @@ impl CoreWorker {
                 return;
             }
         };
+        if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
+            wake.codex_launch_id = Some(launch.launch_id);
+        }
 
         let existing_native = thread.native_session_id.clone();
         let already_attached = existing_native
@@ -7976,6 +8822,11 @@ impl CoreWorker {
         );
 
         let result_tx = self.async_result_tx.clone();
+        if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id)
+            && wake.codex_launch_id.is_none_or(|lid| lid == launch.launch_id)
+        {
+            wake.dispatch_attempted = true;
+        }
         let req = TurnStartRequest {
             thread_id: native_tid.clone(),
             input_text: content.clone(),
@@ -8201,13 +9052,19 @@ impl CoreWorker {
                             None
                         };
                         if !accepted_turn_id.trim().is_empty() {
+                            let acceptance = NativeAcceptanceEvidence::Codex {
+                                native_thread_id: native_tid.clone(),
+                                turn_id: accepted_turn_id,
+                                connection_generation: Some(launch.connection_generation),
+                            };
+                            self.complete_in_flight_watch_wake_delivered(
+                                &thread.id,
+                                &acceptance,
+                                now,
+                            );
                             self.record_delegation_accepted_for_child(
                                 &thread.id,
-                                NativeAcceptanceEvidence::Codex {
-                                    native_thread_id: native_tid.clone(),
-                                    turn_id: accepted_turn_id,
-                                    connection_generation: Some(launch.connection_generation),
-                                },
+                                acceptance,
                                 now,
                             );
                         }
@@ -8274,6 +9131,15 @@ impl CoreWorker {
         });
         // M1-09: if stdio disconnected while `turn/start` was in flight, never blindly
         // auto-resend; record a `PendingDisconnectCheck` so `thread/read` reconciles first.
+        if turn_start_attempted && is_unknown_acceptance_transport_error(&err) {
+            self.fail_in_flight_watch_wake_undeliverable(
+                &thread.id,
+                &format!("Codex 唤醒派发途中连接异常，受理未知（未自动重发）：{}", err.message),
+                now,
+            );
+        } else {
+            self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now);
+        }
         if turn_start_attempted
             && is_transport_disconnect_error(&err)
             && let Some(native_tid) = established_native_tid
@@ -8325,6 +9191,12 @@ impl CoreWorker {
         self.record_delegation_terminal_for_child(
             &thread.id,
             DelegationPhase::Failed,
+            Some(&err.message),
+            now,
+        );
+        self.on_target_thread_terminal(
+            &thread.id,
+            WatchTerminalOutcome::Failed,
             Some(&err.message),
             now,
         );
@@ -8404,6 +9276,31 @@ impl CoreWorker {
         }
         for pending in self.pending_server_requests.values() {
             affected_threads.insert(pending.local_thread_id.clone());
+        }
+        let codex_watch_parents: Vec<String> = self
+            .in_flight_watch_wakes
+            .iter()
+            .filter(|(_, w)| w.harness == HarnessKind::Codex)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in codex_watch_parents {
+            if let Some(in_flight) = self.in_flight_watch_wakes.remove(&tid) {
+                if in_flight.dispatch_attempted {
+                    let _ = mark_watches_undeliverable(
+                        &mut self.db,
+                        &in_flight.watch_ids,
+                        &format!("Codex 唤醒派发途中连接断开，受理未知（未自动重发）：{reason}"),
+                        now,
+                    );
+                } else {
+                    let _ = revert_delivering_watches_to_pending(
+                        &mut self.db,
+                        &in_flight.watch_ids,
+                        Some(&reason),
+                        now,
+                    );
+                }
+            }
         }
         self.pending_server_requests.clear();
         self.cancelled_codex_turns.clear();
@@ -8814,6 +9711,7 @@ impl CoreWorker {
                     interaction_id,
                     resolution,
                 });
+                self.drain_pending_watches_for_parent(&thread_id, now);
             }
             Ok(None) => {
                 // Already resolved or settled; ensure no stale pending slot remains and never send twice.
@@ -8981,12 +9879,15 @@ impl CoreWorker {
             binding.native_thread_id.clone(),
             caller_meta.workspace_id,
         );
-        let response =
-            execute_dynamic_tool_call(&mut self.db, &caller, &req.tool, &req.arguments, now);
-        let response = if req.tool.trim() == "delegate_start" {
-            self.maybe_dispatch_registered_delegation(&caller, &req.arguments, response, now)
+        let response = if req.tool.trim() == "thread_watch" {
+            self.handle_thread_watch_tool(&caller, &req.arguments, now)
         } else {
-            response
+            let base = execute_dynamic_tool_call(&mut self.db, &caller, &req.tool, &req.arguments, now);
+            if req.tool.trim() == "delegate_start" {
+                self.maybe_dispatch_registered_delegation(&caller, &req.arguments, base, now)
+            } else {
+                base
+            }
         };
 
         let _ = self.db.append_journal_event(
@@ -9048,7 +9949,7 @@ impl CoreWorker {
                 self.codex_hosted_threads.insert(local_tid.clone());
                 self.interrupting_turns.remove(&local_tid);
                 let summary = "Codex 正在执行回合…".to_string();
-                let metrics = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                let (metrics, conn_gen) = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.turn_id = turn_id.clone();
                     turn.started_at = Instant::now();
                     turn.last_elapsed_secs = 0;
@@ -9056,13 +9957,24 @@ impl CoreWorker {
                     turn.turn_metrics.elapsed_secs = Some(0);
                     turn.pending_file_previews.clear();
                     turn.confirmed_file_changes.clear();
-                    turn.turn_metrics.clone()
+                    (turn.turn_metrics.clone(), Some(turn.connection_generation))
                 } else {
-                    TurnMetrics {
-                        elapsed_secs: Some(0),
-                        ..TurnMetrics::empty()
-                    }
+                    (
+                        TurnMetrics {
+                            elapsed_secs: Some(0),
+                            ..TurnMetrics::empty()
+                        },
+                        self.codex_client.as_ref().map(CodexClient::connection_generation),
+                    )
                 };
+                if !turn_id.trim().is_empty() {
+                    let acceptance = NativeAcceptanceEvidence::Codex {
+                        native_thread_id: native_tid.clone(),
+                        turn_id: turn_id.clone(),
+                        connection_generation: conn_gen,
+                    };
+                    self.complete_in_flight_watch_wake_delivered(&local_tid, &acceptance, now);
+                }
                 let state = ThreadRunState::Running {
                     action_summary: summary,
                 };
@@ -9526,6 +10438,14 @@ impl CoreWorker {
                     let _ = self.pending_turn_launches.cancel(&local_tid);
                 }
                 let finished_conn_gen = finished_turn.as_ref().map(|t| t.connection_generation);
+                if !turn_id.trim().is_empty() {
+                    let acceptance = NativeAcceptanceEvidence::Codex {
+                        native_thread_id: native_tid.clone(),
+                        turn_id: turn_id.clone(),
+                        connection_generation: finished_conn_gen,
+                    };
+                    self.complete_in_flight_watch_wake_delivered(&local_tid, &acceptance, now);
+                }
                 self.compacting_threads.remove(&local_tid);
                 self.interrupting_turns.remove(&local_tid);
                 self.active_background_tasks.remove(&local_tid);
@@ -9662,6 +10582,12 @@ impl CoreWorker {
                             Some(&msg),
                             now,
                         );
+                        self.on_target_thread_terminal(
+                            &local_tid,
+                            WatchTerminalOutcome::Failed,
+                            Some(&msg),
+                            now,
+                        );
                     }
                     self.persist_and_emit_notice(
                         &local_tid,
@@ -9689,6 +10615,12 @@ impl CoreWorker {
                                 None,
                                 now,
                             );
+                            self.on_target_thread_terminal(
+                                &local_tid,
+                                WatchTerminalOutcome::Succeeded,
+                                None,
+                                now,
+                            );
                         }
                         CodexTurnStatus::Interrupted => {
                             self.record_delegation_terminal_for_child(
@@ -9697,9 +10629,18 @@ impl CoreWorker {
                                 Some("Codex 回合已中断"),
                                 now,
                             );
+                            self.on_target_thread_terminal(
+                                &local_tid,
+                                WatchTerminalOutcome::Cancelled,
+                                Some("Codex 回合已中断"),
+                                now,
+                            );
                         }
                         CodexTurnStatus::Failed | CodexTurnStatus::InProgress => {}
                     }
+                }
+                if !has_pending_interactions {
+                    self.drain_pending_watches_for_parent(&local_tid, now);
                 }
                 self.sample_and_emit_memory();
             }
@@ -10011,6 +10952,12 @@ impl CoreWorker {
                     Some("会话回合已主动中止"),
                     now,
                 );
+                let _ = cancel_undelivered_watches_for_target(
+                    &mut self.db,
+                    &thread_id,
+                    "目标会话已主动取消",
+                    now,
+                );
                 let active_turn = self.active_turns.remove(&thread_id);
                 let _cancelled_launch = self.pending_turn_launches.cancel(&thread_id);
                 if let Some(ref turn) = active_turn {
@@ -10207,6 +11154,7 @@ impl CoreWorker {
                         message: err.to_string(),
                     }),
                 }
+                self.drain_pending_watches_for_parent(&thread_id, now);
                 return;
             }
             UiCommand::ResolveApproval {
@@ -10754,6 +11702,29 @@ fn is_transport_disconnect_error(err: &HarnessError) -> bool {
         || msg.contains("failed to enqueue rpc request")
 }
 
+/// Returns `true` when an error occurred after handing a WatchWake prompt to the native Harness
+/// transport and acceptance cannot be ruled out (disconnect / EOF / timeout -> `Undeliverable`).
+fn is_unknown_acceptance_transport_error(err: &HarnessError) -> bool {
+    if err.rpc_code.is_some() {
+        return false;
+    }
+    if is_transport_disconnect_error(err) {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("closed")
+        || lower.contains("shut down")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("eof")
+        || lower.contains("broken pipe")
+        || lower.contains("disconnected")
+        || err.message.contains("断开")
+        || err.message.contains("超时")
+        || err.message.contains("已退出")
+        || err.message.contains("已关闭")
+}
+
 fn session_reply_from_dynamic_tool_response(
     resp: CodexDynamicToolCallResponse,
 ) -> SessionToolReply {
@@ -10819,11 +11790,15 @@ fn run_worker_loop(
 
     // M4-02 crash/restart reconciliation: any delegation stuck in `Dispatching` without
     // persisted native acceptance evidence is atomically marked `UnknownDispatch` and NEVER auto-retried.
+    let boot_now = unix_epoch_ms();
     let _ = reconcile_in_flight_delegations(
         &mut db,
         "核心运行时重启，派发中委派缺少原生受理证据，已标为 UnknownDispatch（未自动重跑）",
-        unix_epoch_ms(),
+        boot_now,
     );
+    // M5-03 crash/restart watch reconciliation: Delivering -> Undeliverable, already-terminal Armed -> PendingDelivery,
+    // interrupted running Armed -> Cancelled(Interrupted), expired Armed -> TimedOut.
+    let startup_watch_reconcile = reconcile_watches_on_startup(&mut db, boot_now).ok();
 
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(64);
 
@@ -10901,9 +11876,18 @@ fn run_worker_loop(
         control_pipe_name,
         session_credentials,
         active_delegations_by_child: HashMap::new(),
+        in_flight_watch_wakes: HashMap::new(),
     };
 
+    if let Some(reconcile) = startup_watch_reconcile {
+        let drain_now = unix_epoch_ms();
+        for parent_tid in reconcile.pending_notify_thread_ids {
+            worker.drain_pending_watches_for_parent(&parent_tid, drain_now);
+        }
+    }
+
     loop {
+        let has_watches = has_active_or_pending_watches(&worker.db);
         let input = if worker.reclaim_done_rx.is_none()
             && worker.codex_client.is_none()
             && worker.pi_clients.is_empty()
@@ -10911,6 +11895,7 @@ fn run_worker_loop(
             && worker.pi_reclaim_done_rxs.is_empty()
             && worker.agy_reclaim_done_rxs.is_empty()
             && worker.pending_turn_launches.is_empty()
+            && !has_watches
         {
             // Zero-polling idle wait when no Harness process has been lazily started.
             Some(
@@ -10974,13 +11959,17 @@ fn run_worker_loop(
                     || worker
                         .agy_wake_observers
                         .values()
-                        .any(|obs| obs.is_observing() || obs.last_native_status() == AgyNativeStatus::Running);
+                        .any(|obs| obs.is_observing() || obs.last_native_status() == AgyNativeStatus::Running)
+                    || has_watches;
                 if has_agy_watch {
                     let adaptive = worker
                         .agy_wake_poll_interval
                         .clamp(Duration::from_millis(20), Duration::from_millis(200));
                     timeout = timeout.min(adaptive);
                 }
+            }
+            if has_watches {
+                timeout = timeout.min(Duration::from_millis(100));
             }
 
             let mut selector = Selector::new()
@@ -21714,7 +22703,13 @@ mod tests {
 
         assert_eq!(
             *dynamic_tools_seen.lock().unwrap(),
-            vec!["delegate_start", "delegate_status", "thread_read"]
+            vec![
+                "delegate_start",
+                "delegate_status",
+                "thread_read",
+                "thread_watch",
+                "thread_watches"
+            ]
         );
 
         let replies = replies_by_id.lock().unwrap();
@@ -22222,6 +23217,7 @@ mod tests {
             control_pipe_name: None,
             session_credentials: SessionCredentialRegistry::new(),
             active_delegations_by_child: HashMap::new(),
+            in_flight_watch_wakes: HashMap::new(),
         };
 
         worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(
@@ -22315,7 +23311,7 @@ mod tests {
                             assert!(
                                 msg["params"]["dynamicTools"]
                                     .as_array()
-                                    .is_some_and(|a| a.len() == 3),
+                                    .is_some_and(|a| a.len() == default_workbench_dynamic_tools().len()),
                                 "initial thread/start must register default dynamicTools"
                             );
                             send(

@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -130,6 +130,33 @@ CREATE INDEX IF NOT EXISTS idx_delegation_requests_child
     ON delegation_requests (child_thread_id);
 "#;
 
+const MIGRATION_005_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS delegation_watches (
+    id TEXT PRIMARY KEY,
+    delegation_request_id TEXT,
+    target_thread_id TEXT NOT NULL,
+    target_host_id TEXT,
+    notify_thread_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    terminal_outcome TEXT,
+    result_cursor_seq INTEGER,
+    failure_reason TEXT,
+    delivery_acceptance_json TEXT,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    delivered_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_watches_target_state
+    ON delegation_watches (target_thread_id, state);
+CREATE INDEX IF NOT EXISTS idx_delegation_watches_notify_state
+    ON delegation_watches (notify_thread_id, state, created_at_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_delegation_watches_state_expires
+    ON delegation_watches (state, expires_at_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_delegation_watches_delegation
+    ON delegation_watches (delegation_request_id);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -202,6 +229,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 4;
+    }
+
+    if current < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_005_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![5_i64, "005_delegation_watches", now_ms],
+        )?;
+        tx.commit()?;
+        current = 5;
     }
 
     Ok(current)

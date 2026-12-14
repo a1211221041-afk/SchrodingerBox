@@ -17,8 +17,12 @@ use crate::delegation::{
     register_delegation,
 };
 use crate::harness::codex::CodexDynamicToolCallResponse;
-use crate::model::{HarnessKind, ThreadReference, sanitize_reference_short_label};
+use crate::model::{HarnessKind, ThreadReference, ThreadRunState, sanitize_reference_short_label};
 use crate::store::WorkbenchDb;
+use crate::watch::{
+    InitialTerminalSnapshot, RegisterWatchRequest, WatchListFilter, WatchState,
+    WatchTerminalOutcome, list_watches, normalize_watch_timeout_ms, register_watch,
+};
 
 /// Default UTF-8 byte budget for `thread_read` (`view = "result"`, `16 KiB`).
 pub const DEFAULT_THREAD_READ_RESULT_MAX_BYTES: usize = 16 * 1024;
@@ -207,6 +211,8 @@ pub fn execute_dynamic_tool_call(
         "delegate_start" => handle_delegate_start(db, caller, arguments, now_ms),
         "delegate_status" => handle_delegate_status(db, caller, arguments),
         "thread_read" => handle_thread_read(db, caller, arguments, now_ms),
+        "thread_watch" => handle_thread_watch(db, caller, arguments, now_ms),
+        "thread_watches" => handle_thread_watches(db, caller, arguments),
         other => CodexDynamicToolCallResponse::err_json(&json!({
             "ok": false,
             "status_code": 404,
@@ -252,6 +258,11 @@ fn handle_delegate_start(
     let workspace_id = non_empty_str_arg(arguments, "workspace_id")
         .unwrap_or_else(|| caller.workspace_id.clone());
     let target_host_id = non_empty_str_arg(arguments, "target_host_id");
+
+    // Validate optional watch arguments upfront before registering delegation.
+    if let Err(msg) = parse_delegate_watch_option(arguments) {
+        return invalid_arg_error(caller, &msg);
+    }
 
     let canonical_payload = json!({
         "workspace_id": workspace_id,
@@ -566,6 +577,200 @@ fn handle_thread_read(
         "truncated": page.truncated,
         "messages": page.messages,
     }))
+}
+
+/// Parses optional `(watch, watch_timeout_ms)` flags on `delegate_start`.
+/// Returns `Ok(Some(timeout_ms))` when a watch should be registered, `Ok(None)` otherwise.
+pub fn parse_delegate_watch_option(arguments: &Value) -> Result<Option<i64>, String> {
+    let watch_flag = match arguments.get("watch") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("argument 'watch' must be a boolean".to_string()),
+    };
+    let timeout_raw = match arguments.get("watch_timeout_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| "argument 'watch_timeout_ms' must be an integer".to_string())?,
+        ),
+    };
+    if watch_flag == Some(false) && timeout_raw.is_some() {
+        return Err("'watch_timeout_ms' cannot be combined with 'watch: false'".to_string());
+    }
+    if watch_flag == Some(true) || timeout_raw.is_some() {
+        let normalized = normalize_watch_timeout_ms(timeout_raw).map_err(|e| e.to_string())?;
+        Ok(Some(normalized))
+    } else {
+        Ok(None)
+    }
+}
+
+fn handle_thread_watch(
+    db: &mut WorkbenchDb,
+    caller: &VerifiedToolCaller,
+    arguments: &Value,
+    now_ms: i64,
+) -> CodexDynamicToolCallResponse {
+    let raw_target = match non_empty_str_arg(arguments, "target_thread_id")
+        .or_else(|| non_empty_str_arg(arguments, "thread_id"))
+        .or_else(|| non_empty_str_arg(arguments, "uri"))
+    {
+        Some(v) => v,
+        None => {
+            return invalid_arg_error(
+                caller,
+                "thread_watch requires non-empty 'target_thread_id' or 'thread_id'",
+            );
+        }
+    };
+    let parsed_target = match parse_thread_reference_target(&raw_target) {
+        Ok(t) => t,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+    let notify_thread_id = non_empty_str_arg(arguments, "notify_thread_id")
+        .unwrap_or_else(|| caller.thread_id.clone());
+    let timeout_ms = match optional_i64_arg(arguments, "timeout_ms")
+        .and_then(|opt| match opt {
+            Some(v) => Ok(Some(v)),
+            None => optional_i64_arg(arguments, "watch_timeout_ms"),
+        }) {
+        Ok(v) => v,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+    let delegation_request_id = non_empty_str_arg(arguments, "delegation_request_id")
+        .or_else(|| non_empty_str_arg(arguments, "delegation_id"));
+
+    let target_meta = match db.get_thread_metadata(&parsed_target.thread_id, now_ms) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 404,
+                "error": "not_found",
+                "message": format!("target thread '{}' not found", parsed_target.thread_id),
+                "caller_thread_id": caller.thread_id,
+            }));
+        }
+        Err(err) => {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 500,
+                "error": err.to_string(),
+                "caller_thread_id": caller.thread_id,
+            }));
+        }
+    };
+
+    // Pure SQLite fallback terminal check (`needsInput` NEVER settles a watch).
+    let initial_terminal = if !target_meta.has_pending_interactions()
+        && target_meta.state == ThreadRunState::Completed
+        && target_meta.harness != HarnessKind::Agy
+    {
+        let cursor = db
+            .read_thread_result(&target_meta.id, 64)
+            .ok()
+            .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+        Some(InitialTerminalSnapshot {
+            outcome: WatchTerminalOutcome::Succeeded,
+            result_cursor_seq: cursor,
+            failure_reason: None,
+        })
+    } else {
+        None
+    };
+
+    let req = RegisterWatchRequest {
+        delegation_request_id: delegation_request_id.or(target_meta.delegation_request_id),
+        target_thread_id: target_meta.id,
+        target_host_id: parsed_target.host_id,
+        notify_thread_id,
+        timeout_ms,
+    };
+
+    match register_watch(db, &req, initial_terminal.as_ref(), now_ms) {
+        Ok(outcome) => {
+            let deduplicated = outcome.is_existing();
+            let watch = outcome.record();
+            let already_terminal = watch.state == WatchState::PendingDelivery;
+            CodexDynamicToolCallResponse::ok_json(&json!({
+                "ok": true,
+                "deduplicated": deduplicated,
+                "already_terminal": already_terminal,
+                "caller_thread_id": caller.thread_id,
+                "watch": watch,
+            }))
+        }
+        Err(err) => CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": err.status_code(),
+            "error": err.to_string(),
+            "caller_thread_id": caller.thread_id,
+        })),
+    }
+}
+
+fn handle_thread_watches(
+    db: &WorkbenchDb,
+    caller: &VerifiedToolCaller,
+    arguments: &Value,
+) -> CodexDynamicToolCallResponse {
+    let target_thread_id = non_empty_str_arg(arguments, "target_thread_id")
+        .or_else(|| non_empty_str_arg(arguments, "thread_id"));
+    let explicit_notify = non_empty_str_arg(arguments, "notify_thread_id");
+    let notify_thread_id = if explicit_notify.is_some() {
+        explicit_notify
+    } else if target_thread_id.is_none() {
+        Some(caller.thread_id.clone())
+    } else {
+        None
+    };
+    let state = match non_empty_str_arg(arguments, "state") {
+        None => None,
+        Some(raw) => match WatchState::from_code(&raw) {
+            Some(s) => Some(s),
+            None => {
+                return invalid_arg_error(
+                    caller,
+                    &format!("unsupported watch state '{raw}'"),
+                );
+            }
+        },
+    };
+    let include_terminal = arguments
+        .get("include_terminal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = match optional_positive_usize_arg(
+        arguments,
+        "limit",
+        50,
+        MAX_THREAD_READ_MESSAGE_LIMIT,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+    let filter = WatchListFilter {
+        target_thread_id,
+        notify_thread_id,
+        delegation_request_id: non_empty_str_arg(arguments, "delegation_request_id"),
+        state,
+        include_terminal,
+        limit: Some(limit),
+    };
+    match list_watches(db, &filter) {
+        Ok(watches) => CodexDynamicToolCallResponse::ok_json(&json!({
+            "ok": true,
+            "caller_thread_id": caller.thread_id,
+            "caller_principal": caller.caller_principal,
+            "watches": watches,
+        })),
+        Err(err) => CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": err.status_code(),
+            "error": err.to_string(),
+            "caller_thread_id": caller.thread_id,
+        })),
+    }
 }
 
 fn optional_i64_arg(args: &Value, key: &str) -> Result<Option<i64>, String> {

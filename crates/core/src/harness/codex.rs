@@ -197,6 +197,15 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     "target_host_id": {
                         "type": "string",
                         "description": "Optional paired remote peer host ID for cross-host delegation."
+                    },
+                    "watch": {
+                        "type": "boolean",
+                        "description": "When true, registers a durable terminal Watch that wakes the caller thread once the delegated child thread finishes."
+                    },
+                    "watch_timeout_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "description": "Optional Watch timeout in milliseconds (defaults to 29 minutes; implies watch=true unless watch=false)."
                     }
                 },
                 "required": ["request_id", "prompt"],
@@ -268,6 +277,86 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     }
                 },
                 "required": ["thread_id"],
+                "additionalProperties": false
+            }),
+        ),
+        CodexDynamicToolSpec::function(
+            "thread_watch",
+            "Register a durable one-shot Watch on a target thread so the caller thread is woken automatically once the target thread reaches terminal state (never triggered by needsInput).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target_thread_id": {
+                        "type": "string",
+                        "description": "Target thread ID or canonical thread://<thread_id> URI to observe."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Alias for target_thread_id."
+                    },
+                    "uri": {
+                        "type": "string",
+                        "description": "Alias for target_thread_id accepting thread://<thread_id>."
+                    },
+                    "notify_thread_id": {
+                        "type": "string",
+                        "description": "Optional thread ID to wake on completion (defaults to the verified caller thread)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "description": "Optional watch timeout in milliseconds (defaults to 29 minutes)."
+                    },
+                    "delegation_request_id": {
+                        "type": "string",
+                        "description": "Optional delegation record ID associated with the target thread."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        CodexDynamicToolSpec::function(
+            "thread_watches",
+            "List durable Watches registered in SQLite (defaults to undelivered watches notifying the caller thread).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target_thread_id": {
+                        "type": "string",
+                        "description": "Optional filter by watched target thread ID."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Alias for target_thread_id."
+                    },
+                    "notify_thread_id": {
+                        "type": "string",
+                        "description": "Optional filter by notify parent thread ID."
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": [
+                            "armed",
+                            "pending_delivery",
+                            "delivering",
+                            "delivered",
+                            "timed_out",
+                            "cancelled",
+                            "undeliverable"
+                        ],
+                        "description": "Optional filter by Watch lifecycle state."
+                    },
+                    "include_terminal": {
+                        "type": "boolean",
+                        "description": "When true, include terminal watches (delivered/timed_out/cancelled/undeliverable)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of watches to return."
+                    }
+                },
                 "additionalProperties": false
             }),
         ),
@@ -4921,7 +5010,13 @@ mod tests {
         assert_eq!(t2.thread_id, "native-thr-2");
         assert_eq!(
             *registered_tool_names.lock().unwrap(),
-            vec!["delegate_start", "delegate_status", "thread_read"]
+            vec![
+                "delegate_start",
+                "delegate_status",
+                "thread_read",
+                "thread_watch",
+                "thread_watches",
+            ]
         );
 
         let mut got_calls = Vec::new();

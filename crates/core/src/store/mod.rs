@@ -3615,8 +3615,8 @@ mod tests {
 
         // Open with v4 runtime: must migrate losslessly.
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v3 to v4");
-            assert_eq!(db.schema_version(), 4);
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v3 to latest");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
 
             // Legacy v3 thread and draft survive with default v4 columns.
             let parent = db
@@ -3889,5 +3889,116 @@ mod tests {
         assert_eq!(db.load_draft(Some(&parent.id)).unwrap(), None);
         // Empty-state draft remains untouched.
         assert_eq!(db.load_draft(None).unwrap(), Some(empty_v3));
+    }
+
+    #[test]
+    fn sqlite_migration_v4_to_v5_is_lossless_and_enables_delegation_watches() {
+        let db_path = temp_db_path("v4-to-v5");
+        let t0 = 1_700_000_000_000_i64;
+
+        // Seed an authentic Schema v4 database containing projects, parent/child threads,
+        // versioned drafts, and delegation_requests (without `delegation_watches`).
+        {
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1700000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1700000000100);
+                 INSERT INTO schema_migrations VALUES (3, '003_native_session_file', 1700000000200);
+                 INSERT INTO schema_migrations VALUES (4, '004_delegation_state_machine_and_lineage', 1700000000300);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0,
+                    native_session_file TEXT,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    delegation_request_id TEXT
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, references_json TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE delegation_requests (
+                    id TEXT PRIMARY KEY, caller_principal TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                    parent_thread_id TEXT, child_thread_id TEXT, target_host_id TEXT, workspace_id TEXT NOT NULL,
+                    harness TEXT NOT NULL, phase TEXT NOT NULL, native_acceptance_json TEXT, result_cursor_seq INTEGER,
+                    error_message TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (caller_principal, request_id)
+                 );
+                 INSERT INTO projects VALUES ('ws-v4', 'v4-repo', 'D:\\v4-repo', 'V', 1700000000000);
+                 INSERT INTO threads VALUES ('thr-parent', 'ws-v4', '父会话', 'codex', 'nat-p', NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1700000000000, 1700000000000, '[]', 0, NULL, NULL, NULL);
+                 INSERT INTO threads VALUES ('thr-child', 'ws-v4', '子会话', 'pi', 'nat-c', NULL, NULL, 'running', '执行中', '[]', 0, NULL, NULL, NULL, 1700000000000, 1700000000100, '[]', 0, NULL, 'thr-parent', 'del-v4-1');
+                 INSERT INTO drafts VALUES ('thr-parent', '父会话未发送草稿', 1700000000200, 4, '[]');
+                 INSERT INTO delegation_requests VALUES ('del-v4-1', 'codex:thr-parent', 'req-v4-1', 'hash-1', 'thr-parent', 'thr-child', NULL, 'ws-v4', 'pi', 'accepted', NULL, NULL, NULL, 1700000000050, 1700000000100);",
+            )
+            .unwrap();
+        }
+
+        // Upgrade v4 -> v5 and verify zero data loss + full `delegation_watches` durability.
+        let watch_id = {
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v4 to v5");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 5);
+
+            // Existing v4 rows survived intact.
+            let parent = db.get_thread_metadata("thr-parent", t0 + 1000).unwrap().expect("parent survived");
+            let child = db.get_thread_metadata("thr-child", t0 + 1000).unwrap().expect("child survived");
+            assert_eq!(parent.title, "父会话");
+            assert_eq!(child.parent_thread_id.as_deref(), Some("thr-parent"));
+            assert_eq!(child.delegation_request_id.as_deref(), Some("del-v4-1"));
+            let draft = db.load_draft(Some("thr-parent")).unwrap().expect("draft survived");
+            assert_eq!(draft.text, "父会话未发送草稿");
+            assert_eq!(draft.version, 4);
+
+            // Register and settle a watch in the new v5 table.
+            let outcome = crate::watch::register_watch(
+                &mut db,
+                &crate::watch::RegisterWatchRequest {
+                    delegation_request_id: Some("del-v4-1".into()),
+                    target_thread_id: "thr-child".into(),
+                    target_host_id: None,
+                    notify_thread_id: "thr-parent".into(),
+                    timeout_ms: Some(120_000),
+                },
+                None,
+                t0 + 1000,
+            )
+            .expect("register watch in v5");
+            let wid = outcome.record().id.clone();
+            let settled = crate::watch::settle_armed_watches_for_target(
+                &mut db,
+                "thr-child",
+                crate::watch::WatchTerminalOutcome::Succeeded,
+                Some(9),
+                None,
+                t0 + 2000,
+            )
+            .expect("settle watch");
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].state, crate::watch::WatchState::PendingDelivery);
+            wid
+        };
+
+        // Reopen DB to confirm cold persistence of v5 watch row.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen v5 db");
+            assert_eq!(db.schema_version(), 5);
+            let loaded = crate::watch::get_watch(&db, &watch_id)
+                .unwrap()
+                .expect("watch persisted across reopen");
+            assert_eq!(loaded.state, crate::watch::WatchState::PendingDelivery);
+            assert_eq!(
+                loaded.terminal_outcome,
+                Some(crate::watch::WatchTerminalOutcome::Succeeded)
+            );
+            assert_eq!(loaded.result_cursor_seq, Some(9));
+        }
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }
 }

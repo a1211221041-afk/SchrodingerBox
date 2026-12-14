@@ -316,6 +316,16 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 })?;
                 timeout_ms = ms.clamp(100, 120_000);
             }
+            "--watch" | "--include-terminal" => {
+                if let Some(next) = raw_args.get(i + 1)
+                    && (next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false"))
+                {
+                    i += 1;
+                    flags.push((arg.to_string(), Some(next.clone())));
+                } else {
+                    flags.push((arg.to_string(), Some("true".to_string())));
+                }
+            }
             other if other.starts_with("--") => {
                 if let Some((k, v)) = other.split_once('=') {
                     flags.push((k.to_string(), Some(v.to_string())));
@@ -331,7 +341,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
 
     if positional.len() < 2 {
         return Err(CliError::usage(
-            "expected subcommand: delegate start | thread read | thread send | thread status | thread cancel",
+            "expected subcommand: delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches",
         ));
     }
 
@@ -360,6 +370,16 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     }
                     "--target-host-id" => {
                         args_map.insert("target_host_id".into(), Value::String(val));
+                    }
+                    "--watch" => {
+                        let flag = parse_bool_flag(&val, "--watch")?;
+                        args_map.insert("watch".into(), Value::Bool(flag));
+                    }
+                    "--watch-timeout-ms" => {
+                        let n = val.trim().parse::<i64>().map_err(|err| {
+                            CliError::usage(format!("invalid --watch-timeout-ms '{val}': {err}"))
+                        })?;
+                        args_map.insert("watch_timeout_ms".into(), Value::Number(n.into()));
                     }
                     other => {
                         return Err(CliError::usage(format!(
@@ -570,8 +590,105 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                 },
             })
         }
+        ("thread", "watch") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--thread-id" | "--target-thread-id" | "--uri" => {
+                        args_map.insert("target_thread_id".into(), Value::String(val));
+                    }
+                    "--notify-thread-id" | "--notify" => {
+                        args_map.insert("notify_thread_id".into(), Value::String(val));
+                    }
+                    "--watch-timeout-ms" | "--ttl-ms" => {
+                        let n = val.trim().parse::<i64>().map_err(|err| {
+                            CliError::usage(format!("invalid {k} '{val}': {err}"))
+                        })?;
+                        args_map.insert("timeout_ms".into(), Value::Number(n.into()));
+                    }
+                    "--delegation-id" | "--delegation-request-id" => {
+                        args_map.insert("delegation_request_id".into(), Value::String(val));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'thread watch'"
+                        )));
+                    }
+                }
+            }
+            if !args_map.contains_key("target_thread_id") {
+                return Err(CliError::usage(
+                    "'thread watch' requires --thread-id <id|thread://uri>",
+                ));
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                action: CliAction::Command {
+                    command_name: "thread_watch",
+                    request_id: None,
+                    args: args_map,
+                },
+            })
+        }
+        ("thread", "watches") => {
+            for (k, v) in flags {
+                let val = v.unwrap_or_default();
+                match k.as_str() {
+                    "--thread-id" | "--target-thread-id" => {
+                        args_map.insert("target_thread_id".into(), Value::String(val));
+                    }
+                    "--notify-thread-id" | "--notify" => {
+                        args_map.insert("notify_thread_id".into(), Value::String(val));
+                    }
+                    "--state" => {
+                        args_map.insert("state".into(), Value::String(val));
+                    }
+                    "--include-terminal" => {
+                        let flag = parse_bool_flag(&val, "--include-terminal")?;
+                        args_map.insert("include_terminal".into(), Value::Bool(flag));
+                    }
+                    "--limit" => {
+                        let n = val.trim().parse::<u64>().map_err(|err| {
+                            CliError::usage(format!("invalid --limit '{val}': {err}"))
+                        })?;
+                        args_map.insert("limit".into(), Value::Number(n.into()));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag '{other}' for 'thread watches'"
+                        )));
+                    }
+                }
+            }
+            Ok(ParsedInvocation {
+                pipe,
+                token,
+                format,
+                watch_parent_pid,
+                timeout_ms,
+                action: CliAction::Command {
+                    command_name: "thread_watches",
+                    request_id: None,
+                    args: args_map,
+                },
+            })
+        }
         (g, v) => Err(CliError::usage(format!(
-            "unknown subcommand '{g} {v}' (expected delegate start | thread read | thread send | thread status | thread cancel)"
+            "unknown subcommand '{g} {v}' (expected delegate start | thread read | thread send | thread status | thread cancel | thread watch | thread watches)"
+        ))),
+    }
+}
+
+fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(CliError::usage(format!(
+            "invalid boolean value '{other}' for '{flag}' (expected true or false)"
         ))),
     }
 }
@@ -599,11 +716,13 @@ fn print_usage() {
             "  -h, --help               Show this help\n",
             "  -V, --version            Show version\n\n",
             "SUBCOMMANDS:\n",
-            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--workspace-id <id>] [--target-host-id <id>]\n",
+            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--workspace-id <id>] [--target-host-id <id>] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
             "  thread read    --thread-id <id|uri> [--view result|messages] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
             "  thread send    --thread-id <id> --message <text>\n",
             "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
-            "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--reason <text>]\n"
+            "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--reason <text>]\n",
+            "  thread watch   --thread-id <id|uri> [--notify-thread-id <id>] [--watch-timeout-ms <ms>] [--delegation-id <id>]\n",
+            "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n"
         )
     );
 }
@@ -993,5 +1112,78 @@ mod tests {
         assert_eq!(err.exit_code, EXIT_USAGE);
         let err = parse_args(&to_args(&["--format", "yaml", "thread", "status"])).unwrap_err();
         assert_eq!(err.exit_code, EXIT_USAGE);
+        let err = parse_args(&to_args(&["thread", "watch"])).unwrap_err();
+        assert_eq!(err.exit_code, EXIT_USAGE);
+    }
+
+    #[test]
+    fn cli_parses_delegate_watch_and_thread_watch_subcommands() {
+        let del = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--request-id",
+            "req-w1",
+            "--prompt",
+            "audit",
+            "--watch",
+            "--watch-timeout-ms",
+            "30000",
+        ]))
+        .expect("parse delegate start --watch");
+        match del.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "delegate_start");
+                assert_eq!(args["watch"], json!(true));
+                assert_eq!(args["watch_timeout_ms"], json!(30000));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let watch = parse_args(&to_args(&[
+            "thread",
+            "watch",
+            "--thread-id",
+            "thread://child-1",
+            "--notify-thread-id",
+            "parent-1",
+            "--watch-timeout-ms",
+            "15000",
+        ]))
+        .expect("parse thread watch");
+        match watch.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "thread_watch");
+                assert_eq!(args["target_thread_id"], json!("thread://child-1"));
+                assert_eq!(args["notify_thread_id"], json!("parent-1"));
+                assert_eq!(args["timeout_ms"], json!(15000));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let watches = parse_args(&to_args(&[
+            "thread",
+            "watches",
+            "--thread-id",
+            "child-1",
+            "--include-terminal",
+            "--limit",
+            "10",
+        ]))
+        .expect("parse thread watches");
+        match watches.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "thread_watches");
+                assert_eq!(args["target_thread_id"], json!("child-1"));
+                assert_eq!(args["include_terminal"], json!(true));
+                assert_eq!(args["limit"], json!(10));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

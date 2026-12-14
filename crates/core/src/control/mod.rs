@@ -23,6 +23,9 @@ use crate::delegation::{
     NativeAcceptanceEvidence, RegisterDelegationOutcome, RegisterDelegationRequest,
 };
 use crate::model::HarnessKind;
+use crate::watch::{
+    RegisterWatchOutcome, RegisterWatchRequest, WatchError, WatchListFilter, WatchRecord,
+};
 
 pub use dispatch::{
     CodexToolCallBinding, PendingTurnLaunch, PendingTurnLaunchConflict, PendingTurnLaunchGuard,
@@ -56,6 +59,8 @@ pub enum SessionControlCommand {
     ThreadSend,
     ThreadStatus,
     ThreadCancel,
+    ThreadWatch,
+    ThreadWatches,
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::ExecuteSessionTool`].
@@ -121,6 +126,21 @@ pub enum ControlRequest {
         reason: String,
     },
     CreateManualRetryAttempt(ManualRetryRequest),
+    /// Registers a durable Watch for `target_thread_id -> notify_thread_id` (`M5-01`/`M5-02`).
+    RegisterWatch(RegisterWatchRequest),
+    /// Fetches a single watch record by ID.
+    GetWatch {
+        watch_id: String,
+    },
+    /// Lists persisted watches matching `filter`.
+    ListWatches {
+        filter: WatchListFilter,
+    },
+    /// Immediately cancels all undelivered watches bound to `target_thread_id` (`M5-03`).
+    CancelWatchesForTarget {
+        target_thread_id: String,
+        reason: Option<String>,
+    },
     /// Verified Pi / agy CLI Named Pipe control call (caller identity resolved solely from token).
     ExecuteSessionTool {
         caller_thread_id: String,
@@ -139,6 +159,10 @@ pub enum ControlResponse {
     DelegationUpdated(DelegationRecord),
     Delegations(Vec<DelegationRecord>),
     ReconciledDelegations(Vec<DelegationRecord>),
+    WatchRegistered(RegisterWatchOutcome),
+    Watch(Option<WatchRecord>),
+    Watches(Vec<WatchRecord>),
+    WatchesUpdated(Vec<WatchRecord>),
     SessionToolResult(SessionToolReply),
 }
 
@@ -146,6 +170,7 @@ pub enum ControlResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
     Delegation(DelegationError),
+    Watch(WatchError),
     Backpressure,
     Disconnected,
     Timeout,
@@ -157,6 +182,7 @@ impl ControlError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::Delegation(err) => err.status_code(),
+            Self::Watch(err) => err.status_code(),
             Self::Backpressure => 429,
             Self::Disconnected => 503,
             Self::Timeout => 504,
@@ -169,6 +195,7 @@ impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Delegation(err) => write!(f, "{err}"),
+            Self::Watch(err) => write!(f, "{err}"),
             Self::Backpressure => write!(f, "control channel full (backpressure)"),
             Self::Disconnected => write!(f, "core runtime control channel disconnected"),
             Self::Timeout => write!(f, "control request timed out"),
@@ -184,6 +211,12 @@ impl std::error::Error for ControlError {}
 impl From<DelegationError> for ControlError {
     fn from(value: DelegationError) -> Self {
         Self::Delegation(value)
+    }
+}
+
+impl From<WatchError> for ControlError {
+    fn from(value: WatchError) -> Self {
+        Self::Watch(value)
     }
 }
 
@@ -414,6 +447,55 @@ impl ControlClient {
         )? {
             ControlResponse::DelegationRegistered(outcome) => Ok(outcome),
             _ => Err(ControlError::UnexpectedResponse("DelegationRegistered")),
+        }
+    }
+
+    pub fn register_watch(
+        &self,
+        req: RegisterWatchRequest,
+    ) -> Result<RegisterWatchOutcome, ControlError> {
+        match self.call(ControlRequest::RegisterWatch(req), DEFAULT_CONTROL_CALL_TIMEOUT)? {
+            ControlResponse::WatchRegistered(outcome) => Ok(outcome),
+            _ => Err(ControlError::UnexpectedResponse("WatchRegistered")),
+        }
+    }
+
+    pub fn get_watch(&self, watch_id: impl Into<String>) -> Result<Option<WatchRecord>, ControlError> {
+        match self.call(
+            ControlRequest::GetWatch {
+                watch_id: watch_id.into(),
+            },
+            DEFAULT_CONTROL_CALL_TIMEOUT,
+        )? {
+            ControlResponse::Watch(rec) => Ok(rec),
+            _ => Err(ControlError::UnexpectedResponse("Watch")),
+        }
+    }
+
+    pub fn list_watches(&self, filter: WatchListFilter) -> Result<Vec<WatchRecord>, ControlError> {
+        match self.call(
+            ControlRequest::ListWatches { filter },
+            DEFAULT_CONTROL_CALL_TIMEOUT,
+        )? {
+            ControlResponse::Watches(list) => Ok(list),
+            _ => Err(ControlError::UnexpectedResponse("Watches")),
+        }
+    }
+
+    pub fn cancel_watches_for_target(
+        &self,
+        target_thread_id: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<Vec<WatchRecord>, ControlError> {
+        match self.call(
+            ControlRequest::CancelWatchesForTarget {
+                target_thread_id: target_thread_id.into(),
+                reason,
+            },
+            DEFAULT_CONTROL_CALL_TIMEOUT,
+        )? {
+            ControlResponse::WatchesUpdated(list) => Ok(list),
+            _ => Err(ControlError::UnexpectedResponse("WatchesUpdated")),
         }
     }
 }
