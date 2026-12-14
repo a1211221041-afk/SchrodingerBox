@@ -48,12 +48,114 @@ impl LifecycleMode {
         }
     }
 
+    pub const fn from_background_host_mode(enabled: bool) -> Self {
+        if enabled {
+            Self::BackgroundHost
+        } else {
+            Self::DesktopCoupled
+        }
+    }
+
+    pub const fn is_background_host(self) -> bool {
+        matches!(self, Self::BackgroundHost)
+    }
+
     pub fn from_cli_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "desktop" | "desktop_coupled" | "coupled" => Some(Self::DesktopCoupled),
             "background" | "background_host" => Some(Self::BackgroundHost),
             _ => None,
         }
+    }
+}
+
+/// Source of a close / exit request evaluated by [`WindowClosePolicy`] (`M5-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseRequest {
+    /// User closed the main GUI window (titlebar close button, Alt+F4, `WM_CLOSE`).
+    WindowClose,
+    /// User requested a full application exit (system tray "彻底退出" or explicit quit button).
+    ExplicitExit,
+}
+
+/// Authoritative lifecycle decision returned by [`WindowClosePolicy::decide`] (`M5-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    /// Close the window, withdraw any tray icon, run `CoreHandle::shutdown()` to terminate all
+    /// managed Job Object child process trees & Named Pipe server, and quit the process (`0` orphans).
+    ShutdownAndExit,
+    /// Close/hide only the GUI window while keeping `CoreRuntime`, durable watches, Named Pipe
+    /// server, and background sessions alive behind the Windows system tray icon.
+    HideToTray,
+}
+
+/// Pure, deterministic window-close and background-host policy state machine (`M5-04`).
+///
+/// Strictly isolates default [`LifecycleMode::DesktopCoupled`] (M4-05 mutual-fate zero-orphan exit)
+/// from explicit opt-in [`LifecycleMode::BackgroundHost`] (close-to-tray persistence until explicit exit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowClosePolicy {
+    mode: LifecycleMode,
+}
+
+impl WindowClosePolicy {
+    pub const fn new(mode: LifecycleMode) -> Self {
+        Self { mode }
+    }
+
+    pub const fn from_background_host_mode(enabled: bool) -> Self {
+        Self {
+            mode: LifecycleMode::from_background_host_mode(enabled),
+        }
+    }
+
+    pub const fn mode(&self) -> LifecycleMode {
+        self.mode
+    }
+
+    pub const fn is_background_host_mode(&self) -> bool {
+        self.mode.is_background_host()
+    }
+
+    /// Updates the active lifecycle mode, returning `true` when the mode actually changed.
+    pub fn set_mode(&mut self, mode: LifecycleMode) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        self.mode = mode;
+        true
+    }
+
+    /// Updates the mode from the persisted `background_host_mode` boolean toggle.
+    pub fn set_background_host_mode(&mut self, enabled: bool) -> bool {
+        self.set_mode(LifecycleMode::from_background_host_mode(enabled))
+    }
+
+    /// Evaluates what the desktop shell MUST do when handling `request`.
+    pub const fn decide(&self, request: CloseRequest) -> CloseDecision {
+        match (self.mode, request) {
+            (_, CloseRequest::ExplicitExit) => CloseDecision::ShutdownAndExit,
+            (LifecycleMode::DesktopCoupled, CloseRequest::WindowClose) => {
+                CloseDecision::ShutdownAndExit
+            }
+            (LifecycleMode::BackgroundHost, CloseRequest::WindowClose) => CloseDecision::HideToTray,
+        }
+    }
+
+    /// System tray icon is ONLY registered while `BackgroundHost` mode is explicitly enabled.
+    pub const fn should_show_tray_icon(&self) -> bool {
+        self.mode.is_background_host()
+    }
+
+    /// When disabling `BackgroundHost` mode while no main window is visible, the shell must
+    /// reopen the main window so the process never becomes an unreachable headless process without
+    /// a tray icon.
+    pub const fn should_reopen_window_on_disable(
+        prev_mode: LifecycleMode,
+        next_mode: LifecycleMode,
+        has_visible_window: bool,
+    ) -> bool {
+        prev_mode.is_background_host() && !next_mode.is_background_host() && !has_visible_window
     }
 }
 
@@ -830,5 +932,58 @@ mod tests {
         bg_link
             .disarm_and_shutdown(Duration::from_secs(3))
             .expect("cleanup bg job");
+    }
+
+    #[test]
+    fn window_close_policy_isolates_desktop_coupled_and_background_host_modes() {
+        // Default mode is DesktopCoupled: closing the window immediately shuts down and exits.
+        let mut policy = WindowClosePolicy::default();
+        assert_eq!(policy.mode(), LifecycleMode::DesktopCoupled);
+        assert!(!policy.is_background_host_mode());
+        assert!(!policy.should_show_tray_icon());
+        assert_eq!(
+            policy.decide(CloseRequest::WindowClose),
+            CloseDecision::ShutdownAndExit
+        );
+        assert_eq!(
+            policy.decide(CloseRequest::ExplicitExit),
+            CloseDecision::ShutdownAndExit
+        );
+
+        // Hot-switch to BackgroundHost: closing window hides to tray, explicit exit still shuts down.
+        assert!(policy.set_background_host_mode(true));
+        assert!(!policy.set_background_host_mode(true)); // idempotent
+        assert_eq!(policy.mode(), LifecycleMode::BackgroundHost);
+        assert!(policy.is_background_host_mode());
+        assert!(policy.should_show_tray_icon());
+        assert_eq!(
+            policy.decide(CloseRequest::WindowClose),
+            CloseDecision::HideToTray
+        );
+        assert_eq!(
+            policy.decide(CloseRequest::ExplicitExit),
+            CloseDecision::ShutdownAndExit
+        );
+
+        // Disabling background mode while window is hidden must request reopening the main window.
+        assert!(WindowClosePolicy::should_reopen_window_on_disable(
+            LifecycleMode::BackgroundHost,
+            LifecycleMode::DesktopCoupled,
+            false
+        ));
+        assert!(!WindowClosePolicy::should_reopen_window_on_disable(
+            LifecycleMode::BackgroundHost,
+            LifecycleMode::DesktopCoupled,
+            true
+        ));
+
+        // Hot-switch back to DesktopCoupled: restores immediate ShutdownAndExit & removes tray.
+        assert!(policy.set_background_host_mode(false));
+        assert_eq!(policy.mode(), LifecycleMode::DesktopCoupled);
+        assert!(!policy.should_show_tray_icon());
+        assert_eq!(
+            policy.decide(CloseRequest::WindowClose),
+            CloseDecision::ShutdownAndExit
+        );
     }
 }

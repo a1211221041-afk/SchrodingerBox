@@ -1,4 +1,7 @@
-//! Windows window configuration, native caption hit-testing controls, and `--native-titlebar` fallback.
+//! Windows window configuration, native caption hit-testing controls, `--native-titlebar`
+//! fallback, and native Win32 system tray controller (`M5-05`).
+
+pub mod tray;
 
 use gpui::{
     App, Bounds, InteractiveElement, IntoElement, ParentElement, Styled, TitlebarOptions, Window,
@@ -12,6 +15,8 @@ use workbench_core::theme::ThemeMode;
 
 use crate::theme::GpuiTheme;
 
+pub use tray::{TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController};
+
 /// Startup configuration parsed from CLI arguments and environment variables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchConfig {
@@ -23,6 +28,7 @@ pub struct LaunchConfig {
     pub sidebar_collapsed: bool,
     pub right_panel_override: Option<bool>,
     pub lifecycle_mode: LifecycleMode,
+    pub lifecycle_mode_explicit: bool,
     pub watch_parent_pid: Option<u32>,
 }
 
@@ -37,6 +43,7 @@ impl Default for LaunchConfig {
             sidebar_collapsed: false,
             right_panel_override: None,
             lifecycle_mode: LifecycleMode::DesktopCoupled,
+            lifecycle_mode_explicit: false,
             watch_parent_pid: None,
         }
     }
@@ -115,6 +122,7 @@ impl LaunchConfig {
                     if let Some(val) = args.get(i + 1) {
                         if let Some(mode) = LifecycleMode::from_cli_str(val) {
                             cfg.lifecycle_mode = mode;
+                            cfg.lifecycle_mode_explicit = true;
                         }
                         i += 1;
                     }
@@ -288,5 +296,17 @@ mod tests {
         let override_args = vec!["--custom-titlebar".to_string()];
         let cfg_custom = LaunchConfig::parse_args(&override_args, true);
         assert_eq!(cfg_custom.chrome_mode, WindowChromeMode::Custom);
+    }
+
+    #[test]
+    fn cli_parser_tracks_explicit_lifecycle_mode_override() {
+        let default_cfg = LaunchConfig::parse_args(&[], false);
+        assert_eq!(default_cfg.lifecycle_mode, LifecycleMode::DesktopCoupled);
+        assert!(!default_cfg.lifecycle_mode_explicit);
+
+        let bg_args = vec!["--lifecycle-mode".to_string(), "background_host".to_string()];
+        let bg_cfg = LaunchConfig::parse_args(&bg_args, false);
+        assert_eq!(bg_cfg.lifecycle_mode, LifecycleMode::BackgroundHost);
+        assert!(bg_cfg.lifecycle_mode_explicit);
     }
 }

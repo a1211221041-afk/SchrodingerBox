@@ -408,6 +408,10 @@ pub enum UiCommand {
         reference: ThreadReference,
         max_bytes: usize,
     },
+    /// Persists and toggles optional close-to-tray background host mode (`M5-04`).
+    SetBackgroundHostMode {
+        enabled: bool,
+    },
     Shutdown,
 }
 
@@ -441,6 +445,7 @@ impl UiCommand {
             Self::DismissDisconnectRetry { .. } => "DismissDisconnectRetry",
             Self::SetAgySessionMode { .. } => "SetAgySessionMode",
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
+            Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -606,6 +611,10 @@ pub enum CoreEvent {
     },
     /// Bounded excerpt prepared by `CoreWorker` for manual composer draft insertion (`M4-09`).
     ThreadReferenceExcerptReady(ThreadReferenceExcerpt),
+    /// Persisted close-to-tray background host mode preference updated (`M5-04`).
+    BackgroundHostModeChanged {
+        enabled: bool,
+    },
     Error {
         operation: String,
         message: String,
@@ -902,8 +911,9 @@ pub struct CoreHandle {
     control: ControlClient,
     subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     credentials: SessionCredentialRegistry,
-    pipe_server: Option<NamedPipeControlServer>,
-    worker: Option<JoinHandle<()>>,
+    control_pipe_name: Option<String>,
+    pipe_server: Mutex<Option<NamedPipeControlServer>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl CoreHandle {
@@ -923,9 +933,25 @@ impl CoreHandle {
 
     /// Returns the active local Windows Named Pipe path when the control pipe server is running (`M4-04`).
     pub fn control_pipe_name(&self) -> Option<&str> {
+        self.control_pipe_name.as_deref()
+    }
+
+    /// Returns `true` while the local Named Pipe control server is still accepting requests (`M5-04`).
+    pub fn is_control_pipe_running(&self) -> bool {
         self.pipe_server
-            .as_ref()
-            .map(NamedPipeControlServer::pipe_name)
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` while the background `CoreRuntime` worker thread is still alive (`M5-04`).
+    pub fn is_running(&self) -> bool {
+        !self.sender.shared.shutdown_requested.load(Ordering::Acquire)
+            && self
+                .worker
+                .lock()
+                .map(|guard| guard.is_some())
+                .unwrap_or(false)
     }
 
     /// Returns the runtime's per-session bearer credential registry (`M4-04`).
@@ -964,10 +990,16 @@ impl CoreHandle {
         let _ = self.sender.cmd_tx.try_send(UiCommand::Shutdown);
     }
 
-    /// Requests graceful shutdown and joins the background worker thread.
-    pub fn shutdown(mut self) {
+    /// Idempotently revokes credentials, stops the Named Pipe control server, signals
+    /// `UiCommand::Shutdown`, and joins the background worker thread so every managed Job Object
+    /// child process tree is torn down before returning (`M4-05` / `M5-04`).
+    ///
+    /// Safe to invoke via shared `Arc<CoreHandle>` as well as [`Self::shutdown`].
+    pub fn shutdown_sync(&self) {
         self.credentials.revoke_all();
-        if let Some(mut srv) = self.pipe_server.take() {
+        if let Ok(mut guard) = self.pipe_server.lock()
+            && let Some(mut srv) = guard.take()
+        {
             srv.shutdown();
         }
         self.sender
@@ -978,25 +1010,23 @@ impl CoreHandle {
             .sender
             .cmd_tx
             .send_timeout(UiCommand::Shutdown, Duration::from_secs(2));
-        if let Some(handle) = self.worker.take() {
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
+    }
+
+    /// Requests graceful shutdown and joins the background worker thread.
+    pub fn shutdown(self) {
+        self.shutdown_sync();
     }
 }
 
 impl Drop for CoreHandle {
     fn drop(&mut self) {
-        self.credentials.revoke_all();
-        if let Some(mut srv) = self.pipe_server.take() {
-            srv.shutdown();
-        }
-        self.request_shutdown();
-        if let Some(handle) = self.worker.take() {
-            // Best-effort join only if we aren't dropping from inside the worker itself.
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
-        }
+        self.shutdown_sync();
     }
 }
 
@@ -1180,6 +1210,7 @@ impl CoreRuntime {
         let control_pipe_name = pipe_server
             .as_ref()
             .map(|srv| srv.pipe_name().to_string());
+        let handle_pipe_name = control_pipe_name.clone();
         let worker_credentials = credentials.clone();
         let subscriptions = EventSubscriptionRegistry::<SequencedEvent>::new();
         let primary_subscription = subscriptions.subscribe(ev_cap);
@@ -1218,8 +1249,9 @@ impl CoreRuntime {
             control,
             subscriptions,
             credentials,
-            pipe_server,
-            worker: Some(worker),
+            control_pipe_name: handle_pipe_name,
+            pipe_server: Mutex::new(pipe_server),
+            worker: Mutex::new(Some(worker)),
         }
     }
 }
@@ -11627,6 +11659,11 @@ impl CoreWorker {
                 );
                 Ok(Some(CoreEvent::ThreadReferenceExcerptReady(excerpt)))
             }
+            UiCommand::SetBackgroundHostMode { enabled } => self
+                .db
+                .set_background_host_mode(enabled, now)
+                .map(|saved| Some(CoreEvent::BackgroundHostModeChanged { enabled: saved }))
+                .map_err(|e| e.to_string()),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::StopTurn { .. }
             | UiCommand::ResolveApproval { .. }
@@ -23686,5 +23723,292 @@ mod tests {
         }
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn m5_04_background_host_mode_persists_across_restart_and_survives_subscriber_reattach() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m5-04-bg-persist-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        // 1. Fresh DB defaults to background_host_mode = false (DesktopCoupled).
+        {
+            let handle = Arc::new(CoreRuntime::spawn_file(
+                db_path.clone(),
+                CoreRuntimeConfig::default(),
+            ));
+            assert!(handle.is_running());
+            #[cfg(windows)]
+            assert!(handle.is_control_pipe_running());
+
+            let sub1 = handle.subscribe_events(64);
+            handle
+                .try_send(UiCommand::LoadInitialState {
+                    thread_page_size: 20,
+                })
+                .unwrap();
+            let ev = sub1
+                .recv_timeout(Duration::from_secs(3))
+                .expect("InitialStateLoaded");
+            match ev {
+                crate::control::SubscriberFrame::Event(seq_ev) => match seq_ev.event {
+                    CoreEvent::InitialStateLoaded(snap) => {
+                        assert!(!snap.background_host_mode, "default must be DesktopCoupled");
+                    }
+                    other => panic!("expected InitialStateLoaded, got {other:?}"),
+                },
+                other => panic!("unexpected frame {other:?}"),
+            }
+
+            // Enable BackgroundHost mode and verify event + persistence.
+            handle
+                .try_send(UiCommand::SetBackgroundHostMode { enabled: true })
+                .unwrap();
+            match sub1
+                .recv_timeout(Duration::from_secs(3))
+                .expect("BackgroundHostModeChanged")
+            {
+                crate::control::SubscriberFrame::Event(seq_ev) => {
+                    assert_eq!(
+                        seq_ev.event,
+                        CoreEvent::BackgroundHostModeChanged { enabled: true }
+                    );
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+
+            // Simulate closing the GUI window in BackgroundHost mode: drop UI subscriber while
+            // shared Arc<CoreHandle> remains alive (CoreRuntime + Named Pipe must stay running).
+            drop(sub1);
+            assert!(handle.is_running());
+            #[cfg(windows)]
+            assert!(handle.is_control_pipe_running());
+
+            // Simulate reopening the main window from system tray on the exact same Arc<CoreHandle>.
+            let sub2 = handle.subscribe_events(64);
+            handle
+                .try_send(UiCommand::LoadInitialState {
+                    thread_page_size: 20,
+                })
+                .unwrap();
+            match sub2
+                .recv_timeout(Duration::from_secs(3))
+                .expect("InitialStateLoaded after reopen")
+            {
+                crate::control::SubscriberFrame::Event(seq_ev) => match seq_ev.event {
+                    CoreEvent::InitialStateLoaded(snap) => {
+                        assert!(
+                            snap.background_host_mode,
+                            "reopened window must observe active background_host_mode"
+                        );
+                    }
+                    other => panic!("expected InitialStateLoaded, got {other:?}"),
+                },
+                other => panic!("unexpected frame {other:?}"),
+            }
+
+            // Explicit shutdown tears down worker & Named Pipe cleanly and idempotently.
+            handle.shutdown_sync();
+            assert!(!handle.is_running());
+            assert!(!handle.is_control_pipe_running());
+            handle.shutdown_sync(); // idempotent second call
+        }
+
+        // 2. Restart CoreRuntime against the same SQLite DB: background_host_mode = true survives.
+        {
+            let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+            let mut guard = EventSeqGuard::new();
+            handle
+                .try_send(UiCommand::LoadInitialState {
+                    thread_page_size: 20,
+                })
+                .unwrap();
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InitialStateLoaded(snap) => {
+                    assert!(
+                        snap.background_host_mode,
+                        "background_host_mode=true must persist across restart"
+                    );
+                }
+                other => panic!("expected InitialStateLoaded, got {other:?}"),
+            }
+
+            // Toggle back to false (DesktopCoupled) and shut down.
+            handle
+                .try_send(UiCommand::SetBackgroundHostMode { enabled: false })
+                .unwrap();
+            assert_eq!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::BackgroundHostModeChanged { enabled: false }
+            );
+            handle.shutdown();
+        }
+
+        // 3. Restart again: confirms DesktopCoupled (false) persisted.
+        {
+            let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+            let mut guard = EventSeqGuard::new();
+            handle
+                .try_send(UiCommand::LoadInitialState {
+                    thread_page_size: 20,
+                })
+                .unwrap();
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InitialStateLoaded(snap) => {
+                    assert!(
+                        !snap.background_host_mode,
+                        "background_host_mode=false must persist across restart"
+                    );
+                }
+                other => panic!("expected InitialStateLoaded, got {other:?}"),
+            }
+            handle.shutdown();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m5_04_shutdown_sync_drains_managed_job_object_tree_and_named_pipe_to_zero() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        use crate::process::{ManagedProcessTree, ProcessJob, wait_pids_exited};
+
+        let job_slot: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+        let job_factory = Arc::clone(&job_slot);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let tree = ManagedProcessTree::spawn(&mut cmd).expect("spawn real Windows Job tree");
+            let job = tree.job();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            *job_factory.lock().unwrap() = Some(job);
+
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => {
+                            send(
+                                &mut w,
+                                serde_json::json!({ "id": id.unwrap(), "result": {} }),
+                            );
+                        }
+                        "model/list" => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "data": [{ "id": "gpt-5.4", "displayName": "GPT-5.4" }] }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                    line.clear();
+                }
+            });
+
+            Ok(CodexClient::from_io_with_process(
+                tree, s2c_read, c2s_write, None,
+            ))
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m5-04-shutdown-tree-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let handle = Arc::new(CoreRuntime::spawn_file_with_codex_factory(
+            db_path,
+            CoreRuntimeConfig::default(),
+            factory,
+        ));
+        let mut guard = EventSeqGuard::new();
+
+        // Trigger Codex spawn via RefreshModels so the real Job Object tree is live.
+        handle
+            .try_send(UiCommand::RefreshModels {
+                harness: HarnessKind::Codex,
+            })
+            .unwrap();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ModelsLoaded { .. } => break,
+                _ => continue,
+            }
+        }
+
+        let job = job_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("managed job must be populated");
+        let spawned_pids = job.alive_pids().expect("query alive pids");
+        assert!(
+            !spawned_pids.is_empty(),
+            "managed Job Object child process tree must be alive before shutdown"
+        );
+        assert!(handle.is_control_pipe_running());
+        let pipe_name = handle
+            .control_pipe_name()
+            .expect("control pipe name")
+            .to_string();
+
+        // Execute synchronous full shutdown (equivalent to DesktopCoupled close or tray Quit).
+        handle.shutdown_sync();
+        assert!(!handle.is_running());
+        assert!(!handle.is_control_pipe_running());
+
+        // Zero surviving child processes in OS and Job Object.
+        assert!(
+            wait_pids_exited(&spawned_pids, Duration::from_secs(3)).is_ok(),
+            "all managed Job Object PIDs must exit cleanly after shutdown_sync"
+        );
+        assert_eq!(job.alive_pids().unwrap_or_default().len(), 0);
+
+        // Named Pipe server is closed (client connect must fail).
+        let connect_err = crate::control::pipe::send_raw_pipe_line(
+            &pipe_name,
+            "{\"ping\":true}",
+            Duration::from_millis(200),
+        );
+        assert!(
+            connect_err.is_err(),
+            "Named Pipe control server must stop accepting connections after shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

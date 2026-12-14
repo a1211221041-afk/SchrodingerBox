@@ -11,12 +11,15 @@ mod thread;
 mod window;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use gpui::AppContext as _;
+use gpui::{App, AppContext as _, Global, QuitMode, WeakEntity, WindowHandle};
 use gpui_component::Root;
 use gpui_kit_assets::icon_assets;
+use workbench_core::command::{CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
 use workbench_core::process::{
-    LifecycleMode, ParentWatchTarget, arm_parent_exit_watchdog_from_env, spawn_parent_exit_watchdog,
+    CloseDecision, CloseRequest, LifecycleMode, ParentWatchTarget, WindowClosePolicy,
+    arm_parent_exit_watchdog_from_env, spawn_parent_exit_watchdog,
 };
 use workbench_core::replay::{
     DEFAULT_BENCH_TOKEN_COUNT, DEFAULT_REPLAY_TOKENS_PER_SEC, DEFAULT_STRESS_ITEMS_PER_THREAD,
@@ -25,7 +28,9 @@ use workbench_core::replay::{
 
 use crate::layout::WorkbenchShell;
 use crate::theme::{FontConfig, GpuiTheme, apply_theme_mode};
-use crate::window::{LaunchConfig, build_window_options};
+use crate::window::{
+    LaunchConfig, TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController, build_window_options,
+};
 
 /// CLI options controlling SQLite persistence (`--db-path`), deterministic M0 replay scenarios
 /// (`--scenario`), live streaming, and automated real-process memory / 60 token/s telemetry.
@@ -305,6 +310,284 @@ icon_assets!(
     ]
 );
 
+/// App-wide host state owning the shared `CoreHandle`, `WindowClosePolicy`, and native Windows
+/// system tray controller so closing/reopening the main window in `BackgroundHost` mode preserves
+/// all live sessions, durable watches, and Named Pipe control services (`M5-04` / `M5-05`).
+pub struct AppHostState {
+    launch_config: LaunchConfig,
+    automation_config: AutomationConfig,
+    core_handle: Option<Arc<CoreHandle>>,
+    close_policy: WindowClosePolicy,
+    tray: TrayController,
+    main_window: Option<WindowHandle<Root>>,
+    opening_window: bool,
+    active_shell: Option<WeakEntity<WorkbenchShell>>,
+    last_active_thread_id: Option<String>,
+    explicit_exit_requested: bool,
+    shutdown_completed: bool,
+}
+
+impl Global for AppHostState {}
+
+/// Marks that the user explicitly changed `background_host_mode` at runtime so any initial
+/// `--lifecycle-mode` CLI override no longer supersedes subsequent window reopens.
+pub fn clear_cli_lifecycle_override(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.global_mut::<AppHostState>()
+        .launch_config
+        .lifecycle_mode_explicit = false;
+}
+
+/// Synchronizes GPUI `QuitMode`, `WindowClosePolicy`, and native Windows system tray registration
+/// with the authoritative `background_host_mode` flag (`M5-04` / `M5-05`).
+pub fn sync_app_background_host_mode(cx: &mut App, enabled: bool) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.set_quit_mode(if enabled {
+        QuitMode::Explicit
+    } else {
+        QuitMode::LastWindowClosed
+    });
+    let host = cx.global_mut::<AppHostState>();
+    host.close_policy.set_background_host_mode(enabled);
+    let window_hidden = host.main_window.is_none();
+    let _ = host.tray.sync(enabled, window_hidden);
+}
+
+/// Records the most recently viewed thread ID so reopening the main window from the system tray
+/// restores the user's exact working context (`M5-05`).
+pub fn remember_active_thread_id(cx: &mut App, thread_id: Option<String>) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.global_mut::<AppHostState>().last_active_thread_id = thread_id;
+}
+
+/// Idempotently withdraws the Windows tray icon (`NIM_DELETE`) and synchronously shuts down
+/// `CoreRuntime` (revoking credentials, stopping the Named Pipe server, and draining all managed
+/// Job Object child process trees to zero).
+fn shutdown_host_resources(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let core_to_shutdown = {
+        let host = cx.global_mut::<AppHostState>();
+        host.tray.shutdown();
+        if host.shutdown_completed {
+            None
+        } else {
+            host.shutdown_completed = true;
+            host.core_handle.take()
+        }
+    };
+    if let Some(core) = core_to_shutdown {
+        core.shutdown_sync();
+    }
+}
+
+/// Executes an explicit full exit (from system tray 「彻底退出」 or in-window exit action),
+/// unconditionally tearing down the tray icon, `CoreRuntime`, and all child processes (`M5-04`/`M5-05`).
+pub fn request_explicit_app_exit(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        cx.quit();
+        return;
+    }
+    let (decision, open_window) = {
+        let host = cx.global_mut::<AppHostState>();
+        let decision = host.close_policy.decide(CloseRequest::ExplicitExit);
+        host.explicit_exit_requested = true;
+        (decision, host.main_window.take())
+    };
+    debug_assert_eq!(decision, CloseDecision::ShutdownAndExit);
+
+    cx.set_quit_mode(QuitMode::LastWindowClosed);
+    shutdown_host_resources(cx);
+
+    if let Some(handle) = open_window {
+        let _ = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+    cx.quit();
+}
+
+/// Evaluates `WindowClosePolicy` when the user closes the main window (`on_window_should_close`).
+fn handle_main_window_should_close(cx: &mut App) -> bool {
+    if !cx.has_global::<AppHostState>() {
+        return true;
+    }
+    let (explicit_exit, decision) = {
+        let host = cx.global::<AppHostState>();
+        (
+            host.explicit_exit_requested,
+            host.close_policy.decide(CloseRequest::WindowClose),
+        )
+    };
+    if explicit_exit {
+        return true;
+    }
+
+    match decision {
+        CloseDecision::ShutdownAndExit => {
+            // Default DesktopCoupled mode: tear down immediately with zero orphan processes.
+            cx.set_quit_mode(QuitMode::LastWindowClosed);
+            shutdown_host_resources(cx);
+            cx.quit();
+            true
+        }
+        CloseDecision::HideToTray => {
+            // BackgroundHost mode: close only the GUI window; CoreRuntime, Watch, Named Pipe &
+            // tray icon stay alive until reopened or explicitly exited from tray.
+            let tray_ready = {
+                let host = cx.global_mut::<AppHostState>();
+                host.tray.sync(true, true).is_ok()
+            };
+            if tray_ready {
+                cx.set_quit_mode(QuitMode::Explicit);
+                true
+            } else {
+                // Safety fallback: never hide into an unreachable headless state without a tray icon.
+                cx.set_quit_mode(QuitMode::LastWindowClosed);
+                shutdown_host_resources(cx);
+                cx.quit();
+                true
+            }
+        }
+    }
+}
+
+/// Restores/focuses the existing main window or opens a fresh main window attached to the exact
+/// same shared `Arc<CoreHandle>` (`M5-05`).
+pub fn open_or_focus_main_window(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+
+    let existing_window = cx.global::<AppHostState>().main_window;
+    if let Some(handle) = existing_window {
+        let activated = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            cx.activate(true);
+        });
+        if activated.is_ok() {
+            let host = cx.global_mut::<AppHostState>();
+            if host.close_policy.is_background_host_mode() {
+                let _ = host.tray.sync(true, false);
+            }
+            return;
+        }
+        let host = cx.global_mut::<AppHostState>();
+        host.main_window = None;
+        host.active_shell = None;
+    }
+
+    let (launch_cfg, automation_cfg, shared_core, initial_thread_id, bg_enabled) = {
+        let host = cx.global_mut::<AppHostState>();
+        if host.opening_window {
+            return;
+        }
+        host.opening_window = true;
+        (
+            host.launch_config.clone(),
+            host.automation_config.clone(),
+            host.core_handle.clone(),
+            host.last_active_thread_id.clone(),
+            host.close_policy.is_background_host_mode(),
+        )
+    };
+
+    let options = build_window_options(&launch_cfg, cx);
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .open_window(options, move |window, cx| {
+                window.on_window_should_close(cx, |_window, cx| handle_main_window_should_close(cx));
+                let shell = cx.new(|cx| {
+                    WorkbenchShell::new(
+                        &launch_cfg,
+                        &automation_cfg,
+                        shared_core,
+                        initial_thread_id,
+                        bg_enabled,
+                        window,
+                        cx,
+                    )
+                });
+                if cx.has_global::<AppHostState>() {
+                    cx.global_mut::<AppHostState>().active_shell = Some(shell.downgrade());
+                }
+                cx.new(|cx| Root::new(shell, window, cx))
+            })
+            .await;
+
+        cx.update(|cx| {
+            if !cx.has_global::<AppHostState>() {
+                return;
+            }
+            let host = cx.global_mut::<AppHostState>();
+            host.opening_window = false;
+            if let Ok(window_handle) = opened {
+                host.main_window = Some(window_handle);
+                if host.close_policy.is_background_host_mode() {
+                    let _ = host.tray.sync(true, false);
+                }
+                cx.activate(true);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Handles the system tray 「关闭后台被控模式 / 开启后台被控模式」 menu item (`M5-05`).
+fn toggle_background_host_mode_from_tray(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    clear_cli_lifecycle_override(cx);
+    let (prev_mode, next_enabled, has_window, core, shell) = {
+        let host = cx.global::<AppHostState>();
+        let prev = host.close_policy.mode();
+        (
+            prev,
+            !prev.is_background_host(),
+            host.main_window.is_some(),
+            host.core_handle.clone(),
+            host.active_shell.clone(),
+        )
+    };
+
+    if let Some(core) = core {
+        let _ = core.try_send(UiCommand::SetBackgroundHostMode {
+            enabled: next_enabled,
+        });
+        if !has_window {
+            // No open shell to receive CoreEvent::BackgroundHostModeChanged; apply immediately and
+            // reopen the main window when disabling so the process never becomes an unreachable zombie.
+            sync_app_background_host_mode(cx, next_enabled);
+            let next_mode = LifecycleMode::from_background_host_mode(next_enabled);
+            if WindowClosePolicy::should_reopen_window_on_disable(prev_mode, next_mode, false) {
+                open_or_focus_main_window(cx);
+            }
+        }
+    } else if let Some(weak_shell) = shell
+        && weak_shell
+            .update(cx, |this, cx| {
+                this.apply_background_host_mode_local(next_enabled, cx);
+            })
+            .is_ok()
+    {
+        // Demo mode with open window already synced store + AppHostState.
+    } else {
+        sync_app_background_host_mode(cx, next_enabled);
+        let next_mode = LifecycleMode::from_background_host_mode(next_enabled);
+        if WindowClosePolicy::should_reopen_window_on_disable(prev_mode, next_mode, has_window) {
+            open_or_focus_main_window(cx);
+        }
+    }
+}
+
 fn main() {
     let config = LaunchConfig::from_env_and_args();
     let automation = AutomationConfig::from_args();
@@ -350,21 +633,89 @@ fn main() {
         cx.set_global(GpuiTheme::new(config.theme, fonts));
         apply_theme_mode(config.theme, cx);
 
-        let options = build_window_options(&config, cx);
-        let launch_cfg = config.clone();
-        let automation_cfg = automation.clone();
-        cx.spawn(async move |cx| {
-            cx.open_window(options, move |window, cx| {
-                let shell =
-                    cx.new(|cx| WorkbenchShell::new(&launch_cfg, &automation_cfg, window, cx));
-                cx.new(|cx| Root::new(shell, window, cx))
-            })
-            .await
-            .expect("failed to open Harness Workbench window");
+        let core_handle = automation.resolved_db_path().map(|db_path| {
+            let runtime_cfg = CoreRuntimeConfig::default()
+                .with_codex_auto(automation.codex_path.clone())
+                .with_pi_auto(automation.pi_path.clone())
+                .with_agy_auto(automation.agy_path.clone());
+            Arc::new(CoreRuntime::spawn_file(db_path, runtime_cfg))
+        });
+
+        let (tray_tx, tray_rx) = flume::bounded::<TrayCommand>(TRAY_COMMAND_CHANNEL_CAPACITY);
+        let close_policy = WindowClosePolicy::new(config.lifecycle_mode);
+        let initial_bg = close_policy.is_background_host_mode();
+        let mut tray = TrayController::new(tray_tx);
+        if initial_bg {
+            let _ = tray.sync(true, false);
+        }
+
+        cx.set_quit_mode(if initial_bg {
+            QuitMode::Explicit
+        } else {
+            QuitMode::LastWindowClosed
+        });
+
+        cx.set_global(AppHostState {
+            launch_config: config.clone(),
+            automation_config: automation.clone(),
+            core_handle,
+            close_policy,
+            tray,
+            main_window: None,
+            opening_window: false,
+            active_shell: None,
+            last_active_thread_id: None,
+            explicit_exit_requested: false,
+            shutdown_completed: false,
+        });
+
+        // Always withdraw tray icon and tear down CoreRuntime on any application quit path.
+        cx.on_app_quit(|cx| {
+            shutdown_host_resources(cx);
+            async {}
         })
         .detach();
 
-        cx.activate(true);
+        // Track window closure cleanly so reopening from tray knows when to construct a new window.
+        cx.on_window_closed(|cx, closed_id| {
+            if !cx.has_global::<AppHostState>() {
+                return;
+            }
+            let (update_tray, bg_mode) = {
+                let host = cx.global_mut::<AppHostState>();
+                if host.main_window.is_some_and(|w| w.window_id() == closed_id) {
+                    host.main_window = None;
+                    host.active_shell = None;
+                    (
+                        !host.explicit_exit_requested,
+                        host.close_policy.is_background_host_mode(),
+                    )
+                } else {
+                    (false, false)
+                }
+            };
+            if update_tray && bg_mode {
+                let host = cx.global_mut::<AppHostState>();
+                let _ = host.tray.sync(true, true);
+            }
+        })
+        .detach();
+
+        // Event-driven async consumer for Win32 system tray commands (bounded channel, zero polling).
+        cx.spawn(async move |cx| {
+            while let Ok(cmd) = tray_rx.recv_async().await {
+                cx.update(|cx| match cmd {
+                    TrayCommand::OpenWorkbench => open_or_focus_main_window(cx),
+                    TrayCommand::ToggleBackgroundHostMode => {
+                        toggle_background_host_mode_from_tray(cx)
+                    }
+                    TrayCommand::QuitCompletely => request_explicit_app_exit(cx),
+                });
+            }
+        })
+        .detach();
+
+        open_or_focus_main_window(cx);
     });
 }
 

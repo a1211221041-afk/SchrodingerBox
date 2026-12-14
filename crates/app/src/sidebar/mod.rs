@@ -652,6 +652,105 @@ pub fn render_sidebar(
                     ))
                 }),
         )
+        // Compact background host mode status & quick toggle strip (`M5-04` / `M5-05`)
+        .child({
+            let bg_mode = store.background_host_mode;
+            div()
+                .px(px(10.))
+                .pt(px(6.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("btn-sidebar-background-host-toggle")
+                        .h(px(28.))
+                        .px(px(9.))
+                        .rounded(theme.r_md)
+                        .cursor_pointer()
+                        .bg(if bg_mode {
+                            theme.good.opacity(0.12)
+                        } else {
+                            theme.inset
+                        })
+                        .border_1()
+                        .border_color(if bg_mode {
+                            theme.good.opacity(0.38)
+                        } else {
+                            theme.line
+                        })
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_background_host_mode(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(if bg_mode { theme.good } else { theme.text_faint }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if bg_mode {
+                                            theme.good_ink
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .truncate()
+                                        .child(if bg_mode {
+                                            "后台被控 · 托盘常驻"
+                                        } else {
+                                            "常规模式 · 关窗即退出"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .h(px(16.))
+                                .rounded(theme.r_xs)
+                                .bg(if bg_mode {
+                                    theme.good.opacity(0.22)
+                                } else {
+                                    theme.panel
+                                })
+                                .border_1()
+                                .border_color(if bg_mode {
+                                    theme.good.opacity(0.45)
+                                } else {
+                                    theme.line
+                                })
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if bg_mode {
+                                            theme.good_ink
+                                        } else {
+                                            theme.text_faint
+                                        })
+                                        .child(if bg_mode { "ON" } else { "OFF" }),
+                                ),
+                        ),
+                )
+        })
         // Bottom floating capsule navigation ("线程" | "项目")
         .child(
             div()

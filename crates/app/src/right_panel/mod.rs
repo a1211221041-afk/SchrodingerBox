@@ -526,6 +526,12 @@ fn render_info_tab(
         .when(active_harness == HarnessKind::Agy, |col| {
             col.child(render_agy_background_card(theme, active_agy_bg))
         })
+        // Optional close-to-tray background host mode policy card (`M5-04` / `M5-05`)
+        .child(render_background_host_mode_card(
+            theme,
+            store.background_host_mode,
+            cx,
+        ))
         // Workspace & Harness context card
         .child(
             div()
@@ -793,6 +799,187 @@ fn render_changes_tab(
                 true,
             )
         }))
+}
+
+fn render_background_host_mode_card(
+    theme: &GpuiTheme,
+    background_host_mode: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let (status_dot, status_text_color, status_label) = if background_host_mode {
+        (theme.good, theme.good_ink, "托盘常驻中")
+    } else {
+        (theme.text_faint, theme.text_faint, "常规桌面")
+    };
+    let policy_summary = if background_host_mode {
+        "关闭主窗仅收进 Windows 系统托盘，保持核心运行时、持久 Watch 与控制面继续存活"
+    } else {
+        "关闭主窗立即执行 CoreHandle::shutdown() 并清空全部子进程树（0 残留）"
+    };
+
+    div()
+        .id("card-background-host-mode")
+        .rounded(theme.r_lg)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(if background_host_mode {
+            theme.good.opacity(0.42)
+        } else {
+            theme.line
+        })
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::ShieldCheck.path())
+                                .size(px(13.))
+                                .text_color(if background_host_mode {
+                                    theme.good_ink
+                                } else {
+                                    theme.text_faint
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("关窗后台挂机 / 远程被控"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(7.))
+                        .h(px(20.))
+                        .rounded(theme.r_xs)
+                        .bg(if background_host_mode {
+                            theme.good.opacity(0.16)
+                        } else {
+                            theme.inset
+                        })
+                        .border_1()
+                        .border_color(if background_host_mode {
+                            theme.good.opacity(0.4)
+                        } else {
+                            theme.line
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(status_dot),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(status_text_color)
+                                .child(status_label),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .child(policy_summary),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("btn-toggle-background-host-mode")
+                        .flex_1()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(theme.r_md)
+                        .cursor_pointer()
+                        .bg(if background_host_mode {
+                            theme.accent_soft
+                        } else {
+                            theme.panel
+                        })
+                        .border_1()
+                        .border_color(if background_host_mode {
+                            theme.brand.opacity(0.45)
+                        } else {
+                            theme.line
+                        })
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_background_host_mode(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if background_host_mode {
+                                    theme.accent_ink
+                                } else {
+                                    theme.text
+                                })
+                                .child(if background_host_mode {
+                                    "关闭后台被控模式"
+                                } else {
+                                    "开启后台被控模式"
+                                }),
+                        ),
+                )
+                .when(background_host_mode, |row| {
+                    row.child(
+                        div()
+                            .id("btn-explicit-quit-workbench")
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(theme.r_md)
+                            .cursor_pointer()
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.bad.opacity(0.45))
+                            .hover(|s| s.bg(theme.close_hover_bg()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_explicit_quit(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.bad)
+                                    .child("彻底退出"),
+                            ),
+                    )
+                }),
+        )
 }
 
 fn render_idle_reclaim_card(

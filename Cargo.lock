@@ -7432,10 +7432,12 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "workbench-app"
 version = "0.1.0"
 dependencies = [
+ "flume",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "windows 0.62.2",
  "workbench-core",
 ]
 

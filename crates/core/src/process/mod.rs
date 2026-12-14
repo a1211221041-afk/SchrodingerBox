@@ -14,10 +14,11 @@ pub use discovery::{
 };
 pub use job::{JobError, ManagedProcessTree, ProcessJob};
 pub use lifecycle::{
-    BidirectionalProcessLink, ENV_WORKBENCH_PARENT_PID, LifecycleError, LifecycleMode,
-    ParentExitWatchdog, ParentWatchTarget, ProcessKernelHandle, arm_parent_exit_watchdog_from_env,
-    is_process_alive, spawn_cancellable_process_watchdog, spawn_parent_exit_watchdog,
-    terminate_process_by_pid, wait_pids_exited,
+    BidirectionalProcessLink, CloseDecision, CloseRequest, ENV_WORKBENCH_PARENT_PID,
+    LifecycleError, LifecycleMode, ParentExitWatchdog, ParentWatchTarget, ProcessKernelHandle,
+    WindowClosePolicy, arm_parent_exit_watchdog_from_env, is_process_alive,
+    spawn_cancellable_process_watchdog, spawn_parent_exit_watchdog, terminate_process_by_pid,
+    wait_pids_exited,
 };
 pub use memory::{
     MemorySampleError, ProcessMemorySample, ProcessTreeSampler, ProcessTreeTelemetry,

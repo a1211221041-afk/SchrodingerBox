@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
+use crate::process::LifecycleMode;
 use crate::theme::ToolCategory;
 
 /// Default tail / upward page size when loading thread transcripts from SQLite.
@@ -252,6 +253,9 @@ pub struct InitialStoreSnapshot {
     pub draft_payloads: BTreeMap<Option<String>, DraftPayload>,
     #[serde(default)]
     pub native_session_files: BTreeMap<String, String>,
+    /// Persisted user preference for optional close-to-tray background host mode (`M5-04`).
+    #[serde(default)]
+    pub background_host_mode: bool,
 }
 
 /// Accounting returned by [`WorkbenchStore::evict_inactive_thread_caches`] for verification and telemetry.
@@ -599,6 +603,9 @@ pub struct WorkbenchStore {
     pub payload_blob_metas: BTreeMap<String, PayloadBlobMeta>,
     /// On-demand payload slices cached for the active thread only (evicted on thread switch).
     pub payload_slices: BTreeMap<String, PayloadSlice>,
+    /// Explicit user toggle for optional close-to-tray background host mode (`M5-04`).
+    /// Defaults to `false` (`LifecycleMode::DesktopCoupled`).
+    pub background_host_mode: bool,
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -644,6 +651,7 @@ impl WorkbenchStore {
             search_has_more: false,
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
+            background_host_mode: false,
             workspaces,
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -684,6 +692,7 @@ impl WorkbenchStore {
             search_has_more: false,
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
+            background_host_mode: false,
             workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -1320,6 +1329,7 @@ impl WorkbenchStore {
             search_has_more: false,
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
+            background_host_mode: false,
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -1856,7 +1866,18 @@ impl WorkbenchStore {
         }
         self.hydrate_drafts_from_snapshot(&snapshot.drafts, &snapshot.draft_payloads);
         self.native_session_files = snapshot.native_session_files;
+        self.background_host_mode = snapshot.background_host_mode;
         self.apply_search_page(snapshot.threads_page, false);
+    }
+
+    /// Returns the effective [`LifecycleMode`] derived from `background_host_mode` (`M5-04`).
+    pub fn lifecycle_mode(&self) -> LifecycleMode {
+        LifecycleMode::from_background_host_mode(self.background_host_mode)
+    }
+
+    /// Updates the in-memory `background_host_mode` flag after persistence confirmation (`M5-04`).
+    pub fn set_background_host_mode(&mut self, enabled: bool) {
+        self.background_host_mode = enabled;
     }
 
     /// Applies one page of SQLite thread title/inbox search results without discarding the

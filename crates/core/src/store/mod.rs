@@ -34,6 +34,9 @@ use crate::model::{
 /// Payloads exceeding this threshold are automatically stored in `payload_blobs` for on-demand slicing.
 pub const INLINE_PAYLOAD_PREVIEW_BYTES: usize = 8 * 1024;
 
+/// Preference key in `app_preferences` controlling optional close-to-tray background host mode (`M5-04`).
+pub const PREF_BACKGROUND_HOST_MODE: &str = "background_host_mode";
+
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Error returned by [`WorkbenchDb`] SQLite operations.
@@ -1932,8 +1935,71 @@ impl WorkbenchDb {
         Ok(entries)
     }
 
+    /// Reads a raw key-value preference from `app_preferences` (`Schema v6`, `M5-04`).
+    pub fn get_preference(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "preference key must not be empty".into(),
+            ));
+        }
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_preferences WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// Upserts a raw key-value preference in `app_preferences` (`Schema v6`, `M5-04`).
+    pub fn set_preference(
+        &mut self,
+        key: &str,
+        value: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "preference key must not be empty".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO app_preferences (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at_ms = excluded.updated_at_ms",
+            params![key, value, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the persisted `background_host_mode` flag (defaults to `false` = `DesktopCoupled`, `M5-04`).
+    pub fn get_background_host_mode(&self) -> Result<bool, StoreError> {
+        let raw = self.get_preference(PREF_BACKGROUND_HOST_MODE)?;
+        Ok(matches!(
+            raw.as_deref().map(str::trim),
+            Some("true" | "1" | "TRUE" | "yes")
+        ))
+    }
+
+    /// Persists the explicit user `background_host_mode` preference (`M5-04`).
+    pub fn set_background_host_mode(
+        &mut self,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let encoded = if enabled { "true" } else { "false" };
+        self.set_preference(PREF_BACKGROUND_HOST_MODE, encoded, now_ms)?;
+        Ok(enabled)
+    }
+
     /// Loads cold-start metadata snapshot: projects, first page of lightweight thread summaries,
-    /// and all saved drafts (zero transcript rows loaded).
+    /// saved drafts, and persisted preferences (zero transcript rows loaded).
     pub fn load_initial_snapshot(
         &self,
         thread_page_size: usize,
@@ -1947,12 +2013,14 @@ impl WorkbenchDb {
             .map(|(k, v)| (k.clone(), v.text.clone()))
             .collect();
         let native_session_files = self.list_thread_native_session_files()?;
+        let background_host_mode = self.get_background_host_mode()?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
             drafts,
             draft_payloads,
             native_session_files,
+            background_host_mode,
         })
     }
 
@@ -3941,9 +4009,9 @@ mod tests {
 
         // Upgrade v4 -> v5 and verify zero data loss + full `delegation_watches` durability.
         let watch_id = {
-            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v4 to v5");
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v4 to latest");
             assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 5);
+            assert!(db.schema_version() >= 5);
 
             // Existing v4 rows survived intact.
             let parent = db.get_thread_metadata("thr-parent", t0 + 1000).unwrap().expect("parent survived");
@@ -3986,8 +4054,8 @@ mod tests {
 
         // Reopen DB to confirm cold persistence of v5 watch row.
         {
-            let db = WorkbenchDb::open(&db_path).expect("reopen v5 db");
-            assert_eq!(db.schema_version(), 5);
+            let db = WorkbenchDb::open(&db_path).expect("reopen migrated db");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             let loaded = crate::watch::get_watch(&db, &watch_id)
                 .unwrap()
                 .expect("watch persisted across reopen");
@@ -3997,6 +4065,108 @@ mod tests {
                 Some(crate::watch::WatchTerminalOutcome::Succeeded)
             );
             assert_eq!(loaded.result_cursor_seq, Some(9));
+        }
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn schema_v5_migrates_losslessly_to_v6_and_persists_background_host_mode_preference() {
+        let db_path = temp_db_path("migrate-v5-to-v6");
+        let t0 = 1_700_000_000_000_i64;
+
+        // Seed an authentic Schema v5 database (including delegation_watches, without app_preferences).
+        {
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1700000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1700000000100);
+                 INSERT INTO schema_migrations VALUES (3, '003_native_session_file', 1700000000200);
+                 INSERT INTO schema_migrations VALUES (4, '004_delegation_state_machine_and_lineage', 1700000000300);
+                 INSERT INTO schema_migrations VALUES (5, '005_delegation_watches', 1700000000400);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0,
+                    native_session_file TEXT,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    delegation_request_id TEXT
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, references_json TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE delegation_requests (
+                    id TEXT PRIMARY KEY, caller_principal TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                    parent_thread_id TEXT, child_thread_id TEXT, target_host_id TEXT, workspace_id TEXT NOT NULL,
+                    harness TEXT NOT NULL, phase TEXT NOT NULL, native_acceptance_json TEXT, result_cursor_seq INTEGER,
+                    error_message TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (caller_principal, request_id)
+                 );
+                 CREATE TABLE delegation_watches (
+                    id TEXT PRIMARY KEY, delegation_request_id TEXT, target_thread_id TEXT NOT NULL, target_host_id TEXT,
+                    notify_thread_id TEXT NOT NULL, state TEXT NOT NULL, terminal_outcome TEXT, result_cursor_seq INTEGER,
+                    failure_reason TEXT, delivery_acceptance_json TEXT, created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, delivered_at_ms INTEGER
+                 );
+                 INSERT INTO projects VALUES ('ws-v5', 'v5-repo', 'D:\\v5-repo', 'V', 1700000000000);
+                 INSERT INTO threads VALUES ('thr-v5', 'ws-v5', '历史会话', 'codex', 'nat-5', NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1700000000000, 1700000000000, '[]', 0, NULL, NULL, NULL);
+                 INSERT INTO delegation_watches VALUES ('w-v5', NULL, 'thr-v5', NULL, 'thr-v5', 'armed', NULL, NULL, NULL, NULL, 1700000000400, 1700000900400, 1700000000400, NULL);",
+            )
+            .unwrap();
+        }
+
+        // Upgrade v5 -> v6: existing rows survive, default background_host_mode is false (DesktopCoupled).
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v5 to v6");
+            assert_eq!(db.schema_version(), 6);
+            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 6);
+
+            let thread = db
+                .get_thread_metadata("thr-v5", t0 + 1000)
+                .unwrap()
+                .expect("v5 thread survived");
+            assert_eq!(thread.title, "历史会话");
+            let watch = crate::watch::get_watch(&db, "w-v5")
+                .unwrap()
+                .expect("v5 watch survived");
+            assert_eq!(watch.state, crate::watch::WatchState::Armed);
+
+            assert!(!db.get_background_host_mode().unwrap());
+            let snap0 = db.load_initial_snapshot(20, t0 + 1000).unwrap();
+            assert!(!snap0.background_host_mode);
+
+            // Toggle to true and verify immediate read + snapshot hydration.
+            assert!(db.set_background_host_mode(true, t0 + 2000).unwrap());
+            assert!(db.get_background_host_mode().unwrap());
+            let snap1 = db.load_initial_snapshot(20, t0 + 2500).unwrap();
+            assert!(snap1.background_host_mode);
+        }
+
+        // Cold reopen confirms persistence of background_host_mode = true, then toggle back to false.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("reopen v6 db (enabled)");
+            assert_eq!(db.schema_version(), 6);
+            assert!(db.get_background_host_mode().unwrap());
+            let snap = db.load_initial_snapshot(20, t0 + 3000).unwrap();
+            assert!(snap.background_host_mode);
+
+            assert!(!db.set_background_host_mode(false, t0 + 4000).unwrap());
+            assert!(!db.get_background_host_mode().unwrap());
+        }
+
+        // Cold reopen again confirms false persists.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen v6 db (disabled)");
+            assert!(!db.get_background_host_mode().unwrap());
+            let snap = db.load_initial_snapshot(20, t0 + 5000).unwrap();
+            assert!(!snap.background_host_mode);
         }
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());

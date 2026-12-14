@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -157,6 +157,14 @@ CREATE INDEX IF NOT EXISTS idx_delegation_watches_delegation
     ON delegation_watches (delegation_request_id);
 "#;
 
+const MIGRATION_006_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS app_preferences (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -240,6 +248,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 5;
+    }
+
+    if current < 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_006_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![6_i64, "006_app_preferences", now_ms],
+        )?;
+        tx.commit()?;
+        current = 6;
     }
 
     Ok(current)

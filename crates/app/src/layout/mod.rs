@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -15,8 +16,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use workbench_core::command::{
-    CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    EventSeqGuard, UiCommand,
+    CoreEvent, CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, EventSeqGuard, UiCommand,
 };
 use workbench_core::control::SubscriberFrame;
 use workbench_core::layout::{
@@ -98,7 +98,8 @@ pub struct WorkbenchShell {
     layout: LayoutState,
     store: WorkbenchStore,
     transcript: TranscriptController,
-    core_handle: Option<CoreHandle>,
+    core_handle: Option<Arc<CoreHandle>>,
+    lifecycle_mode_explicit: bool,
     event_seq_guard: EventSeqGuard,
     _core_event_task: Option<Task<()>>,
     draft_save_task: Option<Task<()>>,
@@ -133,6 +134,9 @@ impl WorkbenchShell {
     pub fn new(
         config: &LaunchConfig,
         automation: &AutomationConfig,
+        shared_core_handle: Option<Arc<CoreHandle>>,
+        initial_active_thread_id: Option<String>,
+        initial_background_host_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -144,19 +148,25 @@ impl WorkbenchShell {
         layout.right_panel_tab = config.initial_tab;
 
         let resolved_db_path = automation.resolved_db_path();
-        let (mut store, core_handle) = if let Some(ref db_path) = resolved_db_path {
-            let runtime_cfg = CoreRuntimeConfig::default()
-                .with_codex_auto(automation.codex_path.clone())
-                .with_pi_auto(automation.pi_path.clone())
-                .with_agy_auto(automation.agy_path.clone());
-            let handle = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
+        let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
+            let mut st = WorkbenchStore::empty_for_persistence();
+            st.set_background_host_mode(initial_background_host_mode);
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
+            if let Some(tid) = initial_active_thread_id {
+                st.active_thread_id = Some(tid.clone());
+                let _ = handle.try_send(UiCommand::SelectThread {
+                    thread_id: tid,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+            }
             let _ = handle.try_send(UiCommand::SampleMemoryTelemetry);
-            (WorkbenchStore::empty_for_persistence(), Some(handle))
+            (st, Some(handle))
         } else {
-            (automation.scenario.build_store(), None)
+            let mut st = automation.scenario.build_store();
+            st.set_background_host_mode(initial_background_host_mode);
+            (st, None)
         };
         // Sample real Windows Private Working Set on startup (zero subprocesses).
         if let Ok(sample) = sample_current_process_memory() {
@@ -393,6 +403,7 @@ impl WorkbenchShell {
             store,
             transcript,
             core_handle,
+            lifecycle_mode_explicit: config.lifecycle_mode_explicit,
             event_seq_guard: EventSeqGuard::new(),
             _core_event_task: core_event_task,
             draft_save_task: None,
@@ -928,7 +939,15 @@ impl WorkbenchShell {
     ) -> bool {
         match event {
             CoreEvent::InitialStateLoaded(snapshot) => {
+                let explicit_override = self
+                    .lifecycle_mode_explicit
+                    .then_some(self.store.background_host_mode);
                 self.store.apply_initial_snapshot(snapshot);
+                if let Some(bg_override) = explicit_override {
+                    self.store.set_background_host_mode(bg_override);
+                }
+                let effective_bg = self.store.background_host_mode;
+                crate::sync_app_background_host_mode(cx, effective_bg);
                 self.initial_state_loaded = true;
                 self.sync_composer_from_store_draft(window, cx);
                 true
@@ -1295,12 +1314,46 @@ impl WorkbenchShell {
             CoreEvent::ThreadReferenceExcerptReady(excerpt) => {
                 self.apply_thread_reference_excerpt_ready(excerpt, window, cx)
             }
+            CoreEvent::BackgroundHostModeChanged { enabled } => {
+                self.lifecycle_mode_explicit = false;
+                crate::clear_cli_lifecycle_override(cx);
+                self.store.set_background_host_mode(enabled);
+                crate::sync_app_background_host_mode(cx, enabled);
+                true
+            }
             CoreEvent::Error { operation, message } => {
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
             }
             CoreEvent::ShutdownComplete => false,
         }
+    }
+
+    /// Toggles optional close-to-tray background host mode (`M5-04`/`M5-05`), persisting to SQLite
+    /// when backed by `CoreRuntime`.
+    pub fn toggle_background_host_mode(&mut self, cx: &mut Context<Self>) {
+        self.lifecycle_mode_explicit = false;
+        let next = !self.store.background_host_mode;
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetBackgroundHostMode { enabled: next });
+            cx.notify();
+        } else {
+            self.apply_background_host_mode_local(next, cx);
+        }
+    }
+
+    /// Applies a local (demo-mode) `background_host_mode` change directly to store + `AppHostState`.
+    pub fn apply_background_host_mode_local(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.lifecycle_mode_explicit = false;
+        crate::clear_cli_lifecycle_override(cx);
+        self.store.set_background_host_mode(enabled);
+        crate::sync_app_background_host_mode(cx, enabled);
+        cx.notify();
+    }
+
+    /// Explicit full exit trigger (withdraws tray icon, shuts down `CoreRuntime`, quits app).
+    pub fn request_explicit_quit(&mut self, cx: &mut Context<Self>) {
+        crate::request_explicit_app_exit(cx);
     }
 
     pub fn refresh_memory_sample(&mut self, cx: &mut Context<Self>) {
@@ -2095,6 +2148,7 @@ impl WorkbenchShell {
         self.composer_menu = None;
         self.flush_pending_draft_save();
         self.store.start_new_thread(workspace_id.as_deref());
+        crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
         self.transcript.reset_for_thread(None, None);
@@ -2116,6 +2170,7 @@ impl WorkbenchShell {
         self.flush_pending_draft_save();
         self.store
             .start_new_thread_with_harness(workspace_id.as_deref(), harness);
+        crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
         self.transcript.reset_for_thread(None, None);
@@ -2170,6 +2225,7 @@ impl WorkbenchShell {
                 }
             }
             self.sync_composer_from_store_draft(window, cx);
+            crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
             cx.notify();
         }
     }
@@ -3028,5 +3084,49 @@ mod tests {
         assert_eq!(store.active_thread_id.as_deref(), Some(active_id.as_str()));
         assert_eq!(store.draft_for(Some(&active_id)), "微软拼音输入中未发送正文");
         assert_eq!(store.draft_references_for(Some(&active_id)), &[attached_ref]);
+    }
+
+    #[test]
+    fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
+        use workbench_core::model::{InitialStoreSnapshot, ThreadSearchPage};
+        use workbench_core::process::{CloseDecision, CloseRequest, LifecycleMode, WindowClosePolicy};
+
+        let mut store = WorkbenchStore::empty_for_persistence();
+        assert!(!store.background_host_mode);
+        assert_eq!(store.lifecycle_mode(), LifecycleMode::DesktopCoupled);
+
+        let snap = InitialStoreSnapshot {
+            projects: Vec::new(),
+            threads_page: ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 0,
+                has_more: false,
+                threads: Vec::new(),
+            },
+            drafts: BTreeMap::new(),
+            draft_payloads: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
+            background_host_mode: true,
+        };
+        store.apply_initial_snapshot(snap);
+        assert!(store.background_host_mode);
+        assert_eq!(store.lifecycle_mode(), LifecycleMode::BackgroundHost);
+
+        let mut policy = WindowClosePolicy::from_background_host_mode(store.background_host_mode);
+        assert_eq!(
+            policy.decide(CloseRequest::WindowClose),
+            CloseDecision::HideToTray
+        );
+
+        store.set_background_host_mode(false);
+        policy.set_background_host_mode(store.background_host_mode);
+        assert_eq!(store.lifecycle_mode(), LifecycleMode::DesktopCoupled);
+        assert_eq!(
+            policy.decide(CloseRequest::WindowClose),
+            CloseDecision::ShutdownAndExit
+        );
     }
 }
