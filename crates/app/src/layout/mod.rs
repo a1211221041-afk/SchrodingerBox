@@ -1,27 +1,51 @@
-//! Three-column adaptive workbench shell hosting sidebar, center thread sheet,
-//! interactive right-panel left-edge resizer, and right panel sheet.
+//! Three-column adaptive workbench shell hosting sidebar, center thread sheet
+//! (virtualized transcript + reading anchor + selection/copy), interactive right-panel
+//! left-edge resizer, and right panel sheet.
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Context, CursorStyle, Entity, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use workbench_core::layout::{
     LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
-use workbench_core::model::{SidebarNavTab, WorkbenchStore};
+use workbench_core::model::{
+    SelectionBlockKey, SidebarNavTab, StreamBatchFlush, TranscriptSelection, WorkbenchStore,
+};
 use workbench_core::theme::ThemeMode;
 
 use crate::right_panel::render_right_panel;
 use crate::sidebar::{SidebarRenderProps, render_sidebar};
 use crate::theme::{GpuiTheme, apply_theme_mode};
-use crate::thread::{ThreadSheetProps, render_thread_sheet};
+use crate::thread::{ThreadSheetProps, TranscriptController, render_thread_sheet};
 use crate::window::LaunchConfig;
 
 const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
+const REPLAY_TOKEN_INTERVAL: Duration = Duration::from_millis(16); // ~60 token/s M0 replay cadence
+
+const M0_REPLAY_STREAM_CHUNKS: &[&str] = &[
+    "## 60 token/s 批量流式回放校验\n\n",
+    "当前增量通过 ",
+    "`StreamDeltaBatcher` ",
+    "按 `32ms` 时间窗合并提交，",
+    "在 **AtBottom** 状态下自动贴底；",
+    "若你向上滚动查阅历史，",
+    "阅读锚点会立即切换为 `Detached` ",
+    "并锁定当前位置，",
+    "输入坞上方浮现「回到底部」按钮。\n\n",
+    "```rust\n",
+    "fn verify_batch_invariant(chunks: usize) -> bool {\n",
+    "    // 多行 UTF-8 中文缩进与已有选区在流式追加时保持完整\n",
+    "    chunks > 0\n",
+    "}\n",
+    "```\n\n",
+    "回放完成：历史选区与代码块独立复制均保持稳定。",
+];
 
 struct TabSlideAnim {
     from: f32,
@@ -33,6 +57,7 @@ pub struct WorkbenchShell {
     theme_mode: ThemeMode,
     layout: LayoutState,
     store: WorkbenchStore,
+    transcript: TranscriptController,
     search_input: Entity<InputState>,
     workspace_path_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
@@ -49,6 +74,10 @@ impl WorkbenchShell {
         layout.right_panel_tab = config.initial_tab;
 
         let store = WorkbenchStore::with_demo_data();
+        let initial_thread_id = store.active_thread_id.clone();
+        let initial_count = store.active_thread().map_or(0, |t| t.transcript.len());
+        let transcript =
+            TranscriptController::new(initial_thread_id, initial_count, cx.weak_entity(), cx);
 
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -103,16 +132,123 @@ impl WorkbenchShell {
             ),
         ];
 
-        Self {
+        let shell = Self {
             theme_mode: config.theme,
             layout,
             store,
+            transcript,
             search_input,
             workspace_path_input,
             composer_textarea,
             resizing_right: false,
             tab_anim: None,
             _subscriptions: subscriptions,
+        };
+
+        // Optional M0 60-token/s streaming replay driver (`--replay-stream`) for live QA.
+        if std::env::args().any(|arg| arg == "--replay-stream") {
+            shell.spawn_m0_replay_stream(cx);
+        }
+
+        shell
+    }
+
+    pub fn store(&self) -> &WorkbenchStore {
+        &self.store
+    }
+
+    pub fn transcript_selection(&self) -> Option<&TranscriptSelection> {
+        self.transcript.selection.as_ref()
+    }
+
+    pub fn copied_feedback_key(&self) -> Option<&str> {
+        self.transcript.copied_feedback_key()
+    }
+
+    fn spawn_m0_replay_stream(&self, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let item_id = format!("{thread_id}-replay-stream");
+        cx.spawn(async move |weak, cx| {
+            for chunk in M0_REPLAY_STREAM_CHUNKS {
+                cx.background_executor().timer(REPLAY_TOKEN_INTERVAL).await;
+                let updated = weak.update(cx, |this, cx| {
+                    this.enqueue_stream_delta(&thread_id, &item_id, chunk, cx);
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.finish_stream_item(&thread_id, &item_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Feeds a high-frequency token delta into `StreamDeltaBatcher` and commits coalesced
+    /// batches to the tail assistant message without rebuilding earlier rows or selection state.
+    pub fn enqueue_stream_delta(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        delta: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = self.transcript.now_ms();
+        let emitted = self
+            .transcript
+            .stream_batcher
+            .push_delta(thread_id, item_id, delta, now_ms);
+        for batch in emitted {
+            self.commit_stream_batch(&batch);
+        }
+
+        if self.transcript.stream_batcher.has_pending() && !self.transcript.has_stream_flush_task()
+        {
+            let wait = Duration::from_millis(self.transcript.stream_batcher.flush_interval_ms);
+            let task = cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.flush_pending_stream_deltas(false, cx);
+                });
+            });
+            self.transcript.set_stream_flush_task(Some(task));
+        }
+
+        cx.notify();
+    }
+
+    pub fn flush_pending_stream_deltas(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.transcript.set_stream_flush_task(None);
+        let flushed = if force {
+            self.transcript.stream_batcher.flush_now()
+        } else {
+            let now_ms = self.transcript.now_ms();
+            self.transcript.stream_batcher.poll_flush(now_ms)
+        };
+        if let Some(batch) = flushed {
+            self.commit_stream_batch(&batch);
+            cx.notify();
+        }
+    }
+
+    pub fn finish_stream_item(&mut self, thread_id: &str, item_id: &str, cx: &mut Context<Self>) {
+        self.flush_pending_stream_deltas(true, cx);
+        if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id)
+            && let Some(item) = thread.transcript.iter_mut().rev().find(|it| it.id() == item_id)
+        {
+            item.finish_streaming();
+            cx.notify();
+        }
+    }
+
+    fn commit_stream_batch(&mut self, batch: &StreamBatchFlush) {
+        if let Some(result) = self.store.apply_stream_batch(batch)
+            && self.store.active_thread_id.as_deref() == Some(batch.thread_id.as_str())
+        {
+            self.transcript.apply_tail_stream_update(result);
         }
     }
 
@@ -181,6 +317,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.store.start_new_thread(workspace_id.as_deref());
+        self.transcript.reset_for_thread(None, None);
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
         self.composer_textarea
@@ -195,10 +332,26 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_thread_id = self.store.active_thread_id.clone();
         if self
             .store
             .select_thread(&thread_id, focus_interaction_id.as_deref())
         {
+            let same_thread = prev_thread_id.as_deref() == Some(thread_id.as_str());
+            if same_thread {
+                if let (Some(thread), Some(target_id)) = (
+                    self.store.active_thread(),
+                    self.store.focused_interaction_id.as_deref(),
+                ) {
+                    self.transcript
+                        .focus_interaction_in_active_thread(thread, target_id);
+                }
+            } else {
+                self.transcript.reset_for_thread(
+                    self.store.active_thread(),
+                    self.store.focused_interaction_id.as_deref(),
+                );
+            }
             self.sync_composer_from_store_draft(window, cx);
             cx.notify();
         }
@@ -221,12 +374,122 @@ impl WorkbenchShell {
 
     pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.composer_textarea.read(cx).value().to_string();
+        let prev_thread_id = self.store.active_thread_id.clone();
         if self.store.submit_message(&raw).is_some() {
+            let created_or_switched = prev_thread_id != self.store.active_thread_id;
+            if created_or_switched {
+                self.transcript
+                    .reset_for_thread(self.store.active_thread(), None);
+            } else if let Some(thread) = self.store.active_thread()
+                && let Some(last_idx) = thread.transcript.len().checked_sub(1)
+            {
+                self.transcript.on_user_message_appended(last_idx);
+            }
             self.layout.set_sidebar_nav(self.store.nav_tab);
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.set_value("", window, cx));
             cx.notify();
         }
+    }
+
+    pub fn on_transcript_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.transcript
+            .sync_scroll_anchor(self.store.active_thread());
+        cx.notify();
+    }
+
+    pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.transcript.jump_to_bottom();
+        cx.notify();
+    }
+
+    pub fn load_earlier_history(&mut self, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let fallback_top = self
+            .store
+            .active_thread()
+            .and_then(|thread| self.transcript.top_anchor_snapshot(thread));
+        let prepended = self.store.load_earlier_history(&thread_id);
+        if prepended > 0
+            && let Some(thread) = self.store.active_thread()
+        {
+            self.transcript
+                .apply_history_prepend(thread, prepended, fallback_top);
+            cx.notify();
+        }
+    }
+
+    pub fn begin_transcript_selection(
+        &mut self,
+        block_key: SelectionBlockKey,
+        byte_ix: usize,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread) = self.store.active_thread() {
+            window.focus(&self.transcript.focus_handle, cx);
+            self.transcript
+                .begin_selection(thread, block_key, byte_ix, click_count);
+            cx.notify();
+        }
+    }
+
+    pub fn is_dragging_selection_block(&self, block_key: &SelectionBlockKey) -> bool {
+        self.transcript.is_dragging_block(block_key)
+    }
+
+    pub fn update_transcript_selection(
+        &mut self,
+        block_key: &SelectionBlockKey,
+        byte_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread) = self.store.active_thread()
+            && self
+                .transcript
+                .update_selection(thread, block_key, byte_ix)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn end_transcript_selection(&mut self, cx: &mut Context<Self>) {
+        if self.transcript.end_selection() {
+            cx.notify();
+        }
+    }
+
+    pub fn copy_text_to_clipboard(
+        &mut self,
+        feedback_key: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.transcript.mark_copied(feedback_key, cx);
+        cx.notify();
+    }
+
+    pub fn clear_copied_feedback(&mut self, cx: &mut Context<Self>) {
+        self.transcript.clear_copied_feedback();
+        cx.notify();
+    }
+
+    fn is_any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .workspace_path_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .composer_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     fn sync_composer_from_store_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -277,10 +540,9 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && event.keystroke.key.eq_ignore_ascii_case("k")
-        {
+        let mods = &event.keystroke.modifiers;
+
+        if mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
             if !self.layout.sidebar_open {
                 self.layout.sidebar_open = true;
             }
@@ -288,6 +550,31 @@ impl WorkbenchShell {
             self.layout.set_sidebar_nav(SidebarNavTab::Threads);
             self.search_input
                 .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return;
+        }
+
+        // Ctrl+C copies active transcript segment/code-block selection ONLY when no input has focus.
+        if mods.control
+            && !mods.alt
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("c")
+            && !self.is_any_text_input_focused(window, cx)
+            && let Some(selected) = self
+                .store
+                .active_thread()
+                .and_then(|thread| self.transcript.selected_text(thread))
+                .map(str::to_string)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            cx.stop_propagation();
+            return;
+        }
+
+        if event.keystroke.key.eq_ignore_ascii_case("escape")
+            && !self.is_any_text_input_focused(window, cx)
+            && self.transcript.clear_selection()
+        {
             cx.notify();
         }
     }
@@ -330,8 +617,15 @@ impl WorkbenchShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut changed = false;
         if self.resizing_right {
             self.resizing_right = false;
+            changed = true;
+        }
+        if self.transcript.end_selection() {
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -365,6 +659,20 @@ impl Render for WorkbenchShell {
         let search_input = self.search_input.clone();
         let workspace_path_input = self.workspace_path_input.clone();
         let composer_textarea = self.composer_textarea.clone();
+        let list_state = self.transcript.list_state.clone();
+        let transcript_focus = self.transcript.focus_handle.clone();
+        let show_jump_to_bottom = self.transcript.show_jump_to_bottom();
+        let (show_load_earlier, archived_pages_remaining) = self
+            .store
+            .active_thread()
+            .map(|thread| {
+                (
+                    self.transcript.show_load_earlier_banner(thread),
+                    thread.archived_history_page_count(),
+                )
+            })
+            .unwrap_or((false, 0));
+        let weak_shell = cx.weak_entity();
 
         div()
             .id("workbench-shell-root")
@@ -397,7 +705,7 @@ impl Render for WorkbenchShell {
                 ))
                 .child(div().w(px(metrics.outer_gap)).h_full().flex_shrink_0())
             })
-            // Center conversation paper sheet (empty state or active thread)
+            // Center conversation paper sheet (empty state or virtualized active thread)
             .child(render_thread_sheet(
                 &theme,
                 ThreadSheetProps {
@@ -408,6 +716,12 @@ impl Render for WorkbenchShell {
                     can_send,
                     viewport_width: vw,
                     viewport_height: vh,
+                    list_state,
+                    transcript_focus,
+                    show_jump_to_bottom,
+                    show_load_earlier,
+                    archived_pages_remaining,
+                    shell: weak_shell,
                 },
                 window,
                 cx,

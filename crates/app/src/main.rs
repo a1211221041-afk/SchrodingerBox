@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cards;
 mod composer;
 mod layout;
 mod right_panel;
@@ -22,11 +23,15 @@ icon_assets!(
     WorkbenchIcons,
     [
         Activity,
+        ArrowDown,
         ArrowUp,
         Bot,
         Check,
+        ChevronRight,
         CircleAlert,
         CircleCheck,
+        Code,
+        Copy,
         FileText,
         Folder,
         FolderOpen,
@@ -45,6 +50,7 @@ icon_assets!(
         PanelRightOpen,
         Pencil,
         Plus,
+        RotateCcw,
         Search,
         ShieldAlert,
         Sparkles,

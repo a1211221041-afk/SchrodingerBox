@@ -1,9 +1,16 @@
 //! Center conversation paper sheet (`r-xl = 22 DIP`, exact `48 DIP` header,
-//! centered empty state with workspace selector & composer card, and bottom floating dock).
+//! centered empty state with workspace selector & composer card, virtualized `gpui::list`
+//! transcript with reading anchor / jump-to-bottom / history pagination, segment & code-block
+//! selection, whole-message copy, and bottom floating dock).
+
+pub mod selection;
+
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
+    AnyElement, Context, Entity, FocusHandle, FollowMode, InteractiveElement, IntoElement,
+    ListAlignment, ListOffset, ListState, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Task, WeakEntity, Window, div, list, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::TextareaState;
 use gpui_kit_assets::IconName;
@@ -11,14 +18,313 @@ use workbench_core::layout::{
     LayoutMetrics, THREAD_HEADER_HEIGHT, WindowChromeMode, WindowControlsSlot,
 };
 use workbench_core::model::{
-    PendingInteractionKind, PendingInteractionRef, ThreadMessage, ThreadMessageRole,
-    ThreadRunState, ThreadSummary, WorkbenchStore,
+    MarkdownBlock, ScrollAnchorState, ScrollCommand, SelectionBlockKey, StreamApplyResult,
+    StreamDeltaBatcher, ThreadRunState, ThreadSummary, TranscriptItem, TranscriptSelection,
+    WorkbenchStore, word_range_at,
 };
 
+use crate::cards::{
+    render_code_block_card, render_interaction_placeholder, render_tool_call_placeholder,
+};
 use crate::composer::{ComposerCardProps, ComposerPlacement, render_composer_card};
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
+use crate::thread::selection::{SelectableText, build_styled_text};
 use crate::window::{drag_spacer, render_window_controls};
+
+const LIST_OVERDRAW_PX: f32 = 360.0;
+const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1800);
+
+/// Stateful GPUI controller bridging `workbench_core`'s pure transcript state machines
+/// (`ScrollAnchorState`, `StreamDeltaBatcher`, `TranscriptSelection`) with `gpui::ListState`.
+pub struct TranscriptController {
+    pub active_thread_id: Option<String>,
+    pub list_state: ListState,
+    pub scroll_anchor: ScrollAnchorState,
+    pub selection: Option<TranscriptSelection>,
+    pub focus_handle: FocusHandle,
+    pub stream_batcher: StreamDeltaBatcher,
+    pub stream_started_at: Instant,
+    stream_flush_task: Option<Task<()>>,
+    copied_feedback_key: Option<String>,
+    copied_clear_task: Option<Task<()>>,
+}
+
+impl TranscriptController {
+    pub fn new(
+        initial_thread_id: Option<String>,
+        initial_count: usize,
+        weak_shell: WeakEntity<WorkbenchShell>,
+        cx: &mut Context<WorkbenchShell>,
+    ) -> Self {
+        let list_state = ListState::new(initial_count, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        list_state.set_follow_mode(FollowMode::Tail);
+        if initial_count > 0 {
+            list_state.scroll_to_end();
+        }
+        list_state.set_scroll_handler(move |_, _, cx| {
+            let weak = weak_shell.clone();
+            // Defer until GPUI releases `ListState`'s internal `RefCell` borrow.
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.on_transcript_scrolled(cx);
+                });
+            });
+        });
+
+        Self {
+            active_thread_id: initial_thread_id,
+            list_state,
+            scroll_anchor: ScrollAnchorState::AtBottom,
+            selection: None,
+            focus_handle: cx.focus_handle(),
+            stream_batcher: StreamDeltaBatcher::default(),
+            stream_started_at: Instant::now(),
+            stream_flush_task: None,
+            copied_feedback_key: None,
+            copied_clear_task: None,
+        }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.stream_started_at.elapsed().as_millis() as u64
+    }
+
+    pub fn set_stream_flush_task(&mut self, task: Option<Task<()>>) {
+        self.stream_flush_task = task;
+    }
+
+    pub fn has_stream_flush_task(&self) -> bool {
+        self.stream_flush_task.is_some()
+    }
+
+    /// Resets virtual list bookkeeping when switching active thread (or entering empty state).
+    pub fn reset_for_thread(
+        &mut self,
+        thread: Option<&ThreadSummary>,
+        focused_interaction_id: Option<&str>,
+    ) {
+        self.active_thread_id = thread.map(|t| t.id.clone());
+        self.selection = None;
+        self.scroll_anchor = ScrollAnchorState::AtBottom;
+
+        let count = thread.map_or(0, |t| t.transcript.len());
+        self.list_state.reset(count);
+
+        if let (Some(thread), Some(target_id)) = (thread, focused_interaction_id)
+            && let Some(ScrollCommand::RevealItem { index }) =
+                self.scroll_anchor.focus_interaction(&thread.transcript, target_id)
+        {
+            self.list_state.set_follow_mode(FollowMode::Normal);
+            self.list_state.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+            return;
+        }
+
+        self.list_state.set_follow_mode(FollowMode::Tail);
+        if count > 0 {
+            self.list_state.scroll_to_end();
+        }
+    }
+
+    /// Scrolls the already-active thread's virtual list to reveal `interaction_id`.
+    pub fn focus_interaction_in_active_thread(
+        &mut self,
+        thread: &ThreadSummary,
+        interaction_id: &str,
+    ) {
+        if let Some(ScrollCommand::RevealItem { index }) = self
+            .scroll_anchor
+            .focus_interaction(&thread.transcript, interaction_id)
+        {
+            self.list_state.pause_following_tail();
+            self.list_state.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    /// Reconciles `ScrollAnchorState` from `ListState` after a user scroll event settles.
+    pub fn sync_scroll_anchor(&mut self, thread: Option<&ThreadSummary>) {
+        let max_scroll_y = self.list_state.max_offset_for_scrollbar().y;
+        let at_bottom = max_scroll_y <= px(0.)
+            || self.list_state.is_following_tail()
+            || self.list_state.is_scrolled_to_end().unwrap_or(false);
+        let top = self.list_state.logical_scroll_top();
+        let top_item_id = thread
+            .and_then(|t| t.transcript.get(top.item_ix))
+            .map(TranscriptItem::id);
+
+        self.scroll_anchor
+            .on_user_scroll(at_bottom, top_item_id, f32::from(top.offset_in_item));
+    }
+
+    /// Applies a batched tail streaming update without disturbing earlier rows or active selection.
+    pub fn apply_tail_stream_update(&mut self, result: StreamApplyResult) {
+        match result {
+            StreamApplyResult::UpdatedExisting { index } => {
+                self.list_state.remeasure_items(index..index + 1);
+            }
+            StreamApplyResult::AppendedNew { index } => {
+                self.list_state.splice(index..index, 1);
+            }
+        }
+        if self.scroll_anchor.on_tail_appended() == ScrollCommand::ScrollToBottom {
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
+        }
+    }
+
+    /// Appends a user-submitted turn at the tail and snaps back to bottom.
+    pub fn on_user_message_appended(&mut self, new_index: usize) {
+        self.list_state.splice(new_index..new_index, 1);
+        self.jump_to_bottom();
+    }
+
+    /// Snapshots the top visible item ID & pixel offset before prepending older history pages.
+    pub fn top_anchor_snapshot(&self, thread: &ThreadSummary) -> Option<(String, f32)> {
+        let top = self.list_state.logical_scroll_top();
+        let item = thread.transcript.get(top.item_ix)?;
+        Some((item.id().to_string(), f32::from(top.offset_in_item)))
+    }
+
+    /// Splices `prepended_count` older items at the front and applies anchor compensation so
+    /// the reader stays locked on the same message without jumping to top or bottom.
+    pub fn apply_history_prepend(
+        &mut self,
+        thread: &ThreadSummary,
+        prepended_count: usize,
+        fallback_top: Option<(String, f32)>,
+    ) {
+        if prepended_count == 0 {
+            return;
+        }
+        self.list_state.splice(0..0, prepended_count);
+        let fallback_ref = fallback_top
+            .as_ref()
+            .map(|(id, offset)| (id.as_str(), *offset));
+        if let ScrollCommand::ScrollToItemOffset { index, offset_px } = self
+            .scroll_anchor
+            .on_history_prepended(&thread.transcript, fallback_ref)
+        {
+            self.list_state.pause_following_tail();
+            self.list_state.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(offset_px),
+            });
+        }
+    }
+
+    pub fn jump_to_bottom(&mut self) {
+        let _ = self.scroll_anchor.jump_to_bottom();
+        self.list_state.set_follow_mode(FollowMode::Tail);
+        self.list_state.scroll_to_end();
+    }
+
+    pub fn show_jump_to_bottom(&self) -> bool {
+        self.scroll_anchor.show_jump_to_bottom()
+    }
+
+    pub fn show_load_earlier_banner(&self, thread: &ThreadSummary) -> bool {
+        if !thread.has_more_history() {
+            return false;
+        }
+        let top = self.list_state.logical_scroll_top();
+        top.item_ix <= 1 || self.list_state.max_offset_for_scrollbar().y <= px(0.)
+    }
+
+    pub fn begin_selection(
+        &mut self,
+        thread: &ThreadSummary,
+        block_key: SelectionBlockKey,
+        byte_ix: usize,
+        click_count: usize,
+    ) {
+        let Some(text) = resolve_block_text(thread, &block_key) else {
+            return;
+        };
+        let next = if click_count >= 3 {
+            TranscriptSelection::from_range(block_key, text, 0..text.len())
+        } else if click_count == 2 {
+            let range = word_range_at(text, byte_ix);
+            TranscriptSelection::from_range(block_key, text, range)
+        } else {
+            TranscriptSelection::start(block_key, text, byte_ix)
+        };
+        self.selection = Some(next);
+    }
+
+    pub fn is_dragging_block(&self, block_key: &SelectionBlockKey) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|sel| sel.dragging && &sel.block == block_key)
+    }
+
+    pub fn update_selection(
+        &mut self,
+        thread: &ThreadSummary,
+        block_key: &SelectionBlockKey,
+        byte_ix: usize,
+    ) -> bool {
+        let Some(sel) = self.selection.as_mut() else {
+            return false;
+        };
+        if !sel.dragging || &sel.block != block_key {
+            return false;
+        }
+        let Some(text) = resolve_block_text(thread, block_key) else {
+            return false;
+        };
+        let prev = sel.focus_byte;
+        sel.extend(text, byte_ix);
+        sel.focus_byte != prev
+    }
+
+    pub fn end_selection(&mut self) -> bool {
+        if let Some(sel) = self.selection.as_mut()
+            && sel.dragging
+        {
+            sel.finish_drag();
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        self.selection.take().is_some()
+    }
+
+    pub fn selected_text<'a>(&self, thread: &'a ThreadSummary) -> Option<&'a str> {
+        self.selection.as_ref()?.extract_text(&thread.transcript)
+    }
+
+    pub fn copied_feedback_key(&self) -> Option<&str> {
+        self.copied_feedback_key.as_deref()
+    }
+
+    pub fn mark_copied(&mut self, key: String, cx: &mut Context<WorkbenchShell>) {
+        self.copied_feedback_key = Some(key);
+        self.copied_clear_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(COPIED_FEEDBACK_DURATION).await;
+            let _ = weak.update(cx, |this, cx| {
+                this.clear_copied_feedback(cx);
+            });
+        }));
+    }
+
+    pub fn clear_copied_feedback(&mut self) {
+        self.copied_feedback_key = None;
+        self.copied_clear_task = None;
+    }
+}
+
+fn resolve_block_text<'a>(thread: &'a ThreadSummary, key: &SelectionBlockKey) -> Option<&'a str> {
+    let item = thread.transcript.iter().find(|it| it.id() == key.item_id)?;
+    item.selectable_block_text(&key.block_id)
+}
 
 pub struct ThreadSheetProps<'a> {
     pub metrics: &'a LayoutMetrics,
@@ -28,6 +334,12 @@ pub struct ThreadSheetProps<'a> {
     pub can_send: bool,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub list_state: ListState,
+    pub transcript_focus: FocusHandle,
+    pub show_jump_to_bottom: bool,
+    pub show_load_earlier: bool,
+    pub archived_pages_remaining: usize,
+    pub shell: WeakEntity<WorkbenchShell>,
 }
 
 pub fn render_thread_sheet(
@@ -85,7 +397,7 @@ pub fn render_thread_sheet(
             window,
             cx,
         ))
-        // Either centered empty state (M0-05) or active thread view with bottom floating dock
+        // Either centered empty state (M0-05) or virtualized active thread transcript (M0-06/07)
         .when(active_thread.is_none(), |sheet| {
             sheet.child(render_empty_state(
                 theme,
@@ -105,7 +417,13 @@ pub fn render_thread_sheet(
                 .child(render_thread_transcript_body(
                     theme,
                     thread,
-                    store.focused_interaction_id.as_deref(),
+                    props.list_state.clone(),
+                    props.transcript_focus.clone(),
+                    props.show_jump_to_bottom,
+                    props.show_load_earlier,
+                    props.archived_pages_remaining,
+                    props.shell.clone(),
+                    cx,
                 ))
                 .child(
                     div()
@@ -195,7 +513,7 @@ fn render_thread_header(
                     ),
             )
         })
-        // Workspace / thread breadcrumb + Harness badge
+        // Workspace / thread breadcrumb + Harness badge (with R-003 overflow_hidden protection)
         .child(
             div()
                 .flex()
@@ -203,6 +521,7 @@ fn render_thread_header(
                 .items_center()
                 .gap(px(6.))
                 .min_w(px(0.))
+                .overflow_hidden()
                 .child(
                     div()
                         .text_size(px(theme.typo.ui_sm_size))
@@ -496,224 +815,649 @@ fn render_empty_state(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thread_transcript_body(
     theme: &GpuiTheme,
     thread: &ThreadSummary,
-    focused_interaction_id: Option<&str>,
+    list_state: ListState,
+    transcript_focus: FocusHandle,
+    show_jump_to_bottom: bool,
+    show_load_earlier: bool,
+    archived_pages_remaining: usize,
+    shell_weak: WeakEntity<WorkbenchShell>,
+    cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let list_shell = shell_weak.clone();
+    let running_summary = thread.state.running_summary().map(str::to_string);
+    let completed_label = matches!(thread.state, ThreadRunState::Completed)
+        .then(|| format!("回合已完成 · {}", thread.updated_label));
+
     div()
-        .id("workbench-thread-transcript")
+        .id("workbench-thread-transcript-shell")
+        .relative()
         .flex_1()
         .min_h(px(0.))
-        .px(px(26.))
-        .py(px(18.))
-        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .items_center()
+        .track_focus(&transcript_focus)
+        // Virtualized variable-height list: only builds elements around the visible viewport
+        .child(
+            list(list_state, move |ix, _window, cx| {
+                let Some(shell_entity) = list_shell.upgrade() else {
+                    return div().into_any_element();
+                };
+                let theme = cx.global::<GpuiTheme>().clone();
+                let shell_ref = shell_entity.read(cx);
+                let Some(active_thread) = shell_ref.store().active_thread() else {
+                    return div().into_any_element();
+                };
+                let Some(item) = active_thread.transcript.get(ix) else {
+                    return div().into_any_element();
+                };
+
+                let focused_interaction_id = shell_ref.store().focused_interaction_id.as_deref();
+                let selection = shell_ref.transcript_selection();
+                let copied_key = shell_ref.copied_feedback_key();
+                let is_first = ix == 0;
+                let is_last = ix + 1 == active_thread.transcript.len();
+
+                render_virtual_transcript_row(
+                    &theme,
+                    item,
+                    focused_interaction_id,
+                    selection,
+                    copied_key,
+                    is_first,
+                    is_last,
+                    list_shell.clone(),
+                )
+            })
+            .flex_1()
+            .min_h(px(0.))
+            .w_full(),
+        )
+        // Slim turn status strip above the composer dock (keeps ListState 1:1 with transcript items)
+        .when(running_summary.is_some() || completed_label.is_some(), |col| {
+            col.child(
+                div()
+                    .px(px(26.))
+                    .pt(px(4.))
+                    .pb(px(2.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.))
+                            .when_some(running_summary.clone(), |strip, action| {
+                                strip.child(render_running_footer(theme, &action))
+                            })
+                            .when_some(completed_label.clone(), |strip, label| {
+                                strip.child(render_completed_footer(theme, &label))
+                            }),
+                    ),
+            )
+        })
+        // Top overlay pill for upward history pagination (preserves scroll anchor on prepend)
+        .when(show_load_earlier, |container| {
+            container.child(
+                div()
+                    .absolute()
+                    .top(px(10.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("btn-load-earlier-history")
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(theme.floating)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .shadow(theme.sh_sm.clone())
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_earlier_history(cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::RotateCcw.path())
+                                    .size(px(12.))
+                                    .text_color(theme.accent_ink),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(format!(
+                                        "加载更早历史（还有 {archived_pages_remaining} 页）"
+                                    )),
+                            ),
+                    ),
+            )
+        })
+        // Floating "回到底部" button directly above the composer dock when scrolled off tail
+        .when(show_jump_to_bottom, |container| {
+            container.child(
+                div()
+                    .absolute()
+                    .bottom(px(12.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("btn-jump-to-bottom")
+                            .h(px(32.))
+                            .px(px(13.))
+                            .rounded_full()
+                            .bg(theme.floating)
+                            .border_1()
+                            .border_color(theme.brand.opacity(0.55))
+                            .shadow(theme.sh_md.clone())
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .hover(|s| s.bg(theme.accent_soft))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.jump_transcript_to_bottom(cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::ArrowDown.path())
+                                    .size(px(13.))
+                                    .text_color(theme.accent_ink),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.accent_ink)
+                                    .child("回到底部"),
+                            ),
+                    ),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_virtual_transcript_row(
+    theme: &GpuiTheme,
+    item: &TranscriptItem,
+    focused_interaction_id: Option<&str>,
+    selection: Option<&TranscriptSelection>,
+    copied_key: Option<&str>,
+    is_first: bool,
+    is_last: bool,
+    shell: WeakEntity<WorkbenchShell>,
+) -> AnyElement {
+    let top_pad = if is_first { px(18.) } else { px(0.) };
+    let bottom_pad = if is_last { px(24.) } else { px(16.) };
+
+    div()
+        .w_full()
+        .px(px(26.))
+        .pt(top_pad)
+        .pb(bottom_pad)
+        .flex()
+        .justify_center()
         .child(
             div()
                 .w_full()
                 .max_w(px(760.))
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .children(thread.messages.iter().map(|msg| {
-                    render_message_item(theme, msg, focused_interaction_id)
-                }))
-                .when_some(thread.state.running_summary(), |col, action| {
-                    col.child(render_running_footer(theme, action))
-                })
-                .when(
-                    matches!(thread.state, ThreadRunState::Completed),
-                    |col| {
-                        col.child(
-                            div()
-                                .pt(px(4.))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    svg()
-                                        .path(IconName::CircleCheck.path())
-                                        .size(px(13.))
-                                        .text_color(theme.good),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.text_faint)
-                                        .child(format!("回合已完成 · {}", thread.updated_label)),
-                                ),
-                        )
-                    },
-                ),
+                .child(render_transcript_item(
+                    theme,
+                    item,
+                    focused_interaction_id,
+                    selection,
+                    copied_key,
+                    shell,
+                )),
         )
+        .into_any_element()
 }
 
-fn render_message_item(
+fn render_transcript_item(
     theme: &GpuiTheme,
-    msg: &ThreadMessage,
+    item: &TranscriptItem,
     focused_interaction_id: Option<&str>,
-) -> impl IntoElement {
-    match msg.role {
-        ThreadMessageRole::User => div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .justify_end()
-            .child(
-                div()
-                    .max_w(px(580.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(theme.r_lg)
-                    .bg(theme.raised)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.ui_size))
-                            .line_height(px(theme.typo.ui_line_height))
-                            .text_color(theme.text)
-                            .child(msg.content.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .text_size(px(10.5))
-                            .text_color(theme.text_faint)
-                            .child(msg.timestamp.clone()),
-                    ),
-            )
+    selection: Option<&TranscriptSelection>,
+    copied_key: Option<&str>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> AnyElement {
+    match item {
+        TranscriptItem::UserMessage {
+            id,
+            content,
+            timestamp,
+        } => render_user_message(theme, id, content, timestamp, selection, copied_key, shell)
             .into_any_element(),
-        ThreadMessageRole::Assistant => {
-            let interaction = msg.interaction.as_ref();
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(theme.typo.prose_size))
-                        .line_height(px(theme.typo.prose_line_height_dip()))
-                        .text_color(theme.text)
-                        .child(msg.content.clone()),
-                )
-                .when_some(interaction, |col, pending| {
-                    let is_focused = focused_interaction_id == Some(pending.id.as_str());
-                    col.child(render_pending_interaction_anchor(theme, pending, is_focused))
-                })
-                .into_any_element()
+        TranscriptItem::AssistantMessage {
+            id,
+            content,
+            timestamp,
+            blocks,
+            is_streaming,
+        } => render_assistant_message(
+            theme,
+            id,
+            content,
+            timestamp,
+            blocks,
+            *is_streaming,
+            selection,
+            copied_key,
+            shell,
+        )
+        .into_any_element(),
+        TranscriptItem::ToolCallPlaceholder {
+            id,
+            category,
+            tool_name,
+            summary,
+            status_label,
+            stats_label,
+            completed,
+        } => render_tool_call_placeholder(
+            theme,
+            id,
+            *category,
+            tool_name,
+            summary,
+            status_label,
+            stats_label.as_deref(),
+            *completed,
+        )
+        .into_any_element(),
+        TranscriptItem::InteractionPlaceholder { interaction, .. } => {
+            let is_focused = focused_interaction_id == Some(interaction.id.as_str());
+            render_interaction_placeholder(theme, interaction, is_focused).into_any_element()
         }
     }
 }
 
-/// Lightweight target card reserved for M0-09 full approval/question cards;
-/// highlights with teal border when jumped to from the sidebar Inbox filter.
-fn render_pending_interaction_anchor(
+fn render_user_message(
     theme: &GpuiTheme,
-    pending: &PendingInteractionRef,
-    is_focused: bool,
+    item_id: &str,
+    content: &str,
+    timestamp: &str,
+    selection: Option<&TranscriptSelection>,
+    copied_key: Option<&str>,
+    shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let icon = match pending.kind {
-        PendingInteractionKind::Approval => IconName::ShieldAlert,
-        PendingInteractionKind::Question => IconName::CircleAlert,
-    };
+    let block_id = TranscriptItem::user_block_id(item_id);
+    let block_key = SelectionBlockKey::new(item_id, block_id.clone());
+    let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, content));
+    let display = if content.is_empty() { " " } else { content };
+    let styled = build_styled_text(theme, SharedString::from(display.to_string()), &[], sel_range);
+
+    let feedback_key = format!("msg:{item_id}");
+    let copied = copied_key == Some(feedback_key.as_str());
 
     div()
-        .id(SharedString::from(format!("interaction-anchor-{}", pending.id)))
-        .p(px(12.))
-        .rounded(theme.r_lg)
-        .bg(if is_focused {
-            theme.accent_soft
-        } else {
-            theme.raised
-        })
-        .border_1()
-        .border_color(if is_focused {
-            theme.brand
-        } else {
-            theme.brand.opacity(0.4)
-        })
+        .w_full()
         .flex()
         .flex_row()
-        .items_center()
-        .gap(px(10.))
+        .justify_end()
         .child(
             div()
-                .w(px(28.))
-                .h(px(28.))
-                .rounded(theme.r_sm)
-                .bg(theme.brand.opacity(0.16))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(
-                    svg()
-                        .path(icon.path())
-                        .size(px(14.))
-                        .text_color(theme.accent_ink),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
+                .max_w(px(580.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(theme.r_lg)
+                .bg(theme.raised)
+                .border_1()
+                .border_color(theme.line)
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_size))
+                        .line_height(px(theme.typo.ui_line_height))
+                        .text_color(theme.text)
+                        .child(SelectableText::new(
+                            SharedString::from(format!("sel-{block_id}")),
+                            block_key,
+                            styled,
+                            shell.clone(),
+                        )),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.))
+                        .justify_end()
+                        .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.accent_ink)
-                                .child(pending.kind.badge()),
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .child(timestamp.to_string()),
                         )
-                        .when(is_focused, |row| {
-                            row.child(
-                                div()
-                                    .px(px(6.))
-                                    .h(px(16.))
-                                    .rounded(theme.r_xs)
-                                    .bg(theme.brand)
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.brand_fg)
-                                            .child("已从收件箱定位"),
-                                    ),
-                            )
-                        }),
-                )
+                        .child(render_message_copy_button(
+                            theme,
+                            item_id,
+                            feedback_key,
+                            content.to_string(),
+                            copied,
+                            shell,
+                        )),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_message(
+    theme: &GpuiTheme,
+    item_id: &str,
+    raw_content: &str,
+    timestamp: &str,
+    blocks: &[MarkdownBlock],
+    is_streaming: bool,
+    selection: Option<&TranscriptSelection>,
+    copied_key: Option<&str>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let feedback_key = format!("msg:{item_id}");
+    let copied = copied_key == Some(feedback_key.as_str());
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        // Continuous frameless Oryn prose blocks (14.5 DIP / 1.7 line height)
+        .children(blocks.iter().map(|block| {
+            render_markdown_block(theme, item_id, block, selection, copied_key, shell.clone())
+        }))
+        // Subtle action strip under the message: timestamp + streaming indicator + whole-message copy
+        .child(
+            div()
+                .pt(px(2.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .text_color(theme.text)
-                        .child(pending.summary.clone()),
-                ),
+                        .text_size(px(10.5))
+                        .text_color(theme.text_faint)
+                        .child(timestamp.to_string()),
+                )
+                .when(is_streaming, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(theme.brand))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.accent_ink)
+                                    .child("流式输出中"),
+                            ),
+                    )
+                })
+                .child(render_message_copy_button(
+                    theme,
+                    item_id,
+                    feedback_key,
+                    raw_content.to_string(),
+                    copied,
+                    shell,
+                )),
+        )
+}
+
+fn render_markdown_block(
+    theme: &GpuiTheme,
+    item_id: &str,
+    block: &MarkdownBlock,
+    selection: Option<&TranscriptSelection>,
+    copied_key: Option<&str>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> AnyElement {
+    match block {
+        MarkdownBlock::Heading {
+            id,
+            level,
+            text,
+            ranges,
+        } => {
+            let (font_size, line_height) = match level {
+                1 => (19.0, 28.0),
+                2 => (17.0, 25.5),
+                3 => (15.5, 24.0),
+                _ => (theme.typo.prose_size, theme.typo.prose_line_height_dip()),
+            };
+            let block_key = SelectionBlockKey::new(item_id, id.clone());
+            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, text));
+            let display = if text.is_empty() { " " } else { text.as_str() };
+            let styled = build_styled_text(
+                theme,
+                SharedString::from(display.to_string()),
+                ranges,
+                sel_range,
+            );
+
+            div()
+                .w_full()
+                .pt(px(2.))
+                .text_size(px(font_size))
+                .line_height(px(line_height))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(SelectableText::new(
+                    SharedString::from(format!("sel-{id}")),
+                    block_key,
+                    styled,
+                    shell,
+                ))
+                .into_any_element()
+        }
+        MarkdownBlock::Paragraph { id, text, ranges } => {
+            let block_key = SelectionBlockKey::new(item_id, id.clone());
+            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, text));
+            let display = if text.is_empty() { " " } else { text.as_str() };
+            let styled = build_styled_text(
+                theme,
+                SharedString::from(display.to_string()),
+                ranges,
+                sel_range,
+            );
+
+            div()
+                .w_full()
+                .text_size(px(theme.typo.prose_size))
+                .line_height(px(theme.typo.prose_line_height_dip()))
+                .text_color(theme.text)
+                .child(SelectableText::new(
+                    SharedString::from(format!("sel-{id}")),
+                    block_key,
+                    styled,
+                    shell,
+                ))
+                .into_any_element()
+        }
+        MarkdownBlock::Blockquote { id, text, ranges } => {
+            let block_key = SelectionBlockKey::new(item_id, id.clone());
+            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, text));
+            let display = if text.is_empty() { " " } else { text.as_str() };
+            let styled = build_styled_text(
+                theme,
+                SharedString::from(display.to_string()),
+                ranges,
+                sel_range,
+            );
+
+            div()
+                .w_full()
+                .pl(px(12.))
+                .py(px(3.))
+                .border_l_2()
+                .border_color(theme.brand.opacity(0.6))
+                .text_size(px(theme.typo.prose_size))
+                .line_height(px(theme.typo.prose_line_height_dip()))
+                .text_color(theme.text_muted)
+                .child(SelectableText::new(
+                    SharedString::from(format!("sel-{id}")),
+                    block_key,
+                    styled,
+                    shell,
+                ))
+                .into_any_element()
+        }
+        MarkdownBlock::List { items, .. } => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .children(items.iter().map(|entry| {
+                let block_key = SelectionBlockKey::new(item_id, entry.id.clone());
+                let sel_range =
+                    selection.and_then(|sel| sel.selected_range_for(&block_key, &entry.text));
+                let display = if entry.text.is_empty() {
+                    " "
+                } else {
+                    entry.text.as_str()
+                };
+                let styled = build_styled_text(
+                    theme,
+                    SharedString::from(display.to_string()),
+                    &entry.ranges,
+                    sel_range,
+                );
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.))
+                    .pl(px(4.))
+                    .child(
+                        div()
+                            .min_w(px(16.))
+                            .text_size(px(theme.typo.prose_size))
+                            .line_height(px(theme.typo.prose_line_height_dip()))
+                            .text_color(theme.text_faint)
+                            .flex_shrink_0()
+                            .child(entry.marker.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(theme.typo.prose_size))
+                            .line_height(px(theme.typo.prose_line_height_dip()))
+                            .text_color(theme.text)
+                            .child(SelectableText::new(
+                                SharedString::from(format!("sel-{}", entry.id)),
+                                block_key,
+                                styled,
+                                shell.clone(),
+                            )),
+                    )
+            }))
+            .into_any_element(),
+        MarkdownBlock::CodeBlock {
+            id,
+            language,
+            code,
+            closed,
+        } => {
+            let block_key = SelectionBlockKey::new(item_id, id.clone());
+            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, code));
+            let code_feedback_key = format!("code:{id}");
+            let copied = copied_key == Some(code_feedback_key.as_str());
+
+            render_code_block_card(
+                theme,
+                item_id,
+                id,
+                language.as_deref(),
+                code,
+                *closed,
+                sel_range,
+                copied,
+                shell,
+            )
+            .into_any_element()
+        }
+    }
+}
+
+fn render_message_copy_button(
+    theme: &GpuiTheme,
+    item_id: &str,
+    feedback_key: String,
+    payload: String,
+    copied: bool,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("btn-copy-msg-{item_id}")))
+        .h(px(22.))
+        .px(px(7.))
+        .rounded(theme.r_sm)
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .when(copied, |el| el.bg(theme.good.opacity(0.12)))
+        .when(!copied, |el| el.hover(|s| s.bg(theme.hover)))
+        .on_click(move |_, _window, cx| {
+            cx.stop_propagation();
+            let _ = shell.update(cx, |this, cx| {
+                this.copy_text_to_clipboard(feedback_key.clone(), payload.clone(), cx);
+            });
+        })
+        .child(
+            svg()
+                .path(if copied {
+                    IconName::Check.path()
+                } else {
+                    IconName::Copy.path()
+                })
+                .size(px(11.))
+                .text_color(if copied {
+                    theme.good_ink
+                } else {
+                    theme.text_faint
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(if copied {
+                    theme.good_ink
+                } else {
+                    theme.text_faint
+                })
+                .child(if copied { "已复制" } else { "复制" }),
         )
 }
 
 fn render_running_footer(theme: &GpuiTheme, action: &str) -> impl IntoElement {
     div()
-        .pt(px(4.))
         .flex()
         .flex_row()
         .items_center()
@@ -732,5 +1476,25 @@ fn render_running_footer(theme: &GpuiTheme, action: &str) -> impl IntoElement {
                 .text_color(theme.text_muted)
                 .truncate()
                 .child(format!("工作中… {action}")),
+        )
+}
+
+fn render_completed_footer(theme: &GpuiTheme, label: &str) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            svg()
+                .path(IconName::CircleCheck.path())
+                .size(px(13.))
+                .text_color(theme.good),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_faint)
+                .child(label.to_string()),
         )
 }

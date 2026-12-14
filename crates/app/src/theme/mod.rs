@@ -215,7 +215,6 @@ impl GpuiTheme {
         Hsla::from(rgb(self.palette.category_color(category)))
     }
 
-    #[allow(dead_code)]
     pub fn category_tile_bg(&self, category: ToolCategory) -> Hsla {
         let alpha = match self.mode {
             ThemeMode::Light => 0.12,
