@@ -381,7 +381,12 @@ pub fn render_thread_sheet(
         .map(|t| t.harness.label())
         .or_else(|| store.selected_model().map(|m| m.harness.label()))
         .unwrap_or("Codex");
-    let is_running = active_thread.is_some_and(|t| t.state.is_running());
+    // R-009: include NeedsAttention / pending interactions so users can stop & settle from the dock.
+    let is_running = active_thread.is_some_and(|t| {
+        t.state.is_running()
+            || t.state == ThreadRunState::NeedsAttention
+            || t.has_pending_interactions()
+    });
     let turn_metrics = store.active_turn_metrics();
     let state_label = active_thread.map(|t| t.state.label());
     let (status_left, status_right) = format_composer_status_strip(
@@ -818,39 +823,69 @@ fn render_empty_state(
                                                 })
                                                 .child(ws.name.clone()),
                                         )
-                                })),
+                                })
+                                .chain(std::iter::once_with(|| {
+                                    div()
+                                        .id("btn-empty-pick-workspace")
+                                        .h(px(32.))
+                                        .px(px(11.))
+                                        .rounded(theme.r_md)
+                                        .cursor_pointer()
+                                        .bg(if store.workspaces.is_empty() {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.inset
+                                        })
+                                        .border_1()
+                                        .border_color(if store.workspaces.is_empty() {
+                                            theme.brand.opacity(0.45)
+                                        } else {
+                                            theme.line
+                                        })
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.prompt_open_local_workspace(window, cx);
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            svg()
+                                                .path(IconName::FolderPlus.path())
+                                                .size(px(13.))
+                                                .text_color(theme.accent_ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.accent_ink)
+                                                .child(if store.workspaces.is_empty() {
+                                                    "选择本地工作区目录…"
+                                                } else {
+                                                    "打开本地目录…"
+                                                }),
+                                        )
+                                }))),
                         )
                         .when(store.workspaces.is_empty(), |col| {
                             col.child(
                                 div()
                                     .id("btn-empty-open-projects")
-                                    .h(px(32.))
-                                    .px(px(12.))
-                                    .rounded(theme.r_md)
-                                    .bg(theme.accent_soft)
-                                    .border_1()
-                                    .border_color(theme.brand.opacity(0.45))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(theme.r_sm)
                                     .cursor_pointer()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
                                     .hover(|s| s.bg(theme.hover))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_projects_panel(window, cx);
                                     }))
                                     .child(
-                                        svg()
-                                            .path(IconName::FolderPlus.path())
-                                            .size(px(13.))
-                                            .text_color(theme.accent_ink),
-                                    )
-                                    .child(
                                         div()
-                                            .text_size(px(theme.typo.ui_sm_size))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.accent_ink)
-                                            .child("添加本地项目目录"),
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_faint)
+                                            .child("或点击手动输入目录路径"),
                                     ),
                             )
                         })

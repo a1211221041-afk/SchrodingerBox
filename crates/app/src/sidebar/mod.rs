@@ -832,21 +832,64 @@ fn render_projects_body(
                         .flex()
                         .flex_row()
                         .items_center()
+                        .justify_between()
                         .gap(px(6.))
                         .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    svg()
+                                        .path(IconName::FolderPlus.path())
+                                        .size(px(13.))
+                                        .text_color(theme.accent_ink),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("打开本地目录"),
+                                ),
+                        ),
+                )
+                // Primary Windows native directory picker (`cx.prompt_for_paths`)
+                .child(
+                    div()
+                        .id("btn-pick-local-workspace")
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(theme.r_sm)
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.brand.opacity(0.45))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.prompt_open_local_workspace(window, cx);
+                        }))
+                        .child(
                             svg()
-                                .path(IconName::FolderPlus.path())
+                                .path(IconName::FolderOpen.path())
                                 .size(px(13.))
                                 .text_color(theme.accent_ink),
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
-                                .child("打开本地目录"),
+                                .text_color(theme.accent_ink)
+                                .child("选择本地文件夹…"),
                         ),
                 )
+                // Text path input fallback for keyboard / headless automation
                 .child(
                     div()
                         .flex()

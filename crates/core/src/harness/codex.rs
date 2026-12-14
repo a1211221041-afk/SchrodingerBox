@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
@@ -325,6 +325,9 @@ impl CodexThreadItem {
             Self::DynamicToolCall { tool, .. } => Some(format!("调用工具：{tool}")),
             Self::CollabAgentToolCall { tool, .. } => Some(format!("子代理：{tool}")),
             Self::AgentMessage { .. } => Some("正在生成回复…".to_string()),
+            Self::Other { item_type, .. } if item_type == "contextCompaction" => {
+                Some("正在压缩上下文…".to_string())
+            }
             Self::UserMessage { .. } | Self::Other { .. } => None,
         }
     }
@@ -1737,6 +1740,28 @@ impl CodexClient {
         Self::from_streams(None, reader, writer, None::<std::io::Empty>, server_request_handler)
     }
 
+    /// Test-only constructor pairing deterministic JSON-RPC stdio streams with a real
+    /// Windows Job Object [`ManagedProcessTree`] to verify zero-survivor Job teardown.
+    #[cfg(test)]
+    pub(crate) fn from_io_with_process<R, W>(
+        process: ManagedProcessTree,
+        reader: R,
+        writer: W,
+        server_request_handler: Option<ServerRequestHandler>,
+    ) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self::from_streams(
+            Some(process),
+            reader,
+            writer,
+            None::<std::io::Empty>,
+            server_request_handler,
+        )
+    }
+
     fn from_streams<R, W, E>(
         process: Option<ManagedProcessTree>,
         reader: R,
@@ -2200,28 +2225,51 @@ impl CodexClient {
     }
 
     /// Gracefully closes stdin, tears down the entire Windows Job Object process tree if needed,
-    /// verifies zero surviving PIDs, and joins all stdio threads.
+    /// verifies zero surviving PIDs, and joins all stdio threads without risking writer join deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
-        // Signal the writer thread explicitly so it drops `stdin` immediately (even while the
-        // reader thread still holds a clone of `writer_tx` for server-request replies).
+        // R-008: Enqueue `Shutdown` first so any pending writes drain and a healthy child
+        // receives stdin EOF promptly, but never block indefinitely on `writer_thread.join()`
+        // before tearing down the Job Object (a wedged child that stops reading stdin can
+        // block the writer's pipe write).
         if let Some(tx) = self.writer_tx.take() {
-            let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(200));
+            let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(50));
+            drop(tx);
         }
 
-        if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
+        let writer_grace = timeout.min(Duration::from_millis(150));
+        let writer_deadline = Instant::now() + writer_grace;
+        let mut writer_finished = self
+            .writer_thread
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished);
+        while !writer_finished && Instant::now() < writer_deadline {
+            thread::sleep(Duration::from_millis(5));
+            writer_finished = self
+                .writer_thread
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished);
         }
 
         let mut proc_err: Option<HarnessError> = None;
         if let Some(ref mut tree) = self.process {
-            let grace = timeout.min(Duration::from_millis(400));
-            if let Err(err) = tree.shutdown_gracefully_or_terminate(grace, timeout) {
+            let res = if writer_finished {
+                let grace = timeout.min(Duration::from_millis(400));
+                tree.shutdown_gracefully_or_terminate(grace, timeout)
+            } else {
+                // Writer is blocked in OS pipe write (child is not draining stdin);
+                // terminate the Job Object immediately to break the pipe and unblock threads.
+                tree.terminate_and_wait(timeout)
+            };
+            if let Err(err) = res {
                 proc_err = Some(HarnessError::new(format!(
                     "shutting down codex process tree failed: {err}"
                 )));
             }
         }
 
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
@@ -3773,6 +3821,44 @@ mod tests {
         assert!(
             recorded.iter().all(|m| m.get("id") != Some(&json!(113))),
             "resolved request 113 must never receive a reply"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r008_codex_client_shutdown_terminates_wedged_child_without_writer_join_deadlock() {
+        let launch = CodexLaunchConfig {
+            program: PathBuf::from("cmd.exe"),
+            args: vec![
+                "/C".to_string(),
+                "ping -n 30 127.0.0.1 >nul".to_string(),
+            ],
+            cwd: None,
+            env: Vec::new(),
+        };
+        let mut client =
+            CodexClient::spawn(&launch, None).expect("spawn wedged child inside Job Object");
+        let job = client.job().expect("Job handle");
+
+        // Saturate Windows anonymous stdin pipe (~4-64 KiB) while child ignores stdin so the
+        // writer thread is genuinely blocked in OS WriteFile when shutdown() is invoked.
+        let big_payload = "x".repeat(32 * 1024);
+        for _ in 0..8 {
+            let _ = client.notify("noop", Some(json!({ "pad": big_payload })));
+        }
+
+        let started = Instant::now();
+        client
+            .shutdown(Duration::from_secs(3))
+            .expect("shutdown must terminate wedged Job Object cleanly without deadlocking");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            job.alive_pids().expect("query post-shutdown Job PIDs").is_empty(),
+            "Job Object must have zero surviving PIDs after shutdown"
         );
     }
 

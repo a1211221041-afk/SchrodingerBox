@@ -6,6 +6,7 @@
 pub mod command;
 pub mod harness;
 pub mod layout;
+pub mod lifecycle;
 pub mod model;
 pub mod process;
 pub mod replay;

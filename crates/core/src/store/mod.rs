@@ -210,8 +210,8 @@ impl WorkbenchDb {
         raw_path: &str,
         now_ms: i64,
     ) -> Result<WorkspaceProject, StoreError> {
-        let trimmed = raw_path.trim().trim_end_matches(['\\', '/']);
-        if trimmed.is_empty() {
+        let normalized = crate::model::normalize_local_workspace_path(raw_path);
+        if normalized.is_empty() {
             return Err(StoreError::InvalidInput(
                 "workspace path must not be empty".into(),
             ));
@@ -223,7 +223,7 @@ impl WorkbenchDb {
                 "SELECT id, name, path, short_badge
                  FROM projects
                  WHERE path = ?1 COLLATE NOCASE",
-                params![trimmed],
+                params![normalized],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
@@ -243,9 +243,18 @@ impl WorkbenchDb {
         }
 
         let id = next_unique_id("ws", now_ms);
-        let project = WorkspaceProject::from_local_path(id, trimmed);
+        let project = WorkspaceProject::from_local_path(id, &normalized);
         self.upsert_project(&project, now_ms)?;
         Ok(project)
+    }
+
+    /// Touches `last_active_at_ms` for an existing project so recently used projects stay on top.
+    pub fn touch_project(&mut self, project_id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, project_id],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Fetches a persisted project's local directory path by `project_id`.
@@ -403,7 +412,29 @@ impl WorkbenchDb {
             has_unread_changes: false,
         };
         self.upsert_thread(&thread, now_ms)?;
+        let _ = self.touch_project(workspace_id, now_ms);
         Ok(thread)
+    }
+
+    /// Lists thread IDs belonging to `harness` that currently appear running or have unresolved
+    /// pending interactions in SQLite (used as a persistence-level safety net by the reclaim gate).
+    pub fn list_active_or_pending_thread_ids_for_harness(
+        &self,
+        harness: HarnessKind,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id
+             FROM threads
+             WHERE harness = ?1
+               AND (status_kind IN ('running', 'needs_attention') OR pending_count > 0)
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![harness.code()], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
     }
 
     /// Fetches lightweight metadata for a single thread (without loading its transcript items).
@@ -1426,6 +1457,11 @@ impl WorkbenchDb {
              VALUES (?1, 'prompt.submitted', ?2, ?3)",
             params![target_thread_id, journal_payload, now_ms],
         )?;
+        tx.execute(
+            "UPDATE projects SET last_active_at_ms = ?1
+             WHERE id = (SELECT project_id FROM threads WHERE id = ?2)",
+            params![now_ms, target_thread_id],
+        )?;
         tx.commit()?;
 
         let updated_thread = self
@@ -1473,7 +1509,11 @@ impl WorkbenchDb {
                 }
             )
         });
-        if !force && !meta.state.is_running() && !had_streaming {
+        if !force
+            && !meta.state.is_running()
+            && meta.state != ThreadRunState::NeedsAttention
+            && !had_streaming
+        {
             return Ok(None);
         }
 

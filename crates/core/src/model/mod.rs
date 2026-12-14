@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::lifecycle::ProcessReclaimReport;
 use crate::theme::ToolCategory;
 
 /// Default tail / upward page size when loading thread transcripts from SQLite.
@@ -98,9 +99,26 @@ pub struct WorkspaceProject {
     pub last_active_label: String,
 }
 
+/// Normalizes a local workspace directory path while preserving drive roots such as `C:\`.
+pub fn normalize_local_workspace_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_trailing = trimmed.trim_end_matches(['\\', '/']);
+    if without_trailing.is_empty() {
+        return trimmed.chars().take(1).collect();
+    }
+    if without_trailing.len() == 2 && without_trailing.ends_with(':') {
+        format!("{without_trailing}\\")
+    } else {
+        without_trailing.to_string()
+    }
+}
+
 impl WorkspaceProject {
     pub fn from_local_path(id: impl Into<String>, path: &str) -> Self {
-        let normalized = path.trim().trim_end_matches(['\\', '/']);
+        let normalized = normalize_local_workspace_path(path);
         let name = normalized
             .rsplit(['\\', '/'])
             .find(|seg| !seg.is_empty())
@@ -115,7 +133,7 @@ impl WorkspaceProject {
         Self {
             id: id.into(),
             name,
-            path: normalized.to_string(),
+            path: normalized,
             short_badge,
             last_active_label: "刚刚".to_string(),
         }
@@ -392,6 +410,9 @@ impl ThreadSummary {
         if let Some(action) = self.state.running_summary() {
             return action;
         }
+        if self.state == ThreadRunState::NeedsAttention {
+            return "等待审批或提问确认";
+        }
         self.updated_label.as_str()
     }
 }
@@ -441,6 +462,7 @@ pub struct WorkbenchStore {
     pub nav_tab: SidebarNavTab,
     pub filter: SidebarFilter,
     pub memory_readings: MemoryReadings,
+    pub process_reclaim: ProcessReclaimReport,
     pub available_models: Vec<ModelOption>,
     pub selected_model_id: String,
     pub thinking_level: ThinkingLevel,
@@ -484,6 +506,7 @@ impl WorkbenchStore {
             nav_tab: SidebarNavTab::Threads,
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
+            process_reclaim: ProcessReclaimReport::default(),
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
@@ -517,6 +540,7 @@ impl WorkbenchStore {
             nav_tab: SidebarNavTab::Threads,
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
+            process_reclaim: ProcessReclaimReport::default(),
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
@@ -1127,6 +1151,7 @@ impl WorkbenchStore {
             nav_tab: SidebarNavTab::Threads,
             filter: SidebarFilter::default(),
             memory_readings: MemoryReadings::unmeasured(),
+            process_reclaim: ProcessReclaimReport::default(),
             available_models,
             selected_model_id,
             thinking_level: ThinkingLevel::High,
@@ -1274,7 +1299,9 @@ impl WorkbenchStore {
                 }
             )
         });
-        if !thread.state.is_running() && !had_streaming {
+        let needs_attention =
+            thread.state == ThreadRunState::NeedsAttention || thread.has_pending_interactions();
+        if !thread.state.is_running() && !had_streaming && !needs_attention {
             return None;
         }
 
@@ -1292,15 +1319,18 @@ impl WorkbenchStore {
                     record.status = ToolStatus::Failed;
                     interrupted_tool_indices.push(idx);
                 }
+                TranscriptItem::Interaction { card, .. } if card.is_pending() => {
+                    card.resolution = Some(InteractionResolution::Settled {
+                        reason: "已随回合取消结清".into(),
+                    });
+                    interrupted_tool_indices.push(idx);
+                }
                 _ => {}
             }
         }
 
-        thread.state = if thread.has_pending_interactions() {
-            ThreadRunState::NeedsAttention
-        } else {
-            ThreadRunState::Idle
-        };
+        thread.pending_interactions.clear();
+        thread.state = ThreadRunState::Idle;
         thread.updated_label = "刚刚".into();
 
         let notice_index = thread.transcript.len();
@@ -1901,12 +1931,14 @@ impl WorkbenchStore {
         if thread.transcript_loaded || is_active {
             thread.turn_changes = confirmed.clone();
         }
-        let should_mark_unread = !confirmed.is_empty() && !(is_active && viewing_changes_tab);
         let prev_unread = thread.has_unread_changes;
-        if should_mark_unread && (content_changed || !thread.transcript_loaded) {
-            thread.has_unread_changes = true;
+        if confirmed.is_empty() {
+            // R-009: explicit empty diff clears the in-memory unread changes indicator.
+            thread.has_unread_changes = false;
         } else if is_active && viewing_changes_tab {
             thread.has_unread_changes = false;
+        } else if content_changed || !thread.transcript_loaded {
+            thread.has_unread_changes = true;
         }
         thread.updated_label = "刚刚".into();
         content_changed || thread.has_unread_changes != prev_unread
@@ -1985,6 +2017,15 @@ impl WorkbenchStore {
     /// Applies a full Windows Job Object process-tree memory sample from `CoreRuntime`.
     pub fn apply_memory_telemetry(&mut self, telemetry: &crate::process::ProcessTreeTelemetry) {
         self.memory_readings.apply_process_tree_telemetry(telemetry);
+        self.process_reclaim.alive_child_processes = telemetry.alive_child_processes;
+        if self.process_reclaim.phase != crate::lifecycle::ReclaimPhase::Reclaiming {
+            self.process_reclaim.process_running = telemetry.alive_child_processes > 0;
+        }
+    }
+
+    /// Applies a process idle-reclaim gate / cold-resume latency report from `CoreRuntime`.
+    pub fn apply_process_reclaim_updated(&mut self, report: ProcessReclaimReport) {
+        self.process_reclaim = report;
     }
 
     /// Updates a thread's run state and measured turn metrics after confirmation from `CoreRuntime`.
@@ -2159,7 +2200,10 @@ impl WorkbenchStore {
     }
 
     pub fn select_workspace(&mut self, workspace_id: &str) -> bool {
-        if self.workspaces.iter().any(|w| w.id == workspace_id) {
+        if let Some(pos) = self.workspaces.iter().position(|w| w.id == workspace_id) {
+            let mut project = self.workspaces.remove(pos);
+            project.last_active_label = "刚刚".to_string();
+            self.workspaces.insert(0, project);
             self.active_workspace_id = workspace_id.to_string();
             true
         } else {
@@ -2167,25 +2211,29 @@ impl WorkbenchStore {
         }
     }
 
-    /// Registers or re-activates a local directory path as a workspace project.
+    /// Registers or re-activates a local directory path as a workspace project, promoting
+    /// recently opened projects to the top of the list.
     pub fn open_local_workspace(&mut self, raw_path: &str) -> Option<String> {
-        let trimmed = raw_path.trim().trim_end_matches(['\\', '/']);
-        if trimmed.is_empty() {
+        let normalized = normalize_local_workspace_path(raw_path);
+        if normalized.is_empty() {
             return None;
         }
-        if let Some(existing) = self
+        if let Some(pos) = self
             .workspaces
             .iter()
-            .find(|w| w.path.eq_ignore_ascii_case(trimmed))
+            .position(|w| w.path.eq_ignore_ascii_case(&normalized))
         {
+            let mut existing = self.workspaces.remove(pos);
+            existing.last_active_label = "刚刚".to_string();
             let id = existing.id.clone();
+            self.workspaces.insert(0, existing);
             self.active_workspace_id = id.clone();
             return Some(id);
         }
 
         let id = format!("ws-local-{}", self.next_workspace_seq);
         self.next_workspace_seq += 1;
-        let project = WorkspaceProject::from_local_path(id.clone(), trimmed);
+        let project = WorkspaceProject::from_local_path(id.clone(), &normalized);
         self.workspaces.insert(0, project);
         self.active_workspace_id = id.clone();
         Some(id)
@@ -3314,5 +3362,61 @@ mod tests {
         assert!(store.apply_turn_changes_updated(tid, vec![confirmed_v2], true));
         assert!(!store.active_thread().unwrap().has_unread_changes);
         assert_eq!(store.active_thread().unwrap().confirmed_diff_totals(), (1, 1, 0));
+    }
+
+    #[test]
+    fn r009_duplicate_and_empty_turn_changes_workspace_promotion_and_needs_attention_stop() {
+        let mut store = WorkbenchStore::with_demo_data();
+        assert!(store.select_thread("thr-completed-tokens", None));
+        let tid = "thr-completed-tokens";
+
+        let confirmed = UnifiedDiffFile::from_unified_diff(
+            "src/dup.rs",
+            "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}",
+            true,
+        );
+        assert!(store.apply_turn_changes_updated(tid, vec![confirmed.clone()], false));
+        assert!(store.active_thread().unwrap().has_unread_changes);
+
+        // User reads changes, then identical diff arrives again -> must NOT re-arm unread dot.
+        assert!(store.mark_thread_changes_read(tid));
+        assert!(!store.active_thread().unwrap().has_unread_changes);
+        assert!(!store.apply_turn_changes_updated(tid, vec![confirmed], false));
+        assert!(!store.active_thread().unwrap().has_unread_changes);
+
+        // New change lights up unread dot; explicit empty diff must clear in-memory unread dot even
+        // when not viewing the "改动" tab.
+        let confirmed_v2 = UnifiedDiffFile::from_unified_diff(
+            "src/dup.rs",
+            "@@ -1,1 +1,3 @@\n fn a() {}\n+fn b() {}\n+fn c() {}",
+            true,
+        );
+        assert!(store.apply_turn_changes_updated(tid, vec![confirmed_v2], false));
+        assert!(store.active_thread().unwrap().has_unread_changes);
+        assert!(store.apply_turn_changes_updated(tid, Vec::new(), false));
+        assert!(!store.active_thread().unwrap().has_unread_changes);
+        assert!(store.active_thread().unwrap().confirmed_file_changes().is_empty());
+
+        // Selecting an older workspace promotes it to the top of recent workspaces.
+        assert_eq!(store.workspaces[0].id, "ws-workbench");
+        assert!(store.select_workspace("ws-ime-sandbox"));
+        assert_eq!(store.workspaces[0].id, "ws-ime-sandbox");
+        assert_eq!(store.active_workspace_id, "ws-ime-sandbox");
+
+        // R-009: stopping a thread in NeedsAttention settles pending interactions and clears inbox count.
+        let pending_before = store.pending_interaction_count();
+        assert!(store.select_thread("thr-approval-exec", None));
+        assert_eq!(
+            store.active_thread().unwrap().state,
+            ThreadRunState::NeedsAttention
+        );
+        assert_eq!(store.active_thread().unwrap().pending_interactions.len(), 2);
+        let outcome = store
+            .stop_active_turn()
+            .expect("NeedsAttention thread must be stoppable");
+        assert_eq!(outcome.thread_id, "thr-approval-exec");
+        assert_eq!(store.active_thread().unwrap().state, ThreadRunState::Idle);
+        assert!(store.active_thread().unwrap().pending_interactions.is_empty());
+        assert_eq!(store.pending_interaction_count(), pending_before - 2);
     }
 }

@@ -20,6 +20,7 @@ use workbench_core::layout::{
     LayoutMetrics, RightPanelTab, THREAD_HEADER_HEIGHT, WINDOW_CONTROL_SIZE, WindowChromeMode,
     WindowControlsSlot,
 };
+use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::{MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore};
 use workbench_core::theme::ThemeMode;
 
@@ -500,6 +501,13 @@ fn render_info_tab(
                         ),
                 ),
         )
+        // Manual idle-process reclaim gate & cold-resume latency card (`M1-08`)
+        .child(render_idle_reclaim_card(
+            theme,
+            &store.process_reclaim,
+            readings.active_harness_processes,
+            cx,
+        ))
         // Workspace & Harness context card
         .child(
             div()
@@ -764,6 +772,224 @@ fn render_changes_tab(
                 true,
             )
         }))
+}
+
+fn render_idle_reclaim_card(
+    theme: &GpuiTheme,
+    report: &ProcessReclaimReport,
+    active_harness_processes: usize,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let is_reclaiming = report.phase == ReclaimPhase::Reclaiming;
+    let (status_color, status_text_color, status_label) = match report.phase {
+        ReclaimPhase::Reclaiming => (theme.caution, theme.caution_ink, "回收中"),
+        ReclaimPhase::Reclaimed => (theme.good, theme.good_ink, "已回收"),
+        ReclaimPhase::Blocked => (theme.caution, theme.caution_ink, "门禁拦截"),
+        ReclaimPhase::Failed => (theme.bad, theme.bad, "回收异常"),
+        ReclaimPhase::Idle => {
+            if report.process_running || active_harness_processes > 0 {
+                (theme.good, theme.good_ink, "运行中")
+            } else {
+                (theme.text_faint, theme.text_faint, "未启动")
+            }
+        }
+    };
+    let summary_text = if !report.message.trim().is_empty() {
+        report.message.clone()
+    } else if report.process_running || active_harness_processes > 0 {
+        format!("当前托管 {active_harness_processes} 个子进程，可随时检验安全门禁并手动回收")
+    } else {
+        "零常驻子进程 · 首次发送任务时按需冷启或恢复".to_string()
+    };
+    let visible_blockers = report.blockers.iter().take(4).collect::<Vec<_>>();
+    let hidden_blocker_count = report.blockers.len().saturating_sub(visible_blockers.len());
+
+    div()
+        .rounded(theme.r_lg)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(if report.phase == ReclaimPhase::Blocked {
+            theme.caution.opacity(0.45)
+        } else {
+            theme.line
+        })
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(status_color)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("空闲回收门禁"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .h(px(18.))
+                                .rounded(theme.r_xs)
+                                .bg(status_color.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(status_text_color)
+                                        .child(status_label),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-reclaim-idle-process")
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(theme.r_sm)
+                        .bg(if is_reclaiming {
+                            theme.inset
+                        } else {
+                            theme.panel
+                        })
+                        .border_1()
+                        .border_color(if is_reclaiming {
+                            theme.line
+                        } else {
+                            theme.line_strong
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .when(!is_reclaiming, |btn| {
+                            btn.cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reclaim_idle_codex_process(cx);
+                                }))
+                        })
+                        .child(
+                            svg()
+                                .path(IconName::RotateCcw.path())
+                                .size(px(11.))
+                                .text_color(if is_reclaiming {
+                                    theme.text_ghost
+                                } else {
+                                    theme.accent_ink
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_reclaiming {
+                                    theme.text_ghost
+                                } else {
+                                    theme.text
+                                })
+                                .child(if is_reclaiming {
+                                    "回收中…"
+                                } else {
+                                    "手动回收空闲进程"
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .child(summary_text),
+        )
+        .when(report.queued_prompts > 0, |card| {
+            card.child(
+                div()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(theme.r_sm)
+                    .bg(theme.accent_soft)
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.accent_ink)
+                    .child(format!(
+                        "回收期间已暂存 {} 条消息，旧进程归零后自动恢复并发送",
+                        report.queued_prompts
+                    )),
+            )
+        })
+        .when(!visible_blockers.is_empty(), |card| {
+            card.child(
+                div()
+                    .p(px(8.))
+                    .rounded(theme.r_sm)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.caution.opacity(0.35))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(visible_blockers.into_iter().map(|blocker| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                svg()
+                                    .path(IconName::ShieldAlert.path())
+                                    .size(px(11.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.caution_ink),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .truncate()
+                                    .child(format!("{} · {}", blocker.thread_title, blocker.detail)),
+                            )
+                    }))
+                    .when(hidden_blocker_count > 0, |list| {
+                        list.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.text_faint)
+                                .child(format!("另有 {hidden_blocker_count} 项拦截原因")),
+                        )
+                    }),
+            )
+        })
+        .when_some(report.last_resume_latency_ms, |card, ms| {
+            let label = match report.last_resumed_session_id.as_deref() {
+                Some(sid) if !sid.is_empty() => format!("{ms} ms ({sid})"),
+                _ => format!("{ms} ms"),
+            };
+            card.child(info_kv_row(theme, "最近冷续恢复", label, true))
+        })
 }
 
 fn info_kv_row(

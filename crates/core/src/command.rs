@@ -21,6 +21,11 @@ use crate::harness::codex::{
     CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest, TurnStartRequest,
 };
 use crate::harness::{HarnessError, codex_reasoning_effort};
+use crate::lifecycle::{
+    BackgroundTasksState, ProcessLifecycleQueue, ProcessReclaimReport, PromptEnqueueAction,
+    ReclaimDecision, ReclaimPhase, ReclaimTransition, SessionReclaimSnapshot,
+    evaluate_shared_process_reclaim, format_reclaim_blockers_summary,
+};
 use crate::model::{
     HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, SequencedTranscriptItem, StopTurnOutcome,
@@ -182,6 +187,11 @@ pub enum UiCommand {
     },
     /// Samples `app.exe` and any managed Job Object descendant processes without spawning a Harness.
     SampleMemoryTelemetry,
+    /// Evaluates the shared-process idle reclaim gate for `harness` and tears down the managed
+    /// process tree when all hosted sessions are safe to reclaim (`M1-08`).
+    ReclaimIdleProcess {
+        harness: HarnessKind,
+    },
     Shutdown,
 }
 
@@ -208,6 +218,7 @@ impl UiCommand {
             Self::MarkChangesRead { .. } => "MarkChangesRead",
             Self::RefreshModels { .. } => "RefreshModels",
             Self::SampleMemoryTelemetry => "SampleMemoryTelemetry",
+            Self::ReclaimIdleProcess { .. } => "ReclaimIdleProcess",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -285,6 +296,8 @@ pub enum CoreEvent {
     },
     /// Real Windows private working set breakdown for `app.exe` + managed Job Object process tree.
     MemoryTelemetryUpdated(ProcessTreeTelemetry),
+    /// Manual idle-reclaim gate evaluation, teardown progress, and cold-resume latency (`M1-08`).
+    ProcessReclaimUpdated(ProcessReclaimReport),
     /// Live run state + turn metrics transition persisted to SQLite.
     ThreadStateUpdated {
         thread_id: String,
@@ -800,12 +813,28 @@ struct ActiveCodexTurn {
     turn_id: String,
     started_at: Instant,
     last_elapsed_secs: u64,
+    last_action_summary: String,
     turn_metrics: TurnMetrics,
     in_flight_text: HashMap<String, String>,
     in_flight_reasoning: HashMap<String, String>,
     in_flight_tool_output: HashMap<String, String>,
     pending_file_previews: HashMap<String, Vec<UnifiedDiffFile>>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
+}
+
+struct QueuedCodexPrompt {
+    thread: ThreadSummary,
+    content: String,
+    model_id: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
+    submitted_at: Instant,
+}
+
+struct ReclaimTeardownOutcome {
+    ok: bool,
+    remaining_pids: Vec<u32>,
+    error: Option<String>,
+    elapsed_ms: u64,
 }
 
 struct PendingCodexServerRequest {
@@ -817,6 +846,7 @@ struct PendingCodexServerRequest {
 enum WorkerInput {
     Command(Result<UiCommand, flume::RecvError>),
     Codex(Result<CodexEvent, flume::RecvError>),
+    ReclaimDone(Result<ReclaimTeardownOutcome, flume::RecvError>),
 }
 
 struct CoreWorker {
@@ -826,6 +856,15 @@ struct CoreWorker {
     shared: Arc<SharedChannelState>,
     codex_factory: Option<CodexClientFactory>,
     codex_client: Option<CodexClient>,
+    codex_lifecycle: ProcessLifecycleQueue<QueuedCodexPrompt>,
+    codex_hosted_threads: HashSet<String>,
+    compacting_threads: HashSet<String>,
+    interrupting_turns: HashMap<String, String>,
+    active_background_tasks: HashMap<String, HashSet<String>>,
+    reclaim_done_rx: Option<Receiver<ReclaimTeardownOutcome>>,
+    reclaim_worker: Option<JoinHandle<()>>,
+    last_resume_latency_ms: Option<u64>,
+    last_resumed_session_id: Option<String>,
     native_to_local_thread: HashMap<String, String>,
     attached_native_threads: HashSet<String>,
     active_turns: HashMap<String, ActiveCodexTurn>,
@@ -864,6 +903,67 @@ impl CoreWorker {
         }
     }
 
+    fn current_codex_alive_child_count(&self) -> usize {
+        self.codex_client
+            .as_ref()
+            .and_then(|client| client.alive_pids().ok())
+            .map_or(0, |pids| pids.len())
+    }
+
+    fn emit_reclaim_report(&self, phase: ReclaimPhase, blockers: Vec<crate::lifecycle::ReclaimBlocker>, message: String) {
+        self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+            harness: HarnessKind::Codex,
+            phase,
+            process_running: self.codex_client.is_some() || self.codex_lifecycle.is_reclaiming(),
+            alive_child_processes: self.current_codex_alive_child_count(),
+            blockers,
+            message,
+            last_resume_latency_ms: self.last_resume_latency_ms,
+            last_resumed_session_id: self.last_resumed_session_id.clone(),
+            queued_prompts: self.codex_lifecycle.queued_prompt_count(),
+        }));
+    }
+
+    fn update_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Never overwrite NeedsAttention while pending interactive approvals/questions remain.
+        if self
+            .pending_server_requests
+            .values()
+            .any(|p| p.local_thread_id == local_tid)
+        {
+            return;
+        }
+        let metrics = if let Some(turn) = self.active_turns.get_mut(local_tid) {
+            if turn.last_action_summary == trimmed {
+                return;
+            }
+            turn.last_action_summary = trimmed.to_string();
+            turn.turn_metrics.clone()
+        } else {
+            self.db
+                .get_thread_metadata(local_tid, now)
+                .ok()
+                .flatten()
+                .map(|m| m.turn_metrics)
+                .unwrap_or_else(TurnMetrics::empty)
+        };
+        let state = ThreadRunState::Running {
+            action_summary: trimmed.to_string(),
+        };
+        let _ = self
+            .db
+            .update_thread_state_and_metrics(local_tid, &state, &metrics, now);
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: local_tid.to_string(),
+            state,
+            turn_metrics: metrics,
+        });
+    }
+
     fn ensure_codex_client(&mut self) -> Result<&CodexClient, HarnessError> {
         if self.codex_client.is_none() {
             let Some(ref factory) = self.codex_factory else {
@@ -872,6 +972,7 @@ impl CoreWorker {
             let client = factory()?;
             client.initialize()?;
             self.codex_client = Some(client);
+            self.codex_lifecycle.mark_active();
             self.attached_native_threads.clear();
             self.sample_and_emit_memory();
         }
@@ -879,12 +980,316 @@ impl CoreWorker {
     }
 
     fn shutdown_codex(&mut self) {
+        if let Some(rx) = self.reclaim_done_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(4));
+        }
+        if let Some(handle) = self.reclaim_worker.take() {
+            let _ = handle.join();
+        }
         if let Some(mut client) = self.codex_client.take() {
             client.clear_pending_server_requests();
             let _ = client.shutdown(Duration::from_secs(3));
-            self.attached_native_threads.clear();
-            self.active_turns.clear();
-            self.pending_server_requests.clear();
+        }
+        self.codex_lifecycle.finish_reclaim();
+        self.codex_lifecycle.mark_stopped();
+        self.codex_hosted_threads.clear();
+        self.compacting_threads.clear();
+        self.interrupting_turns.clear();
+        self.active_background_tasks.clear();
+        self.attached_native_threads.clear();
+        self.active_turns.clear();
+        self.pending_server_requests.clear();
+    }
+
+    fn collect_codex_reclaim_snapshots(&self, now: i64) -> Vec<SessionReclaimSnapshot> {
+        let mut thread_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_tid = |tid: &str| {
+            if !tid.is_empty() && seen.insert(tid.to_string()) {
+                thread_ids.push(tid.to_string());
+            }
+        };
+
+        for tid in &self.codex_hosted_threads {
+            push_tid(tid);
+        }
+        for tid in self.active_turns.keys() {
+            push_tid(tid);
+        }
+        for tid in &self.compacting_threads {
+            push_tid(tid);
+        }
+        for tid in self.interrupting_turns.keys() {
+            push_tid(tid);
+        }
+        for pending in self.pending_server_requests.values() {
+            push_tid(&pending.local_thread_id);
+        }
+        for tid in self.active_background_tasks.keys() {
+            push_tid(tid);
+        }
+        if let Ok(db_active) = self
+            .db
+            .list_active_or_pending_thread_ids_for_harness(HarnessKind::Codex)
+        {
+            for tid in db_active {
+                push_tid(&tid);
+            }
+        }
+        thread_ids.sort();
+
+        let mut snapshots = Vec::with_capacity(thread_ids.len());
+        let mut mapped_server_reqs = 0usize;
+
+        for tid in thread_ids {
+            let meta = self.db.get_thread_metadata(&tid, now).ok().flatten();
+            let (title, native_session_id, db_running, pending_interactions) = match meta {
+                Some(m) => (
+                    m.title,
+                    m.native_session_id,
+                    m.state.is_running(),
+                    m.pending_interactions.len(),
+                ),
+                None => (tid.clone(), None, false, 0),
+            };
+            let resume_credential_persisted = native_session_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+            let pending_srv = self
+                .pending_server_requests
+                .values()
+                .filter(|p| p.local_thread_id == tid)
+                .count();
+            mapped_server_reqs = mapped_server_reqs.saturating_add(pending_srv);
+            let bg_count = self
+                .active_background_tasks
+                .get(&tid)
+                .map_or(0, HashSet::len);
+            let queued_messages = self
+                .codex_lifecycle
+                .queued_prompt_count_matching(|p| p.thread.id == tid);
+
+            snapshots.push(SessionReclaimSnapshot {
+                thread_id: tid.clone(),
+                thread_title: title,
+                native_session_id,
+                resume_credential_persisted,
+                has_active_turn: self.active_turns.contains_key(&tid) || db_running,
+                is_compacting: self.compacting_threads.contains(&tid),
+                is_interrupting: self.interrupting_turns.contains_key(&tid),
+                pending_interactions,
+                pending_server_requests: pending_srv,
+                background_tasks: BackgroundTasksState::Known(bg_count),
+                queued_messages,
+                pending_steers: 0,
+            });
+        }
+
+        // Safety net: catch any unanswered server request registered on the transport that
+        // was not yet mapped to a local thread ID.
+        if let Some(ref client) = self.codex_client {
+            let transport_pending = client.pending_server_request_count();
+            if transport_pending > mapped_server_reqs {
+                snapshots.push(SessionReclaimSnapshot {
+                    thread_id: "codex-transport".to_string(),
+                    thread_title: "Codex 共享进程".to_string(),
+                    native_session_id: Some("transport".to_string()),
+                    resume_credential_persisted: true,
+                    has_active_turn: false,
+                    is_compacting: false,
+                    is_interrupting: false,
+                    pending_interactions: 0,
+                    pending_server_requests: transport_pending - mapped_server_reqs,
+                    background_tasks: BackgroundTasksState::Known(0),
+                    queued_messages: 0,
+                    pending_steers: 0,
+                });
+            }
+        }
+
+        snapshots
+    }
+
+    fn handle_reclaim_idle_process(&mut self, harness: HarnessKind, now: i64) {
+        if harness != HarnessKind::Codex {
+            self.emit_reclaim_report(
+                ReclaimPhase::Idle,
+                Vec::new(),
+                format!("当前版本仅托管 Codex 进程回收（{} 尚未接入）", harness.label()),
+            );
+            return;
+        }
+
+        if self.codex_lifecycle.is_reclaiming() {
+            self.emit_reclaim_report(
+                ReclaimPhase::Reclaiming,
+                Vec::new(),
+                "空闲回收正在进行中，等待旧进程树归零…".to_string(),
+            );
+            return;
+        }
+
+        if self.codex_client.is_none() {
+            self.codex_lifecycle.mark_stopped();
+            self.sample_and_emit_memory();
+            self.emit_reclaim_report(
+                ReclaimPhase::Idle,
+                Vec::new(),
+                "当前无活跃 Codex 进程，无需回收".to_string(),
+            );
+            return;
+        }
+
+        let snapshots = self.collect_codex_reclaim_snapshots(now);
+        match evaluate_shared_process_reclaim(&snapshots) {
+            ReclaimDecision::Blocked(blockers) => {
+                let summary = format_reclaim_blockers_summary(&blockers);
+                let _ = self.db.append_journal_event(
+                    None,
+                    "codex.reclaim.blocked",
+                    &serde_json::json!({
+                        "blocker_count": blockers.len(),
+                        "summary": summary,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.emit_reclaim_report(ReclaimPhase::Blocked, blockers, summary);
+            }
+            ReclaimDecision::Allowed => {
+                if self.codex_lifecycle.begin_reclaim() != ReclaimTransition::BeginReclaim {
+                    return;
+                }
+                let Some(mut client) = self.codex_client.take() else {
+                    self.codex_lifecycle.finish_reclaim();
+                    return;
+                };
+                let job = client.job();
+                self.attached_native_threads.clear();
+                self.codex_hosted_threads.clear();
+                self.compacting_threads.clear();
+                self.interrupting_turns.clear();
+                self.active_background_tasks.clear();
+
+                self.emit_reclaim_report(
+                    ReclaimPhase::Reclaiming,
+                    Vec::new(),
+                    "门禁通过，正在停止 Codex 并核对 Job 子进程归零…".to_string(),
+                );
+
+                let (tx, rx) = flume::bounded(1);
+                let worker = thread::Builder::new()
+                    .name("codex-reclaim-teardown".to_string())
+                    .spawn(move || {
+                        let started = Instant::now();
+                        client.clear_pending_server_requests();
+                        let shutdown_res = client.shutdown(Duration::from_secs(3));
+                        let remaining_pids = job
+                            .as_ref()
+                            .and_then(|j| j.alive_pids().ok())
+                            .unwrap_or_default();
+                        let (ok, error) = match shutdown_res {
+                            Ok(()) if remaining_pids.is_empty() => (true, None),
+                            Ok(()) => (
+                                false,
+                                Some(format!("Job Object 仍有存活子进程：{remaining_pids:?}")),
+                            ),
+                            Err(err) => (false, Some(err.message)),
+                        };
+                        let _ = tx.send(ReclaimTeardownOutcome {
+                            ok,
+                            remaining_pids,
+                            error,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        });
+                    })
+                    .expect("failed to spawn codex-reclaim-teardown thread");
+                self.reclaim_done_rx = Some(rx);
+                self.reclaim_worker = Some(worker);
+            }
+        }
+    }
+
+    fn handle_reclaim_completed(&mut self, outcome: ReclaimTeardownOutcome, now: i64) {
+        self.reclaim_done_rx = None;
+        if let Some(handle) = self.reclaim_worker.take() {
+            let _ = handle.join();
+        }
+        let queued = self.codex_lifecycle.finish_reclaim();
+        self.sample_and_emit_memory();
+
+        let _ = self.db.append_journal_event(
+            None,
+            "codex.reclaim.completed",
+            &serde_json::json!({
+                "ok": outcome.ok,
+                "remaining_pids": outcome.remaining_pids,
+                "elapsed_ms": outcome.elapsed_ms,
+                "queued_prompts": queued.len(),
+            })
+            .to_string(),
+            now,
+        );
+
+        if outcome.ok {
+            let msg = if queued.is_empty() {
+                format!(
+                    "已回收空闲进程，存活子进程 0（耗时 {} ms）",
+                    outcome.elapsed_ms
+                )
+            } else {
+                format!(
+                    "旧进程已归零，正在恢复原会话并发送 {} 条暂存消息…",
+                    queued.len()
+                )
+            };
+            self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+                harness: HarnessKind::Codex,
+                phase: ReclaimPhase::Reclaimed,
+                process_running: false,
+                alive_child_processes: 0,
+                blockers: Vec::new(),
+                message: msg,
+                last_resume_latency_ms: self.last_resume_latency_ms,
+                last_resumed_session_id: self.last_resumed_session_id.clone(),
+                queued_prompts: queued.len(),
+            }));
+        } else {
+            let err_msg = outcome
+                .error
+                .unwrap_or_else(|| "回收 Codex 进程树失败".to_string());
+            self.emit(CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+                harness: HarnessKind::Codex,
+                phase: ReclaimPhase::Failed,
+                process_running: !outcome.remaining_pids.is_empty(),
+                alive_child_processes: outcome.remaining_pids.len(),
+                blockers: Vec::new(),
+                message: err_msg.clone(),
+                last_resume_latency_ms: self.last_resume_latency_ms,
+                last_resumed_session_id: self.last_resumed_session_id.clone(),
+                queued_prompts: queued.len(),
+            }));
+            self.emit(CoreEvent::Error {
+                operation: "ReclaimIdleProcess".into(),
+                message: err_msg,
+            });
+        }
+
+        // Dispatch any prompts buffered while the old process was shutting down.
+        for pending in queued {
+            let fresh_thread = self
+                .db
+                .get_thread_metadata(&pending.thread.id, now)
+                .ok()
+                .flatten()
+                .unwrap_or(pending.thread);
+            self.dispatch_codex_prompt(
+                &fresh_thread,
+                &pending.content,
+                pending.model_id,
+                pending.thinking_level,
+                pending.submitted_at,
+            );
         }
     }
 
@@ -920,6 +1325,7 @@ impl CoreWorker {
         content: &str,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        submitted_at: Instant,
     ) {
         if self.codex_factory.is_none() {
             return;
@@ -934,27 +1340,39 @@ impl CoreWorker {
         let effective_thinking = thinking_level.or(thread.thinking_level);
         let effort = codex_reasoning_effort(effective_thinking).map(str::to_string);
 
-        let setup_res: Result<(String, String), HarnessError> = (|| {
+        struct CodexTurnDispatch {
+            native_tid: String,
+            turn_id: String,
+            cold_resume_info: Option<(String, u64)>,
+        }
+
+        let setup_res: Result<CodexTurnDispatch, HarnessError> = (|| {
             let existing_native = thread.native_session_id.clone();
             let already_attached = existing_native
                 .as_ref()
                 .is_some_and(|id| self.attached_native_threads.contains(id));
 
-            let client = self.ensure_codex_client()?;
+            let _ = self.ensure_codex_client()?;
+            self.codex_hosted_threads.insert(thread.id.clone());
+            let mut cold_resume_info: Option<(String, u64)> = None;
             let native_tid = match existing_native {
                 Some(native_id) if already_attached => native_id,
                 Some(native_id) => {
+                    let client = self.codex_client.as_ref().expect("codex client ready");
                     let resumed = client.thread_resume(&ThreadResumeRequest {
                         thread_id: native_id,
                         cwd: cwd.clone(),
                         model: effective_model.clone(),
                         exclude_turns: true,
                     })?;
+                    let resume_latency_ms = submitted_at.elapsed().as_millis() as u64;
                     self.attached_native_threads
                         .insert(resumed.thread_id.clone());
+                    cold_resume_info = Some((resumed.thread_id.clone(), resume_latency_ms));
                     resumed.thread_id
                 }
                 None => {
+                    let client = self.codex_client.as_ref().expect("codex client ready");
                     let started = client.thread_start(&ThreadStartRequest {
                         cwd: cwd.clone(),
                         model: effective_model.clone(),
@@ -989,11 +1407,39 @@ impl CoreWorker {
                 effort,
                 cwd,
             })?;
-            Ok((native_tid, turn.turn_id))
+            Ok(CodexTurnDispatch {
+                native_tid,
+                turn_id: turn.turn_id,
+                cold_resume_info,
+            })
         })();
 
         match setup_res {
-            Ok((native_tid, turn_id)) => {
+            Ok(CodexTurnDispatch {
+                native_tid,
+                turn_id,
+                cold_resume_info,
+            }) => {
+                if let Some((resumed_id, latency_ms)) = cold_resume_info {
+                    self.last_resume_latency_ms = Some(latency_ms);
+                    self.last_resumed_session_id = Some(resumed_id.clone());
+                    let _ = self.db.append_journal_event(
+                        Some(&thread.id),
+                        "codex.thread.resumed",
+                        &serde_json::json!({
+                            "native_session_id": resumed_id,
+                            "resume_latency_ms": latency_ms,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    self.emit_reclaim_report(
+                        ReclaimPhase::Idle,
+                        Vec::new(),
+                        format!("已恢复原会话（冷续耗时 {latency_ms} ms）"),
+                    );
+                }
+                self.interrupting_turns.remove(&thread.id);
                 self.native_to_local_thread
                     .insert(native_tid.clone(), thread.id.clone());
                 let metrics = TurnMetrics {
@@ -1001,6 +1447,7 @@ impl CoreWorker {
                     context_used_tokens: thread.turn_metrics.context_used_tokens,
                     context_window_tokens: thread.turn_metrics.context_window_tokens,
                 };
+                let initial_summary = "Codex 正在思考与执行…".to_string();
                 self.active_turns.insert(
                     thread.id.clone(),
                     ActiveCodexTurn {
@@ -1008,6 +1455,7 @@ impl CoreWorker {
                         turn_id,
                         started_at: Instant::now(),
                         last_elapsed_secs: 0,
+                        last_action_summary: initial_summary.clone(),
                         turn_metrics: metrics.clone(),
                         in_flight_text: HashMap::new(),
                         in_flight_reasoning: HashMap::new(),
@@ -1017,7 +1465,7 @@ impl CoreWorker {
                     },
                 );
                 let running = ThreadRunState::Running {
-                    action_summary: "Codex 正在思考与执行…".to_string(),
+                    action_summary: initial_summary,
                 };
                 let _ = self
                     .db
@@ -1166,6 +1614,11 @@ impl CoreWorker {
         }
         self.shutdown_codex();
         self.sample_and_emit_memory();
+        self.emit_reclaim_report(
+            ReclaimPhase::Idle,
+            Vec::new(),
+            "Codex 进程已退出".to_string(),
+        );
     }
 
     fn handle_resolve_interaction_command(
@@ -1237,10 +1690,14 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                self.codex_hosted_threads.insert(local_tid.clone());
+                self.interrupting_turns.remove(&local_tid);
+                let summary = "Codex 正在执行回合…".to_string();
                 let metrics = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.turn_id = turn_id.clone();
                     turn.started_at = Instant::now();
                     turn.last_elapsed_secs = 0;
+                    turn.last_action_summary = summary.clone();
                     turn.turn_metrics.elapsed_secs = Some(0);
                     turn.pending_file_previews.clear();
                     turn.confirmed_file_changes.clear();
@@ -1252,7 +1709,7 @@ impl CoreWorker {
                     }
                 };
                 let state = ThreadRunState::Running {
-                    action_summary: "Codex 正在执行回合…".to_string(),
+                    action_summary: summary,
                 };
                 let _ = self
                     .db
@@ -1277,6 +1734,21 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                self.codex_hosted_threads.insert(local_tid.clone());
+                match &item {
+                    CodexThreadItem::Other { item_type, .. }
+                        if item_type == "contextCompaction" =>
+                    {
+                        self.compacting_threads.insert(local_tid.clone());
+                    }
+                    CodexThreadItem::CollabAgentToolCall { id, .. } => {
+                        self.active_background_tasks
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .insert(id.clone());
+                    }
+                    _ => {}
+                }
                 if let CodexThreadItem::FileChange {
                     ref id,
                     ref changes,
@@ -1293,22 +1765,7 @@ impl CoreWorker {
                     turn.pending_file_previews.insert(id.clone(), previews);
                 }
                 if let Some(summary) = item.running_action_summary() {
-                    let metrics = self
-                        .active_turns
-                        .get(&local_tid)
-                        .map(|t| t.turn_metrics.clone())
-                        .unwrap_or_else(TurnMetrics::empty);
-                    let state = ThreadRunState::Running {
-                        action_summary: summary,
-                    };
-                    let _ = self
-                        .db
-                        .update_thread_state_and_metrics(&local_tid, &state, &metrics, now);
-                    self.emit(CoreEvent::ThreadStateUpdated {
-                        thread_id: local_tid.clone(),
-                        state,
-                        turn_metrics: metrics,
-                    });
+                    self.update_running_action_summary(&local_tid, summary, now);
                 }
                 if let Some(t_item) = item.to_transcript_item(false, None)
                     && let Ok((seq_item, blob_meta)) =
@@ -1353,11 +1810,18 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
-                if let Some(turn) = self.active_turns.get_mut(&local_tid) {
-                    turn.in_flight_reasoning
-                        .entry(item_id.clone())
-                        .or_default()
-                        .push_str(&delta);
+                let latest_summary = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                    let buf = turn.in_flight_reasoning.entry(item_id.clone()).or_default();
+                    buf.push_str(&delta);
+                    buf.lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| format!("思考：{}", l.trim()))
+                } else {
+                    (!delta.trim().is_empty()).then(|| format!("思考：{}", delta.trim()))
+                };
+                if let Some(summary) = latest_summary {
+                    self.update_running_action_summary(&local_tid, summary, now);
                 }
                 self.emit(CoreEvent::ReasoningDelta {
                     thread_id: local_tid,
@@ -1436,6 +1900,14 @@ impl CoreWorker {
                         .insert(item_id.clone(), previews.clone());
                 }
                 if !previews.is_empty() {
+                    let action_summary = match previews.as_slice() {
+                        [single] => format!("编辑 {}", single.path),
+                        [first, rest @ ..] => {
+                            format!("编辑 {} 等 {} 个文件", first.path, rest.len() + 1)
+                        }
+                        [] => "应用文件改动…".to_string(),
+                    };
+                    self.update_running_action_summary(&local_tid, action_summary, now);
                     let summary = match previews.as_slice() {
                         [single] => format!("修改 {}", single.path),
                         [first, rest @ ..] => {
@@ -1475,6 +1947,22 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                match &item {
+                    CodexThreadItem::Other { item_type, .. }
+                        if item_type == "contextCompaction" =>
+                    {
+                        self.compacting_threads.remove(&local_tid);
+                    }
+                    CodexThreadItem::CollabAgentToolCall { id, .. } => {
+                        if let Some(tasks) = self.active_background_tasks.get_mut(&local_tid) {
+                            tasks.remove(id);
+                            if tasks.is_empty() {
+                                self.active_background_tasks.remove(&local_tid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let item_id = item.id().to_string();
                 let accumulated = self.active_turns.get_mut(&local_tid).and_then(|turn| {
                     turn.pending_file_previews.remove(&item_id);
@@ -1521,19 +2009,25 @@ impl CoreWorker {
                     });
                 }
                 if let Some(confirmed_files) = confirmed_from_item {
-                    let merged = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
-                        let next =
-                            merge_confirmed_diff_files(&turn.confirmed_file_changes, &confirmed_files);
+                    let (merged, changed) = if let Some(turn) = self.active_turns.get_mut(&local_tid)
+                    {
+                        let next = merge_confirmed_diff_files(
+                            &turn.confirmed_file_changes,
+                            &confirmed_files,
+                        );
+                        let diff_changed = turn.confirmed_file_changes != next;
                         turn.confirmed_file_changes = next.clone();
-                        next
+                        (next, diff_changed)
                     } else {
                         let existing = self
                             .db
                             .load_thread_turn_changes(&local_tid)
                             .unwrap_or_default();
-                        merge_confirmed_diff_files(&existing, &confirmed_files)
+                        let next = merge_confirmed_diff_files(&existing, &confirmed_files);
+                        let diff_changed = existing != next;
+                        (next, diff_changed)
                     };
-                    if !merged.is_empty() {
+                    if changed && !merged.is_empty() {
                         let _ = self.db.update_thread_turn_changes(
                             &local_tid,
                             &merged,
@@ -1603,8 +2097,19 @@ impl CoreWorker {
                         ..
                     } => Some(ThreadRunState::NeedsAttention),
                     CodexThreadStatus::Active { .. } => {
-                        if self.active_turns.contains_key(&local_tid) {
-                            None
+                        if let Some(turn) = self.active_turns.get(&local_tid) {
+                            let waiting_in_db = self
+                                .db
+                                .get_thread_metadata(&local_tid, now)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|m| {
+                                    m.state == ThreadRunState::NeedsAttention
+                                        && !m.has_pending_interactions()
+                                });
+                            waiting_in_db.then(|| ThreadRunState::Running {
+                                action_summary: turn.last_action_summary.clone(),
+                            })
                         } else {
                             Some(ThreadRunState::Running {
                                 action_summary: "Codex 运行中…".to_string(),
@@ -1648,6 +2153,9 @@ impl CoreWorker {
                     return;
                 };
                 let finished_turn = self.active_turns.remove(&local_tid);
+                self.compacting_threads.remove(&local_tid);
+                self.interrupting_turns.remove(&local_tid);
+                self.active_background_tasks.remove(&local_tid);
                 let mut metrics = finished_turn
                     .as_ref()
                     .map(|t| t.turn_metrics.clone())
@@ -1975,9 +2483,15 @@ impl CoreWorker {
                     turn.confirmed_file_changes = parsed.clone();
                     diff_changed
                 } else {
-                    true
+                    let existing = self
+                        .db
+                        .load_thread_turn_changes(&local_tid)
+                        .unwrap_or_default();
+                    existing != parsed
                 };
-                if changed || !parsed.is_empty() {
+                // R-009: strictly ignore duplicate identical turn/diff/updated payloads so
+                // SQLite `has_unread_changes` is not re-set after the user already viewed it.
+                if changed {
                     let _ = self.db.update_thread_turn_changes(
                         &local_tid,
                         &parsed,
@@ -2034,13 +2548,50 @@ impl CoreWorker {
                             user_item,
                             created_new_thread,
                         });
-                        if harness == HarnessKind::Codex {
-                            self.dispatch_codex_prompt(
-                                &submitted_thread,
-                                &content,
+                        if harness == HarnessKind::Codex && self.codex_factory.is_some() {
+                            let queued_prompt = QueuedCodexPrompt {
+                                thread: submitted_thread.clone(),
+                                content,
                                 model_id,
                                 thinking_level,
-                            );
+                                submitted_at: Instant::now(),
+                            };
+                            match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
+                                PromptEnqueueAction::DispatchNow(prompt) => {
+                                    self.dispatch_codex_prompt(
+                                        &prompt.thread,
+                                        &prompt.content,
+                                        prompt.model_id,
+                                        prompt.thinking_level,
+                                        prompt.submitted_at,
+                                    );
+                                }
+                                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                                    let waiting_state = ThreadRunState::Running {
+                                        action_summary: "等待空闲进程回收完成，即将恢复会话…"
+                                            .to_string(),
+                                    };
+                                    let metrics = submitted_thread.turn_metrics.clone();
+                                    let _ = self.db.update_thread_state_and_metrics(
+                                        &submitted_thread.id,
+                                        &waiting_state,
+                                        &metrics,
+                                        now,
+                                    );
+                                    self.emit(CoreEvent::ThreadStateUpdated {
+                                        thread_id: submitted_thread.id,
+                                        state: waiting_state,
+                                        turn_metrics: metrics,
+                                    });
+                                    self.emit_reclaim_report(
+                                        ReclaimPhase::Reclaiming,
+                                        Vec::new(),
+                                        format!(
+                                            "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
+                                        ),
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(err) => self.emit(CoreEvent::Error {
@@ -2070,8 +2621,12 @@ impl CoreWorker {
                 }
                 if let Some(ref turn) = active_turn
                     && let Some(ref client) = self.codex_client
+                    && client
+                        .turn_interrupt(&turn.native_thread_id, &turn.turn_id)
+                        .is_ok()
                 {
-                    let _ = client.turn_interrupt(&turn.native_thread_id, &turn.turn_id);
+                    self.interrupting_turns
+                        .insert(thread_id.clone(), turn.turn_id.clone());
                 }
                 let settled =
                     self.settle_thread_pending_interactions(&thread_id, "已随回合取消结清", now);
@@ -2171,6 +2726,10 @@ impl CoreWorker {
             }
             UiCommand::SampleMemoryTelemetry => {
                 self.sample_and_emit_memory();
+                return;
+            }
+            UiCommand::ReclaimIdleProcess { harness } => {
+                self.handle_reclaim_idle_process(harness, now);
                 return;
             }
             _ => {}
@@ -2345,6 +2904,7 @@ impl CoreWorker {
             | UiCommand::MarkChangesRead { .. }
             | UiCommand::RefreshModels { .. }
             | UiCommand::SampleMemoryTelemetry
+            | UiCommand::ReclaimIdleProcess { .. }
             | UiCommand::Shutdown => Ok(None),
         };
 
@@ -2394,6 +2954,15 @@ fn run_worker_loop(
         shared,
         codex_factory,
         codex_client: None,
+        codex_lifecycle: ProcessLifecycleQueue::new(),
+        codex_hosted_threads: HashSet::new(),
+        compacting_threads: HashSet::new(),
+        interrupting_turns: HashMap::new(),
+        active_background_tasks: HashMap::new(),
+        reclaim_done_rx: None,
+        reclaim_worker: None,
+        last_resume_latency_ms: None,
+        last_resumed_session_id: None,
         native_to_local_thread: HashMap::new(),
         attached_native_threads: HashSet::new(),
         active_turns: HashMap::new(),
@@ -2404,7 +2973,13 @@ fn run_worker_loop(
     };
 
     loop {
-        let input = if let Some(ref client) = worker.codex_client {
+        let input = if let Some(ref reclaim_rx) = worker.reclaim_done_rx {
+            Selector::new()
+                .recv(&cmd_rx, WorkerInput::Command)
+                .recv(reclaim_rx, WorkerInput::ReclaimDone)
+                .wait_timeout(Duration::from_millis(100))
+                .ok()
+        } else if let Some(ref client) = worker.codex_client {
             let codex_rx = client.clone_event_receiver();
             Selector::new()
                 .recv(&cmd_rx, WorkerInput::Command)
@@ -2438,6 +3013,20 @@ fn run_worker_loop(
                 worker.handle_codex_disconnect(
                     "Codex 事件通道意外断开".to_string(),
                     Vec::new(),
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::ReclaimDone(Ok(outcome))) => {
+                worker.handle_reclaim_completed(outcome, unix_epoch_ms());
+            }
+            Some(WorkerInput::ReclaimDone(Err(_))) => {
+                worker.handle_reclaim_completed(
+                    ReclaimTeardownOutcome {
+                        ok: false,
+                        remaining_pids: Vec::new(),
+                        error: Some("回收后台线程异常退出".to_string()),
+                        elapsed_ms: 0,
+                    },
                     unix_epoch_ms(),
                 );
             }
@@ -4453,6 +5042,1053 @@ mod tests {
             handle.shutdown();
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_m1_07_recent_project_ordering_and_live_action_summary_updates() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m1-07-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let factory: CodexClientFactory = Arc::new(|| {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-m107-1" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-m107-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": { "threadId": "codex-m107-1", "turn": { "id": "turn-m107-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/started",
+                                    "params": {
+                                        "threadId": "codex-m107-1",
+                                        "turnId": "turn-m107-1",
+                                        "item": { "id": "rsn-1", "type": "reasoning", "summary": [], "content": [] }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/reasoning/summaryTextDelta",
+                                    "params": {
+                                        "threadId": "codex-m107-1",
+                                        "turnId": "turn-m107-1",
+                                        "itemId": "rsn-1",
+                                        "summaryIndex": 0,
+                                        "delta": "分析目录结构与构建脚本"
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/started",
+                                    "params": {
+                                        "threadId": "codex-m107-1",
+                                        "turnId": "turn-m107-1",
+                                        "item": {
+                                            "id": "cmd-1",
+                                            "type": "commandExecution",
+                                            "command": "cargo test -p workbench-core",
+                                            "status": "inProgress"
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/fileChange/patchUpdated",
+                                    "params": {
+                                        "threadId": "codex-m107-1",
+                                        "turnId": "turn-m107-1",
+                                        "itemId": "fc-1",
+                                        "changes": [{
+                                            "path": "crates/app/src/sidebar/mod.rs",
+                                            "kind": { "type": "update" },
+                                            "diff": "@@ -1,1 +1,2 @@\n a\n+b"
+                                        }]
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-m107-1",
+                                        "turn": { "id": "turn-m107-1", "status": "completed", "items": [], "durationMs": 320 }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let alpha_id;
+        let beta_id;
+        {
+            let handle = CoreRuntime::spawn_file_with_codex_factory(
+                db_path.clone(),
+                CoreRuntimeConfig::default(),
+                factory,
+            );
+            let mut guard = EventSeqGuard::new();
+
+            handle
+                .try_send(UiCommand::OpenWorkspace {
+                    path: r"D:\Projects\alpha-app".into(),
+                })
+                .unwrap();
+            alpha_id = match wait_event(&handle, &mut guard).event {
+                CoreEvent::WorkspaceOpened { project, projects } => {
+                    assert_eq!(projects[0].id, project.id);
+                    project.id
+                }
+                other => panic!("expected WorkspaceOpened(alpha), got {other:?}"),
+            };
+
+            // Ensure strictly advancing epoch ms between consecutive opens.
+            thread::sleep(Duration::from_millis(5));
+            handle
+                .try_send(UiCommand::OpenWorkspace {
+                    path: r"D:\Projects\beta-app".into(),
+                })
+                .unwrap();
+            beta_id = match wait_event(&handle, &mut guard).event {
+                CoreEvent::WorkspaceOpened { project, projects } => {
+                    assert_eq!(projects.len(), 2);
+                    assert_eq!(projects[0].id, project.id);
+                    assert_eq!(projects[1].id, alpha_id);
+                    project.id
+                }
+                other => panic!("expected WorkspaceOpened(beta), got {other:?}"),
+            };
+
+            // Re-opening/switching back to alpha promotes alpha to the top.
+            thread::sleep(Duration::from_millis(5));
+            handle
+                .try_send(UiCommand::OpenWorkspace {
+                    path: r"D:\Projects\alpha-app".into(),
+                })
+                .unwrap();
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::WorkspaceOpened { project, projects } => {
+                    assert_eq!(project.id, alpha_id);
+                    assert_eq!(projects[0].id, alpha_id);
+                    assert_eq!(projects[1].id, beta_id);
+                }
+                other => panic!("expected WorkspaceOpened(alpha promoted), got {other:?}"),
+            }
+
+            // Submit prompt and collect live action_summary transitions pushed for the sidebar tree.
+            handle
+                .try_send(UiCommand::SubmitPrompt {
+                    workspace_id: alpha_id.clone(),
+                    thread_id: None,
+                    content: "inspect sidebar summary updates".into(),
+                    harness: HarnessKind::Codex,
+                    model_id: Some("gpt-6-luna".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                })
+                .unwrap();
+
+            let mut store = WorkbenchStore::empty_for_persistence();
+            let mut summaries: Vec<String> = Vec::new();
+            loop {
+                match wait_event(&handle, &mut guard).event {
+                    CoreEvent::PromptSubmitted {
+                        thread,
+                        user_item,
+                        created_new_thread,
+                    } => {
+                        store.apply_prompt_submitted(thread, user_item, created_new_thread);
+                    }
+                    CoreEvent::ThreadStateUpdated {
+                        thread_id,
+                        state,
+                        turn_metrics,
+                    } => {
+                        if let ThreadRunState::Running { ref action_summary } = state {
+                            summaries.push(action_summary.clone());
+                        }
+                        store.apply_thread_state_updated(&thread_id, state.clone(), turn_metrics);
+                        if state == ThreadRunState::Completed {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            assert!(
+                summaries.iter().any(|s| s.contains("思考：分析目录结构与构建脚本")),
+                "expected reasoning summary delta update, got {summaries:?}"
+            );
+            assert!(
+                summaries.iter().any(|s| s.contains("执行命令：cargo test -p workbench-core")),
+                "expected command execution summary update, got {summaries:?}"
+            );
+            assert!(
+                summaries.iter().any(|s| s.contains("编辑 crates/app/src/sidebar/mod.rs")),
+                "expected file patch summary update, got {summaries:?}"
+            );
+
+            handle.shutdown();
+        }
+
+        // Cold restart: verify recent project order persisted in SQLite (`alpha` pinned above `beta`).
+        {
+            let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+            let mut guard = EventSeqGuard::new();
+            handle
+                .try_send(UiCommand::LoadInitialState {
+                    thread_page_size: 20,
+                })
+                .unwrap();
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InitialStateLoaded(snap) => {
+                    assert_eq!(snap.projects.len(), 2);
+                    assert_eq!(snap.projects[0].id, alpha_id);
+                    assert_eq!(snap.projects[1].id, beta_id);
+                }
+                other => panic!("expected InitialStateLoaded, got {other:?}"),
+            }
+            handle.shutdown();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn core_runtime_m1_08_reclaim_gate_job_zero_survivors_and_mid_reclaim_prompt_buffer_resume() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::lifecycle::{ReclaimBlockerKind, ReclaimPhase};
+        use crate::process::{ManagedProcessTree, ProcessJob};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-m1-08-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_factory = Arc::clone(&spawn_count);
+        let first_job_slot: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+        let first_job_factory = Arc::clone(&first_job_slot);
+
+        // Gates allowing the test to hold the mock server at exact protocol checkpoints.
+        let (release_turn1_tx, release_turn1_rx) = flume::bounded::<()>(1);
+        let (release_eof_tx, release_eof_rx) = flume::bounded::<()>(1);
+        let (eof_reached_tx, eof_reached_rx) = flume::bounded::<()>(1);
+        let resumed_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let resumed_calls_factory = Arc::clone(&resumed_calls);
+        let turn_inputs_after_resume: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let turn_inputs_factory = Arc::clone(&turn_inputs_after_resume);
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let instance = spawn_count_factory.fetch_add(1, Ordering::SeqCst) + 1;
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+
+            if instance == 1 {
+                // Attach a real multi-process Windows Job Object (cmd.exe + grandchild ping.exe)
+                // to prove ReclaimIdleProcess drains real OS Job PIDs to zero.
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let tree = ManagedProcessTree::spawn(&mut cmd)
+                    .expect("spawn real multi-process Windows Job Object");
+                let job = tree.job();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+                *first_job_factory.lock().unwrap() = Some(job);
+
+                let rel_turn1 = release_turn1_rx.clone();
+                let rel_eof = release_eof_rx.clone();
+                let eof_tx = eof_reached_tx.clone();
+                thread::spawn(move || {
+                    let mut br = BufReader::new(c2s_read);
+                    let mut w = s2c_write;
+                    let mut line = String::new();
+                    let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                        let s = serde_json::to_string(&val).unwrap();
+                        let _ = w.write_all(s.as_bytes());
+                        let _ = w.write_all(b"\n");
+                        let _ = w.flush();
+                    };
+                    loop {
+                        line.clear();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 {
+                            // Hold stdout open while CoreWorker is in `Reclaiming` so the test
+                            // can submit a new prompt strictly during the reclaim window.
+                            let _ = eof_tx.send(());
+                            let _ = rel_eof.recv_timeout(Duration::from_secs(5));
+                            break;
+                        }
+                        let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                        let method = msg["method"].as_str().unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        match method {
+                            "initialize" => send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                                }),
+                            ),
+                            "initialized" => {}
+                            "thread/start" => send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": "codex-m108-thr-1" }, "model": "gpt-6-luna" }
+                                }),
+                            ),
+                            "turn/start" => {
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "turn-m108-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": { "threadId": "codex-m108-thr-1", "turn": { "id": "turn-m108-1", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                // Trigger compaction, background subagent, and pending approval simultaneously!
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "item/started",
+                                        "params": {
+                                            "threadId": "codex-m108-thr-1",
+                                            "turnId": "turn-m108-1",
+                                            "item": { "id": "cmp-1", "type": "contextCompaction" }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "item/started",
+                                        "params": {
+                                            "threadId": "codex-m108-thr-1",
+                                            "turnId": "turn-m108-1",
+                                            "item": { "id": "sub-1", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "inProgress" }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": 901,
+                                        "method": "item/commandExecution/requestApproval",
+                                        "params": {
+                                            "threadId": "codex-m108-thr-1",
+                                            "turnId": "turn-m108-1",
+                                            "itemId": "cmd-901",
+                                            "command": "git status"
+                                        }
+                                    }),
+                                );
+                            }
+                            "turn/interrupt" => {
+                                send(&mut w, serde_json::json!({ "id": id.unwrap(), "result": {} }));
+                                // Hold TurnCompleted(interrupted) until the test verifies InterruptSettling blocks reclaim.
+                                let _ = rel_turn1.recv_timeout(Duration::from_secs(5));
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": "codex-m108-thr-1",
+                                            "turn": { "id": "turn-m108-1", "status": "interrupted", "items": [], "durationMs": 120 }
+                                        }
+                                    }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                Ok(CodexClient::from_io_with_process(tree, s2c_read, c2s_write, None))
+            } else {
+                // Second fresh Codex process spawned automatically after reclaim drains to zero.
+                let resumed_log = Arc::clone(&resumed_calls_factory);
+                let inputs_log = Arc::clone(&turn_inputs_factory);
+                thread::spawn(move || {
+                    let mut br = BufReader::new(c2s_read);
+                    let mut w = s2c_write;
+                    let mut line = String::new();
+                    let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                        let s = serde_json::to_string(&val).unwrap();
+                        let _ = w.write_all(s.as_bytes());
+                        let _ = w.write_all(b"\n");
+                        let _ = w.flush();
+                    };
+                    loop {
+                        line.clear();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                        let method = msg["method"].as_str().unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        match method {
+                            "initialize" => send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                                }),
+                            ),
+                            "initialized" => {}
+                            "thread/resume" => {
+                                let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                                resumed_log.lock().unwrap().push(tid.clone());
+                                // Small measurable resume delay so latency telemetry exercises real clock.
+                                thread::sleep(Duration::from_millis(12));
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "thread": { "id": tid }, "model": "gpt-6-luna" }
+                                    }),
+                                );
+                            }
+                            "turn/start" => {
+                                let text = msg["params"]["input"][0]["text"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string();
+                                inputs_log.lock().unwrap().push(text);
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "id": id.unwrap(),
+                                        "result": { "turn": { "id": "turn-m108-2", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/started",
+                                        "params": { "threadId": "codex-m108-thr-1", "turn": { "id": "turn-m108-2", "status": "inProgress", "items": [] } }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "item/completed",
+                                        "params": {
+                                            "threadId": "codex-m108-thr-1",
+                                            "turnId": "turn-m108-2",
+                                            "item": {
+                                                "id": "msg-resumed-1",
+                                                "type": "agentMessage",
+                                                "text": "已从原会话恢复并处理暂存消息！"
+                                            }
+                                        }
+                                    }),
+                                );
+                                send(
+                                    &mut w,
+                                    serde_json::json!({
+                                        "method": "turn/completed",
+                                        "params": {
+                                            "threadId": "codex-m108-thr-1",
+                                            "turn": { "id": "turn-m108-2", "status": "completed", "items": [], "durationMs": 45 }
+                                        }
+                                    }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+            }
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\reclaim-lab".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        // 1. Start turn -> enters active turn + compaction + background subagent + pending approval.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "run active turn with compaction and approval".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut local_tid = String::new();
+        let mut saw_approval = false;
+        while !saw_approval {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::InteractionRequested { .. } => saw_approval = true,
+                _ => {}
+            }
+        }
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // 2. Attempt manual reclaim while busy -> MUST be blocked with active turn, compaction,
+        //    pending interactions, pending server requests, and active background task!
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Codex,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            {
+                assert_eq!(report.phase, ReclaimPhase::Blocked);
+                assert!(report.process_running);
+                assert!(report.alive_child_processes >= 2);
+                let kinds: Vec<ReclaimBlockerKind> =
+                    report.blockers.iter().map(|b| b.kind).collect();
+                assert!(kinds.contains(&ReclaimBlockerKind::ActiveTurn), "{kinds:?}");
+                assert!(
+                    kinds.contains(&ReclaimBlockerKind::CompactionInProgress),
+                    "{kinds:?}"
+                );
+                assert!(
+                    kinds.contains(&ReclaimBlockerKind::PendingInteractions),
+                    "{kinds:?}"
+                );
+                assert!(
+                    kinds.contains(&ReclaimBlockerKind::PendingServerRequests),
+                    "{kinds:?}"
+                );
+                assert!(
+                    kinds.contains(&ReclaimBlockerKind::ActiveBackgroundTasks),
+                    "{kinds:?}"
+                );
+                break;
+            }
+        }
+
+        // 3. StopTurn sends turn/interrupt (server holds turn/completed) -> InterruptSettling MUST block reclaim!
+        handle
+            .try_send(UiCommand::StopTurn {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::TurnStopped { .. }
+            ) {
+                break;
+            }
+        }
+
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Codex,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            {
+                assert_eq!(report.phase, ReclaimPhase::Blocked);
+                assert!(
+                    report
+                        .blockers
+                        .iter()
+                        .any(|b| b.kind == ReclaimBlockerKind::InterruptSettling),
+                    "expected InterruptSettling blocker, got {:?}",
+                    report.blockers
+                );
+                break;
+            }
+        }
+
+        // 4. Release turn/completed(interrupted) so all 5 gates pass cleanly.
+        release_turn1_tx.send(()).unwrap();
+        loop {
+            if let CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Idle,
+                ..
+            } = wait_event(&handle, &mut guard).event
+            {
+                break;
+            }
+        }
+
+        let first_job = first_job_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("first Job Object captured");
+        assert!(
+            first_job.alive_pids().unwrap().len() >= 2,
+            "Job Object must still have >= 2 live processes before valid reclaim"
+        );
+
+        // 5. Trigger valid manual idle reclaim -> enters Reclaiming!
+        handle
+            .try_send(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Codex,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            {
+                assert_eq!(report.phase, ReclaimPhase::Reclaiming);
+                break;
+            }
+        }
+        // Wait until the teardown thread actually closed stdin on mock server #1 (mid-reclaim!).
+        eof_reached_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("old mock server must observe stdin EOF during reclaim");
+
+        // 6. Mid-reclaim prompt arrival! Must be buffered without error and without spawning a 2nd process yet.
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid.clone()),
+                content: "mid-reclaim keepalive prompt".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut saw_buffered_report = false;
+        while !saw_buffered_report {
+            if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+                && report.phase == ReclaimPhase::Reclaiming
+                && report.queued_prompts == 1
+            {
+                saw_buffered_report = true;
+            }
+        }
+        assert_eq!(
+            spawn_count.load(Ordering::SeqCst),
+            1,
+            "must never spawn a second Codex process while old process is still reclaiming"
+        );
+
+        // 7. Release old mock server stdout -> Job Object terminates to 0 PIDs -> new process
+        //    spawns, calls thread/resume with original native_session_id, records resume_latency_ms,
+        //    and dispatches the buffered prompt's turn/start!
+        release_eof_tx.send(()).unwrap();
+
+        let mut saw_zero_memory_telemetry = false;
+        let mut saw_reclaimed_phase = false;
+        let mut recorded_resume_latency: Option<u64> = None;
+        let mut saw_resumed_turn_completed = false;
+
+        while !saw_resumed_turn_completed {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::MemoryTelemetryUpdated(tel) => {
+                    if tel.alive_child_processes == 0 && tel.codex_private_ws_bytes == 0 {
+                        saw_zero_memory_telemetry = true;
+                    }
+                }
+                CoreEvent::ProcessReclaimUpdated(report) => {
+                    if report.phase == ReclaimPhase::Reclaimed {
+                        assert_eq!(report.alive_child_processes, 0);
+                        saw_reclaimed_phase = true;
+                    }
+                    if let Some(ms) = report.last_resume_latency_ms {
+                        recorded_resume_latency = Some(ms);
+                        assert_eq!(
+                            report.last_resumed_session_id.as_deref(),
+                            Some("codex-m108-thr-1")
+                        );
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => {
+                    saw_resumed_turn_completed = true;
+                }
+                CoreEvent::Error { operation, message } => {
+                    panic!("unexpected core error during reclaim/resume ({operation}): {message}");
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            first_job.alive_pids().unwrap().is_empty(),
+            "old Job Object must have zero surviving child processes after reclaim"
+        );
+        assert!(saw_zero_memory_telemetry, "expected post-reclaim 0-child telemetry");
+        assert!(saw_reclaimed_phase, "expected Reclaimed report");
+        assert!(
+            recorded_resume_latency.is_some(),
+            "expected resume_latency_ms to be recorded after cold thread/resume"
+        );
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            resumed_calls.lock().unwrap().as_slice(),
+            &["codex-m108-thr-1".to_string()]
+        );
+        assert_eq!(
+            turn_inputs_after_resume.lock().unwrap().as_slice(),
+            &["mid-reclaim keepalive prompt".to_string()]
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_r009_duplicate_and_empty_turn_diff_updated_does_not_rearm_unread_flag() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-r009-diff-test-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let db_path = dir.join("workbench.db");
+        let (send_dup_tx, send_dup_rx) = flume::bounded::<()>(1);
+        let (send_clear_tx, send_clear_rx) = flume::bounded::<()>(1);
+
+        let sample_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n pub fn a() {}\n+pub fn b() {}\n";
+
+        let factory: CodexClientFactory = Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let dup_rx = send_dup_rx.clone();
+            let clear_rx = send_clear_rx.clone();
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "userAgent": "mock/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": "codex-r009-1" }, "model": "gpt-6-luna" }
+                            }),
+                        ),
+                        "turn/start" => {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-r009-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": { "threadId": "codex-r009-1", "turn": { "id": "turn-r009-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            // 1. First confirmed diff
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/diff/updated",
+                                    "params": {
+                                        "threadId": "codex-r009-1",
+                                        "turnId": "turn-r009-1",
+                                        "diff": sample_diff
+                                    }
+                                }),
+                            );
+                            // 2. After test calls MarkChangesRead, emit IDENTICAL diff again!
+                            let _ = dup_rx.recv_timeout(Duration::from_secs(5));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/diff/updated",
+                                    "params": {
+                                        "threadId": "codex-r009-1",
+                                        "turnId": "turn-r009-1",
+                                        "diff": sample_diff
+                                    }
+                                }),
+                            );
+                            // Send a reasoning marker so the test knows the duplicate diff was processed.
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "item/started",
+                                    "params": {
+                                        "threadId": "codex-r009-1",
+                                        "turnId": "turn-r009-1",
+                                        "item": { "id": "marker-1", "type": "webSearch", "query": "dup-processed" }
+                                    }
+                                }),
+                            );
+                            // 3. Emit explicit empty diff to clear confirmed changes.
+                            let _ = clear_rx.recv_timeout(Duration::from_secs(5));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/diff/updated",
+                                    "params": {
+                                        "threadId": "codex-r009-1",
+                                        "turnId": "turn-r009-1",
+                                        "diff": ""
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-r009-1",
+                                        "turn": { "id": "turn-r009-1", "status": "completed", "items": [], "durationMs": 50 }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            factory,
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: r"D:\Projects\r009-diff".into(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: None,
+                content: "test duplicate diff unread guard".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-6-luna".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+
+        let mut local_tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => local_tid = thread.id,
+                CoreEvent::TurnChangesUpdated { changes, .. } => {
+                    assert_eq!(changes.len(), 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Mark changes read in SQLite, then trigger identical duplicate turn/diff/updated.
+        handle
+            .try_send(UiCommand::MarkChangesRead {
+                thread_id: local_tid.clone(),
+            })
+            .unwrap();
+        // Ensure MarkChangesRead is processed before triggering duplicate diff.
+        handle
+            .try_send(UiCommand::SelectThread {
+                thread_id: local_tid.clone(),
+                tail_limit: 20,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ThreadSelected { thread, .. } = wait_event(&handle, &mut guard).event
+            {
+                assert!(!thread.has_unread_changes);
+                break;
+            }
+        }
+
+        send_dup_tx.send(()).unwrap();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TurnChangesUpdated { .. } => {
+                    panic!("duplicate identical turn/diff/updated must not emit TurnChangesUpdated");
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Running { action_summary },
+                    ..
+                } if action_summary.contains("dup-processed") => break,
+                _ => {}
+            }
+        }
+
+        // Verify SQLite has_unread_changes stayed false after duplicate identical diff!
+        handle
+            .try_send(UiCommand::SelectThread {
+                thread_id: local_tid.clone(),
+                tail_limit: 20,
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ThreadSelected { thread, .. } = wait_event(&handle, &mut guard).event
+            {
+                assert!(
+                    !thread.has_unread_changes,
+                    "duplicate turn/diff/updated must not re-set SQLite has_unread_changes"
+                );
+                assert_eq!(thread.turn_changes.len(), 1);
+                break;
+            }
+        }
+
+        // Now trigger explicit empty diff -> clears SQLite turn_changes & has_unread_changes!
+        send_clear_tx.send(()).unwrap();
+        let mut saw_empty_clear = false;
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TurnChangesUpdated { changes, .. } => {
+                    assert!(changes.is_empty());
+                    saw_empty_clear = true;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert!(saw_empty_clear);
+
+        handle.shutdown();
+
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let meta = db
+            .get_thread_metadata(&local_tid, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert!(!meta.has_unread_changes);
+        assert!(db.load_thread_turn_changes(&local_tid).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

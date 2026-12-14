@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, Styled, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    MouseUpEvent, ParentElement, PathPromptOptions, Render, Styled, Subscription, Task, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use workbench_core::command::{
@@ -20,6 +20,7 @@ use workbench_core::command::{
 use workbench_core::layout::{
     LayoutState, OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
+use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
     HarnessKind, InteractionPayload, PayloadSliceRange, SelectionBlockKey, SidebarNavTab,
@@ -103,6 +104,7 @@ pub struct WorkbenchShell {
     last_right_panel_visible: bool,
     resizing_right: bool,
     tab_anim: Option<TabSlideAnim>,
+    folder_picker_task: Option<Task<()>>,
     replay_stream_task: Option<Task<()>>,
     _memory_poll_task: Option<Task<()>>,
     bench_state: Option<ActiveReplayBench>,
@@ -326,6 +328,7 @@ impl WorkbenchShell {
             last_right_panel_visible,
             resizing_right: false,
             tab_anim: None,
+            folder_picker_task: None,
             replay_stream_task: None,
             _memory_poll_task: memory_poll_task,
             bench_state: None,
@@ -792,6 +795,10 @@ impl WorkbenchShell {
                 self.store.apply_memory_telemetry(&telemetry);
                 true
             }
+            CoreEvent::ProcessReclaimUpdated(report) => {
+                self.store.apply_process_reclaim_updated(report);
+                true
+            }
             CoreEvent::ThreadStateUpdated {
                 thread_id,
                 state,
@@ -904,6 +911,29 @@ impl WorkbenchShell {
             });
             cx.notify();
         }
+    }
+
+    pub fn reclaim_idle_codex_process(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ReclaimIdleProcess {
+                harness: HarnessKind::Codex,
+            });
+            cx.notify();
+            return;
+        }
+        self.store
+            .apply_process_reclaim_updated(ProcessReclaimReport {
+                harness: HarnessKind::Codex,
+                phase: ReclaimPhase::Idle,
+                process_running: false,
+                alive_child_processes: 0,
+                blockers: Vec::new(),
+                message: "当前回放模式未托管真实 Codex 进程".to_string(),
+                last_resume_latency_ms: self.store.process_reclaim.last_resume_latency_ms,
+                last_resumed_session_id: self.store.process_reclaim.last_resumed_session_id.clone(),
+                queued_prompts: 0,
+            });
+        cx.notify();
     }
 
     fn spawn_automated_memory_sample(
@@ -1373,13 +1403,43 @@ impl WorkbenchShell {
     }
 
     pub fn select_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        let workspace_path = self
+            .store
+            .workspace_by_id(&workspace_id)
+            .map(|w| w.path.clone());
         if self.store.select_workspace(&workspace_id) {
+            if self.core_handle.is_some()
+                && let Some(path) = workspace_path
+            {
+                // Persist `last_active_at_ms` in SQLite so the switched project stays pinned on top.
+                self.dispatch_core_command(UiCommand::OpenWorkspace { path });
+            }
             cx.notify();
         }
     }
 
-    pub fn submit_local_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.workspace_path_input.read(cx).value().to_string();
+    pub fn prompt_open_local_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择本地工作区目录".into()),
+        });
+        self.folder_picker_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = dir.to_string_lossy().into_owned();
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.open_workspace_path(path_str, window, cx);
+            });
+        }));
+    }
+
+    fn open_workspace_path(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
         if raw.trim().is_empty() {
             return;
         }
@@ -1395,6 +1455,11 @@ impl WorkbenchShell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             cx.notify();
         }
+    }
+
+    pub fn submit_local_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.workspace_path_input.read(cx).value().to_string();
+        self.open_workspace_path(raw, window, cx);
     }
 
     pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
