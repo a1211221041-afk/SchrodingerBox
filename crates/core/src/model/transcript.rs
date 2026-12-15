@@ -18,6 +18,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use super::cards::{InteractionCard, ToolCallRecord};
+use super::composer::ThreadReference;
 
 /// Default batching interval for coalescing streaming token deltas (milliseconds).
 pub const DEFAULT_STREAM_FLUSH_INTERVAL_MS: u64 = 32;
@@ -127,6 +128,8 @@ pub enum TranscriptItem {
         id: String,
         content: String,
         timestamp: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<ThreadReference>,
     },
     AssistantMessage {
         id: String,
@@ -156,10 +159,20 @@ impl TranscriptItem {
         content: impl Into<String>,
         timestamp: impl Into<String>,
     ) -> Self {
+        Self::user_with_references(id, content, timestamp, Vec::new())
+    }
+
+    pub fn user_with_references(
+        id: impl Into<String>,
+        content: impl Into<String>,
+        timestamp: impl Into<String>,
+        references: Vec<ThreadReference>,
+    ) -> Self {
         Self::UserMessage {
             id: id.into(),
             content: content.into(),
             timestamp: timestamp.into(),
+            references,
         }
     }
 
@@ -1469,6 +1482,65 @@ fn main() {
                 ));
             }
             other => panic!("expected AssistantMessage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wo_032_user_message_references_serde_backward_compatibility() {
+        use super::super::{HarnessKind, ThreadReference};
+
+        // 1. Legacy SQLite JSON without `references` field deserializes cleanly with empty Vec.
+        let legacy_json = r#"{"UserMessage":{"id":"u-legacy-1","content":"历史消息","timestamp":"10:00"}}"#;
+        let parsed: TranscriptItem =
+            serde_json::from_str(legacy_json).expect("legacy UserMessage JSON must deserialize");
+        match &parsed {
+            TranscriptItem::UserMessage {
+                id,
+                content,
+                timestamp,
+                references,
+            } => {
+                assert_eq!(id, "u-legacy-1");
+                assert_eq!(content, "历史消息");
+                assert_eq!(timestamp, "10:00");
+                assert!(references.is_empty());
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+
+        // 2. Empty `references` is omitted when serializing to preserve historical JSON shape.
+        let serialized_empty = serde_json::to_string(&parsed).expect("serialize empty refs");
+        assert!(
+            !serialized_empty.contains("\"references\""),
+            "empty references must be omitted by skip_serializing_if, got: {serialized_empty}"
+        );
+
+        // 3. Populated local & remote references roundtrip cleanly without altering copy/selection text.
+        let refs = vec![
+            ThreadReference::local("thr-a", "出一道高二物理题", HarnessKind::Pi),
+            ThreadReference::remote("wb-office-01", "thr-b", "远端构建排障", HarnessKind::Codex),
+        ];
+        let with_refs = TranscriptItem::user_with_references("u-ref-1", "总结会话", "刚刚", refs.clone());
+        assert_eq!(with_refs.copyable_message_text(), Some("总结会话"));
+        assert_eq!(
+            with_refs.selectable_block_text(&TranscriptItem::user_block_id("u-ref-1")),
+            Some("总结会话")
+        );
+
+        let json = serde_json::to_string(&with_refs).expect("serialize user message with refs");
+        let roundtripped: TranscriptItem =
+            serde_json::from_str(&json).expect("deserialize user message with refs");
+        assert_eq!(roundtripped, with_refs);
+        match roundtripped {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(content, "总结会话");
+                assert_eq!(references, refs);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
         }
     }
 }

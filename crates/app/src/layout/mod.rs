@@ -3999,4 +3999,113 @@ mod tests {
         );
         assert_eq!(extract_remote_error_host_id("SaveDraft"), None);
     }
+
+    #[test]
+    fn wo_032_user_message_references_survive_optimistic_submit_and_core_receipt() {
+        use workbench_core::model::{
+            HarnessKind, SequencedTranscriptItem, SubmitOrigin, ThreadReference, TranscriptItem,
+            WorkbenchStore,
+        };
+
+        // 1. In-memory / optimistic `submit_message` preserves attached references on both
+        //    existing-thread follow-up and empty-state new thread creation, then clears draft chips.
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_tid = store.active_thread_id.clone().expect("demo active thread");
+        let ref_pi = ThreadReference::local("thr-physics", "出一道高二物理题", HarnessKind::Pi);
+        let ref_remote =
+            ThreadReference::remote("wb-office-01", "rthr-9", "远端压测报告", HarnessKind::Codex);
+        store.attach_draft_reference(Some(&active_tid), ref_pi.clone());
+        store.attach_draft_reference(Some(&active_tid), ref_remote.clone());
+        assert_eq!(store.draft_references_for(Some(&active_tid)).len(), 2);
+
+        let submitted_tid = store
+            .submit_message("总结会话")
+            .expect("submit follow-up message");
+        assert_eq!(submitted_tid, active_tid);
+        assert!(
+            store.draft_references_for(Some(&active_tid)).is_empty(),
+            "submitted draft references must be cleared"
+        );
+        let last_item = store
+            .active_thread()
+            .and_then(|t| t.transcript.last())
+            .expect("appended user item");
+        match last_item {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(content, "总结会话");
+                assert_eq!(references, &vec![ref_pi.clone(), ref_remote.clone()]);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+
+        // Empty-state new thread creation via `submit_message`.
+        store.active_thread_id = None;
+        store.attach_draft_reference(None, ref_pi.clone());
+        let new_tid = store
+            .submit_message("基于引用开新会话")
+            .expect("submit new thread from empty state");
+        assert!(store.draft_references_for(None).is_empty());
+        let new_first = store
+            .threads
+            .iter()
+            .find(|t| t.id == new_tid)
+            .and_then(|t| t.transcript.first())
+            .expect("new thread first message");
+        match new_first {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(content, "基于引用开新会话");
+                assert_eq!(references, &vec![ref_pi.clone()]);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+
+        // 2. CoreRuntime `apply_prompt_submitted` receipt preserves references on the rendered
+        //    bubble and clears matching draft version cleanly.
+        let active_meta = store
+            .threads
+            .iter()
+            .find(|t| t.id == new_tid)
+            .cloned()
+            .expect("active thread metadata");
+        let p = store
+            .attach_draft_reference(Some(&new_tid), ref_remote.clone())
+            .expect("attach ref for core receipt");
+        let user_item = SequencedTranscriptItem {
+            item_seq: 2,
+            item: TranscriptItem::user_with_references(
+                "msg-core-2",
+                "核对远端差异",
+                "刚刚",
+                vec![ref_remote.clone()],
+            ),
+        };
+        let outcome = store.apply_prompt_submitted(
+            active_meta,
+            user_item,
+            false,
+            &SubmitOrigin::user(Some(&new_tid), p.version),
+        );
+        assert!(outcome.cleared_matching_draft);
+        assert!(store.draft_references_for(Some(&new_tid)).is_empty());
+        let idx = outcome.appended_index.expect("appended user index");
+        match &store.active_thread().expect("active thread").transcript[idx] {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(content, "核对远端差异");
+                assert_eq!(references, &vec![ref_remote]);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+    }
 }

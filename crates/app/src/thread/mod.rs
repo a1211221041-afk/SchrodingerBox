@@ -20,14 +20,16 @@ use workbench_core::layout::{
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
     ActiveRemoteThreadState, AgyBackgroundStatus, HarnessKind, MarkdownBlock, ScrollAnchorState,
-    ScrollCommand, SelectionBlockKey, StreamApplyResult, StreamDeltaBatcher, ThreadRunState,
-    ThreadSummary, TranscriptItem, TranscriptSelection, WorkbenchStore, word_range_at,
+    ScrollCommand, SelectionBlockKey, StreamApplyResult, StreamDeltaBatcher, ThreadReference,
+    ThreadRunState, ThreadSummary, TranscriptItem, TranscriptSelection, WorkbenchStore,
+    word_range_at,
 };
+use workbench_core::peer::PairedPeerRecord;
 
 use crate::cards::{render_code_block_card, render_interaction_card, render_tool_call_card};
 use crate::composer::{
     ComposerCardProps, ComposerPlacement, ComposerPopupMenu, format_composer_status_strip,
-    render_composer_card,
+    format_reference_chip_title, format_reference_host_tag, render_composer_card,
 };
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
@@ -1403,13 +1405,14 @@ fn render_thread_transcript_body(
                 };
                 let theme = cx.global::<GpuiTheme>().clone();
                 let shell_ref = shell_entity.read(cx);
-                let Some(active_thread) = shell_ref.store().active_thread() else {
+                let Some(active_thread) = shell_ref.store().active_display_thread() else {
                     return div().into_any_element();
                 };
                 let Some(item) = active_thread.transcript.get(ix) else {
                     return div().into_any_element();
                 };
 
+                let paired_peers = &shell_ref.store().paired_peers;
                 let focused_interaction_id = shell_ref.store().focused_interaction_id.as_deref();
                 let selection = shell_ref.transcript_selection();
                 let copied_key = shell_ref.copied_feedback_key();
@@ -1426,6 +1429,7 @@ fn render_thread_transcript_body(
                     &theme,
                     &active_thread.id,
                     item,
+                    paired_peers,
                     focused_interaction_id,
                     selection,
                     copied_key,
@@ -1562,6 +1566,7 @@ fn render_virtual_transcript_row(
     theme: &GpuiTheme,
     thread_id: &str,
     item: &TranscriptItem,
+    paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
     selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
@@ -1589,6 +1594,7 @@ fn render_virtual_transcript_row(
                     theme,
                     thread_id,
                     item,
+                    paired_peers,
                     focused_interaction_id,
                     selection,
                     copied_key,
@@ -1605,6 +1611,7 @@ fn render_transcript_item(
     theme: &GpuiTheme,
     thread_id: &str,
     item: &TranscriptItem,
+    paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
     selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
@@ -1617,8 +1624,19 @@ fn render_transcript_item(
             id,
             content,
             timestamp,
-        } => render_user_message(theme, id, content, timestamp, selection, copied_key, shell)
-            .into_any_element(),
+            references,
+        } => render_user_message(
+            theme,
+            id,
+            content,
+            timestamp,
+            references,
+            paired_peers,
+            selection,
+            copied_key,
+            shell,
+        )
+        .into_any_element(),
         TranscriptItem::AssistantMessage {
             id,
             content,
@@ -1704,11 +1722,14 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_user_message(
     theme: &GpuiTheme,
     item_id: &str,
     content: &str,
     timestamp: &str,
+    references: &[ThreadReference],
+    paired_peers: &[PairedPeerRecord],
     selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
@@ -1739,6 +1760,14 @@ fn render_user_message(
                 .flex()
                 .flex_col()
                 .gap(px(6.))
+                .when(!references.is_empty(), |bubble| {
+                    bubble.child(render_readonly_reference_chips(
+                        theme,
+                        item_id,
+                        references,
+                        paired_peers,
+                    ))
+                })
                 .child(
                     div()
                         .text_size(px(theme.typo.ui_size))
@@ -1774,6 +1803,99 @@ fn render_user_message(
                         )),
                 ),
         )
+}
+
+fn render_readonly_reference_chips(
+    theme: &GpuiTheme,
+    item_id: &str,
+    references: &[ThreadReference],
+    paired_peers: &[PairedPeerRecord],
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("user-msg-refs-{item_id}")))
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.))
+        .children(references.iter().enumerate().map(|(idx, reference)| {
+            let short_title = format_reference_chip_title(&reference.title);
+            let remote_host_tag = format_reference_host_tag(reference, paired_peers);
+            let (tag_bg, tag_fg) = match reference.harness {
+                HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
+                HarnessKind::Agy => (theme.good.opacity(0.16), theme.good_ink),
+                HarnessKind::Codex => (theme.inset, theme.text_muted),
+            };
+
+            div()
+                .id(SharedString::from(format!(
+                    "user-msg-ref-chip-{item_id}-{idx}"
+                )))
+                .h(px(22.))
+                .px(px(6.))
+                .max_w(px(320.))
+                .rounded(theme.r_sm)
+                .bg(theme.accent_soft)
+                .border_1()
+                .border_color(if remote_host_tag.is_some() {
+                    theme.caution.opacity(0.55)
+                } else {
+                    theme.brand.opacity(0.38)
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .when_some(remote_host_tag, |chip, host_tag| {
+                    chip.child(
+                        div()
+                            .px(px(4.))
+                            .h(px(15.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.caution.opacity(0.18))
+                            .border_1()
+                            .border_color(theme.caution.opacity(0.42))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.caution_ink)
+                                    .child(host_tag),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .px(px(4.))
+                        .h(px(15.))
+                        .rounded(theme.r_xs)
+                        .bg(tag_bg)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(tag_fg)
+                                .child(reference.harness.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(short_title),
+                )
+        }))
 }
 
 #[allow(clippy::too_many_arguments)]

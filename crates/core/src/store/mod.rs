@@ -1524,6 +1524,7 @@ impl WorkbenchDb {
                     id,
                     content,
                     timestamp,
+                    ..
                 } => (id, "user", content, timestamp),
                 TranscriptItem::AssistantMessage {
                     id,
@@ -2713,6 +2714,35 @@ impl WorkbenchDb {
         origin: &SubmitOrigin,
         now_ms: i64,
     ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
+        self.submit_prompt_with_references(
+            workspace_id,
+            thread_id,
+            raw_content,
+            harness,
+            model_id,
+            thinking_level,
+            origin,
+            &[],
+            now_ms,
+        )
+    }
+
+    /// Atomically submits a prompt together with attached read-only [`ThreadReference`] chips,
+    /// persisting `references` inside the `TranscriptItem::UserMessage` payload while keeping
+    /// `content` strictly equal to the raw trimmed user text (`WO-032`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_prompt_with_references(
+        &mut self,
+        workspace_id: &str,
+        thread_id: Option<&str>,
+        raw_content: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: &SubmitOrigin,
+        references: &[ThreadReference],
+        now_ms: i64,
+    ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
         let content = raw_content.trim();
         if content.is_empty() {
             return Err(StoreError::InvalidInput("prompt must not be empty".into()));
@@ -2805,7 +2835,8 @@ impl WorkbenchDb {
         }
 
         let msg_id = next_unique_id("msg-u", now_ms);
-        let user_item = TranscriptItem::user(msg_id, content, "刚刚");
+        let user_item =
+            TranscriptItem::user_with_references(msg_id, content, "刚刚", references.to_vec());
         let item_seq = insert_transcript_item_in_tx(&tx, &target_thread_id, &user_item, now_ms)?;
         let journal_payload = serde_json::json!({
             "item_id": user_item.id(),
@@ -5007,5 +5038,140 @@ mod tests {
         // Clearing sets preference to None.
         assert_eq!(db.set_peer_relay_url(None, t0 + 3).unwrap(), None);
         assert_eq!(db.get_peer_relay_url().unwrap(), None);
+    }
+
+    #[test]
+    fn wo_032_user_message_references_sqlite_roundtrip_and_legacy_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo032-store-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("workbench.db");
+        let t0 = 1_750_000_200_000_i64;
+
+        let local_ref = ThreadReference::local("thr-src-pi", "出一道高二物理题", HarnessKind::Pi);
+        let remote_ref =
+            ThreadReference::remote("wb-lab-02", "rthr-99", "远端性能压测记录", HarnessKind::Agy);
+        let thread_id: String;
+
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("open file db");
+            assert_eq!(db.schema_version(), 7);
+            let ws = db
+                .open_or_create_project(r"D:\wo032-ws", t0)
+                .expect("open workspace");
+
+            // 1. New thread via `submit_prompt_with_references` with local + remote chips.
+            let (thread, first_item, created) = db
+                .submit_prompt_with_references(
+                    &ws.id,
+                    None,
+                    "总结会话",
+                    HarnessKind::Codex,
+                    Some("gpt-5.4"),
+                    Some(ThinkingLevel::Medium),
+                    &SubmitOrigin::user(None, 1),
+                    &[local_ref.clone(), remote_ref.clone()],
+                    t0 + 10,
+                )
+                .expect("submit new thread with references");
+            assert!(created);
+            thread_id = thread.id.clone();
+            match &first_item.item {
+                TranscriptItem::UserMessage {
+                    content,
+                    references,
+                    ..
+                } => {
+                    assert_eq!(content, "总结会话");
+                    assert_eq!(references, &vec![local_ref.clone(), remote_ref.clone()]);
+                }
+                other => panic!("expected UserMessage, got {other:?}"),
+            }
+
+            // 2. Inject a legacy row without `references` directly into SQLite `transcript_items`.
+            let legacy_payload =
+                r#"{"UserMessage":{"id":"msg-legacy-0","content":"旧版落库消息","timestamp":"09:59"}}"#;
+            db.conn
+                .execute(
+                    "INSERT INTO transcript_items (thread_id, item_seq, item_id, item_kind, payload_json, created_at_ms)
+                     VALUES (?1, 2, 'msg-legacy-0', 'user', ?2, ?3)",
+                    params![thread_id, legacy_payload, t0 + 20],
+                )
+                .expect("insert legacy payload row");
+
+            // 3. Follow-up message on the same thread with a single reference.
+            let (_, second_item, created_again) = db
+                .submit_prompt_with_references(
+                    &ws.id,
+                    Some(&thread_id),
+                    "补充对比",
+                    HarnessKind::Codex,
+                    Some("gpt-5.4"),
+                    Some(ThinkingLevel::Medium),
+                    &SubmitOrigin::user(Some(&thread_id), 2),
+                    std::slice::from_ref(&remote_ref),
+                    t0 + 30,
+                )
+                .expect("submit follow-up with reference");
+            assert!(!created_again);
+            match &second_item.item {
+                TranscriptItem::UserMessage {
+                    content,
+                    references,
+                    ..
+                } => {
+                    assert_eq!(content, "补充对比");
+                    assert_eq!(references, &vec![remote_ref.clone()]);
+                }
+                other => panic!("expected UserMessage, got {other:?}"),
+            }
+        }
+
+        // Cold reopen confirms zero-migration compatibility + full references roundtrip.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen file db");
+            assert_eq!(db.schema_version(), 7);
+            let page = db.load_transcript_tail(&thread_id, 20).expect("load tail");
+            assert_eq!(page.items.len(), 3);
+
+            match &page.items[0].item {
+                TranscriptItem::UserMessage {
+                    content,
+                    references,
+                    ..
+                } => {
+                    assert_eq!(content, "总结会话");
+                    assert_eq!(references, &vec![local_ref, remote_ref.clone()]);
+                }
+                other => panic!("expected first UserMessage, got {other:?}"),
+            }
+            match &page.items[1].item {
+                TranscriptItem::UserMessage {
+                    content,
+                    references,
+                    ..
+                } => {
+                    assert_eq!(content, "旧版落库消息");
+                    assert!(references.is_empty());
+                }
+                other => panic!("expected legacy UserMessage, got {other:?}"),
+            }
+            match &page.items[2].item {
+                TranscriptItem::UserMessage {
+                    content,
+                    references,
+                    ..
+                } => {
+                    assert_eq!(content, "补充对比");
+                    assert_eq!(references, &vec![remote_ref]);
+                }
+                other => panic!("expected follow-up UserMessage, got {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

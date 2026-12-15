@@ -617,18 +617,7 @@ fn render_reference_chips_slot(
                     let remove_uri = reference.uri.clone();
                     let excerpt_ref = reference.clone();
                     let short_title = format_reference_chip_title(&reference.title);
-                    let remote_host_tag = reference
-                        .host_id
-                        .as_deref()
-                        .filter(|_| reference.is_remote())
-                        .map(|hid| {
-                            let label = paired_peers
-                                .iter()
-                                .find(|p| p.host_id == hid)
-                                .map(|p| p.display_name.as_str())
-                                .unwrap_or(hid);
-                            format!("@{}", crate::sidebar::format_short_host_tag(label))
-                        });
+                    let remote_host_tag = format_reference_host_tag(reference, paired_peers);
                     let (tag_bg, tag_fg) = match reference.harness {
                         HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
                         HarnessKind::Agy => (theme.good.opacity(0.16), theme.good_ink),
@@ -753,6 +742,25 @@ fn render_reference_chips_slot(
                                 ),
                         )
                 }))
+        })
+}
+
+/// Resolves the compact remote host tag (`@<short_name>`) for a remote [`ThreadReference`].
+pub fn format_reference_host_tag(
+    reference: &ThreadReference,
+    paired_peers: &[workbench_core::peer::PairedPeerRecord],
+) -> Option<String> {
+    reference
+        .host_id
+        .as_deref()
+        .filter(|_| reference.is_remote())
+        .map(|hid| {
+            let label = paired_peers
+                .iter()
+                .find(|p| p.host_id == hid)
+                .map(|p| p.display_name.as_str())
+                .unwrap_or(hid);
+            format!("@{}", crate::sidebar::format_short_host_tag(label))
         })
 }
 
@@ -1034,6 +1042,41 @@ mod tests {
         let formatted = format_reference_chip_title(long);
         assert!(formatted.ends_with('…'));
         assert_eq!(formatted.chars().count(), 25);
+    }
+
+    #[test]
+    fn wo_032_reference_host_tag_resolves_paired_peer_display_name_and_local_none() {
+        use workbench_core::peer::PairedPeerRecord;
+
+        let local_ref = ThreadReference::local("thr-local-1", "本地会话", HarnessKind::Pi);
+        let remote_named =
+            ThreadReference::remote("wb-office-01", "rthr-1", "远端会话", HarnessKind::Codex);
+        let remote_fallback = ThreadReference::remote(
+            "wb-unlisted-host-abcdef",
+            "rthr-2",
+            "未命名节点会话",
+            HarnessKind::Agy,
+        );
+        let peers = vec![PairedPeerRecord {
+            host_id: "wb-office-01".into(),
+            display_name: "Office Workstation".into(),
+            cert_sha256: "a".repeat(64),
+            endpoints: vec!["100.64.0.10:49152".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            updated_at_ms: 2000,
+            revoked: false,
+        }];
+
+        assert_eq!(format_reference_host_tag(&local_ref, &peers), None);
+        assert_eq!(
+            format_reference_host_tag(&remote_named, &peers),
+            Some("@Office Works…".to_string())
+        );
+        let fallback_tag = format_reference_host_tag(&remote_fallback, &peers)
+            .expect("remote fallback tag must be present");
+        assert!(fallback_tag.starts_with('@'));
+        assert!(fallback_tag.ends_with('…'));
     }
 
     #[test]

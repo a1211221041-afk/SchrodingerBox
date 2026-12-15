@@ -11586,10 +11586,11 @@ impl CoreWorker {
                 origin,
                 references,
             } => {
-                // M4-09: User-visible transcript & draft retain raw user text; Harness receives
-                // lightweight short-label + canonical URI on-demand reference hints only.
+                // M4-09 / WO-032: User-visible transcript retains raw user text alongside
+                // structured `references` chips; Harness receives lightweight short-label +
+                // canonical URI on-demand reference hints only.
                 let harness_prompt = format_prompt_with_thread_references(&content, &references);
-                match self.db.submit_prompt(
+                match self.db.submit_prompt_with_references(
                     &workspace_id,
                     thread_id.as_deref(),
                     &content,
@@ -11597,6 +11598,7 @@ impl CoreWorker {
                     model_id.as_deref(),
                     thinking_level,
                     &origin,
+                    &references,
                     now,
                 ) {
                     Ok((thread, user_item, created_new_thread)) => {
@@ -13076,14 +13078,15 @@ impl CoreWorker {
                         };
                         let (mut child_thread, user_item, created_new_thread) = match self
                             .db
-                            .submit_prompt(
+                            .submit_prompt_with_references(
                                 &workspace.project_id,
                                 None,
-                                &effective_prompt,
+                                &req.prompt,
                                 req.harness,
                                 req.model_id.as_deref(),
                                 req.thinking_level,
                                 &origin,
+                                &req.references,
                                 now,
                             ) {
                             Ok(triple) => triple,
@@ -28729,6 +28732,190 @@ mod tests {
                 agy_followup_prompt.to_string(),
             ],
             "agy SQLite transcript_items must contain only clean user input"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo_032_submit_prompt_persists_and_emits_user_references_with_clean_content() {
+        use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo032-submit-refs-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("workbench.db");
+        let ws_path = dir.join("workspace");
+        std::fs::create_dir_all(&ws_path).expect("create workspace dir");
+        let (pi_cfg, pi_log) =
+            create_fake_pi_launch_config(&dir.join("pi-fixture"), &ws_path, None, false);
+
+        let config = CoreRuntimeConfig::default()
+            .with_pi_launch(pi_cfg)
+            .with_pi_idle_reclaim_timeout(None)
+            .with_control_pipe(false);
+        let runtime = CoreRuntime::spawn_file(db_path.clone(), config);
+        let mut guard = EventSeqGuard::default();
+
+        runtime
+            .try_send(UiCommand::OpenWorkspace {
+                path: ws_path.to_string_lossy().to_string(),
+            })
+            .unwrap();
+        let workspace_id = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } =
+                wait_event(&runtime, &mut guard).event
+            {
+                break project.id;
+            }
+        };
+
+        let ref_pi = ThreadReference::local("thr-physics-1", "出一道高二物理题", HarnessKind::Pi);
+        let ref_remote =
+            ThreadReference::remote("wb-office-01", "rthr-42", "远端代码审查记录", HarnessKind::Codex);
+
+        // 1. Submit new thread with two references.
+        runtime
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: workspace_id.clone(),
+                thread_id: None,
+                content: "总结会话".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::user(None, 1),
+                references: vec![ref_pi.clone(), ref_remote.clone()],
+            })
+            .unwrap();
+
+        let (thread_id, emitted_first) = loop {
+            if let CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                ..
+            } = wait_event(&runtime, &mut guard).event
+            {
+                assert!(created_new_thread);
+                break (thread.id, user_item);
+            }
+        };
+        match &emitted_first.item {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(content, "总结会话");
+                assert!(!content.contains("thread://"));
+                assert_eq!(references, &vec![ref_pi.clone(), ref_remote.clone()]);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+
+        // Wait for first turn to complete before sending follow-up.
+        loop {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id: tid,
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&runtime, &mut guard).event
+                && tid == thread_id
+            {
+                break;
+            }
+        }
+
+        // 2. Follow-up turn on the same thread carrying one reference.
+        runtime
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id,
+                thread_id: Some(thread_id.clone()),
+                content: "继续展开第二步".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::user(Some(&thread_id), 2),
+                references: vec![ref_remote.clone()],
+            })
+            .unwrap();
+
+        let emitted_second = loop {
+            if let CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                ..
+            } = wait_event(&runtime, &mut guard).event
+                && thread.id == thread_id
+            {
+                assert!(!created_new_thread);
+                break user_item;
+            }
+        };
+        match &emitted_second.item {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(content, "继续展开第二步");
+                assert!(!content.contains("thread://"));
+                assert_eq!(references, &vec![ref_remote.clone()]);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+
+        loop {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id: tid,
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&runtime, &mut guard).event
+                && tid == thread_id
+            {
+                break;
+            }
+        }
+
+        runtime.shutdown_sync();
+
+        // 3. Harness received formatted reference URIs while SQLite persisted clean text + references.
+        let pi_log_text = std::fs::read_to_string(&pi_log).expect("read fake pi log");
+        assert!(
+            pi_log_text.contains("thread://thr-physics-1"),
+            "Pi harness must receive canonical local reference URI"
+        );
+        assert!(
+            pi_log_text.contains("thread://wb-office-01/rthr-42"),
+            "Pi harness must receive canonical remote reference URI"
+        );
+
+        let db = WorkbenchDb::open(&db_path).expect("reopen sqlite db");
+        let user_rows: Vec<(String, Vec<ThreadReference>)> = db
+            .load_transcript_tail(&thread_id, 20)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|row| match row.item {
+                TranscriptItem::UserMessage {
+                    content,
+                    references,
+                    ..
+                } => Some((content, references)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_rows,
+            vec![
+                ("总结会话".to_string(), vec![ref_pi, ref_remote.clone()]),
+                ("继续展开第二步".to_string(), vec![ref_remote]),
+            ]
         );
 
         drop(db);

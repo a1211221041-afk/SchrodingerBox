@@ -3871,12 +3871,18 @@ impl WorkbenchStore {
         }
 
         if let Some(thread_id) = self.active_thread_id.clone()
-            && let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id)
+            && self.threads.iter().any(|t| t.id == thread_id)
         {
+            let references = self.draft_references_for(Some(&thread_id)).to_vec();
+            let thread = self
+                .threads
+                .iter_mut()
+                .find(|t| t.id == thread_id)
+                .expect("thread verified to exist");
             let msg_id = format!("{}-msg-{}", thread.id, thread.transcript.len() + 1);
-            thread
-                .transcript
-                .push(TranscriptItem::user(msg_id, content, "刚刚"));
+            thread.transcript.push(TranscriptItem::user_with_references(
+                msg_id, content, "刚刚", references,
+            ));
             thread.updated_label = "刚刚".into();
             if matches!(
                 thread.state,
@@ -3897,6 +3903,7 @@ impl WorkbenchStore {
         let title = derive_thread_title(content);
         let harness = self.selected_new_thread_harness;
 
+        let references = self.draft_references_for(None).to_vec();
         let new_thread = ThreadSummary {
             id: thread_id.clone(),
             workspace_id: self.active_workspace_id.clone(),
@@ -3916,10 +3923,11 @@ impl WorkbenchStore {
                 context_window_tokens: None,
             },
             pending_interactions: Vec::new(),
-            transcript: vec![TranscriptItem::user(
+            transcript: vec![TranscriptItem::user_with_references(
                 format!("{thread_id}-msg-1"),
                 content,
                 "刚刚",
+                references,
             )],
             archived_history_pages: Vec::new(),
             total_transcript_items: 1,
