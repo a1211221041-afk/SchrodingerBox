@@ -1266,4 +1266,173 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
     }
+
+    #[test]
+    fn wo_031_workbench_cli_system_instructions_match_real_cli_parser_and_exclude_codexhost() {
+        let instructions = workbench_core::harness::workbench_cli_system_instructions();
+        assert!(
+            !instructions.to_ascii_lowercase().contains("codexhost"),
+            "workbench instructions must never reference CodexHost"
+        );
+        assert!(instructions.contains("$WORKBENCH_CLI_PATH"));
+        assert!(instructions.contains("$env:WORKBENCH_CLI_PATH"));
+
+        // Verify every documented subcommand and flag in the instructions parses cleanly
+        // against the real `workbench-cli` parser.
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    "--format",
+                    "compact",
+                    "delegate",
+                    "start",
+                    "--prompt",
+                    "Solve physics problem",
+                    "--harness",
+                    "pi",
+                    "--request-id",
+                    "req-031",
+                    "--workspace",
+                    "ws-1",
+                    "--host",
+                    "host-b",
+                    "--watch",
+                    "true",
+                    "--watch-timeout-ms",
+                    "60000",
+                ],
+                "delegate_start",
+            ),
+            (
+                &[
+                    "thread",
+                    "status",
+                    "--delegation-id",
+                    "del-1",
+                    "--request-id",
+                    "req-031",
+                    "--thread-id",
+                    "thr-1",
+                    "--limit",
+                    "10",
+                ],
+                "thread_status",
+            ),
+            (
+                &[
+                    "thread",
+                    "read",
+                    "--thread-id",
+                    "workbench://local/threads/thr-1",
+                    "--view",
+                    "result",
+                    "--host",
+                    "host-b",
+                    "--workspace",
+                    "ws-1",
+                    "--before-seq",
+                    "20",
+                    "--after-seq",
+                    "1",
+                    "--limit",
+                    "10",
+                    "--max-bytes",
+                    "4096",
+                ],
+                "thread_read",
+            ),
+            (
+                &[
+                    "thread",
+                    "send",
+                    "--thread-id",
+                    "thread://thr-1",
+                    "--message",
+                    "Continue",
+                    "--host",
+                    "host-b",
+                    "--workspace",
+                    "ws-1",
+                ],
+                "thread_send",
+            ),
+            (
+                &[
+                    "thread",
+                    "watch",
+                    "--thread-id",
+                    "thread://thr-1",
+                    "--notify-thread-id",
+                    "parent-1",
+                    "--watch-timeout-ms",
+                    "30000",
+                    "--delegation-id",
+                    "del-1",
+                ],
+                "thread_watch",
+            ),
+            (
+                &[
+                    "thread",
+                    "watches",
+                    "--thread-id",
+                    "thr-1",
+                    "--notify-thread-id",
+                    "parent-1",
+                    "--state",
+                    "armed",
+                    "--include-terminal",
+                    "--limit",
+                    "5",
+                ],
+                "thread_watches",
+            ),
+            (
+                &[
+                    "thread",
+                    "cancel",
+                    "--delegation-id",
+                    "del-1",
+                    "--request-id",
+                    "req-031",
+                    "--thread-id",
+                    "thread://thr-1",
+                    "--host",
+                    "host-b",
+                    "--reason",
+                    "done",
+                ],
+                "thread_cancel",
+            ),
+        ];
+
+        for (argv, expected_cmd) in cases {
+            let parsed = parse_args(&to_args(argv))
+                .unwrap_or_else(|err| panic!("failed to parse documented CLI args {argv:?}: {err}"));
+            match parsed.action {
+                CliAction::Command { command_name, .. } => {
+                    assert_eq!(command_name, *expected_cmd);
+                }
+                other => panic!("expected command '{expected_cmd}', got {other:?}"),
+            }
+        }
+
+        // Also assert every subcommand phrase actually appears in the injected instructions.
+        for phrase in [
+            "delegate start --prompt",
+            "thread status",
+            "thread read --thread-id",
+            "thread send --thread-id",
+            "thread watch --thread-id",
+            "thread watches",
+            "thread cancel",
+            "--format compact",
+            "--help",
+        ] {
+            assert!(
+                instructions.contains(phrase),
+                "instructions missing CLI phrase: {phrase}"
+            );
+        }
+    }
 }

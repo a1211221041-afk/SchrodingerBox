@@ -32,7 +32,7 @@ use flume::{Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::harness::HarnessError;
+use crate::harness::{HarnessError, apply_sanitized_harness_env};
 use crate::model::{
     ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
     InteractionResolution, ModelOption, PendingInteractionKind, PendingInteractionRef,
@@ -121,6 +121,17 @@ impl PiLaunchConfig {
     pub fn with_env_vars(mut self, vars: &[(String, String)]) -> Self {
         for (k, v) in vars {
             self = self.with_env(k.clone(), v.clone());
+        }
+        self
+    }
+
+    /// Appends `--append-system-prompt <prompt>` when `prompt` is non-empty (`WO-031`).
+    pub fn with_append_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        let prompt = prompt.into();
+        let trimmed = prompt.trim();
+        if !trimmed.is_empty() {
+            self.args.push("--append-system-prompt".to_string());
+            self.args.push(trimmed.to_string());
         }
         self
     }
@@ -1209,12 +1220,6 @@ impl PiClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(ref cwd) = config.cwd {
-            cmd.current_dir(cwd);
-        }
-        for (k, v) in &config.env {
-            cmd.env(k, v);
-        }
 
         let mut tree = ManagedProcessTree::spawn(&mut cmd)
             .map_err(|err| HarnessError::new(format!("启动 Pi RPC 进程失败：{err}")))?;
@@ -1694,29 +1699,43 @@ impl Drop for PiClient {
     }
 }
 
-fn build_spawn_command(config: &PiLaunchConfig) -> Command {
-    #[cfg(windows)]
-    {
-        let is_batch_shim = config
-            .program
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
-            });
-        if is_batch_shim {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.arg("/d")
-                .arg("/v:off")
-                .arg("/c")
-                .arg(&config.program)
-                .args(&config.args);
-            return cmd;
+pub(crate) fn build_spawn_command(config: &PiLaunchConfig) -> Command {
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let is_batch_shim = config
+                .program
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                });
+            if is_batch_shim {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.arg("/d")
+                    .arg("/v:off")
+                    .arg("/c")
+                    .arg(&config.program)
+                    .args(&config.args);
+                cmd
+            } else {
+                let mut cmd = Command::new(&config.program);
+                cmd.args(&config.args);
+                cmd
+            }
         }
-    }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new(&config.program);
+            cmd.args(&config.args);
+            cmd
+        }
+    };
 
-    let mut cmd = Command::new(&config.program);
-    cmd.args(&config.args);
+    if let Some(ref cwd) = config.cwd {
+        cmd.current_dir(cwd);
+    }
+    apply_sanitized_harness_env(&mut cmd, &config.env);
     cmd
 }
 
@@ -2399,9 +2418,13 @@ import readline from 'node:readline';
 
 const args = process.argv.slice(2);
 let sessionFile = null;
+const appendSystemPrompts = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--session' && args[i + 1]) {
     sessionFile = args[i + 1];
+    i++;
+  } else if (args[i] === '--append-system-prompt' && args[i + 1]) {
+    appendSystemPrompts.push(args[i + 1]);
     i++;
   }
 }
@@ -2415,6 +2438,13 @@ const spawnGrandchild = process.env.FAKE_PI_SPAWN_GRANDCHILD === '1';
 const logFile = process.env.FAKE_PI_LOG_FILE || path.join(stateDir, 'pi-rpc-log.jsonl');
 
 fs.mkdirSync(stateDir, { recursive: true });
+try {
+  fs.appendFileSync(
+    logFile,
+    JSON.stringify({ event: 'startup', argv: args, appendSystemPrompts }) + '\n',
+    'utf8',
+  );
+} catch {}
 
 let grandchild = null;
 if (spawnGrandchild) {

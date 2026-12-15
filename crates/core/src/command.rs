@@ -62,6 +62,7 @@ use crate::harness::pi::{
 };
 use crate::harness::{
     HarnessError, codex_reasoning_effort, pi_thinking_level_str, thinking_level_from_pi,
+    workbench_cli_system_instructions,
 };
 use crate::lifecycle::{
     BackgroundTasksState, DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT,
@@ -131,6 +132,8 @@ pub struct PiSessionLaunchRequest {
     pub local_thread_id: String,
     pub cwd: Option<PathBuf>,
     pub session_file: Option<PathBuf>,
+    /// Native system instructions appended via Pi's `--append-system-prompt` flag (`WO-031`).
+    pub append_system_prompt: Option<String>,
     /// Per-session control-plane environment variables (`WORKBENCH_CONTROL_PIPE`,
     /// `WORKBENCH_SESSION_TOKEN`, `WORKBENCH_CLI_PATH`, `WORKBENCH_PARENT_PID`).
     pub env: Vec<(String, String)>,
@@ -1629,6 +1632,9 @@ fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
                 if let Some(ref session_file) = req.session_file {
                     launch = launch.with_session_file(session_file);
                 }
+                if let Some(ref prompt) = req.append_system_prompt {
+                    launch = launch.with_append_system_prompt(prompt.clone());
+                }
                 launch = launch.with_env_vars(&req.env);
                 PiClient::spawn(&launch)
             }))
@@ -1642,6 +1648,9 @@ fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
                 }
                 if let Some(ref session_file) = req.session_file {
                     launch = launch.with_session_file(session_file);
+                }
+                if let Some(ref prompt) = req.append_system_prompt {
+                    launch = launch.with_append_system_prompt(prompt.clone());
                 }
                 launch = launch.with_env_vars(&req.env);
                 PiClient::spawn(&launch)
@@ -4636,8 +4645,14 @@ impl CoreWorker {
         }
 
         let is_cold_resume = saved_native_session_id.is_some();
+        let workbench_instructions = Some(workbench_cli_system_instructions());
         let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
-            match client.session_load(saved_sid, &cwd_str, &[]) {
+            match client.session_load_with_system_prompt(
+                saved_sid,
+                &cwd_str,
+                &[],
+                workbench_instructions,
+            ) {
                 Ok(res) => {
                     if res.session_id.trim() != saved_sid {
                         let got = res.session_id.clone();
@@ -4658,7 +4673,7 @@ impl CoreWorker {
                 }
             }
         } else {
-            match client.session_new(&cwd_str, &[]) {
+            match client.session_new_with_system_prompt(&cwd_str, &[], workbench_instructions) {
                 Ok(res) => res,
                 Err(err) => {
                     let _ = client.shutdown(Duration::from_secs(2));
@@ -6611,6 +6626,7 @@ impl CoreWorker {
             local_thread_id: local_tid.to_string(),
             cwd: cwd_str.as_deref().map(PathBuf::from),
             session_file: pre_inspection.as_ref().map(|(p, _)| p.clone()),
+            append_system_prompt: Some(workbench_cli_system_instructions().to_string()),
             env: session_env,
         };
         let mut client = match factory(&req) {
@@ -11930,6 +11946,7 @@ impl CoreWorker {
                             local_thread_id: "__pi-catalog-probe__".to_string(),
                             cwd: None,
                             session_file: None,
+                            append_system_prompt: None,
                             env: Vec::new(),
                         };
                         match factory(&req) {
@@ -28461,5 +28478,260 @@ mod tests {
         host_b.shutdown_sync();
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn wo_031_pi_and_agy_inject_native_workbench_instructions_without_polluting_transcript() {
+        use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+        use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo031-transcript-purity-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws-wo031");
+        let pi_dir = dir.join("pi-state");
+        let agy_dir = dir.join("agy-state");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let (pi_cfg, pi_wire_log) = create_fake_pi_launch_config(&pi_dir, &workspace, None, false);
+        let (agy_cfg, agy_wire_log) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+        let expected_instructions = workbench_cli_system_instructions();
+
+        let runtime_cfg = CoreRuntimeConfig::default()
+            .with_pi_launch(pi_cfg)
+            .with_agy_launch(agy_cfg.clone());
+        let handle = CoreRuntime::spawn_file(db_path.clone(), runtime_cfg);
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = loop {
+            if let CoreEvent::WorkspaceOpened { project, .. } =
+                wait_event(&handle, &mut guard).event
+            {
+                break project.id;
+            }
+        };
+
+        // 1. Pi thread: verify --append-system-prompt reaches child process and transcript stays clean.
+        let pi_user_prompt = "出一道高二物理题，然后委派一个子代理去做";
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: pi_user_prompt.to_string(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let mut pi_tid = String::new();
+        let pi_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < pi_deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. }
+                    if thread.harness == HarnessKind::Pi =>
+                {
+                    pi_tid = thread.id;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if !pi_tid.is_empty() && thread_id == pi_tid => break,
+                _ => {}
+            }
+        }
+        assert!(!pi_tid.is_empty(), "Pi thread should be created");
+
+        let pi_log = std::fs::read_to_string(&pi_wire_log).expect("read pi wire log");
+        let pi_startup_prompts: Vec<String> = pi_log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("startup"))
+            .flat_map(|v| {
+                v.get("appendSystemPrompts")
+                    .and_then(|arr| arr.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            pi_startup_prompts,
+            vec![expected_instructions.to_string()],
+            "Pi subprocess must receive native workbench --append-system-prompt verbatim"
+        );
+
+        // 2. agy thread: verify session/new sends _meta.antigravity.systemPrompt.append
+        //    while session/prompt and SQLite transcript contain only the clean user input.
+        let agy_user_prompt = "请帮我委派一个子会话检查测试结果";
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: agy_user_prompt.to_string(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let mut agy_tid = String::new();
+        let agy_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < agy_deadline {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. }
+                    if thread.harness == HarnessKind::Agy =>
+                {
+                    agy_tid = thread.id;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if !agy_tid.is_empty() && thread_id == agy_tid => break,
+                _ => {}
+            }
+        }
+        assert!(!agy_tid.is_empty(), "agy thread should be created");
+
+        handle.shutdown_sync();
+
+        // Cold-resume agy thread to confirm session/load ALSO carries _meta.antigravity.systemPrompt.append.
+        let handle2 = CoreRuntime::spawn_file(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_agy_launch(agy_cfg),
+        );
+        let mut guard2 = EventSeqGuard::new();
+        let agy_followup_prompt = "继续汇报子会话进度";
+        handle2
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(agy_tid.clone()),
+                content: agy_followup_prompt.to_string(),
+                harness: HarnessKind::Agy,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let resume_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < resume_deadline {
+            if let CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&handle2, &mut guard2).event
+                && thread_id == agy_tid
+            {
+                break;
+            }
+        }
+        handle2.shutdown_sync();
+
+        let agy_log = std::fs::read_to_string(&agy_wire_log).expect("read agy wire log");
+        let agy_frames: Vec<serde_json::Value> = agy_log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("recv"))
+            .filter_map(|v| v.get("msg").cloned())
+            .collect();
+
+        let session_new_append = agy_frames
+            .iter()
+            .find(|m| m.get("method").and_then(|x| x.as_str()) == Some("session/new"))
+            .and_then(|m| {
+                m.pointer("/params/_meta/antigravity/systemPrompt/append")
+                    .and_then(|s| s.as_str())
+            });
+        assert_eq!(
+            session_new_append,
+            Some(expected_instructions),
+            "agy session/new must inject native workbench instructions via _meta.antigravity.systemPrompt.append"
+        );
+
+        let session_load_append = agy_frames
+            .iter()
+            .find(|m| m.get("method").and_then(|x| x.as_str()) == Some("session/load"))
+            .and_then(|m| {
+                m.pointer("/params/_meta/antigravity/systemPrompt/append")
+                    .and_then(|s| s.as_str())
+            });
+        assert_eq!(
+            session_load_append,
+            Some(expected_instructions),
+            "agy session/load must inject native workbench instructions via _meta.antigravity.systemPrompt.append"
+        );
+
+        let agy_prompt_texts: Vec<String> = agy_frames
+            .iter()
+            .filter(|m| m.get("method").and_then(|x| x.as_str()) == Some("session/prompt"))
+            .filter_map(|m| {
+                m.pointer("/params/prompt/0/text")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            agy_prompt_texts,
+            vec![
+                agy_user_prompt.to_string(),
+                agy_followup_prompt.to_string(),
+            ],
+            "agy session/prompt must send clean user prompt text without embedded system instructions"
+        );
+
+        // 3. Verify SQLite transcript_items remain 100% pure for both Pi and agy.
+        let db = WorkbenchDb::open(&db_path).expect("reopen workbench.db");
+        let pi_user_messages: Vec<String> = db
+            .load_transcript_tail(&pi_tid, 20)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|row| match row.item {
+                TranscriptItem::UserMessage { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pi_user_messages,
+            vec![pi_user_prompt.to_string()],
+            "Pi SQLite transcript_items must contain only clean user input"
+        );
+
+        let agy_user_messages: Vec<String> = db
+            .load_transcript_tail(&agy_tid, 20)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|row| match row.item {
+                TranscriptItem::UserMessage { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            agy_user_messages,
+            vec![
+                agy_user_prompt.to_string(),
+                agy_followup_prompt.to_string(),
+            ],
+            "agy SQLite transcript_items must contain only clean user input"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

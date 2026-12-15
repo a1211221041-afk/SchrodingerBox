@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{
     HarnessError, JSONRPC_METHOD_NOT_FOUND, ServerRequestResponse, agy_thought_level_str,
-    thinking_level_from_agy,
+    apply_sanitized_harness_env, thinking_level_from_agy,
 };
 use crate::model::{
     ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
@@ -1202,12 +1202,6 @@ impl AgyClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(ref cwd) = config.cwd {
-            cmd.current_dir(cwd);
-        }
-        for (k, v) in &config.env {
-            cmd.env(k, v);
-        }
 
         let mut tree = ManagedProcessTree::spawn(&mut cmd)
             .map_err(|err| HarnessError::new(format!("启动 agy ACP 进程失败：{err}")))?;
@@ -1509,6 +1503,17 @@ impl AgyClient {
         cwd: &str,
         additional_directories: &[String],
     ) -> Result<AgySessionOpenResult, HarnessError> {
+        self.session_new_with_system_prompt(cwd, additional_directories, None)
+    }
+
+    /// Creates a new ACP session (`session/new`), optionally appending native system instructions
+    /// via `_meta.antigravity.systemPrompt.append` (`WO-031`) without polluting user prompts.
+    pub fn session_new_with_system_prompt(
+        &self,
+        cwd: &str,
+        additional_directories: &[String],
+        system_prompt_append: Option<&str>,
+    ) -> Result<AgySessionOpenResult, HarnessError> {
         let mut params = serde_json::Map::new();
         params.insert("cwd".to_string(), Value::String(cwd.to_string()));
         params.insert("mcpServers".to_string(), Value::Array(Vec::new()));
@@ -1524,6 +1529,18 @@ impl AgyClient {
                 ),
             );
         }
+        if let Some(prompt) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert(
+                "_meta".to_string(),
+                json!({
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": prompt,
+                        }
+                    }
+                }),
+            );
+        }
         let value = self.request("session/new", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
         parse_session_open_result(value, None)
     }
@@ -1534,6 +1551,18 @@ impl AgyClient {
         session_id: &str,
         cwd: &str,
         additional_directories: &[String],
+    ) -> Result<AgySessionOpenResult, HarnessError> {
+        self.session_load_with_system_prompt(session_id, cwd, additional_directories, None)
+    }
+
+    /// Cold-resumes an existing ACP session (`session/load`), optionally appending native system
+    /// instructions via `_meta.antigravity.systemPrompt.append` (`WO-031`).
+    pub fn session_load_with_system_prompt(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        additional_directories: &[String],
+        system_prompt_append: Option<&str>,
     ) -> Result<AgySessionOpenResult, HarnessError> {
         let trimmed_sid = session_id.trim();
         if trimmed_sid.is_empty() {
@@ -1556,6 +1585,18 @@ impl AgyClient {
                         .map(Value::String)
                         .collect(),
                 ),
+            );
+        }
+        if let Some(prompt) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert(
+                "_meta".to_string(),
+                json!({
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": prompt,
+                        }
+                    }
+                }),
             );
         }
         let value = self.request("session/load", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
@@ -1745,22 +1786,36 @@ impl Drop for AgyClient {
     }
 }
 
-fn build_spawn_command(config: &AgyLaunchConfig) -> Command {
-    #[cfg(windows)]
-    {
-        let ext = config
-            .program
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        if matches!(ext.as_deref(), Some("cmd" | "bat")) {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.arg("/C").arg(&config.program).args(&config.args);
-            return cmd;
+pub(crate) fn build_spawn_command(config: &AgyLaunchConfig) -> Command {
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let ext = config
+                .program
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.arg("/C").arg(&config.program).args(&config.args);
+                cmd
+            } else {
+                let mut cmd = Command::new(&config.program);
+                cmd.args(&config.args);
+                cmd
+            }
         }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new(&config.program);
+            cmd.args(&config.args);
+            cmd
+        }
+    };
+    if let Some(ref cwd) = config.cwd {
+        cmd.current_dir(cwd);
     }
-    let mut cmd = Command::new(&config.program);
-    cmd.args(&config.args);
+    apply_sanitized_harness_env(&mut cmd, &config.env);
     cmd
 }
 

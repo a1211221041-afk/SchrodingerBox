@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{
     HarnessError, JSONRPC_METHOD_NOT_FOUND, ServerRequestHandler, ServerRequestResponse,
+    apply_sanitized_harness_env,
 };
 use crate::model::{
     ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
@@ -2299,6 +2300,16 @@ pub struct CodexClient {
     stderr_thread: Option<JoinHandle<()>>,
 }
 
+pub(crate) fn build_spawn_command(config: &CodexLaunchConfig) -> Command {
+    let mut cmd = Command::new(&config.program);
+    cmd.args(&config.args);
+    if let Some(ref cwd) = config.cwd {
+        cmd.current_dir(cwd);
+    }
+    apply_sanitized_harness_env(&mut cmd, &config.env);
+    cmd
+}
+
 impl CodexClient {
     /// Spawns `codex app-server --stdio` (or a custom test binary) inside a Windows Job Object
     /// and starts independent stdio reader, writer, and stderr drain threads.
@@ -2306,17 +2317,10 @@ impl CodexClient {
         config: &CodexLaunchConfig,
         server_request_handler: Option<ServerRequestHandler>,
     ) -> Result<Self, HarnessError> {
-        let mut cmd = Command::new(&config.program);
-        cmd.args(&config.args)
-            .stdin(Stdio::piped())
+        let mut cmd = build_spawn_command(config);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(ref cwd) = config.cwd {
-            cmd.current_dir(cwd);
-        }
-        for (k, v) in &config.env {
-            cmd.env(k, v);
-        }
 
         let mut tree = ManagedProcessTree::spawn(&mut cmd)
             .map_err(|err| HarnessError::new(format!("启动 Codex 进程失败：{err}")))?;
