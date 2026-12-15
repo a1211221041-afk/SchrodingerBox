@@ -662,6 +662,7 @@ pub struct RemoteHostSidebarState {
     pub search: String,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+    pub has_appended_pages: bool,
 }
 
 /// Currently opened remote thread view rendered in the center conversation sheet (`M6-06`).
@@ -2425,17 +2426,20 @@ impl WorkbenchStore {
     }
 
     pub fn apply_remote_host_threads_loaded(&mut self, page: RemoteHostThreadsPage) {
+        let host_id = page.host_id.clone();
         let entry = self
             .remote_host_states
             .entry(page.host_id.clone())
             .or_default();
+        let same_search = entry.search == page.search;
         entry.loading = false;
         entry.status = PeerConnectionStatus::Online;
         entry.last_error = None;
         entry.search = page.search;
-        entry.next_cursor = page.next_cursor;
-        entry.has_more = page.has_more;
         if page.is_append {
+            entry.next_cursor = page.next_cursor;
+            entry.has_more = page.has_more;
+            entry.has_appended_pages = true;
             for thread in page.threads {
                 if let Some(existing) = entry
                     .threads
@@ -2447,8 +2451,52 @@ impl WorkbenchStore {
                     entry.threads.push(thread);
                 }
             }
+        } else if same_search && page.has_more && !entry.threads.is_empty() {
+            // Head refresh (cursor = None) while more pages exist: place fresh head items first
+            // so newly created remote threads appear immediately at the top and existing items'
+            // state/title/timestamp update in place, while preserving already-expanded tail rows.
+            let fresh_ids: BTreeSet<String> = page
+                .threads
+                .iter()
+                .map(|t| t.thread_id.clone())
+                .collect();
+            let preserved_tail: Vec<RemoteThreadSummary> = entry
+                .threads
+                .iter()
+                .filter(|t| !fresh_ids.contains(&t.thread_id))
+                .cloned()
+                .collect();
+            let mut merged = page.threads;
+            merged.extend(preserved_tail);
+            entry.threads = merged;
+            if !entry.has_appended_pages {
+                entry.next_cursor = page.next_cursor;
+                entry.has_more = page.has_more;
+            }
         } else {
             entry.threads = page.threads;
+            entry.next_cursor = page.next_cursor;
+            entry.has_more = page.has_more;
+            entry.has_appended_pages = false;
+        }
+
+        // Keep currently opened remote thread header/run_state synced with refreshed host summary.
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.host_id == host_id
+            && let Some(fresh) = self
+                .remote_host_states
+                .get(&host_id)
+                .and_then(|st| st.threads.iter().find(|t| t.thread_id == view.summary.thread_id))
+        {
+            view.summary.title = fresh.title.clone();
+            view.summary.state = fresh.state.clone();
+            view.summary.updated_label = fresh.updated_label.clone();
+            view.summary.updated_at_ms = fresh.updated_at_ms;
+            view.summary.pending_interaction_count = fresh.pending_interaction_count;
+            view.thread.title = fresh.title.clone();
+            view.thread.state = fresh.state.clone();
+            view.thread.updated_label = fresh.updated_label.clone();
+            view.thread.updated_at_ms = fresh.updated_at_ms;
         }
     }
 
@@ -2611,12 +2659,15 @@ impl WorkbenchStore {
         }
 
         // Prune stale inactive index rows that are no longer in the current search result set
-        // when starting a fresh page-0 query (preserving the active thread if any).
+        // when starting a fresh page-0 query (preserving the active thread and any pending
+        // optimistic local placeholder thread).
         if !append {
             let active_id = self.active_thread_id.clone();
             let keep_set: BTreeSet<&str> = next_ids.iter().map(String::as_str).collect();
             self.threads.retain(|t| {
-                keep_set.contains(t.id.as_str()) || active_id.as_deref() == Some(t.id.as_str())
+                keep_set.contains(t.id.as_str())
+                    || active_id.as_deref() == Some(t.id.as_str())
+                    || Self::is_optimistic_thread_id(&t.id)
             });
         }
 
@@ -2741,6 +2792,221 @@ impl WorkbenchStore {
 
         self.payload_slices.insert(item_id, slice);
         remeasure_idx
+    }
+
+    /// Prefix used for 0ms client-side optimistic placeholder threads before `CoreRuntime`
+    /// returns the persisted `thread.id` (`WO-033`).
+    pub const OPTIMISTIC_THREAD_ID_PREFIX: &'static str = "pending-new-";
+
+    /// Returns `true` if `thread_id` is an optimistic local placeholder awaiting `CoreRuntime`
+    /// confirmation.
+    pub fn is_optimistic_thread_id(thread_id: &str) -> bool {
+        thread_id.starts_with(Self::OPTIMISTIC_THREAD_ID_PREFIX)
+    }
+
+    /// Inserts an immediate 0ms optimistic placeholder thread for an empty-state local submission,
+    /// activates it, renders the user's message (with attached reference chips) + processing state,
+    /// and clears the empty-state draft without mutating `draft_version` past the submitted version
+    /// (`WO-033`).
+    pub fn begin_optimistic_new_thread(
+        &mut self,
+        raw_content: &str,
+        references: Vec<ThreadReference>,
+    ) -> Option<String> {
+        let content = raw_content.trim();
+        if content.is_empty() {
+            return None;
+        }
+        let temp_id = format!("{}{}", Self::OPTIMISTIC_THREAD_ID_PREFIX, self.next_thread_seq);
+        self.next_thread_seq += 1;
+        let harness = self.selected_new_thread_harness;
+        let now_ms = crate::store::unix_epoch_ms();
+        let optimistic = ThreadSummary {
+            id: temp_id.clone(),
+            workspace_id: self.active_workspace_id.clone(),
+            title: derive_thread_title(content),
+            harness,
+            native_session_id: None,
+            model_id: Some(self.selected_model_id.clone()),
+            thinking_level: Some(self.thinking_level),
+            state: ThreadRunState::Running {
+                action_summary: "正在创建会话，处理中…".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: now_ms,
+            turn_metrics: TurnMetrics {
+                elapsed_secs: Some(0),
+                context_used_tokens: None,
+                context_window_tokens: None,
+            },
+            pending_interactions: Vec::new(),
+            transcript: vec![TranscriptItem::user_with_references(
+                format!("{temp_id}-msg-1"),
+                content,
+                "刚刚",
+                references,
+            )],
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 1,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+        };
+
+        if self.persistence_backed {
+            self.evict_inactive_thread_caches(None);
+        }
+        self.threads.insert(0, optimistic);
+        if let Some(ref mut ids) = self.sqlite_search_result_ids {
+            ids.retain(|id| id != &temp_id);
+            ids.insert(0, temp_id.clone());
+        }
+        self.active_thread_id = Some(temp_id.clone());
+        self.focused_interaction_id = None;
+        self.filter.inbox_only = false;
+        self.nav_tab = SidebarNavTab::Threads;
+
+        let empty_ver = self.draft_version_for(None);
+        self.clear_draft_if_version_matches(None, empty_ver);
+
+        Some(temp_id)
+    }
+
+    /// Seamlessly replaces `temp_thread_id` in-place with the persisted `thread_meta` and
+    /// `user_item` returned by `CoreRuntime` for a `SubmitOrigin::User` submission (`WO-033`).
+    ///
+    /// Background origins (`Delegation` / `WatchWake`) are strictly routed to
+    /// [`Self::apply_prompt_submitted`] and NEVER touch `temp_thread_id`.
+    pub fn commit_optimistic_new_thread(
+        &mut self,
+        temp_thread_id: &str,
+        mut thread_meta: ThreadSummary,
+        user_item: SequencedTranscriptItem,
+        origin: &SubmitOrigin,
+    ) -> PromptSubmittedOutcome {
+        if !origin.is_user() {
+            return self.apply_prompt_submitted(thread_meta, user_item, true, origin);
+        }
+
+        let thread_id = thread_meta.id.clone();
+        let target_workspace_id = thread_meta.workspace_id.clone();
+        if let Some(pos) = self
+            .workspaces
+            .iter()
+            .position(|w| w.id == target_workspace_id)
+        {
+            let mut ws = self.workspaces.remove(pos);
+            ws.last_active_label = "刚刚".to_string();
+            self.workspaces.insert(0, ws);
+        }
+        self.disconnect_banners.remove(&thread_id);
+
+        let cleared_matching_draft = match origin.user_draft_key_and_version() {
+            Some((draft_key, draft_version)) => {
+                let key_opt = if draft_key.is_empty() {
+                    None
+                } else {
+                    Some(draft_key)
+                };
+                self.clear_draft_if_version_matches(key_opt, draft_version)
+            }
+            None => false,
+        };
+
+        let was_viewing_temp = self.active_thread_id.as_deref() == Some(temp_thread_id);
+        let should_focus_real = was_viewing_temp || self.active_thread_id.is_none();
+        if should_focus_real {
+            self.evict_inactive_thread_caches(Some(&thread_id));
+        }
+
+        let created_harness = thread_meta.harness;
+        let created_model = thread_meta.model_id.clone();
+        let created_thinking = thread_meta.thinking_level;
+        thread_meta.transcript = vec![user_item.item];
+        thread_meta.total_transcript_items = 1;
+        thread_meta.earliest_loaded_seq = Some(user_item.item_seq);
+        thread_meta.has_older_history = false;
+        thread_meta.transcript_loaded = true;
+
+        // Deduplicate any accidental pre-existing row with the same real ID, then replace the
+        // optimistic placeholder in place so sidebar order never jumps and no duplicate exists.
+        self.threads.retain(|t| t.id != thread_id);
+        if let Some(pos) = self.threads.iter().position(|t| t.id == temp_thread_id) {
+            self.threads[pos] = thread_meta;
+        } else {
+            self.threads.insert(0, thread_meta);
+        }
+
+        if let Some(ref mut ids) = self.sqlite_search_result_ids {
+            ids.retain(|id| id != &thread_id);
+            if let Some(pos) = ids.iter().position(|id| id == temp_thread_id) {
+                ids[pos] = thread_id.clone();
+            } else {
+                ids.insert(0, thread_id.clone());
+            }
+        }
+
+        // Preserve any follow-up draft the user typed while viewing the optimistic placeholder.
+        if let Some(mut temp_draft) = self.drafts.remove(&Some(temp_thread_id.to_string())) {
+            temp_draft.draft_key = DraftPayload::draft_key_for(Some(&thread_id));
+            self.drafts.insert(Some(thread_id.clone()), temp_draft);
+        }
+
+        if should_focus_real {
+            self.active_thread_id = Some(thread_id);
+            self.selected_new_thread_harness = created_harness;
+            self.ensure_composer_matches_harness(
+                created_harness,
+                created_model.as_deref(),
+                created_thinking,
+            );
+            self.focused_interaction_id = None;
+            self.filter.inbox_only = false;
+            self.nav_tab = SidebarNavTab::Threads;
+        }
+
+        PromptSubmittedOutcome {
+            appended_index: Some(0),
+            switched_active_thread: should_focus_real,
+            cleared_matching_draft,
+        }
+    }
+
+    /// Rolls back a failed optimistic placeholder thread, restoring the user's original empty-state
+    /// draft text and attached references. Returns `true` if the shell was viewing `temp_thread_id`
+    /// and was switched back to the empty new-thread state (`WO-033`).
+    pub fn rollback_optimistic_new_thread(
+        &mut self,
+        temp_thread_id: &str,
+        saved_text: String,
+        saved_references: Vec<ThreadReference>,
+    ) -> bool {
+        self.threads.retain(|t| t.id != temp_thread_id);
+        if let Some(ref mut ids) = self.sqlite_search_result_ids {
+            ids.retain(|id| id != temp_thread_id);
+        }
+        self.drafts.remove(&Some(temp_thread_id.to_string()));
+
+        let entry = self
+            .drafts
+            .entry(None)
+            .or_insert_with(|| DraftPayload::empty_for(None, 0));
+        entry.text = saved_text;
+        entry.references = saved_references;
+        entry.version = entry.version.saturating_add(1);
+
+        if self.active_thread_id.as_deref() == Some(temp_thread_id) {
+            self.active_thread_id = None;
+            self.focused_interaction_id = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Applies a persisted prompt submission returned by `CoreRuntime`, strictly isolating

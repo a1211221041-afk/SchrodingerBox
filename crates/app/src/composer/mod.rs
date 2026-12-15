@@ -157,6 +157,7 @@ pub struct ComposerCardProps<'a> {
     pub textarea: &'a Entity<TextareaState>,
     pub can_send: bool,
     pub is_running: bool,
+    pub is_submitting: bool,
     pub is_composing: bool,
     pub workspace_name: &'a str,
     pub active_harness: HarnessKind,
@@ -223,8 +224,9 @@ pub fn render_composer_card(
     } else {
         theme.line
     };
-    let show_stop = props.is_running && props.placement == ComposerPlacement::BottomDock;
-    let send_enabled = props.can_send && !props.is_composing;
+    let show_stop =
+        props.is_running && !props.is_submitting && props.placement == ComposerPlacement::BottomDock;
+    let send_enabled = props.can_send && !props.is_composing && !props.is_submitting;
     let send_bg = if send_enabled {
         theme.brand
     } else {
@@ -253,7 +255,9 @@ pub fn render_composer_card(
         .unwrap_or_else(|| props.active_harness.label());
     let model_open = props.open_menu == Some(ComposerPopupMenu::Model);
     let thinking_open = props.open_menu == Some(ComposerPopupMenu::Thinking);
-    let shortcut_hint = if props.is_composing {
+    let shortcut_hint = if props.is_submitting {
+        "正在提交，请稍候…"
+    } else if props.is_composing {
         "输入法组合中 · Enter 上屏"
     } else {
         "Enter 发送 · Shift+Enter 换行"
@@ -535,8 +539,9 @@ pub fn render_composer_card(
                                     row.child(
                                         div()
                                             .id(send_btn_id)
-                                            .w(px(32.))
                                             .h(px(32.))
+                                            .when(props.is_submitting, |btn| btn.px(px(10.)))
+                                            .when(!props.is_submitting, |btn| btn.w(px(32.)))
                                             .rounded(theme.r_md)
                                             .bg(send_bg)
                                             .border_1()
@@ -546,8 +551,10 @@ pub fn render_composer_card(
                                                 theme.line
                                             })
                                             .flex()
+                                            .flex_row()
                                             .items_center()
                                             .justify_center()
+                                            .gap(px(4.))
                                             .flex_shrink_0()
                                             .when(send_enabled, |btn| {
                                                 btn.cursor_pointer()
@@ -558,12 +565,23 @@ pub fn render_composer_card(
                                                         },
                                                     ))
                                             })
-                                            .child(
-                                                svg()
-                                                    .path(IconName::ArrowUp.path())
-                                                    .size(px(15.))
-                                                    .text_color(send_fg),
-                                            ),
+                                            .when(props.is_submitting, |btn| {
+                                                btn.child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.text_ghost)
+                                                        .child("发送中…"),
+                                                )
+                                            })
+                                            .when(!props.is_submitting, |btn| {
+                                                btn.child(
+                                                    svg()
+                                                        .path(IconName::ArrowUp.path())
+                                                        .size(px(15.))
+                                                        .text_color(send_fg),
+                                                )
+                                            }),
                                     )
                                 }),
                         ),

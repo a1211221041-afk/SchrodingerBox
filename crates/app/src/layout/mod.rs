@@ -26,12 +26,12 @@ use workbench_core::lifecycle::{DisconnectBannerState, ProcessReclaimReport, Rec
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_THREAD_SEARCH_PAGE_SIZE,
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind, InteractionPayload, PayloadBlobKind,
-    PayloadSliceRange, SelectionBlockKey, SidebarNavTab, StreamBatchFlush, SubmitOrigin,
-    ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, TranscriptItem, TranscriptSelection,
-    WorkbenchStore, append_excerpt_to_draft_text, decide_composer_enter_action,
-    format_manual_thread_excerpt_block,
+    PayloadSliceRange, PeerConnectionStatus, SelectionBlockKey, SidebarNavTab, StreamBatchFlush,
+    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, TranscriptItem,
+    TranscriptSelection, WorkbenchStore, append_excerpt_to_draft_text,
+    decide_composer_enter_action, format_manual_thread_excerpt_block,
 };
-use workbench_core::peer::IssuedPairingCode;
+use workbench_core::peer::{IssuedPairingCode, PairedPeerRecord};
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
 use workbench_core::replay::{
@@ -54,9 +54,254 @@ use crate::window::LaunchConfig;
 
 const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const REMOTE_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+const REMOTE_SYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const SEARCH_QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
 const INITIAL_PAYLOAD_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Window-activation gated, single-flight remote host sync coordinator (`WO-033`).
+#[derive(Debug, Clone, Default)]
+struct RemoteHostSyncTracker {
+    window_is_active: bool,
+    in_flight: BTreeMap<String, Instant>,
+}
+
+impl RemoteHostSyncTracker {
+    fn new(window_is_active: bool) -> Self {
+        Self {
+            window_is_active,
+            in_flight: BTreeMap::new(),
+        }
+    }
+
+    /// Updates window activation state. Returns `true` iff the window transitioned from inactive to
+    /// active (`!prev && now_active`).
+    fn on_window_activation_changed(&mut self, now_active: bool) -> bool {
+        let became_active = !self.window_is_active && now_active;
+        self.window_is_active = now_active;
+        became_active
+    }
+
+    fn prune_expired(&mut self, now: Instant, timeout: Duration) {
+        self.in_flight
+            .retain(|_, started_at| now.saturating_duration_since(*started_at) < timeout);
+    }
+
+    fn mark_started(&mut self, host_id: &str, now: Instant) {
+        self.in_flight.insert(host_id.to_string(), now);
+    }
+
+    fn mark_finished(&mut self, host_id: &str) {
+        self.in_flight.remove(host_id);
+    }
+
+    /// Collects expanded, non-revoked paired remote hosts that are eligible for a silent refresh
+    /// right now. Strictly returns empty when the window is inactive (zero background polling) and
+    /// deduplicates per host with timeout-bounded single-flight tracking.
+    fn collect_due_hosts(
+        &mut self,
+        expanded_hosts: &[String],
+        paired_peers: &[PairedPeerRecord],
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<String> {
+        if !self.window_is_active {
+            return Vec::new();
+        }
+        self.prune_expired(now, timeout);
+        let mut due = Vec::new();
+        for host_id in expanded_hosts {
+            let is_eligible = paired_peers
+                .iter()
+                .find(|p| p.host_id == *host_id)
+                .is_some_and(|p| !p.revoked);
+            if !is_eligible || self.in_flight.contains_key(host_id) {
+                continue;
+            }
+            self.in_flight.insert(host_id.clone(), now);
+            due.push(host_id.clone());
+        }
+        due
+    }
+}
+
+/// Active submission kind protected by [`SubmitGuardState`] (`WO-033`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingSubmitKind {
+    OptimisticNewLocal {
+        temp_thread_id: String,
+        saved_draft_text: String,
+        saved_draft_references: Vec<ThreadReference>,
+    },
+    ExistingLocal {
+        thread_id: String,
+    },
+    Remote {
+        host_id: String,
+        thread_id: String,
+        draft_key: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingSubmitGuard {
+    id: u64,
+    kind: PendingSubmitKind,
+    started_at: Instant,
+}
+
+/// Re-entrancy lock for composer submissions (empty-state optimistic new thread, existing local
+/// thread follow-up, and remote thread prompt) (`WO-033`).
+#[derive(Debug, Clone, Default)]
+struct SubmitGuardState {
+    next_id: u64,
+    active: Option<PendingSubmitGuard>,
+}
+
+impl SubmitGuardState {
+    fn is_submitting(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn try_begin(&mut self, kind: PendingSubmitKind, now: Instant) -> Option<u64> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.active = Some(PendingSubmitGuard {
+            id,
+            kind,
+            started_at: now,
+        });
+        Some(id)
+    }
+
+    fn clear_if_id(&mut self, id: u64) -> Option<PendingSubmitGuard> {
+        if self.active.as_ref().is_some_and(|g| g.id == id) {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+
+    fn cancel_active(&mut self) -> Option<PendingSubmitGuard> {
+        self.active.take()
+    }
+
+    /// Handles a `CoreEvent::PromptSubmitted` receipt.
+    ///
+    /// Strictly ignores background origins (`Delegation` / `WatchWake`): they NEVER unlock the
+    /// user's submit guard or claim the user's optimistic placeholder thread.
+    /// Returns `Some(temp_thread_id)` when a user-created thread matches an in-flight optimistic
+    /// placeholder that must be replaced in place.
+    fn on_prompt_submitted(
+        &mut self,
+        origin: &SubmitOrigin,
+        target_thread_id: &str,
+        created_new_thread: bool,
+    ) -> Option<String> {
+        if !origin.is_user() {
+            return None;
+        }
+        let guard = self.active.as_ref()?;
+        match &guard.kind {
+            PendingSubmitKind::OptimisticNewLocal { .. } if created_new_thread => {
+                let Some(PendingSubmitGuard {
+                    kind: PendingSubmitKind::OptimisticNewLocal { temp_thread_id, .. },
+                    ..
+                }) = self.active.take()
+                else {
+                    return None;
+                };
+                Some(temp_thread_id)
+            }
+            PendingSubmitKind::ExistingLocal { thread_id }
+                if !created_new_thread && thread_id == target_thread_id =>
+            {
+                self.active = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn on_remote_prompt_submitted(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        draft_key: &str,
+    ) -> bool {
+        let matches = matches!(
+            &self.active,
+            Some(PendingSubmitGuard {
+                kind: PendingSubmitKind::Remote {
+                    host_id: ph,
+                    thread_id: pt,
+                    draft_key: pk,
+                },
+                ..
+            }) if (ph == host_id && pt == thread_id) || pk == draft_key
+        );
+        if matches {
+            self.active = None;
+        }
+        matches
+    }
+
+    /// Handles a `CoreEvent::Error` receipt.
+    ///
+    /// Returns `Some((temp_thread_id, saved_text, saved_references))` when an optimistic new-thread
+    /// submission failed and must be rolled back.
+    fn on_core_error(
+        &mut self,
+        operation: &str,
+    ) -> Option<(String, String, Vec<ThreadReference>)> {
+        let guard = self.active.as_ref()?;
+        match (&guard.kind, operation) {
+            (PendingSubmitKind::OptimisticNewLocal { .. }, "SubmitPrompt") => {
+                let Some(PendingSubmitGuard {
+                    kind:
+                        PendingSubmitKind::OptimisticNewLocal {
+                            temp_thread_id,
+                            saved_draft_text,
+                            saved_draft_references,
+                        },
+                    ..
+                }) = self.active.take()
+                else {
+                    return None;
+                };
+                Some((temp_thread_id, saved_draft_text, saved_draft_references))
+            }
+            (PendingSubmitKind::ExistingLocal { .. }, "SubmitPrompt") => {
+                self.active = None;
+                None
+            }
+            (PendingSubmitKind::Remote { .. }, op)
+                if op.starts_with("SendRemoteThreadPrompt(") =>
+            {
+                self.active = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn expire_if_timed_out(&mut self, now: Instant, timeout: Duration) -> Option<PendingSubmitGuard> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|g| now.saturating_duration_since(g.started_at) >= timeout)
+        {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+}
 
 struct TabSlideAnim {
     from: f32,
@@ -120,6 +365,10 @@ pub struct WorkbenchShell {
     composer_menu: Option<ComposerPopupMenu>,
     collapsed_parent_threads: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
+    remote_sync: RemoteHostSyncTracker,
+    _remote_sync_poll_task: Option<Task<()>>,
+    submit_guard: SubmitGuardState,
+    submit_guard_timeout_task: Option<Task<()>>,
     peer_manager_open: bool,
     issued_pairing_code: Option<IssuedPairingCode>,
     peer_modal_feedback: Option<PeerModalFeedback>,
@@ -223,6 +472,9 @@ impl WorkbenchShell {
         });
 
         let mut subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.on_window_activation_changed(window.is_window_active(), cx);
+            }),
             cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = state.read(cx).value().to_string();
@@ -389,6 +641,25 @@ impl WorkbenchShell {
             }))
         };
 
+        let remote_sync_poll_task = if core_handle.is_none() || is_one_shot_automation {
+            None
+        } else {
+            Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(REMOTE_SYNC_POLL_INTERVAL)
+                        .await;
+                    let alive = weak.update(cx, |this, _| {
+                        this.poll_expanded_remote_hosts_if_active();
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }))
+        };
+        let initial_window_active = window.is_window_active();
+
         // Event-driven async bridge consuming an explicit CoreRuntime subscription with zero
         // idle polling and automatic snapshot resynchronization upon `Lagged` backpressure.
         let core_event_task = core_handle.as_ref().map(|handle| {
@@ -463,6 +734,10 @@ impl WorkbenchShell {
             composer_menu: None,
             collapsed_parent_threads: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
+            remote_sync: RemoteHostSyncTracker::new(initial_window_active),
+            _remote_sync_poll_task: remote_sync_poll_task,
+            submit_guard: SubmitGuardState::default(),
+            submit_guard_timeout_task: None,
             peer_manager_open: false,
             issued_pairing_code: None,
             peer_modal_feedback: None,
@@ -540,10 +815,154 @@ impl WorkbenchShell {
     }
 
     fn dispatch_core_command(&mut self, cmd: UiCommand) {
-        if let Some(ref core) = self.core_handle
-            && let Err(err) = core.try_send(cmd)
-        {
-            self.last_core_error = Some(err.to_string());
+        let _ = self.try_dispatch_core_command(cmd);
+    }
+
+    fn try_dispatch_core_command(&mut self, cmd: UiCommand) -> Result<(), String> {
+        let Some(ref core) = self.core_handle else {
+            return Ok(());
+        };
+        if let Err(err) = core.try_send(cmd) {
+            let msg = err.to_string();
+            self.last_core_error = Some(msg.clone());
+            Err(msg)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn on_window_activation_changed(&mut self, now_active: bool, cx: &mut Context<Self>) {
+        let became_active = self.remote_sync.on_window_activation_changed(now_active);
+        if !became_active || self.core_handle.is_none() {
+            return;
+        }
+        // Immediately silent-refresh all expanded, non-revoked remote hosts on focus regain.
+        self.sync_expanded_remote_hosts_silent();
+
+        // Also ensure an actively opened remote thread view has a live subscription/snapshot if
+        // its host went offline or disconnected while unfocused.
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let is_revoked = self
+                .store
+                .paired_peers
+                .iter()
+                .find(|p| p.host_id == remote.host_id)
+                .is_none_or(|p| p.revoked);
+            let host_not_online = self
+                .store
+                .remote_host_states
+                .get(&remote.host_id)
+                .is_none_or(|st| st.status != PeerConnectionStatus::Online);
+            if !is_revoked && (host_not_online || remote.subscription_id == 0) {
+                self.dispatch_core_command(UiCommand::OpenRemoteThread {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    stream_queue_capacity: None,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn poll_expanded_remote_hosts_if_active(&mut self) {
+        if self.core_handle.is_none() {
+            return;
+        }
+        self.sync_expanded_remote_hosts_silent();
+    }
+
+    fn sync_expanded_remote_hosts_silent(&mut self) {
+        let expanded_hosts = self.peer_host_groups.expanded_remote_host_ids();
+        if expanded_hosts.is_empty() {
+            return;
+        }
+        let due_hosts = self.remote_sync.collect_due_hosts(
+            &expanded_hosts,
+            &self.store.paired_peers,
+            Instant::now(),
+            REMOTE_SYNC_IN_FLIGHT_TIMEOUT,
+        );
+        if due_hosts.is_empty() {
+            return;
+        }
+        let query = self.store.filter.search_query.trim().to_string();
+        let search = (!query.is_empty()).then_some(query);
+        for host_id in due_hosts {
+            // Silent refresh: intentionally NEVER calls `mark_remote_host_loading` to prevent
+            // sidebar loading flicker during focus-regain or periodic polling.
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                    host_id: host_id.clone(),
+                    shared_workspace_id: None,
+                    search: search.clone(),
+                    cursor: None,
+                    limit: 20,
+                })
+                .is_err()
+            {
+                self.remote_sync.mark_finished(&host_id);
+            }
+        }
+    }
+
+    fn arm_submit_guard_timeout(
+        &mut self,
+        guard_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_guard_timeout_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(SUBMIT_GUARD_TIMEOUT).await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let Some(expired) = this.submit_guard.clear_if_id(guard_id) else {
+                    return;
+                };
+                this.submit_guard_timeout_task = None;
+                if let PendingSubmitKind::OptimisticNewLocal {
+                    temp_thread_id,
+                    saved_draft_text,
+                    saved_draft_references,
+                } = expired.kind
+                {
+                    this.rollback_optimistic_new_thread_ui(
+                        &temp_thread_id,
+                        saved_draft_text,
+                        saved_draft_references,
+                        window,
+                        cx,
+                    );
+                }
+                this.last_core_error = Some("提交响应超时，已解除发送锁定，请重试".to_string());
+                cx.notify();
+            });
+        }));
+    }
+
+    fn clear_submit_guard_timeout(&mut self) {
+        if !self.submit_guard.is_submitting() {
+            self.submit_guard_timeout_task = None;
+        }
+    }
+
+    fn rollback_optimistic_new_thread_ui(
+        &mut self,
+        temp_thread_id: &str,
+        saved_draft_text: String,
+        saved_draft_references: Vec<ThreadReference>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let switched_back = self.store.rollback_optimistic_new_thread(
+            temp_thread_id,
+            saved_draft_text,
+            saved_draft_references,
+        );
+        if switched_back {
+            self.transcript.reset_for_thread(None, None);
+            self.sync_composer_from_store_draft(window, cx);
+            crate::remember_active_thread_id(cx, None);
         }
     }
 
@@ -885,13 +1304,19 @@ impl WorkbenchShell {
                             .is_none_or(|p| p.revoked);
                         if !is_revoked {
                             this.store.mark_remote_host_loading(&host_id);
-                            this.dispatch_core_command(UiCommand::LoadRemoteHostThreads {
-                                host_id,
-                                shared_workspace_id: None,
-                                search: remote_search.clone(),
-                                cursor: None,
-                                limit: 20,
-                            });
+                            this.remote_sync.mark_started(&host_id, Instant::now());
+                            if this
+                                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                                    host_id: host_id.clone(),
+                                    shared_workspace_id: None,
+                                    search: remote_search.clone(),
+                                    cursor: None,
+                                    limit: 20,
+                                })
+                                .is_err()
+                            {
+                                this.remote_sync.mark_finished(&host_id);
+                            }
                         }
                     }
                 });
@@ -1199,12 +1624,27 @@ impl WorkbenchShell {
                 origin,
             } => {
                 let target_thread_id = thread.id.clone();
-                let outcome = self.store.apply_prompt_submitted(
-                    thread,
-                    user_item,
-                    created_new_thread,
+                // Background origins (Delegation / WatchWake) MUST NEVER unlock the user's
+                // submit guard or replace the user's optimistic placeholder thread.
+                let optimistic_temp_id = self.submit_guard.on_prompt_submitted(
                     &origin,
+                    &target_thread_id,
+                    created_new_thread,
                 );
+                self.clear_submit_guard_timeout();
+
+                let outcome = if let Some(ref temp_id) = optimistic_temp_id {
+                    self.store
+                        .commit_optimistic_new_thread(temp_id, thread, user_item, &origin)
+                } else {
+                    self.store.apply_prompt_submitted(
+                        thread,
+                        user_item,
+                        created_new_thread,
+                        &origin,
+                    )
+                };
+
                 if origin.is_user() {
                     let is_active_target = outcome.switched_active_thread
                         || self.store.active_thread_id.as_deref()
@@ -1212,13 +1652,17 @@ impl WorkbenchShell {
                     if outcome.switched_active_thread {
                         self.transcript
                             .reset_for_thread(self.store.active_thread(), None);
+                        crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
                     } else if is_active_target && let Some(idx) = outcome.appended_index {
                         self.transcript.on_user_message_appended(idx);
                     }
                     self.layout.set_sidebar_nav(self.store.nav_tab);
-                    // Only clear composer when the receipt's draft_version still matches the
-                    // latest local edit version (never wipe newer edits or interrupt IME).
-                    if outcome.cleared_matching_draft && is_active_target {
+                    // Only clear composer when we did not already clear it during 0ms optimistic
+                    // new-thread creation, and only when draft_version still matches.
+                    if optimistic_temp_id.is_none()
+                        && outcome.cleared_matching_draft
+                        && is_active_target
+                    {
                         self.composer_textarea
                             .update(cx, |textarea, cx| textarea.set_value("", window, cx));
                     }
@@ -1488,6 +1932,9 @@ impl WorkbenchShell {
                 revoked,
                 peers,
             } => {
+                if revoked {
+                    self.remote_sync.mark_finished(&host_id);
+                }
                 self.store.set_paired_peers(peers);
                 self.peer_modal_feedback = Some(PeerModalFeedback::Success(if revoked {
                     format!("已吊销远程主机 {host_id} 的 mTLS 信任")
@@ -1502,6 +1949,7 @@ impl WorkbenchShell {
                     .active_remote_thread
                     .as_ref()
                     .is_some_and(|v| v.host_id == host_id);
+                self.remote_sync.mark_finished(&host_id);
                 self.peer_host_groups.remove_remote_host(&host_id);
                 self.store.apply_paired_peer_removed(&host_id, peers);
                 if was_viewing {
@@ -1559,6 +2007,7 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemoteHostThreadsLoaded(page) => {
+                self.remote_sync.mark_finished(&page.host_id);
                 self.store.apply_remote_host_threads_loaded(page);
                 true
             }
@@ -1616,10 +2065,14 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemotePromptSubmitted {
+                host_id,
+                thread_id,
                 draft_key,
                 draft_version,
-                ..
             } => {
+                self.submit_guard
+                    .on_remote_prompt_submitted(&host_id, &thread_id, &draft_key);
+                self.clear_submit_guard_timeout();
                 let cleared = self
                     .store
                     .clear_draft_if_version_matches(Some(&draft_key), draft_version);
@@ -1635,7 +2088,20 @@ impl WorkbenchShell {
             }
             CoreEvent::RemoteDelegationsReconciled { .. } => true,
             CoreEvent::Error { operation, message } => {
+                if let Some((temp_thread_id, saved_text, saved_references)) =
+                    self.submit_guard.on_core_error(&operation)
+                {
+                    self.rollback_optimistic_new_thread_ui(
+                        &temp_thread_id,
+                        saved_text,
+                        saved_references,
+                        window,
+                        cx,
+                    );
+                }
+                self.clear_submit_guard_timeout();
                 if let Some(host_id) = extract_remote_error_host_id(&operation) {
+                    self.remote_sync.mark_finished(&host_id);
                     self.store.mark_remote_host_offline(&host_id, message.clone());
                 }
                 if matches!(
@@ -2390,6 +2856,9 @@ impl WorkbenchShell {
         self.flush_pending_stream_deltas(true, cx);
         if self.core_handle.is_some() {
             if let Some(thread_id) = self.store.active_thread_id.clone() {
+                if WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+                    return;
+                }
                 self.dispatch_core_command(UiCommand::StopTurn { thread_id });
             }
             return;
@@ -2549,10 +3018,12 @@ impl WorkbenchShell {
                     self.store.focused_interaction_id.as_deref(),
                 );
                 if self.core_handle.is_some() {
-                    self.dispatch_core_command(UiCommand::SelectThread {
-                        thread_id,
-                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                    });
+                    if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+                        self.dispatch_core_command(UiCommand::SelectThread {
+                            thread_id,
+                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        });
+                    }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
                     self.clear_active_unread_changes_if_viewing(Some(f32::from(
@@ -2595,13 +3066,19 @@ impl WorkbenchShell {
         let search = (!query.is_empty()).then_some(query);
         self.store.mark_remote_host_loading(&host_id);
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::LoadRemoteHostThreads {
-                host_id,
-                shared_workspace_id: None,
-                search,
-                cursor: None,
-                limit: 20,
-            });
+            self.remote_sync.mark_started(&host_id, Instant::now());
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                    host_id: host_id.clone(),
+                    shared_workspace_id: None,
+                    search,
+                    cursor: None,
+                    limit: 20,
+                })
+                .is_err()
+            {
+                self.remote_sync.mark_finished(&host_id);
+            }
         }
         cx.notify();
     }
@@ -2616,13 +3093,19 @@ impl WorkbenchShell {
         let search = (!query.is_empty()).then_some(query);
         self.store.mark_remote_host_loading(&host_id);
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::LoadRemoteHostThreads {
-                host_id,
-                shared_workspace_id: None,
-                search,
-                cursor,
-                limit: 20,
-            });
+            self.remote_sync.mark_started(&host_id, Instant::now());
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                    host_id: host_id.clone(),
+                    shared_workspace_id: None,
+                    search,
+                    cursor,
+                    limit: 20,
+                })
+                .is_err()
+            {
+                self.remote_sync.mark_finished(&host_id);
+            }
         }
         cx.notify();
     }
@@ -2946,6 +3429,33 @@ impl WorkbenchShell {
     }
 
     pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Safety net: clear any stale lock that exceeded `SUBMIT_GUARD_TIMEOUT` even before the
+        // background timeout timer fires.
+        if let Some(expired) = self
+            .submit_guard
+            .expire_if_timed_out(Instant::now(), SUBMIT_GUARD_TIMEOUT)
+        {
+            self.submit_guard_timeout_task = None;
+            if let PendingSubmitKind::OptimisticNewLocal {
+                temp_thread_id,
+                saved_draft_text,
+                saved_draft_references,
+            } = expired.kind
+            {
+                self.rollback_optimistic_new_thread_ui(
+                    &temp_thread_id,
+                    saved_draft_text,
+                    saved_draft_references,
+                    window,
+                    cx,
+                );
+            }
+        }
+        // Re-entrancy guard: block rapid button clicks and repeated Enter presses while an
+        // in-flight submission (new thread, follow-up, or remote prompt) is awaiting receipt.
+        if self.submit_guard.is_submitting() {
+            return;
+        }
         // State-layer IME protection: never submit while an active IME marked range is composing.
         let snapshot = self.composer_textarea.read(cx);
         if snapshot.is_composing() {
@@ -2964,15 +3474,32 @@ impl WorkbenchShell {
             let draft_key = remote.draft_key();
             let draft_payload = self.store.draft_payload_for(Some(&draft_key));
             if self.core_handle.is_some() {
-                self.dispatch_core_command(UiCommand::SendRemoteThreadPrompt {
-                    host_id: remote.host_id,
-                    thread_id: remote.summary.thread_id,
-                    shared_workspace_id: Some(remote.shared_workspace_id),
-                    content: raw,
-                    references: draft_payload.references,
-                    draft_key,
-                    draft_version: draft_payload.version,
-                });
+                let Some(guard_id) = self.submit_guard.try_begin(
+                    PendingSubmitKind::Remote {
+                        host_id: remote.host_id.clone(),
+                        thread_id: remote.summary.thread_id.clone(),
+                        draft_key: draft_key.clone(),
+                    },
+                    Instant::now(),
+                ) else {
+                    return;
+                };
+                if self
+                    .try_dispatch_core_command(UiCommand::SendRemoteThreadPrompt {
+                        host_id: remote.host_id,
+                        thread_id: remote.summary.thread_id,
+                        shared_workspace_id: Some(remote.shared_workspace_id),
+                        content: raw,
+                        references: draft_payload.references,
+                        draft_key,
+                        draft_version: draft_payload.version,
+                    })
+                    .is_ok()
+                {
+                    self.arm_submit_guard_timeout(guard_id, window, cx);
+                } else {
+                    self.submit_guard.cancel_active();
+                }
             }
             cx.notify();
             return;
@@ -2985,21 +3512,112 @@ impl WorkbenchShell {
                 return;
             }
             let thread_id = self.store.active_thread_id.clone();
+            if thread_id
+                .as_deref()
+                .is_some_and(WorkbenchStore::is_optimistic_thread_id)
+            {
+                return;
+            }
             let draft_payload = self.store.draft_payload_for(thread_id.as_deref());
             let harness = self.store.active_harness();
             let model_id = Some(self.store.selected_model_id.clone());
             let thinking_level = Some(self.store.thinking_level);
             let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
-            self.dispatch_core_command(UiCommand::SubmitPrompt {
-                workspace_id,
-                thread_id,
-                content: raw,
-                harness,
-                model_id,
-                thinking_level,
-                origin,
-                references: draft_payload.references,
-            });
+            let references = draft_payload.references;
+
+            if thread_id.is_none() {
+                // 0ms optimistic new local thread: immediately insert placeholder thread & user
+                // message (with reference chips), switch view, and clear composer before backend
+                // confirmation arrives.
+                let Some(temp_thread_id) = self
+                    .store
+                    .begin_optimistic_new_thread(&raw, references.clone())
+                else {
+                    return;
+                };
+                let Some(guard_id) = self.submit_guard.try_begin(
+                    PendingSubmitKind::OptimisticNewLocal {
+                        temp_thread_id: temp_thread_id.clone(),
+                        saved_draft_text: raw.clone(),
+                        saved_draft_references: references.clone(),
+                    },
+                    Instant::now(),
+                ) else {
+                    self.store.rollback_optimistic_new_thread(
+                        &temp_thread_id,
+                        raw,
+                        references,
+                    );
+                    return;
+                };
+                self.transcript
+                    .reset_for_thread(self.store.active_thread(), None);
+                self.layout.set_sidebar_nav(self.store.nav_tab);
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+
+                if self
+                    .try_dispatch_core_command(UiCommand::SubmitPrompt {
+                        workspace_id,
+                        thread_id: None,
+                        content: raw,
+                        harness,
+                        model_id,
+                        thinking_level,
+                        origin,
+                        references,
+                    })
+                    .is_ok()
+                {
+                    self.arm_submit_guard_timeout(guard_id, window, cx);
+                } else if let Some(PendingSubmitGuard {
+                    kind:
+                        PendingSubmitKind::OptimisticNewLocal {
+                            temp_thread_id,
+                            saved_draft_text,
+                            saved_draft_references,
+                        },
+                    ..
+                }) = self.submit_guard.cancel_active()
+                {
+                    self.rollback_optimistic_new_thread_ui(
+                        &temp_thread_id,
+                        saved_draft_text,
+                        saved_draft_references,
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+
+            let existing_tid = thread_id.clone().expect("checked Some above");
+            let Some(guard_id) = self.submit_guard.try_begin(
+                PendingSubmitKind::ExistingLocal {
+                    thread_id: existing_tid,
+                },
+                Instant::now(),
+            ) else {
+                return;
+            };
+            if self
+                .try_dispatch_core_command(UiCommand::SubmitPrompt {
+                    workspace_id,
+                    thread_id,
+                    content: raw,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references,
+                })
+                .is_ok()
+            {
+                self.arm_submit_guard_timeout(guard_id, window, cx);
+            } else {
+                self.submit_guard.cancel_active();
+            }
             cx.notify();
             return;
         }
@@ -3572,6 +4190,7 @@ impl Render for WorkbenchShell {
         let resizing = self.resizing_right;
         let composer_snapshot = self.composer_textarea.read(cx);
         let can_send = !composer_snapshot.value().trim().is_empty();
+        let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
         let store_snapshot = self.store.clone();
@@ -3654,6 +4273,7 @@ impl Render for WorkbenchShell {
                     store: &store_snapshot,
                     composer: &composer_textarea,
                     can_send,
+                    is_submitting,
                     is_composing,
                     open_composer_menu,
                     list_state,
@@ -4107,5 +4727,552 @@ mod tests {
             }
             other => panic!("expected UserMessage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
+        use workbench_core::model::ThreadRunState;
+        use workbench_core::peer::{
+            PairedPeerRecord, RemoteHostThreadsPage, RemoteThreadSummary,
+        };
+
+        let peer_expanded = PairedPeerRecord {
+            host_id: "wb-office-01".into(),
+            display_name: "Office Desktop".into(),
+            cert_sha256: "a".repeat(64),
+            endpoints: vec!["100.64.1.10:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked: false,
+            updated_at_ms: 1000,
+        };
+        let peer_collapsed = PairedPeerRecord {
+            host_id: "wb-laptop-02".into(),
+            display_name: "Laptop".into(),
+            cert_sha256: "b".repeat(64),
+            endpoints: vec!["100.64.1.11:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked: false,
+            updated_at_ms: 1000,
+        };
+        let peer_revoked = PairedPeerRecord {
+            host_id: "wb-revoked-03".into(),
+            display_name: "Revoked Box".into(),
+            cert_sha256: "c".repeat(64),
+            endpoints: vec!["100.64.1.12:41234".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked: true,
+            updated_at_ms: 1000,
+        };
+        let peers = vec![peer_expanded, peer_collapsed, peer_revoked];
+
+        let mut groups = PeerHostGroupState::new();
+        assert!(groups.toggle_remote_host("wb-office-01"));
+        assert!(groups.toggle_remote_host("wb-revoked-03"));
+        let expanded = groups.expanded_remote_host_ids();
+
+        let t0 = Instant::now();
+        let mut tracker = RemoteHostSyncTracker::new(false);
+
+        // 1. While unfocused, periodic poll MUST NOT trigger any remote host sync.
+        assert!(
+            tracker
+                .collect_due_hosts(&expanded, &peers, t0, REMOTE_SYNC_IN_FLIGHT_TIMEOUT)
+                .is_empty(),
+            "unfocused window must skip remote host polling"
+        );
+
+        // 2. Window transitions inactive -> active: immediately triggers expanded non-revoked host only.
+        assert!(tracker.on_window_activation_changed(true));
+        assert!(!tracker.on_window_activation_changed(true));
+        let due_on_focus =
+            tracker.collect_due_hosts(&expanded, &peers, t0, REMOTE_SYNC_IN_FLIGHT_TIMEOUT);
+        assert_eq!(due_on_focus, vec!["wb-office-01".to_string()]);
+
+        // 3. Single-flight deduplication prevents piling up requests while in-flight.
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(
+            tracker
+                .collect_due_hosts(&expanded, &peers, t1, REMOTE_SYNC_IN_FLIGHT_TIMEOUT)
+                .is_empty(),
+            "in-flight host must not be re-dispatched"
+        );
+
+        // 4. Stale in-flight entries auto-expire after timeout (15s) so sync recovers cleanly.
+        let t_expired = t0 + REMOTE_SYNC_IN_FLIGHT_TIMEOUT + Duration::from_secs(1);
+        let due_after_timeout =
+            tracker.collect_due_hosts(&expanded, &peers, t_expired, REMOTE_SYNC_IN_FLIGHT_TIMEOUT);
+        assert_eq!(due_after_timeout, vec!["wb-office-01".to_string()]);
+
+        // 5. Normal completion clears in-flight immediately, allowing the next active poll.
+        tracker.mark_finished("wb-office-01");
+        let due_after_finish = tracker.collect_due_hosts(
+            &expanded,
+            &peers,
+            t_expired + Duration::from_secs(3),
+            REMOTE_SYNC_IN_FLIGHT_TIMEOUT,
+        );
+        assert_eq!(due_after_finish, vec!["wb-office-01".to_string()]);
+
+        // 6. Returning to unfocused stops polling immediately.
+        tracker.mark_finished("wb-office-01");
+        assert!(!tracker.on_window_activation_changed(false));
+        assert!(
+            tracker
+                .collect_due_hosts(
+                    &expanded,
+                    &peers,
+                    t_expired + Duration::from_secs(6),
+                    REMOTE_SYNC_IN_FLIGHT_TIMEOUT
+                )
+                .is_empty()
+        );
+
+        // 7. Silent head refresh merges 3 newly created remote threads at the top, updates
+        //    existing thread state/title/timestamp, never flickers `loading`, and preserves
+        //    older tail rows previously loaded via "Load more".
+        let make_remote = |id: &str, title: &str, state: ThreadRunState, ts: i64| {
+            RemoteThreadSummary {
+                host_id: "wb-office-01".into(),
+                shared_workspace_id: "sws-office".into(),
+                thread_id: id.into(),
+                title: title.into(),
+                harness: HarnessKind::Codex,
+                state,
+                updated_label: "刚刚".into(),
+                updated_at_ms: ts,
+                total_transcript_items: 2,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+            }
+        };
+
+        let mut store = WorkbenchStore::with_demo_data();
+        store.set_paired_peers(peers);
+        // Initial head page (2 items) + appended tail page (1 older item).
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-office-01".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![
+                make_remote("r-old-2", "旧会话 2", ThreadRunState::Idle, 2000),
+                make_remote("r-old-1", "旧会话 1", ThreadRunState::Idle, 1000),
+            ],
+            next_cursor: Some("cursor-2".into()),
+            has_more: true,
+            is_append: false,
+        });
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-office-01".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![make_remote(
+                "r-tail-0",
+                "历史翻页尾条",
+                ThreadRunState::Completed,
+                500,
+            )],
+            next_cursor: None,
+            has_more: false,
+            is_append: true,
+        });
+        assert_eq!(store.remote_host_states["wb-office-01"].threads.len(), 3);
+        assert!(!store.remote_host_states["wb-office-01"].loading);
+
+        // Silent refresh returns 3 brand-new remote threads + updated `r-old-2` (now Running),
+        // with `has_more = true` (indicating older items remain on remote host).
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-office-01".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![
+                make_remote(
+                    "r-new-3",
+                    "远端新增 3",
+                    ThreadRunState::Running {
+                        action_summary: "执行中".into(),
+                    },
+                    5000,
+                ),
+                make_remote("r-new-2", "远端新增 2", ThreadRunState::Idle, 4000),
+                make_remote("r-new-1", "远端新增 1", ThreadRunState::Idle, 3000),
+                make_remote(
+                    "r-old-2",
+                    "旧会话 2（标题已变）",
+                    ThreadRunState::Running {
+                        action_summary: "运行中".into(),
+                    },
+                    2500,
+                ),
+            ],
+            next_cursor: Some("cursor-head-4".into()),
+            has_more: true,
+            is_append: false,
+        });
+
+        let host_state = &store.remote_host_states["wb-office-01"];
+        assert!(!host_state.loading);
+        let ids: Vec<&str> = host_state
+            .threads
+            .iter()
+            .map(|t| t.thread_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["r-new-3", "r-new-2", "r-new-1", "r-old-2", "r-old-1", "r-tail-0"]
+        );
+        assert_eq!(host_state.threads[3].title, "旧会话 2（标题已变）");
+        assert!(host_state.threads[3].state.is_running());
+        assert_eq!(host_state.threads[3].updated_at_ms, 2500);
+        // Preserved appended pagination state (`has_more` stayed `false` since tail was already fetched).
+        assert!(!host_state.has_more);
+    }
+
+    #[test]
+    fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_timeout() {
+        let mut guard = SubmitGuardState::default();
+        let t0 = Instant::now();
+        let mut dispatched_count = 0usize;
+
+        // 1. Existing local thread submission blocks rapid double-click / Enter spam.
+        for _ in 0..5 {
+            if guard
+                .try_begin(
+                    PendingSubmitKind::ExistingLocal {
+                        thread_id: "thr-1".into(),
+                    },
+                    t0,
+                )
+                .is_some()
+            {
+                dispatched_count += 1;
+            }
+        }
+        assert_eq!(dispatched_count, 1, "only 1 SubmitPrompt may be dispatched");
+        assert!(guard.is_submitting());
+
+        // Error for unrelated operation does NOT unlock.
+        assert!(guard.on_core_error("SaveDraft").is_none());
+        assert!(guard.is_submitting());
+
+        // Error for SubmitPrompt unlocks and allows subsequent submit.
+        assert!(guard.on_core_error("SubmitPrompt").is_none());
+        assert!(!guard.is_submitting());
+
+        // 2. Remote prompt submission locks and unlocks cleanly on RemotePromptSubmitted or Error.
+        assert!(
+            guard
+                .try_begin(
+                    PendingSubmitKind::Remote {
+                        host_id: "wb-remote-1".into(),
+                        thread_id: "rthr-1".into(),
+                        draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    },
+                    t0,
+                )
+                .is_some()
+        );
+        assert!(
+            guard
+                .try_begin(
+                    PendingSubmitKind::Remote {
+                        host_id: "wb-remote-1".into(),
+                        thread_id: "rthr-1".into(),
+                        draft_key: "remote::wb-remote-1::rthr-1".into(),
+                    },
+                    t0,
+                )
+                .is_none()
+        );
+        assert!(guard.on_remote_prompt_submitted(
+            "wb-remote-1",
+            "rthr-1",
+            "remote::wb-remote-1::rthr-1"
+        ));
+        assert!(!guard.is_submitting());
+
+        // 3. Timeout fallback clears a stuck submission guard cleanly.
+        assert!(
+            guard
+                .try_begin(
+                    PendingSubmitKind::ExistingLocal {
+                        thread_id: "thr-timeout".into(),
+                    },
+                    t0,
+                )
+                .is_some()
+        );
+        assert!(
+            guard
+                .expire_if_timed_out(t0 + Duration::from_secs(5), SUBMIT_GUARD_TIMEOUT)
+                .is_none()
+        );
+        assert!(
+            guard
+                .expire_if_timed_out(
+                    t0 + SUBMIT_GUARD_TIMEOUT + Duration::from_secs(1),
+                    SUBMIT_GUARD_TIMEOUT
+                )
+                .is_some()
+        );
+        assert!(!guard.is_submitting());
+    }
+
+    #[test]
+    fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
+        use workbench_core::model::{
+            HarnessKind, SequencedTranscriptItem, SubmitOrigin, ThreadReference, ThreadRunState,
+            ThreadSummary, TranscriptItem, TurnMetrics, WorkbenchStore,
+        };
+
+        // --- Part A: 0ms optimistic creation -> background Delegation/WatchWake arrival MUST NOT
+        //     unlock or hijack -> real User PromptSubmitted replaces placeholder in place ---
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.workspaces.push(workbench_core::model::WorkspaceProject {
+            id: "ws-main".into(),
+            name: "main-repo".into(),
+            path: r"D:\Projects\main-repo".into(),
+            short_badge: "MR".into(),
+            last_active_label: "刚刚".into(),
+        });
+        store.active_workspace_id = "ws-main".into();
+        store.selected_new_thread_harness = HarnessKind::Codex;
+
+        let chip_local = ThreadReference::local("thr-ref-1", "参考设计文档", HarnessKind::Pi);
+        let chip_remote =
+            ThreadReference::remote("wb-home-01", "rthr-8", "远端测试日志", HarnessKind::Codex);
+        store.set_draft_text(None, "实现工单 033 乐观新建".into());
+        store.attach_draft_reference(None, chip_local.clone());
+        let draft_before = store
+            .attach_draft_reference(None, chip_remote.clone())
+            .expect("attach second chip");
+
+        let mut guard = SubmitGuardState::default();
+        let temp_id = store
+            .begin_optimistic_new_thread(&draft_before.text, draft_before.references.clone())
+            .expect("create 0ms optimistic thread");
+        assert!(WorkbenchStore::is_optimistic_thread_id(&temp_id));
+        assert!(
+            guard
+                .try_begin(
+                    PendingSubmitKind::OptimisticNewLocal {
+                        temp_thread_id: temp_id.clone(),
+                        saved_draft_text: draft_before.text.clone(),
+                        saved_draft_references: draft_before.references.clone(),
+                    },
+                    Instant::now(),
+                )
+                .is_some()
+        );
+
+        // Immediately visible: 1 thread in store, selected, Running processing state, user bubble with 2 chips, empty draft cleared.
+        assert_eq!(store.threads.len(), 1);
+        assert_eq!(store.active_thread_id.as_deref(), Some(temp_id.as_str()));
+        assert!(store.draft_for(None).is_empty());
+        assert!(store.draft_references_for(None).is_empty());
+        let opt_thread = store.active_thread().expect("optimistic active thread");
+        assert!(matches!(
+            &opt_thread.state,
+            ThreadRunState::Running { action_summary } if action_summary.contains("正在创建会话")
+        ));
+        assert_eq!(opt_thread.transcript.len(), 1);
+        match &opt_thread.transcript[0] {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(content, "实现工单 033 乐观新建");
+                assert_eq!(references, &vec![chip_local.clone(), chip_remote.clone()]);
+            }
+            other => panic!("expected optimistic UserMessage, got {other:?}"),
+        }
+
+        // Background Delegation & WatchWake PromptSubmitted arrive while user's submit is in flight!
+        let bg_delegation = SubmitOrigin::Delegation {
+            request_id: "req-bg-1".into(),
+            parent_thread_id: "thr-parent".into(),
+        };
+        assert_eq!(
+            guard.on_prompt_submitted(&bg_delegation, "thr-bg-child", true),
+            None
+        );
+        assert!(
+            guard.is_submitting(),
+            "background Delegation MUST NOT unlock user's submit guard"
+        );
+        let bg_watch = SubmitOrigin::WatchWake {
+            watch_ids: vec!["watch-1".into()],
+        };
+        assert_eq!(
+            guard.on_prompt_submitted(&bg_watch, "thr-bg-watch", true),
+            None
+        );
+        assert!(
+            guard.is_submitting(),
+            "background WatchWake MUST NOT unlock user's submit guard"
+        );
+        // Applying background child to store must keep optimistic placeholder intact & active.
+        let bg_child_meta = ThreadSummary {
+            id: "thr-bg-child".into(),
+            workspace_id: "ws-main".into(),
+            title: "后台委派子任务".into(),
+            harness: HarnessKind::Pi,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Running {
+                action_summary: "后台委派执行中".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 900,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 1,
+            earliest_loaded_seq: None,
+            has_older_history: true,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: Some("thr-parent".into()),
+            delegation_request_id: Some("req-bg-1".into()),
+            delegation_phase: Some(DelegationPhase::Accepted),
+        };
+        store.apply_prompt_submitted(
+            bg_child_meta,
+            SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::user("msg-bg", "后台委派", "刚刚"),
+            },
+            true,
+            &bg_delegation,
+        );
+        assert_eq!(store.active_thread_id.as_deref(), Some(temp_id.as_str()));
+
+        // Now real User PromptSubmitted arrives: unlocks guard and replaces `temp_id` in place!
+        let user_origin = SubmitOrigin::user(None, draft_before.version);
+        let claimed_temp = guard
+            .on_prompt_submitted(&user_origin, "thr-real-033", true)
+            .expect("must claim optimistic temp_thread_id");
+        assert_eq!(claimed_temp, temp_id);
+        assert!(!guard.is_submitting());
+
+        let real_meta = ThreadSummary {
+            id: "thr-real-033".into(),
+            workspace_id: "ws-main".into(),
+            title: "实现工单 033 乐观新建".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: Some(store.selected_model_id.clone()),
+            thinking_level: Some(store.thinking_level),
+            state: ThreadRunState::Running {
+                action_summary: "已创建会话，准备派发给 Codex…".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1000,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 1,
+            earliest_loaded_seq: Some(1),
+            has_older_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+        };
+        let real_user_item = SequencedTranscriptItem {
+            item_seq: 1,
+            item: TranscriptItem::user_with_references(
+                "msg-real-1",
+                "实现工单 033 乐观新建",
+                "刚刚",
+                vec![chip_local.clone(), chip_remote.clone()],
+            ),
+        };
+        let outcome =
+            store.commit_optimistic_new_thread(&claimed_temp, real_meta, real_user_item, &user_origin);
+        assert!(outcome.switched_active_thread);
+        assert_eq!(store.active_thread_id.as_deref(), Some("thr-real-033"));
+        // Zero leftover optimistic placeholders, zero duplicate user threads, exactly 1 user message!
+        assert!(
+            !store
+                .threads
+                .iter()
+                .any(|t| WorkbenchStore::is_optimistic_thread_id(&t.id))
+        );
+        let user_threads: Vec<&ThreadSummary> = store
+            .threads
+            .iter()
+            .filter(|t| t.parent_thread_id.is_none())
+            .collect();
+        assert_eq!(user_threads.len(), 1);
+        assert_eq!(user_threads[0].id, "thr-real-033");
+        assert_eq!(user_threads[0].transcript.len(), 1);
+        match &user_threads[0].transcript[0] {
+            TranscriptItem::UserMessage {
+                id,
+                content,
+                references,
+                ..
+            } => {
+                assert_eq!(id, "msg-real-1");
+                assert_eq!(content, "实现工单 033 乐观新建");
+                assert_eq!(references, &vec![chip_local.clone(), chip_remote.clone()]);
+            }
+            other => panic!("expected real UserMessage, got {other:?}"),
+        }
+
+        // --- Part B: SubmitPrompt failure gracefully rolls back optimistic placeholder and
+        //     restores exact draft text & attached reference chips ---
+        store.start_new_thread(None);
+        store.set_draft_text(None, "失败后需要完整恢复的草稿正文".into());
+        store.attach_draft_reference(None, chip_local.clone());
+        let draft_fail = store
+            .attach_draft_reference(None, chip_remote.clone())
+            .expect("attach ref for rollback test");
+        let temp_fail_id = store
+            .begin_optimistic_new_thread(&draft_fail.text, draft_fail.references.clone())
+            .expect("optimistic thread for rollback");
+        assert!(
+            guard
+                .try_begin(
+                    PendingSubmitKind::OptimisticNewLocal {
+                        temp_thread_id: temp_fail_id.clone(),
+                        saved_draft_text: draft_fail.text.clone(),
+                        saved_draft_references: draft_fail.references.clone(),
+                    },
+                    Instant::now(),
+                )
+                .is_some()
+        );
+        assert_eq!(store.active_thread_id.as_deref(), Some(temp_fail_id.as_str()));
+        assert!(store.draft_for(None).is_empty());
+
+        let (rollback_tid, restored_text, restored_refs) = guard
+            .on_core_error("SubmitPrompt")
+            .expect("SubmitPrompt error must yield rollback payload");
+        assert_eq!(rollback_tid, temp_fail_id);
+        assert!(!guard.is_submitting());
+
+        let switched_back =
+            store.rollback_optimistic_new_thread(&rollback_tid, restored_text, restored_refs);
+        assert!(switched_back);
+        assert!(store.active_thread_id.is_none());
+        assert!(!store.threads.iter().any(|t| t.id == temp_fail_id));
+        assert_eq!(store.draft_for(None), "失败后需要完整恢复的草稿正文");
+        assert_eq!(
+            store.draft_references_for(None),
+            &[chip_local, chip_remote]
+        );
     }
 }
