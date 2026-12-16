@@ -108,9 +108,10 @@ impl CoreWorker {
         let now = unix_epoch_ms();
         let cwd = self
             .db
-            .get_project_path(&thread.workspace_id)
+            .get_thread_working_dir(&thread.id)
             .ok()
-            .flatten();
+            .flatten()
+            .or_else(|| self.db.get_project_path(&thread.workspace_id).ok().flatten());
         let requested_model = model_id.or_else(|| thread.model_id.clone());
         let effective_thinking = thinking_level.or(thread.thinking_level);
         let (effective_model, effort) = match validate_codex_model_and_effort(

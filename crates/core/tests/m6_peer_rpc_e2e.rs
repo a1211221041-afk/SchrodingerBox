@@ -1049,6 +1049,8 @@ fn disconnect_reconcile_prevents_duplicate_rerun_and_marks_unknown_dispatch_and_
                 references: Vec::new(),
                 watch: false,
                 watch_timeout_ms: None,
+                worktree_branch: None,
+                worktree_base_ref: None,
             })
             .await
             .expect_err("same request_id with different payload must return 409");

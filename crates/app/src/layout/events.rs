@@ -500,6 +500,18 @@ impl WorkbenchShell {
                 )));
                 true
             }
+            CoreEvent::ProjectWorktreePolicyUpdated { project, projects } => {
+                self.store.workspaces = projects;
+                self.store.upsert_workspace_project(project);
+                true
+            }
+            CoreEvent::ThreadWorktreeUpdated {
+                thread_id,
+                worktree,
+            } => {
+                self.store.set_thread_worktree(thread_id, worktree);
+                true
+            }
             CoreEvent::SharedWorkspaceUpdated {
                 workspace,
                 workspaces,

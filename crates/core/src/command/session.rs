@@ -429,6 +429,92 @@ impl CoreWorker {
         };
         let (model_id, thinking_level) = parse_delegate_model_and_thinking(arguments)
             .unwrap_or((None, None));
+        let worktree_spec = match parse_delegate_worktree_spec(arguments) {
+            Ok(spec) => spec,
+            Err(err) => {
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&err.to_string()),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": err.status_code(),
+                    "error": err.error_code(),
+                    "message": err.to_string(),
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+        };
+
+        let provisioned_worktree = if let Some(ref spec) = worktree_spec {
+            if let Err(err) = ensure_worktree_allowed(&self.db, &workspace_id) {
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&err.to_string()),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": err.status_code(),
+                    "error": err.error_code(),
+                    "message": err.to_string(),
+                    "caller_thread_id": caller.thread_id,
+                    "workspace_id": workspace_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
+            let Some(project_path) = self.db.get_project_path(&workspace_id).ok().flatten() else {
+                let msg = format!("workspace '{workspace_id}' path not found for worktree provisioning");
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&msg),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": 404,
+                    "error": "workspace_not_found",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "delegation_id": delegation_id,
+                }));
+            };
+            match provision_managed_worktree(std::path::Path::new(&project_path), spec) {
+                Ok(wt) => Some(wt),
+                Err(err) => {
+                    let _ = mark_terminal(
+                        &mut self.db,
+                        &delegation_id,
+                        DelegationPhase::Failed,
+                        None,
+                        Some(&err.to_string()),
+                        now,
+                    );
+                    return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                        "ok": false,
+                        "status_code": err.status_code(),
+                        "error": err.error_code(),
+                        "message": err.to_string(),
+                        "caller_thread_id": caller.thread_id,
+                        "workspace_id": workspace_id,
+                        "delegation_id": delegation_id,
+                    }));
+                }
+            }
+        } else {
+            None
+        };
 
         let origin = SubmitOrigin::Delegation {
             request_id: delegation_id.clone(),
@@ -446,6 +532,20 @@ impl CoreWorker {
         ) else {
             return resp;
         };
+
+        if let Some(ref wt) = provisioned_worktree {
+            let _ = self.db.set_thread_worktree(
+                &child_thread.id,
+                &wt.path,
+                &wt.branch,
+                wt.base_ref.as_deref(),
+                now,
+            );
+            let _ = set_delegation_worktree_path(&mut self.db, &delegation_id, &wt.path, now);
+            body["worktree_path"] = serde_json::json!(wt.path);
+            body["worktree_branch"] = serde_json::json!(wt.branch);
+            body["worktree_base_ref"] = serde_json::json!(wt.base_ref);
+        }
 
         if let Ok(dispatched) = mark_dispatching(
             &mut self.db,
@@ -466,6 +566,12 @@ impl CoreWorker {
             created_new_thread,
             origin,
         });
+        if let Some(ref wt) = provisioned_worktree {
+            self.emit(CoreEvent::ThreadWorktreeUpdated {
+                thread_id: child_thread.id.clone(),
+                worktree: wt.to_thread_info(),
+            });
+        }
 
         // M5-02: Register durable watch BEFORE dispatching child prompt so instant completions
         // never race ahead of watch arming; watch failure never invalidates the delegation.
@@ -749,6 +855,7 @@ impl CoreWorker {
                         );
                     }
                     let (parent_thread_id, delegation_request_id) = self.thread_lineage(&meta.id);
+                    let worktree = self.db.get_thread_worktree(&meta.id).ok().flatten();
                     let delegations = list_delegations(
                         &self.db,
                         &DelegationListFilter {
@@ -770,6 +877,7 @@ impl CoreWorker {
                             "harness": meta.harness.code(),
                             "parent_thread_id": parent_thread_id,
                             "delegation_request_id": delegation_request_id,
+                            "worktree": worktree,
                             "state": meta.state,
                             "updated_at_ms": meta.updated_at_ms,
                         },

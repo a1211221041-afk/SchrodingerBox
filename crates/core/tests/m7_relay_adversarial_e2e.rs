@@ -1036,6 +1036,8 @@ fn malicious_tampering_and_mitm_cert_substitution_relay_are_immediately_rejected
                 references: Vec::new(),
                 watch: false,
                 watch_timeout_ms: None,
+                worktree_branch: None,
+                worktree_base_ref: None,
             })
             .await;
 
@@ -1806,6 +1808,8 @@ fn dual_symmetric_nat_relay_only_full_bidirectional_closure_and_direct_fallback(
                 target_host_id: Some(host_b.host_id.clone()),
                 workspace_id: "sws-nat-b".into(),
                 harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
             },
             now,
         )
@@ -1822,6 +1826,8 @@ fn dual_symmetric_nat_relay_only_full_bidirectional_closure_and_direct_fallback(
                 target_host_id: Some(host_b.host_id.clone()),
                 workspace_id: "sws-nat-b".into(),
                 harness: HarnessKind::Codex,
+                worktree_branch: None,
+                worktree_base_ref: None,
             },
             now + 2,
         )

@@ -64,6 +64,7 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         drafts: BTreeMap::new(),
         draft_payloads: BTreeMap::new(),
         native_session_files: BTreeMap::new(),
+        thread_worktrees: BTreeMap::new(),
         background_host_mode: true,
         local_host_identity: None,
         paired_peers: Vec::new(),
@@ -629,6 +630,8 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
         path: r"D:\Projects\main-repo".into(),
         short_badge: "MR".into(),
         last_active_label: "刚刚".into(),
+        worktree_policy: workbench_core::model::WorktreePolicy::Allow,
+        is_unity_project: false,
     });
     store.active_workspace_id = "ws-main".into();
     store.selected_new_thread_harness = HarnessKind::Codex;

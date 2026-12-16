@@ -328,6 +328,19 @@ impl WorkbenchShell {
         }
     }
 
+    pub fn set_project_worktree_policy(
+        &mut self,
+        project_id: String,
+        policy: workbench_core::model::WorktreePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.set_workspace_worktree_policy(&project_id, policy);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetProjectWorktreePolicy { project_id, policy });
+        }
+        cx.notify();
+    }
+
     pub fn prompt_open_local_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,

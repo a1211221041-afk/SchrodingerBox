@@ -109,6 +109,70 @@ impl SidebarNavTab {
     }
 }
 
+/// Project-level policy governing managed Git worktree creation for delegated sub-sessions (`V3-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreePolicy {
+    /// Allow `--worktree` on demand (default for ordinary repositories).
+    #[default]
+    Allow,
+    /// Prefer worktree isolation for parallel sub-sessions.
+    Prefer,
+    /// Hard-forbid `--worktree` across local, CLI, Codex dynamicTools, and remote Peer RPC.
+    Forbid,
+}
+
+impl WorktreePolicy {
+    pub const fn all() -> [Self; 3] {
+        [Self::Allow, Self::Prefer, Self::Forbid]
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Prefer => "prefer",
+            Self::Forbid => "forbid",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "allow" => Some(Self::Allow),
+            "prefer" => Some(Self::Prefer),
+            "forbid" => Some(Self::Forbid),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Allow => "允许按需",
+            Self::Prefer => "默认启用",
+            Self::Forbid => "禁止",
+        }
+    }
+}
+
+/// Detects whether `path` is a Unity project root (contains both `Assets/` directory and
+/// `ProjectSettings/ProjectVersion.txt` file) (`V3-07`).
+pub fn detect_unity_project(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let root = std::path::Path::new(trimmed);
+    root.join("Assets").is_dir() && root.join("ProjectSettings").join("ProjectVersion.txt").is_file()
+}
+
+/// Managed Git worktree metadata bound to a thread (`Schema v9`, `V3-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadWorktreeInfo {
+    pub path: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+}
+
 /// A local directory workspace grouping related threads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProject {
@@ -117,6 +181,10 @@ pub struct WorkspaceProject {
     pub path: String,
     pub short_badge: String,
     pub last_active_label: String,
+    #[serde(default)]
+    pub worktree_policy: WorktreePolicy,
+    #[serde(default)]
+    pub is_unity_project: bool,
 }
 
 /// Normalizes a local workspace directory path while preserving drive roots such as `C:\`.
@@ -150,12 +218,16 @@ impl WorkspaceProject {
             .map(|c| c.to_ascii_uppercase().to_string())
             .unwrap_or_else(|| "W".to_string());
 
+        let is_unity_project = detect_unity_project(&normalized);
+
         Self {
             id: id.into(),
             name,
             path: normalized,
             short_badge,
             last_active_label: "刚刚".to_string(),
+            worktree_policy: WorktreePolicy::Allow,
+            is_unity_project,
         }
     }
 }
@@ -267,6 +339,9 @@ pub struct InitialStoreSnapshot {
     pub draft_payloads: BTreeMap<Option<String>, DraftPayload>,
     #[serde(default)]
     pub native_session_files: BTreeMap<String, String>,
+    /// Managed Git worktree bindings persisted on `threads` (`Schema v9`, `V3-07`).
+    #[serde(default)]
+    pub thread_worktrees: BTreeMap<String, ThreadWorktreeInfo>,
     /// Persisted user preference for optional close-to-tray background host mode (`M5-04`).
     #[serde(default)]
     pub background_host_mode: bool,
@@ -1197,6 +1272,8 @@ pub struct WorkbenchStore {
     pub harness_thinking_levels: BTreeMap<HarnessKind, Vec<ThinkingLevel>>,
     /// Persisted native session file paths keyed by local thread ID (Pi JSONL v3 `sessionFile`).
     pub native_session_files: BTreeMap<String, String>,
+    /// Persisted managed Git worktree metadata keyed by local thread ID (`Schema v9`, `V3-07`).
+    pub thread_worktrees: BTreeMap<String, ThreadWorktreeInfo>,
     /// When `true`, switching threads automatically evicts non-active transcript/Diff view caches
     /// and relies on `CoreRuntime` + SQLite to load tail pages on demand.
     pub persistence_backed: bool,
@@ -1250,6 +1327,8 @@ impl WorkbenchStore {
             path: r"D:\WorkSpace\Everything\gpui-harness-workbench".into(),
             short_badge: "G".into(),
             last_active_label: "刚刚".into(),
+            worktree_policy: WorktreePolicy::Allow,
+            is_unity_project: false,
         }];
         Self {
             active_workspace_id: "ws-workbench".into(),
@@ -1269,6 +1348,7 @@ impl WorkbenchStore {
             selected_new_thread_harness: HarnessKind::Codex,
             harness_thinking_levels: BTreeMap::new(),
             native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             search_page: 0,
@@ -1320,6 +1400,7 @@ impl WorkbenchStore {
             selected_new_thread_harness: HarnessKind::Codex,
             harness_thinking_levels: BTreeMap::new(),
             native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
             search_page: 0,
@@ -1357,6 +1438,8 @@ impl WorkbenchStore {
                 path: r"D:\WorkSpace\Everything\gpui-harness-workbench".into(),
                 short_badge: "G".into(),
                 last_active_label: "刚刚".into(),
+                worktree_policy: WorktreePolicy::Allow,
+                is_unity_project: false,
             },
             WorkspaceProject {
                 id: "ws-codex-lab".into(),
@@ -1364,6 +1447,8 @@ impl WorkbenchStore {
                 path: r"D:\WorkSpace\Everything\codex-protocol-lab".into(),
                 short_badge: "C".into(),
                 last_active_label: "14 分钟前".into(),
+                worktree_policy: WorktreePolicy::Allow,
+                is_unity_project: false,
             },
             WorkspaceProject {
                 id: "ws-ime-sandbox".into(),
@@ -1371,6 +1456,8 @@ impl WorkbenchStore {
                 path: r"D:\WorkSpace\Everything\windows-ime-sandbox".into(),
                 short_badge: "W".into(),
                 last_active_label: "2 小时前".into(),
+                worktree_policy: WorktreePolicy::Allow,
+                is_unity_project: false,
             },
         ];
 
@@ -1967,6 +2054,7 @@ impl WorkbenchStore {
             selected_new_thread_harness: HarnessKind::Codex,
             harness_thinking_levels: BTreeMap::new(),
             native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             search_page: 0,
@@ -2065,6 +2153,39 @@ impl WorkbenchStore {
     /// Returns the persisted native session file path (e.g. Pi JSONL v3 `.jsonl`) for `thread_id`.
     pub fn native_session_file_for(&self, thread_id: &str) -> Option<&str> {
         self.native_session_files.get(thread_id).map(String::as_str)
+    }
+
+    /// Returns the persisted managed Git worktree metadata bound to `thread_id`, if any (`V3-07`).
+    pub fn thread_worktree_for(&self, thread_id: &str) -> Option<&ThreadWorktreeInfo> {
+        self.thread_worktrees.get(thread_id)
+    }
+
+    /// Records or updates the managed Git worktree binding for `thread_id` (`V3-07`).
+    pub fn set_thread_worktree(&mut self, thread_id: impl Into<String>, info: ThreadWorktreeInfo) {
+        self.thread_worktrees.insert(thread_id.into(), info);
+    }
+
+    /// Updates a workspace's `worktree_policy` in memory (`V3-07`).
+    pub fn set_workspace_worktree_policy(
+        &mut self,
+        project_id: &str,
+        policy: WorktreePolicy,
+    ) -> bool {
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == project_id) {
+            ws.worktree_policy = policy;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replaces or upserts an updated [`WorkspaceProject`] from `CoreRuntime` (`V3-07`).
+    pub fn upsert_workspace_project(&mut self, project: WorkspaceProject) {
+        if let Some(existing) = self.workspaces.iter_mut().find(|w| w.id == project.id) {
+            *existing = project;
+        } else {
+            self.workspaces.insert(0, project);
+        }
     }
 
     /// Selects the target Harness for new threads created from the empty state and aligns
@@ -2606,6 +2727,7 @@ impl WorkbenchStore {
         }
         self.hydrate_drafts_from_snapshot(&snapshot.drafts, &snapshot.draft_payloads);
         self.native_session_files = snapshot.native_session_files;
+        self.thread_worktrees = snapshot.thread_worktrees;
         self.background_host_mode = snapshot.background_host_mode;
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;

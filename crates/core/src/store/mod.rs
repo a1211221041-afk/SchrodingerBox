@@ -26,9 +26,10 @@ use crate::model::{
     InteractionPayload, InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
     PayloadSliceRange, PendingInteractionRef, SequencedTranscriptItem, StopTurnOutcome,
     SubmitOrigin, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary,
-    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
-    WorkspaceProject, decode_draft_attachments_json, encode_draft_attachments_json,
-    is_draft_attachments_json_empty, snap_to_char_boundary,
+    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, decode_draft_attachments_json,
+    detect_unity_project, encode_draft_attachments_json, is_draft_attachments_json_empty,
+    snap_to_char_boundary,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -418,19 +419,21 @@ impl WorkbenchDb {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms, worktree_policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 path = excluded.path,
                 short_badge = excluded.short_badge,
-                last_active_at_ms = excluded.last_active_at_ms",
+                last_active_at_ms = excluded.last_active_at_ms,
+                worktree_policy = excluded.worktree_policy",
             params![
                 project.id,
                 project.name,
                 project.path,
                 project.short_badge,
-                now_ms
+                now_ms,
+                project.worktree_policy.code(),
             ],
         )?;
         Ok(())
@@ -450,28 +453,39 @@ impl WorkbenchDb {
             ));
         }
 
-        let existing: Option<(String, String, String, String)> = self
+        let existing: Option<(String, String, String, String, String)> = self
             .conn
             .query_row(
-                "SELECT id, name, path, short_badge
+                "SELECT id, name, path, short_badge, worktree_policy
                  FROM projects
                  WHERE path = ?1 COLLATE NOCASE",
                 params![normalized],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
 
-        if let Some((id, name, path, short_badge)) = existing {
+        if let Some((id, name, path, short_badge, policy_code)) = existing {
             self.conn.execute(
                 "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
                 params![now_ms, id],
             )?;
+            let is_unity_project = detect_unity_project(&path);
             return Ok(WorkspaceProject {
                 id,
                 name,
                 path,
                 short_badge,
                 last_active_label: "刚刚".to_string(),
+                worktree_policy: WorktreePolicy::from_code(&policy_code).unwrap_or_default(),
+                is_unity_project,
             });
         }
 
@@ -502,21 +516,95 @@ impl WorkbenchDb {
             .map_err(StoreError::from)
     }
 
+    /// Fetches a persisted project record by `project_id`, refreshing `is_unity_project` (`V3-07`).
+    pub fn get_project(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<WorkspaceProject>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, path, short_badge, last_active_at_ms, worktree_policy
+                 FROM projects
+                 WHERE id = ?1",
+                params![project_id],
+                |row| {
+                    let path: String = row.get(2)?;
+                    let last_active_at_ms: i64 = row.get(4)?;
+                    let policy_code: String = row.get(5)?;
+                    let is_unity_project = detect_unity_project(&path);
+                    Ok(WorkspaceProject {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        path,
+                        short_badge: row.get(3)?,
+                        last_active_label: format_relative_time_label(last_active_at_ms, now_ms),
+                        worktree_policy: WorktreePolicy::from_code(&policy_code)
+                            .unwrap_or_default(),
+                        is_unity_project,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Reads the persisted [`WorktreePolicy`] for `project_id` (`Schema v9`, `V3-07`).
+    pub fn get_project_worktree_policy(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<WorktreePolicy>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT worktree_policy FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(|code| WorktreePolicy::from_code(&code).unwrap_or_default()))
+    }
+
+    /// Persists a project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`).
+    pub fn set_project_worktree_policy(
+        &mut self,
+        project_id: &str,
+        policy: WorktreePolicy,
+        now_ms: i64,
+    ) -> Result<WorkspaceProject, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE projects SET worktree_policy = ?1 WHERE id = ?2",
+            params![policy.code(), project_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "project '{project_id}' not found"
+            )));
+        }
+        self.get_project(project_id, now_ms)?
+            .ok_or_else(|| StoreError::NotFound(format!("project '{project_id}' not found")))
+    }
+
     /// Lists all persisted local workspace projects ordered by most recently active first.
     pub fn list_projects(&self, now_ms: i64) -> Result<Vec<WorkspaceProject>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, short_badge, last_active_at_ms
+            "SELECT id, name, path, short_badge, last_active_at_ms, worktree_policy
              FROM projects
              ORDER BY last_active_at_ms DESC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let path: String = row.get(2)?;
             let last_active_at_ms: i64 = row.get(4)?;
+            let policy_code: String = row.get(5)?;
+            let is_unity_project = detect_unity_project(&path);
             Ok(WorkspaceProject {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                path: row.get(2)?,
+                path,
                 short_badge: row.get(3)?,
                 last_active_label: format_relative_time_label(last_active_at_ms, now_ms),
+                worktree_policy: WorktreePolicy::from_code(&policy_code).unwrap_or_default(),
+                is_unity_project,
             })
         })?;
         let mut projects = Vec::new();
@@ -923,6 +1011,130 @@ impl WorkbenchDb {
             out.insert(id, path);
         }
         Ok(out)
+    }
+
+    /// Persists managed Git worktree metadata (`worktree_path`, `worktree_branch`,
+    /// `worktree_base_ref`) on an existing thread (`Schema v9`, `V3-07`).
+    pub fn set_thread_worktree(
+        &mut self,
+        thread_id: &str,
+        worktree_path: &str,
+        worktree_branch: &str,
+        worktree_base_ref: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let path = worktree_path.trim();
+        let branch = worktree_branch.trim();
+        if path.is_empty() || branch.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "worktree_path and worktree_branch must not be empty".into(),
+            ));
+        }
+        let base_ref = worktree_base_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET worktree_path = ?1,
+                 worktree_branch = ?2,
+                 worktree_base_ref = ?3,
+                 updated_at_ms = MAX(updated_at_ms, ?4)
+             WHERE id = ?5",
+            params![path, branch, base_ref, now_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Reads the persisted managed Git worktree metadata bound to `thread_id`, if any (`V3-07`).
+    pub fn get_thread_worktree(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<ThreadWorktreeInfo>, StoreError> {
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT worktree_path, worktree_branch, worktree_base_ref
+                 FROM threads
+                 WHERE id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((path, branch, base_ref)) = row else {
+            return Ok(None);
+        };
+        let path = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let branch = branch
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let base_ref = base_ref
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match (path, branch) {
+            (Some(path), Some(branch)) => Ok(Some(ThreadWorktreeInfo {
+                path,
+                branch,
+                base_ref,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Lists all persisted `(thread_id -> ThreadWorktreeInfo)` bindings in SQLite (`V3-07`).
+    pub fn list_thread_worktrees(
+        &self,
+    ) -> Result<BTreeMap<String, ThreadWorktreeInfo>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, worktree_path, worktree_branch, worktree_base_ref
+             FROM threads
+             WHERE worktree_path IS NOT NULL AND TRIM(worktree_path) != ''
+               AND worktree_branch IS NOT NULL AND TRIM(worktree_branch) != ''",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let path: String = row.get(1)?;
+            let branch: String = row.get(2)?;
+            let base_ref: Option<String> = row
+                .get::<_, Option<String>>(3)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok((
+                id,
+                ThreadWorktreeInfo {
+                    path,
+                    branch,
+                    base_ref,
+                },
+            ))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, info) = row?;
+            out.insert(id, info);
+        }
+        Ok(out)
+    }
+
+    /// Resolves the effective working directory (`cwd`) for `thread_id`: returns its bound
+    /// `threads.worktree_path` when present, otherwise falls back to its project's root `path` (`V3-07`).
+    pub fn get_thread_working_dir(&self, thread_id: &str) -> Result<Option<String>, StoreError> {
+        let row: Option<(Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT t.worktree_path, p.path
+                 FROM threads t
+                 INNER JOIN projects p ON p.id = t.project_id
+                 WHERE t.id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(wt_path, proj_path)| {
+            wt_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(proj_path)
+        }))
     }
 
     /// Updates a thread's run state and turn metrics in SQLite, returning the refreshed metadata.
@@ -2812,6 +3024,7 @@ impl WorkbenchDb {
             .map(|(k, v)| (k.clone(), v.text.clone()))
             .collect();
         let native_session_files = self.list_thread_native_session_files()?;
+        let thread_worktrees = self.list_thread_worktrees()?;
         let background_host_mode = self.get_background_host_mode()?;
         let peer_relay_url = self.get_peer_relay_url()?;
         let paired_peers = self.list_paired_peers(true)?;
@@ -2822,6 +3035,7 @@ impl WorkbenchDb {
             drafts,
             draft_payloads,
             native_session_files,
+            thread_worktrees,
             background_host_mode,
             local_host_identity: None,
             paired_peers,
@@ -4744,6 +4958,8 @@ mod tests {
                 target_host_id: None,
                 workspace_id: ws.id.clone(),
                 harness: HarnessKind::Pi,
+                worktree_branch: None,
+                worktree_base_ref: None,
             },
             t0 + 40,
         )
@@ -5476,11 +5692,11 @@ mod tests {
             .unwrap();
         }
 
-        // Open DB -> auto-upgrades v7 -> v8, preserving all legacy payload_blobs losslessly.
+        // Open DB -> auto-upgrades v7 -> latest schema, preserving all legacy payload_blobs losslessly.
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v7 to v8");
-            assert_eq!(db.schema_version(), 8);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 8);
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v7 to latest");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 8);
 
             // Inspect SQLite table metadata to confirm composite PRIMARY KEY (thread_id, item_id).
             let pk_cols: Vec<(String, i64)> = {
@@ -5572,8 +5788,9 @@ mod tests {
 
         // Cold reopen verifies migration idempotency and durability.
         {
-            let db = WorkbenchDb::open(&db_path).expect("reopen v8 db");
-            assert_eq!(db.schema_version(), 8);
+            let db = WorkbenchDb::open(&db_path).expect("reopen upgraded db");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 8);
             let total_rows: i64 = db
                 .conn()
                 .query_row("SELECT COUNT(*) FROM payload_blobs", [], |r| r.get(0))
@@ -5889,10 +6106,10 @@ mod tests {
         use crate::delegation::{VerifiedToolCaller, execute_dynamic_tool_call};
 
         let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
-        assert_eq!(
-            db.schema_version(),
-            8,
-            "V3-11 must reuse SQLite schema v8 without bumping schema version"
+        assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+        assert!(
+            db.schema_version() >= 8,
+            "V3-11 draft annotations require SQLite schema >= v8"
         );
 
         let t0 = 1_700_000_200_000_i64;
@@ -6050,5 +6267,197 @@ mod tests {
             }
             other => panic!("expected UserMessage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn v3_07_schema_v8_to_v9_migration_preserves_data_and_defaults_worktree_policy() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-v8-to-v9-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy-v8.sqlite");
+        let t0 = 1_765_000_000_000_i64;
+
+        // Seed an authentic Schema v8 database (without v9 worktree columns).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1765000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1765000000100);
+                 INSERT INTO schema_migrations VALUES (3, '003_native_session_file', 1765000000200);
+                 INSERT INTO schema_migrations VALUES (4, '004_delegation_state_machine_and_lineage', 1765000000300);
+                 INSERT INTO schema_migrations VALUES (5, '005_delegation_watches', 1765000000400);
+                 INSERT INTO schema_migrations VALUES (6, '006_app_preferences', 1765000000500);
+                 INSERT INTO schema_migrations VALUES (7, '007_paired_peers_and_shared_workspaces', 1765000000600);
+                 INSERT INTO schema_migrations VALUES (8, '008_payload_blobs_composite_pk', 1765000000700);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0,
+                    native_session_file TEXT,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    delegation_request_id TEXT
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (
+                    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    item_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL,
+                    byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (thread_id, item_id)
+                 );
+                 CREATE INDEX idx_payload_blobs_thread ON payload_blobs (thread_id);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, references_json TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE delegation_requests (
+                    id TEXT PRIMARY KEY, caller_principal TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                    parent_thread_id TEXT, child_thread_id TEXT, target_host_id TEXT, workspace_id TEXT NOT NULL,
+                    harness TEXT NOT NULL, phase TEXT NOT NULL, native_acceptance_json TEXT, result_cursor_seq INTEGER,
+                    error_message TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (caller_principal, request_id)
+                 );
+                 CREATE TABLE delegation_watches (
+                    id TEXT PRIMARY KEY, delegation_request_id TEXT, target_thread_id TEXT NOT NULL, target_host_id TEXT,
+                    notify_thread_id TEXT NOT NULL, state TEXT NOT NULL, terminal_outcome TEXT, result_cursor_seq INTEGER,
+                    failure_reason TEXT, delivery_acceptance_json TEXT, created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, delivered_at_ms INTEGER
+                 );
+                 CREATE TABLE app_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE paired_peers (host_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, cert_sha256 TEXT NOT NULL UNIQUE, endpoints_json TEXT NOT NULL, relay_url TEXT, paired_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE shared_workspaces (shared_workspace_id TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO projects VALUES ('ws-v8', 'v8-repo', 'D:\\v8-repo', 'V', 1765000000000);
+                 INSERT INTO threads VALUES ('thr-v8-1', 'ws-v8', 'v8历史会话', 'codex', 'nat-8', NULL, NULL, 'completed', NULL, '[]', 0, NULL, NULL, NULL, 1765000000000, 1765000000000, '[]', 0, NULL, NULL, NULL);
+                 INSERT INTO delegation_requests VALUES ('del-v8-1', 'codex:thr-v8-1', 'req-v8-1', 'hash-v8-1', 'thr-v8-1', NULL, NULL, 'ws-v8', 'codex', 'succeeded', NULL, NULL, NULL, 1765000000000, 1765000000000);",
+            )
+            .unwrap();
+        }
+
+        // Open -> smoothly migrates v8 -> v9 losslessly.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("migrate v8 -> v9");
+            assert_eq!(db.schema_version(), 9);
+            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 9);
+
+            // Legacy project defaults to `allow` and preserves all fields.
+            let proj = db.get_project("ws-v8", t0 + 10).unwrap().expect("legacy project");
+            assert_eq!(proj.worktree_policy, WorktreePolicy::Allow);
+            assert_eq!(db.get_project_worktree_policy("ws-v8").unwrap(), Some(WorktreePolicy::Allow));
+
+            // Legacy thread and delegation preserved losslessly with None worktree fields.
+            let thr = db.get_thread_metadata("thr-v8-1", t0 + 10).unwrap().expect("legacy thread");
+            assert_eq!(thr.title, "v8历史会话");
+            assert_eq!(db.get_thread_worktree("thr-v8-1").unwrap(), None);
+            assert_eq!(
+                db.get_thread_working_dir("thr-v8-1").unwrap().as_deref(),
+                Some(r"D:\v8-repo")
+            );
+            let del = crate::delegation::get_delegation(&db, "del-v8-1")
+                .unwrap()
+                .expect("legacy delegation");
+            assert_eq!(del.worktree_branch, None);
+            assert_eq!(del.worktree_base_ref, None);
+            assert_eq!(del.worktree_path, None);
+
+            // Persist all 3 worktree policies and bind thread worktree metadata.
+            for policy in [WorktreePolicy::Prefer, WorktreePolicy::Forbid, WorktreePolicy::Allow] {
+                let updated = db
+                    .set_project_worktree_policy("ws-v8", policy, t0 + 20)
+                    .expect("update worktree_policy");
+                assert_eq!(updated.worktree_policy, policy);
+                assert_eq!(db.get_project_worktree_policy("ws-v8").unwrap(), Some(policy));
+            }
+            assert!(
+                db.set_thread_worktree(
+                    "thr-v8-1",
+                    r"D:\v8-repo.worktrees\feat-a",
+                    "feat-a",
+                    Some("main"),
+                    t0 + 30,
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                db.get_thread_working_dir("thr-v8-1").unwrap().as_deref(),
+                Some(r"D:\v8-repo.worktrees\feat-a")
+            );
+        }
+
+        // Re-open -> idempotent migration & persisted v9 data survive restart.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen v9");
+            assert_eq!(db.schema_version(), 9);
+            let snap = db.load_initial_snapshot(20, t0 + 100).unwrap();
+            let wt = snap
+                .thread_worktrees
+                .get("thr-v8-1")
+                .expect("snapshot restores thread worktree");
+            assert_eq!(wt.branch, "feat-a");
+            assert_eq!(wt.base_ref.as_deref(), Some("main"));
+            assert_eq!(wt.path, r"D:\v8-repo.worktrees\feat-a");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_07_detect_unity_project_requires_assets_dir_and_project_version_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-unity-detect-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let unity_dir = dir.join("my-unity-game");
+        let assets_only = dir.join("assets-only");
+        let settings_only = dir.join("settings-only");
+        let ordinary_dir = dir.join("ordinary-rust-app");
+
+        std::fs::create_dir_all(unity_dir.join("Assets")).unwrap();
+        std::fs::create_dir_all(unity_dir.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            unity_dir.join("ProjectSettings").join("ProjectVersion.txt"),
+            "m_EditorVersion: 2022.3.42f1\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(assets_only.join("Assets")).unwrap();
+        std::fs::create_dir_all(settings_only.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            settings_only.join("ProjectSettings").join("ProjectVersion.txt"),
+            "m_EditorVersion: 2022.3.42f1\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&ordinary_dir).unwrap();
+
+        assert!(detect_unity_project(&unity_dir.to_string_lossy()));
+        assert!(!detect_unity_project(&assets_only.to_string_lossy()));
+        assert!(!detect_unity_project(&settings_only.to_string_lossy()));
+        assert!(!detect_unity_project(&ordinary_dir.to_string_lossy()));
+
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_765_100_000_000_i64;
+        let p_unity = db
+            .open_or_create_project(&unity_dir.to_string_lossy(), t0)
+            .unwrap();
+        let p_ordinary = db
+            .open_or_create_project(&ordinary_dir.to_string_lossy(), t0 + 1)
+            .unwrap();
+        assert!(p_unity.is_unity_project);
+        assert_eq!(p_unity.worktree_policy, WorktreePolicy::Allow);
+        assert!(!p_ordinary.is_unity_project);
+
+        let updated = db
+            .set_project_worktree_policy(&p_unity.id, WorktreePolicy::Forbid, t0 + 2)
+            .unwrap();
+        assert!(updated.is_unity_project);
+        assert_eq!(updated.worktree_policy, WorktreePolicy::Forbid);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

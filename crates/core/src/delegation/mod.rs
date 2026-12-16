@@ -19,6 +19,7 @@
 //!     operator confirmation and a brand-new `request_id`.
 
 pub mod tools;
+pub mod worktree;
 
 use std::fmt;
 
@@ -28,6 +29,11 @@ pub use tools::{
     VerifiedToolCaller, execute_dynamic_tool_call, format_prompt_with_thread_references,
     parse_delegate_model_and_thinking, parse_delegate_watch_option, parse_thread_read_pin_args,
     parse_thread_reference_target, resolve_thread_target_with_optional_host,
+};
+pub use worktree::{
+    ProvisionedWorktree, WORKTREE_FORBIDDEN_ERROR_CODE, WorktreeError, WorktreeSpec,
+    ensure_worktree_allowed, managed_worktrees_root, parse_delegate_worktree_spec,
+    provision_managed_worktree, validate_git_ref_arg, validate_worktree_spec_parts,
 };
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -215,7 +221,7 @@ impl NativeAcceptanceEvidence {
     }
 }
 
-/// Persisted row from SQLite `delegation_requests` (Schema v4).
+/// Persisted row from SQLite `delegation_requests` (Schema v4 / v9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationRecord {
     pub id: String,
@@ -231,6 +237,12 @@ pub struct DelegationRecord {
     pub native_acceptance: Option<NativeAcceptanceEvidence>,
     pub result_cursor_seq: Option<i64>,
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -245,6 +257,10 @@ pub struct RegisterDelegationRequest {
     pub target_host_id: Option<String>,
     pub workspace_id: String,
     pub harness: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_ref: Option<String>,
 }
 
 /// Outcome of [`register_delegation`].
@@ -422,6 +438,8 @@ pub fn register_delegation(
 
     let parent_thread_id = normalize_optional(req.parent_thread_id.as_deref());
     let target_host_id = normalize_optional(req.target_host_id.as_deref());
+    let worktree_branch = normalize_optional(req.worktree_branch.as_deref());
+    let worktree_base_ref = normalize_optional(req.worktree_base_ref.as_deref());
 
     let tx = db
         .conn_mut()
@@ -448,13 +466,15 @@ pub fn register_delegation(
             parent_thread_id, child_thread_id, target_host_id,
             workspace_id, harness, phase,
             native_acceptance_json, result_cursor_seq, error_message,
+            worktree_branch, worktree_base_ref, worktree_path,
             created_at_ms, updated_at_ms
          ) VALUES (
             ?1, ?2, ?3, ?4,
             ?5, NULL, ?6,
             ?7, ?8, ?9,
             NULL, NULL, NULL,
-            ?10, ?10
+            ?10, ?11, NULL,
+            ?12, ?12
          )",
         params![
             id,
@@ -466,6 +486,8 @@ pub fn register_delegation(
             workspace_id,
             req.harness.code(),
             DelegationPhase::Registered.code(),
+            worktree_branch,
+            worktree_base_ref,
             now_ms,
         ],
     )?;
@@ -527,6 +549,7 @@ pub fn list_delegations(
             parent_thread_id, child_thread_id, target_host_id,
             workspace_id, harness, phase,
             native_acceptance_json, result_cursor_seq, error_message,
+            worktree_branch, worktree_base_ref, worktree_path,
             created_at_ms, updated_at_ms
          FROM delegation_requests
          WHERE (?1 IS NULL OR parent_thread_id = ?1)
@@ -913,6 +936,8 @@ pub fn create_manual_retry_attempt(
         target_host_id: source.target_host_id,
         workspace_id: source.workspace_id,
         harness: source.harness,
+        worktree_branch: source.worktree_branch,
+        worktree_base_ref: source.worktree_base_ref,
     };
 
     let outcome = register_delegation(db, &register_req, now_ms)?;
@@ -1028,6 +1053,29 @@ fn append_delegation_journal_in_tx(
     Ok(())
 }
 
+/// Records the provisioned managed worktree path onto a delegation record (`Schema v9`, `V3-07`).
+pub fn set_delegation_worktree_path(
+    db: &mut WorkbenchDb,
+    delegation_id: &str,
+    worktree_path: &str,
+    now_ms: i64,
+) -> Result<bool, DelegationError> {
+    let trimmed = worktree_path.trim();
+    if trimmed.is_empty() {
+        return Err(DelegationError::InvalidInput(
+            "worktree_path must not be empty".into(),
+        ));
+    }
+    let changed = db.conn().execute(
+        "UPDATE delegation_requests
+         SET worktree_path = ?1,
+             updated_at_ms = MAX(updated_at_ms, ?2)
+         WHERE id = ?3",
+        params![trimmed, now_ms, delegation_id],
+    )?;
+    Ok(changed > 0)
+}
+
 fn query_by_id(
     conn: &rusqlite::Connection,
     delegation_id: &str,
@@ -1038,6 +1086,7 @@ fn query_by_id(
             parent_thread_id, child_thread_id, target_host_id,
             workspace_id, harness, phase,
             native_acceptance_json, result_cursor_seq, error_message,
+            worktree_branch, worktree_base_ref, worktree_path,
             created_at_ms, updated_at_ms
          FROM delegation_requests
          WHERE id = ?1",
@@ -1066,6 +1115,7 @@ fn query_by_key(
             parent_thread_id, child_thread_id, target_host_id,
             workspace_id, harness, phase,
             native_acceptance_json, result_cursor_seq, error_message,
+            worktree_branch, worktree_base_ref, worktree_path,
             created_at_ms, updated_at_ms
          FROM delegation_requests
          WHERE caller_principal = ?1 AND request_id = ?2",
@@ -1137,8 +1187,11 @@ fn parse_delegation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationR
         native_acceptance,
         result_cursor_seq: row.get(11)?,
         error_message: row.get(12)?,
-        created_at_ms: row.get(13)?,
-        updated_at_ms: row.get(14)?,
+        worktree_branch: row.get(13)?,
+        worktree_base_ref: row.get(14)?,
+        worktree_path: row.get(15)?,
+        created_at_ms: row.get(16)?,
+        updated_at_ms: row.get(17)?,
     })
 }
 
@@ -1155,6 +1208,8 @@ mod tests {
             target_host_id: None,
             workspace_id: "ws-1".to_string(),
             harness: HarnessKind::Codex,
+            worktree_branch: None,
+            worktree_base_ref: None,
         }
     }
 
@@ -1212,6 +1267,8 @@ mod tests {
             target_host_id: None,
             workspace_id: project.id.clone(),
             harness: HarnessKind::Codex,
+            worktree_branch: None,
+            worktree_base_ref: None,
         };
         let created = register_delegation(&mut db, &req, t0 + 2).unwrap();
         let del_id = created.record().id.clone();
@@ -1312,6 +1369,8 @@ mod tests {
             target_host_id: None,
             workspace_id: "ws-1".into(),
             harness: HarnessKind::Pi,
+            worktree_branch: None,
+            worktree_base_ref: None,
         };
         let del_accepted = register_delegation(&mut db, &pi_req, t0 + 2)
             .unwrap()

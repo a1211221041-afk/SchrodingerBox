@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::delegation::{
     DelegationListFilter, RegisterDelegationOutcome, RegisterDelegationRequest,
-    compute_payload_hash, get_delegation, get_delegation_by_key, list_delegations,
-    register_delegation,
+    compute_payload_hash, ensure_worktree_allowed, get_delegation, get_delegation_by_key,
+    list_delegations, parse_delegate_worktree_spec, register_delegation,
 };
 use crate::harness::codex::CodexDynamicToolCallResponse;
 use crate::model::{
@@ -321,13 +321,48 @@ fn handle_delegate_start(
         return invalid_arg_error(caller, &msg);
     }
 
+    // V3-07: Strictly validate optional `--worktree <branch> [--base <ref>]` arguments and
+    // hard-enforce `projects.worktree_policy == forbid` for local delegations before registering.
+    let worktree_spec = match parse_delegate_worktree_spec(arguments) {
+        Ok(spec) => spec,
+        Err(err) => {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": err.status_code(),
+                "error": err.error_code(),
+                "message": err.to_string(),
+                "caller_thread_id": caller.thread_id,
+                "caller_principal": caller.caller_principal,
+            }));
+        }
+    };
+    if target_host_id.is_none()
+        && worktree_spec.is_some()
+        && let Err(err) = ensure_worktree_allowed(db, &workspace_id)
+    {
+        return CodexDynamicToolCallResponse::err_json(&json!({
+            "ok": false,
+            "status_code": err.status_code(),
+            "error": err.error_code(),
+            "message": err.to_string(),
+            "caller_thread_id": caller.thread_id,
+            "caller_principal": caller.caller_principal,
+            "workspace_id": workspace_id,
+        }));
+    }
+
+    let worktree_branch = worktree_spec.as_ref().map(|s| s.branch.clone());
+    let worktree_base_ref = worktree_spec.as_ref().and_then(|s| s.base_ref.clone());
+
     let payload_hash = if target_host_id.is_some() {
-        crate::peer::rpc::canonical_remote_delegate_payload_hash_with_config(
+        crate::peer::rpc::canonical_remote_delegate_payload_hash_with_worktree(
             &workspace_id,
             harness,
             &prompt,
             model_id.as_deref(),
             thinking_level,
+            worktree_branch.as_deref(),
+            worktree_base_ref.as_deref(),
         )
     } else {
         let canonical_payload = json!({
@@ -337,6 +372,8 @@ fn handle_delegate_start(
             "prompt": prompt,
             "model_id": model_id,
             "thinking_level": thinking_level.map(ThinkingLevel::code),
+            "worktree_branch": worktree_branch,
+            "worktree_base_ref": worktree_base_ref,
         })
         .to_string();
         compute_payload_hash(&canonical_payload)
@@ -351,6 +388,8 @@ fn handle_delegate_start(
         target_host_id,
         workspace_id,
         harness,
+        worktree_branch: worktree_branch.clone(),
+        worktree_base_ref: worktree_base_ref.clone(),
     };
 
     match register_delegation(db, &req, now_ms) {
@@ -364,6 +403,8 @@ fn handle_delegate_start(
                 "caller_principal": caller.caller_principal,
                 "model_id": model_id,
                 "thinking_level": thinking_level.map(ThinkingLevel::code),
+                "worktree_branch": worktree_branch,
+                "worktree_base_ref": worktree_base_ref,
                 "delegation": record,
             }))
         }

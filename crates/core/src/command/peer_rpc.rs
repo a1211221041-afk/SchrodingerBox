@@ -609,6 +609,19 @@ impl CoreWorker {
                         "delegate_start prompt must not be empty",
                     );
                 }
+                let worktree_spec = match validate_worktree_spec_parts(
+                    req.worktree_branch.as_deref(),
+                    req.worktree_base_ref.as_deref(),
+                ) {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(
+                            err.status_code(),
+                            err.error_code(),
+                            err.to_string(),
+                        );
+                    }
+                };
                 let workspace = match self.db.resolve_authorized_shared_workspace(&shared_ws_id) {
                     Ok(Some(ws)) => ws,
                     Ok(None) => {
@@ -624,13 +637,26 @@ impl CoreWorker {
                         return PeerRpcControlReply::err(500, "store_error", err.to_string());
                     }
                 };
+                if worktree_spec.is_some()
+                    && let Err(err) = ensure_worktree_allowed(&self.db, &workspace.project_id)
+                {
+                    return PeerRpcControlReply::err(
+                        err.status_code(),
+                        err.error_code(),
+                        err.to_string(),
+                    );
+                }
 
-                let computed_hash = canonical_remote_delegate_payload_hash_with_config(
+                let worktree_branch = worktree_spec.as_ref().map(|s| s.branch.clone());
+                let worktree_base_ref = worktree_spec.as_ref().and_then(|s| s.base_ref.clone());
+                let computed_hash = canonical_remote_delegate_payload_hash_with_worktree(
                     &shared_ws_id,
                     req.harness,
                     &req.prompt,
                     req.model_id.as_deref(),
                     req.thinking_level,
+                    worktree_branch.as_deref(),
+                    worktree_base_ref.as_deref(),
                 );
                 let payload_hash = req
                     .payload_hash
@@ -648,6 +674,8 @@ impl CoreWorker {
                     target_host_id: None,
                     workspace_id: workspace.project_id.clone(),
                     harness: req.harness,
+                    worktree_branch: worktree_branch.clone(),
+                    worktree_base_ref: worktree_base_ref.clone(),
                 };
                 let outcome = match register_delegation(&mut self.db, &reg_req, now) {
                     Ok(o) => o,
@@ -676,6 +704,32 @@ impl CoreWorker {
                         )
                     }
                     RegisterDelegationOutcome::Created(created) => {
+                        let provisioned_worktree = if let Some(ref spec) = worktree_spec {
+                            match provision_managed_worktree(
+                                std::path::Path::new(&workspace.local_path),
+                                spec,
+                            ) {
+                                Ok(wt) => Some(wt),
+                                Err(err) => {
+                                    let _ = mark_terminal(
+                                        &mut self.db,
+                                        &created.id,
+                                        DelegationPhase::Failed,
+                                        None,
+                                        Some(&err.to_string()),
+                                        now,
+                                    );
+                                    return PeerRpcControlReply::err(
+                                        err.status_code(),
+                                        err.error_code(),
+                                        err.to_string(),
+                                    );
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
                         let effective_prompt =
                             format_prompt_with_thread_references(&req.prompt, &req.references);
                         let origin = SubmitOrigin::Delegation {
@@ -714,6 +768,22 @@ impl CoreWorker {
                             }
                         };
 
+                        if let Some(ref wt) = provisioned_worktree {
+                            let _ = self.db.set_thread_worktree(
+                                &child_thread.id,
+                                &wt.path,
+                                &wt.branch,
+                                wt.base_ref.as_deref(),
+                                now,
+                            );
+                            let _ = set_delegation_worktree_path(
+                                &mut self.db,
+                                &created.id,
+                                &wt.path,
+                                now,
+                            );
+                        }
+
                         if let Ok(dispatched) = mark_dispatching(
                             &mut self.db,
                             &created.id,
@@ -731,6 +801,12 @@ impl CoreWorker {
                             created_new_thread,
                             origin,
                         });
+                        if let Some(ref wt) = provisioned_worktree {
+                            self.emit(CoreEvent::ThreadWorktreeUpdated {
+                                thread_id: child_thread.id.clone(),
+                                worktree: wt.to_thread_info(),
+                            });
+                        }
 
                         let watch_id = if req.watch {
                             let timeout_ms = normalize_watch_timeout_ms(req.watch_timeout_ms)

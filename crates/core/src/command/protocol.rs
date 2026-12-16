@@ -24,8 +24,8 @@ use crate::model::{
     InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
     SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
-    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, TranscriptItem,
-    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo,
+    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -273,6 +273,11 @@ pub enum UiCommand {
     },
     OpenWorkspace {
         path: String,
+    },
+    /// Updates a local project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`).
+    SetProjectWorktreePolicy {
+        project_id: String,
+        policy: WorktreePolicy,
     },
     CreateThread {
         workspace_id: String,
@@ -529,6 +534,7 @@ impl UiCommand {
         match self {
             Self::LoadInitialState { .. } => "LoadInitialState",
             Self::OpenWorkspace { .. } => "OpenWorkspace",
+            Self::SetProjectWorktreePolicy { .. } => "SetProjectWorktreePolicy",
             Self::CreateThread { .. } => "CreateThread",
             Self::SelectThread { .. } => "SelectThread",
             Self::SearchThreads { .. } => "SearchThreads",
@@ -769,6 +775,16 @@ pub enum CoreEvent {
     PairedPeerRemoved {
         host_id: String,
         peers: Vec<PairedPeerRecord>,
+    },
+    /// Persisted `worktree_policy` updated for a local workspace project (`V3-07`).
+    ProjectWorktreePolicyUpdated {
+        project: WorkspaceProject,
+        projects: Vec<WorkspaceProject>,
+    },
+    /// Managed Git worktree bound to a delegated local thread (`V3-07`).
+    ThreadWorktreeUpdated {
+        thread_id: String,
+        worktree: ThreadWorktreeInfo,
     },
     /// Shared workspace whitelist entry created or toggled (`M6-03`).
     SharedWorkspaceUpdated {

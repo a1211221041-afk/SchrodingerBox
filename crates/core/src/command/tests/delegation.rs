@@ -264,6 +264,8 @@ fn m4_01_concurrent_codex_dispatch_and_item_tool_call_callback_zero_deadlock() {
                         target_host_id: None,
                         workspace_id: "ws-cb".into(),
                         harness: HarnessKind::Codex,
+                        worktree_branch: None,
+                        worktree_base_ref: None,
                     })
                     .expect("register delegation via oneshot while turn/start is in flight");
                 let del_id = reg.record().id.clone();
@@ -587,6 +589,8 @@ fn m4_02_control_oneshot_delegation_lifecycle_and_restart_unknown_dispatch_recon
             target_host_id: None,
             workspace_id: "ws-local".into(),
             harness: HarnessKind::Agy,
+            worktree_branch: None,
+            worktree_base_ref: None,
         };
         let first = ctrl.register_delegation(req.clone()).expect("register ok");
         assert!(!first.is_deduplicated());
@@ -603,6 +607,8 @@ fn m4_02_control_oneshot_delegation_lifecycle_and_restart_unknown_dispatch_recon
                 target_host_id: None,
                 workspace_id: "ws-local".into(),
                 harness: HarnessKind::Agy,
+                worktree_branch: None,
+                worktree_base_ref: None,
             })
             .expect_err("payload mismatch must return 409");
         assert_eq!(conflict.status_code(), 409);

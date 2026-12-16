@@ -30,11 +30,13 @@ use crate::delegation::{
     DelegationListFilter, DelegationPhase, DelegationRecord, MAX_THREAD_READ_MESSAGES_MAX_BYTES,
     MAX_THREAD_READ_RESULT_MAX_BYTES, NativeAcceptanceEvidence, RegisterDelegationOutcome,
     RegisterDelegationRequest, VerifiedToolCaller, create_manual_retry_attempt,
-    execute_dynamic_tool_call, format_prompt_with_thread_references, get_delegation,
-    get_delegation_by_key, list_delegations, mark_accepted, mark_dispatching, mark_terminal,
-    mark_unknown_dispatch, parse_delegate_model_and_thinking, parse_delegate_watch_option,
-    parse_thread_read_pin_args, parse_thread_reference_target, reconcile_in_flight_delegations,
-    register_delegation, resolve_thread_target_with_optional_host,
+    ensure_worktree_allowed, execute_dynamic_tool_call, format_prompt_with_thread_references,
+    get_delegation, get_delegation_by_key, list_delegations, mark_accepted, mark_dispatching,
+    mark_terminal, mark_unknown_dispatch, parse_delegate_model_and_thinking,
+    parse_delegate_watch_option, parse_delegate_worktree_spec, parse_thread_read_pin_args,
+    parse_thread_reference_target, provision_managed_worktree, reconcile_in_flight_delegations,
+    register_delegation, resolve_thread_target_with_optional_host, set_delegation_worktree_path,
+    validate_worktree_spec_parts,
 };
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
@@ -102,7 +104,7 @@ use crate::peer::{
 };
 use crate::peer::rpc::{
     AuthorizedThreadViewSnapshot, METHOD_AUTHORIZE_THREAD_VIEW,
-    canonical_remote_delegate_payload_hash_with_config,
+    canonical_remote_delegate_payload_hash_with_worktree,
 };
 use crate::process::{ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
 use crate::store::{
