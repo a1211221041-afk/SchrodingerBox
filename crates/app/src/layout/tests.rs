@@ -1323,6 +1323,72 @@ fn v3_12_and_v3_13_store_plan_snapshot_and_background_tool_jump_index_resolution
 }
 
 #[test]
+fn v3_09_shell_store_agy_mode_sync_blocks_auto_pref_and_preserves_per_thread_isolation() {
+    use workbench_core::model::AgyModeOption;
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let ws_id = store.active_workspace_id.clone();
+
+    // Create two local agy threads in demo store.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    assert!(store.set_agy_new_thread_mode_pref("auto").is_err());
+    assert!(store.set_agy_new_thread_mode_pref("AUTO").is_err());
+    assert!(store.set_agy_new_thread_mode_pref("plan").is_ok());
+    assert_eq!(
+        store.active_agy_mode_view().unwrap().mode_id,
+        "plan"
+    );
+    assert_eq!(
+        store.take_safe_agy_new_thread_mode_pref().as_deref(),
+        Some("plan")
+    );
+
+    let tid_a = store.submit_message("agy thread A").expect("thread A");
+    assert!(store.apply_session_mode_updated(&tid_a, "auto".into()));
+    assert_eq!(store.agy_confirmed_mode_for(&tid_a), Some("auto"));
+    let view_a = store.active_agy_mode_view().expect("view A");
+    assert_eq!(view_a.mode_id, "auto");
+    assert!(view_a.is_confirmed);
+    assert!(view_a.allow_auto);
+
+    // Switching to a new agy draft must never inherit thread A's `auto` mode.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    let new_view = store.active_agy_mode_view().expect("new draft view");
+    assert_eq!(new_view.mode_id, "default");
+    assert!(!new_view.is_confirmed);
+    assert!(!new_view.allow_auto);
+    assert!(AgyModeOption::is_auto_mode_id("auto"));
+    assert!(!AgyModeOption::is_safe_initial_mode_id("auto"));
+    assert!(AgyModeOption::is_safe_initial_mode_id("accept-edits"));
+
+    // Updating available modes from ACP replaces fallback catalog.
+    let acp_modes = vec![
+        AgyModeOption {
+            id: "default".into(),
+            name: "Default".into(),
+            description: None,
+        },
+        AgyModeOption {
+            id: "accept-edits".into(),
+            name: "Accept edits".into(),
+            description: None,
+        },
+        AgyModeOption {
+            id: "auto".into(),
+            name: "Auto".into(),
+            description: None,
+        },
+        AgyModeOption {
+            id: "plan".into(),
+            name: "Plan".into(),
+            description: None,
+        },
+    ];
+    assert!(store.apply_agy_modes_loaded(acp_modes.clone()));
+    assert_eq!(store.agy_available_modes(), acp_modes);
+}
+
+#[test]
 fn v3_10_slash_menu_trigger_ime_guard_folded_search_and_template_freeze() {
     use workbench_core::model::{
         AgyCommandsSource, AgySlashCommand, SlashKeyAction, SlashMenuItem, SlashPromptTemplate,

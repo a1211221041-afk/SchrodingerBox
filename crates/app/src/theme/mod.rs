@@ -223,6 +223,41 @@ impl GpuiTheme {
         self.category_color(category).opacity(alpha)
     }
 
+    /// Semantic `(background, border, foreground)` capsule colors for `agy` ACP execution modes (`V3-09`).
+    pub fn agy_mode_badge_colors(&self, mode_id: &str, open: bool) -> (Hsla, Hsla, Hsla) {
+        let normalized = mode_id.trim().to_ascii_lowercase();
+        let (soft_alpha, border_alpha) = match self.mode {
+            ThemeMode::Light => (0.14, 0.45),
+            ThemeMode::Dark => (0.20, 0.52),
+        };
+        match normalized.as_str() {
+            "auto" => (
+                self.caution
+                    .opacity(if open { soft_alpha + 0.06 } else { soft_alpha }),
+                self.caution.opacity(if open { 0.72 } else { border_alpha }),
+                self.caution_ink,
+            ),
+            "accept-edits" | "accept_edits" | "acceptedits" => (
+                self.good
+                    .opacity(if open { soft_alpha + 0.06 } else { soft_alpha }),
+                self.good.opacity(if open { 0.68 } else { border_alpha }),
+                self.good_ink,
+            ),
+            "plan" => (
+                self.accent_soft,
+                self.brand.opacity(if open { 0.68 } else { 0.42 }),
+                self.accent_ink,
+            ),
+            _ => {
+                if open {
+                    (self.accent_soft, self.brand.opacity(0.55), self.accent_ink)
+                } else {
+                    (self.inset, self.line, self.text_muted)
+                }
+            }
+        }
+    }
+
     pub fn close_hover_bg(&self) -> Hsla {
         self.bad.opacity(0.14)
     }

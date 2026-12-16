@@ -1,6 +1,7 @@
 //! UI command dispatch, prompt enqueueing, interaction resolution, and notice persistence.
 
 use super::*;
+use crate::harness::agy::AgyModeEntry;
 
 impl CoreWorker {
     pub(super) fn enqueue_and_dispatch_prompt(
@@ -799,6 +800,17 @@ impl CoreWorker {
                                             &open_res.available_models,
                                             open_res.current_model_id.as_deref(),
                                         );
+                                        if let Some(ref modes) = open_res.modes
+                                            && !modes.available_modes.is_empty()
+                                        {
+                                            self.emit(CoreEvent::AgyModesLoaded {
+                                                modes: modes
+                                                    .available_modes
+                                                    .iter()
+                                                    .map(AgyModeEntry::to_mode_option)
+                                                    .collect(),
+                                            });
+                                        }
                                     }
                                     Err(err) => self.emit(CoreEvent::Error {
                                         operation: op.to_string(),
@@ -816,6 +828,14 @@ impl CoreWorker {
                 return;
             }
             UiCommand::SetAgySessionMode { thread_id, mode_id } => {
+                let trimmed_mode = mode_id.trim().to_string();
+                if trimmed_mode.is_empty() {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: "agy 模式 ID 不能为空".to_string(),
+                    });
+                    return;
+                }
                 let Some(thread) = self
                     .db
                     .get_thread_metadata(&thread_id, now)
@@ -828,7 +848,21 @@ impl CoreWorker {
                     });
                     return;
                 };
-                if thread.harness != HarnessKind::Agy || self.agy_factory.is_none() {
+                if thread.harness != HarnessKind::Agy {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!(
+                            "当前会话 Harness 为 {}，仅本地 agy 会话支持 4 档执行模式切换",
+                            thread.harness.label()
+                        ),
+                    });
+                    return;
+                }
+                if self.agy_factory.is_none() {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: "agy ACP 适配器未启用，无法切换执行模式".to_string(),
+                    });
                     return;
                 }
                 let res = self
@@ -838,21 +872,22 @@ impl CoreWorker {
                             .agy_clients
                             .get(&thread.id)
                             .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
-                        client.session_set_mode(&ensure.session_id, &mode_id)
+                        client.session_set_mode(&ensure.session_id, &trimmed_mode)
                     });
                 match res {
                     Ok(()) => {
+                        self.touch_agy_activity(&thread.id);
                         self.agy_current_modes
-                            .insert(thread.id.clone(), mode_id.clone());
+                            .insert(thread.id.clone(), trimmed_mode.clone());
                         let _ = self.db.append_journal_event(
                             Some(&thread.id),
                             "agy.mode.set",
-                            &serde_json::json!({ "mode_id": mode_id }).to_string(),
+                            &serde_json::json!({ "mode_id": trimmed_mode }).to_string(),
                             now,
                         );
                         self.emit(CoreEvent::SessionModeUpdated {
                             thread_id: thread.id,
-                            mode_id,
+                            mode_id: trimmed_mode,
                         });
                     }
                     Err(err) => self.emit(CoreEvent::Error {
@@ -956,6 +991,14 @@ impl CoreWorker {
                             self.emit(CoreEvent::NativeSessionFileUpdated {
                                 thread_id: thread_id.clone(),
                                 native_session_file: Some(session_file),
+                            });
+                        }
+                        if thread.harness == HarnessKind::Agy
+                            && let Some(confirmed_mode) = self.agy_current_modes.get(&thread_id).cloned()
+                        {
+                            self.emit(CoreEvent::SessionModeUpdated {
+                                thread_id: thread_id.clone(),
+                                mode_id: confirmed_mode,
                             });
                         }
                         self.db

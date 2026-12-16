@@ -526,6 +526,47 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    /// Requests switching the active local `agy` thread's ACP execution mode (`V3-09`).
+    ///
+    /// Security & truthfulness boundaries:
+    /// - Strictly ignored on remote threads and non-`Agy` harnesses (`Codex` / `Pi`).
+    /// - On an existing local `agy` thread, sends `UiCommand::SetAgySessionMode` and waits for
+    ///   authoritative `CoreEvent::SessionModeUpdated` (never fabricates optimistic confirmation).
+    /// - On an unconfirmed new-thread draft, only allows safe non-`auto` modes (rejects `auto`).
+    pub fn select_agy_session_mode(&mut self, mode_id: String, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        if self.store.active_remote_thread.is_some()
+            || self.store.active_harness() != HarnessKind::Agy
+        {
+            cx.notify();
+            return;
+        }
+        let trimmed = mode_id.trim().to_string();
+        if trimmed.is_empty() {
+            cx.notify();
+            return;
+        }
+        if let Some(thread_id) = self
+            .store
+            .active_thread_id
+            .clone()
+            .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
+        {
+            if self.core_handle.is_some() {
+                self.pending_agy_mode_switch = Some((thread_id.clone(), trimmed.clone()));
+                self.dispatch_core_command(UiCommand::SetAgySessionMode {
+                    thread_id,
+                    mode_id: trimmed,
+                });
+            } else {
+                self.store.apply_session_mode_updated(&thread_id, trimmed);
+            }
+        } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&trimmed) {
+            self.last_core_error = Some(msg.to_string());
+        }
+        cx.notify();
+    }
+
     pub fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
         self.composer_menu = None;
         // Cancel any active local replay stream before settling the turn in the store.

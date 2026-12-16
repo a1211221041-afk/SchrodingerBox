@@ -36,10 +36,11 @@ use crate::harness::{
     apply_sanitized_harness_env, thinking_level_from_agy,
 };
 use crate::model::{
-    AgyPlanEntry, AgyPlanStepStatus, AgySlashCommand, ApprovalDetail, ApprovalTargetKind,
-    HarnessKind, InteractionCard, InteractionPayload, InteractionResolution, ModelOption,
-    PendingInteractionKind, PendingInteractionRef, QuestionDetail, QuestionOption, ThinkingLevel,
-    ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile, normalize_agy_slash_commands,
+    AgyModeOption, AgyPlanEntry, AgyPlanStepStatus, AgySlashCommand, ApprovalDetail,
+    ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload, InteractionResolution,
+    ModelOption, PendingInteractionKind, PendingInteractionRef, QuestionDetail, QuestionOption,
+    ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    normalize_agy_slash_commands,
 };
 use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_agy_binary};
 use crate::theme::ToolCategory;
@@ -169,6 +170,16 @@ pub struct AgyModeEntry {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+}
+
+impl AgyModeEntry {
+    pub fn to_mode_option(&self) -> AgyModeOption {
+        AgyModeOption {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+        }
+    }
 }
 
 /// ACP session mode state (`currentModeId` + `availableModes`).
@@ -3054,6 +3065,7 @@ const spawnGrandchild = process.env.FAKE_AGY_SPAWN_GRANDCHILD === '1';
 const exitDelayMs = Number(process.env.FAKE_AGY_EXIT_DELAY_MS || '0') || 0;
 const loadReplayCount = Math.max(1, Number(process.env.FAKE_AGY_LOAD_REPLAY_COUNT || '1') || 1);
 const loadInterleaveEvents = process.env.FAKE_AGY_LOAD_INTERLEAVE_EVENTS === '1';
+const loadModeOverride = (process.env.FAKE_AGY_LOAD_MODE || '').trim();
 const logPath = path.join(stateDir, 'agy-wire.log');
 fs.mkdirSync(stateDir, { recursive: true });
 
@@ -3212,9 +3224,10 @@ rl.on('line', async (line) => {
         modes: {
           currentModeId: currentMode,
           availableModes: [
-            { id: 'default', name: 'Default' },
-            { id: 'auto', name: 'Auto' },
-            { id: 'plan', name: 'Plan' },
+            { id: 'default', name: 'Default', description: 'Ask before edits and commands.' },
+            { id: 'accept-edits', name: 'Accept edits', description: 'Approve workspace file edits automatically.' },
+            { id: 'auto', name: 'Auto', description: 'Approve edits and safe commands automatically.' },
+            { id: 'plan', name: 'Plan', description: 'Plan carefully before executing a task.' },
           ],
         },
         configOptions: makeConfigOptions(),
@@ -3345,6 +3358,9 @@ rl.on('line', async (line) => {
         }
       }
     }
+    if (loadModeOverride) {
+      currentMode = loadModeOverride;
+    }
     writeMsg({
       jsonrpc: '2.0',
       id: msg.id,
@@ -3352,9 +3368,10 @@ rl.on('line', async (line) => {
         modes: {
           currentModeId: currentMode,
           availableModes: [
-            { id: 'default', name: 'Default' },
-            { id: 'auto', name: 'Auto' },
-            { id: 'plan', name: 'Plan' },
+            { id: 'default', name: 'Default', description: 'Ask before edits and commands.' },
+            { id: 'accept-edits', name: 'Accept edits', description: 'Approve workspace file edits automatically.' },
+            { id: 'auto', name: 'Auto', description: 'Approve edits and safe commands automatically.' },
+            { id: 'plan', name: 'Plan', description: 'Plan carefully before executing a task.' },
           ],
         },
         configOptions: makeConfigOptions(),
@@ -3364,7 +3381,18 @@ rl.on('line', async (line) => {
   }
 
   if (method === 'session/set_mode') {
-    currentMode = params.modeId || currentMode;
+    const requested = String((params && params.modeId) || '').trim();
+    const allowed = ['default', 'accept-edits', 'auto', 'plan'];
+    if (!allowed.includes(requested)) {
+      writeMsg({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32602, message: 'unsupported modeId: ' + requested },
+      });
+      return;
+    }
+    currentMode = requested;
+    log({ event: 'session_set_mode', sessionId: params.sessionId, modeId: currentMode });
     sendUpdate({ sessionUpdate: 'current_mode_update', currentModeId: currentMode });
     writeMsg({ jsonrpc: '2.0', id: msg.id, result: {} });
     return;

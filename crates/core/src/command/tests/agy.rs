@@ -3202,6 +3202,442 @@ fn v3_13_agy_background_status_projects_task_and_subagent_details_with_tool_item
 }
 
 #[test]
+fn v3_09_set_agy_session_mode_roundtrips_acp_and_syncs_ui_store() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v3-09-mode-switch-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-v3-09-switch");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    let agy_dir_clone = agy_dir.clone();
+    let workspace_clone = workspace.clone();
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_clone,
+            req.cwd.as_deref().unwrap_or(&workspace_clone),
+            false,
+        );
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id,
+            title: "V3-09 模式切换测试".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            native_session_id: None,
+        })
+        .unwrap();
+    let thread_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, tail_page } => {
+            let id = thread.id.clone();
+            store.apply_thread_tail_page(thread, tail_page, None);
+            store.select_thread(&id, None);
+            id
+        }
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    // Before ACP starts, UI store has unconfirmed safe default mode (`default`).
+    let initial_view = store
+        .active_agy_mode_view()
+        .expect("local agy thread must expose mode view");
+    assert_eq!(initial_view.mode_id, "default");
+    assert!(!initial_view.is_confirmed);
+
+    // Switch through all 4 native agy modes via `UiCommand::SetAgySessionMode`.
+    let mut saw_modes_catalog = false;
+    for target_mode in ["accept-edits", "plan", "auto", "default"] {
+        handle
+            .try_send(UiCommand::SetAgySessionMode {
+                thread_id: thread_id.clone(),
+                mode_id: target_mode.into(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut confirmed = false;
+        while Instant::now() < deadline && !confirmed {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::AgyModesLoaded { modes } => {
+                    store.apply_agy_modes_loaded(modes);
+                    saw_modes_catalog = true;
+                }
+                CoreEvent::SessionModeUpdated {
+                    thread_id: t,
+                    mode_id,
+                } if t == thread_id => {
+                    store.apply_session_mode_updated(&t, mode_id.clone());
+                    if mode_id == target_mode {
+                        confirmed = true;
+                    }
+                }
+                CoreEvent::Error { operation, message } => {
+                    panic!("unexpected error switching to {target_mode}: {operation}: {message}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            confirmed,
+            "SetAgySessionMode({target_mode}) must emit CoreEvent::SessionModeUpdated"
+        );
+        assert_eq!(store.agy_confirmed_mode_for(&thread_id), Some(target_mode));
+        let view = store.active_agy_mode_view().expect("active agy mode view");
+        assert_eq!(view.mode_id, target_mode);
+        assert!(view.is_confirmed);
+    }
+
+    assert!(saw_modes_catalog, "session/new must emit AgyModesLoaded");
+    let catalog_ids: Vec<String> = store
+        .agy_available_modes()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(catalog_ids, vec!["default", "accept-edits", "auto", "plan"]);
+
+    // Verify ACP wire log actually received all 4 `session/set_mode` RPCs.
+    let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+    for expected in ["accept-edits", "plan", "auto", "default"] {
+        assert!(
+            wire_log.contains(r#""event":"session_set_mode""#)
+                && wire_log.contains(&format!(r#""modeId":"{expected}""#)),
+            "ACP wire log missing session/set_mode for '{expected}':\n{wire_log}"
+        );
+    }
+
+    // Rejecting an invalid mode via ACP must emit CoreEvent::Error and leave confirmed mode intact.
+    handle
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_id.clone(),
+            mode_id: "bogus-escalated-mode".into(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_mode_error = false;
+    while Instant::now() < deadline && !saw_mode_error {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::Error { operation, .. } if operation == "SetAgySessionMode" => {
+                saw_mode_error = true;
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id && mode_id == "bogus-escalated-mode" => {
+                panic!("invalid mode must never emit SessionModeUpdated");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_mode_error, "unsupported mode must return SetAgySessionMode error");
+    assert_eq!(store.agy_confirmed_mode_for(&thread_id), Some("default"));
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_09_cold_resume_session_load_overrides_cached_mode_and_new_session_never_inherits_auto() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v3-09-cold-resume-no-auto-leak-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-v3-09-resume");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    // Phase 1: Session A explicitly switches to `auto`, then a brand-new Session B is created
+    // and started — Session B MUST stay on safe `default` and NEVER inherit `auto`.
+    let agy_dir_p1 = agy_dir.clone();
+    let workspace_p1 = workspace.clone();
+    let factory_p1: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_p1,
+            req.cwd.as_deref().unwrap_or(&workspace_p1),
+            false,
+        );
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle1 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory_p1),
+    );
+    let mut guard1 = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle1
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle1, &mut guard1).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Thread A: submit initial prompt, then explicitly switch to `auto`.
+    handle1
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "Session A initial prompt".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut thread_a = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle1, &mut guard1).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_a = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } => {
+                store.apply_session_mode_updated(&t, mode_id);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_a => break,
+            _ => {}
+        }
+    }
+    assert!(!thread_a.is_empty());
+
+    handle1
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_a.clone(),
+            mode_id: "auto".into(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::SessionModeUpdated {
+            thread_id: t,
+            mode_id,
+        } = wait_event(&handle1, &mut guard1).event
+            && t == thread_a
+        {
+            store.apply_session_mode_updated(&t, mode_id.clone());
+            if mode_id == "auto" {
+                break;
+            }
+        }
+    }
+    assert_eq!(store.agy_confirmed_mode_for(&thread_a), Some("auto"));
+
+    // User clicks "New Thread" with agy while Thread A is in `auto`.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    let draft_view = store
+        .active_agy_mode_view()
+        .expect("new agy draft view must exist");
+    assert_eq!(
+        draft_view.mode_id, "default",
+        "new unconfirmed agy session MUST NOT inherit previous thread's `auto` mode"
+    );
+    assert!(!draft_view.is_confirmed);
+    assert!(
+        !draft_view.allow_auto,
+        "unconfirmed new draft must block pre-selecting `auto`"
+    );
+    assert!(store.set_agy_new_thread_mode_pref("auto").is_err());
+
+    // Submit Thread B and verify ACP confirms `default` (NOT `auto`).
+    handle1
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "Session B fresh prompt".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut thread_b = String::new();
+    let mut thread_b_native_sid = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle1, &mut guard1).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_b = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_b => {
+                thread_b_native_sid = sid;
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } => {
+                store.apply_session_mode_updated(&t, mode_id);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_b => break,
+            _ => {}
+        }
+    }
+    assert!(!thread_b.is_empty());
+    assert_ne!(thread_a, thread_b);
+    assert_eq!(
+        store.agy_confirmed_mode_for(&thread_b),
+        Some("default"),
+        "brand-new agy session B must stay at safe `default`, never escalated to `auto`"
+    );
+    let wire_p1 = std::fs::read_to_string(&log_path).expect("read wire log");
+    assert!(
+        !wire_p1.contains(&format!(
+            r#""event":"session_set_mode","sessionId":"{thread_b_native_sid}","modeId":"auto""#
+        )),
+        "new session B must NEVER receive automatic session/set_mode(auto)"
+    );
+
+    handle1.shutdown();
+
+    // Phase 2: Cold-resume Thread A (UI cache still remembers `auto`), while ACP `session/load`
+    // authoritatively reports `accept-edits`. The UI store MUST be overwritten with `accept-edits`.
+    assert_eq!(store.agy_confirmed_mode_for(&thread_a), Some("auto"));
+    let agy_dir_p2 = agy_dir.clone();
+    let workspace_p2 = workspace.clone();
+    let factory_p2: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_p2,
+            req.cwd.as_deref().unwrap_or(&workspace_p2),
+            false,
+        );
+        let cfg = cfg.with_env("FAKE_AGY_LOAD_MODE", "accept-edits");
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory_p2),
+    );
+    let mut guard2 = EventSeqGuard::new();
+
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_a.clone()),
+            content: "Cold resume Thread A".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_load_override = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_a => {
+                store.apply_session_mode_updated(&t, mode_id.clone());
+                if mode_id == "accept-edits" {
+                    saw_load_override = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_a => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_load_override,
+        "cold-resume session/load must emit authoritative SessionModeUpdated"
+    );
+    assert_eq!(
+        store.agy_confirmed_mode_for(&thread_a),
+        Some("accept-edits"),
+        "cold-resume session/load mode MUST overwrite stale local cached `auto`"
+    );
+
+    handle2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
 fn v3_10_available_commands_update_cold_resume_workspace_cache_and_zero_spawn_blank_session() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

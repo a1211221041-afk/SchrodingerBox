@@ -1,7 +1,7 @@
 //! agy client lifecycle, catalog/config overrides, prompt dispatch, disconnect handling, event stream processing, and background/wake observation.
 
 use super::*;
-use crate::harness::agy::{extract_agy_plan_from_tool_call, is_agy_plan_tool_call};
+use crate::harness::agy::{AgyModeEntry, extract_agy_plan_from_tool_call, is_agy_plan_tool_call};
 use crate::model::{AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyPlanSnapshot};
 
 impl CoreWorker {
@@ -314,6 +314,11 @@ impl CoreWorker {
         };
 
         let mut deferred_events = Vec::new();
+        let response_has_current_mode = open_res
+            .modes
+            .as_ref()
+            .and_then(|m| m.current_mode_id.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
         for ev in std::mem::take(&mut open_res.retained_events) {
             match ev {
                 AgyEvent::SessionUpdate {
@@ -326,13 +331,18 @@ impl CoreWorker {
                     update: AgySessionUpdate::ModeUpdate { current_mode_id },
                     ..
                 } if !current_mode_id.trim().is_empty() => {
-                    if let Some(ref mut modes) = open_res.modes {
-                        modes.current_mode_id = Some(current_mode_id);
-                    } else {
-                        open_res.modes = Some(AgyModesState {
-                            current_mode_id: Some(current_mode_id),
-                            available_modes: Vec::new(),
-                        });
+                    // V3-09: `session/load` / `session/new` RPC response `modes.currentModeId` is
+                    // authoritative over replayed historical mode notifications. Only fall back to
+                    // retained `ModeUpdate` when the open response omitted `currentModeId`.
+                    if !response_has_current_mode {
+                        if let Some(ref mut modes) = open_res.modes {
+                            modes.current_mode_id = Some(current_mode_id);
+                        } else {
+                            open_res.modes = Some(AgyModesState {
+                                current_mode_id: Some(current_mode_id),
+                                available_modes: Vec::new(),
+                            });
+                        }
                     }
                 }
                 other => deferred_events.push(other),
@@ -387,16 +397,27 @@ impl CoreWorker {
             );
         }
 
-        if let Some(ref modes) = open_res.modes
-            && let Some(ref mode_id) = modes.current_mode_id
-            && !mode_id.trim().is_empty()
-        {
-            self.agy_current_modes
-                .insert(local_tid.to_string(), mode_id.clone());
-            self.emit(CoreEvent::SessionModeUpdated {
-                thread_id: local_tid.to_string(),
-                mode_id: mode_id.clone(),
-            });
+        if let Some(ref modes) = open_res.modes {
+            if !modes.available_modes.is_empty() {
+                self.emit(CoreEvent::AgyModesLoaded {
+                    modes: modes
+                        .available_modes
+                        .iter()
+                        .map(AgyModeEntry::to_mode_option)
+                        .collect(),
+                });
+            }
+            if let Some(ref mode_id) = modes.current_mode_id
+                && !mode_id.trim().is_empty()
+            {
+                let confirmed = mode_id.trim().to_string();
+                self.agy_current_modes
+                    .insert(local_tid.to_string(), confirmed.clone());
+                self.emit(CoreEvent::SessionModeUpdated {
+                    thread_id: local_tid.to_string(),
+                    mode_id: confirmed,
+                });
+            }
         }
 
         self.agy_config_options

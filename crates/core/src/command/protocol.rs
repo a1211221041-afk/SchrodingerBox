@@ -20,13 +20,13 @@ use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
 use crate::model::{
-    AgyBackgroundStatus, AgyPlanSnapshot, AgySlashCommand, DraftAnnotation, DraftPayload,
-    HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind,
-    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
-    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
-    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary,
-    ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
-    WorkspaceProject, WorktreePolicy,
+    AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, DraftAnnotation,
+    DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption,
+    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind,
+    PendingInteractionRef, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
+    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
+    ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage,
+    TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -651,6 +651,10 @@ pub enum CoreEvent {
     SessionModeUpdated {
         thread_id: String,
         mode_id: String,
+    },
+    /// Live `agy` ACP `availableModes` list reported by `session/new` or `session/load` (`V3-09`).
+    AgyModesLoaded {
+        modes: Vec<AgyModeOption>,
     },
     PromptSubmitted {
         thread: ThreadSummary,
