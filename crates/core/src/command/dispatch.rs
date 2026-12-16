@@ -920,13 +920,17 @@ impl CoreWorker {
                 .load_transcript_before(&thread_id, before_seq, limit)
                 .map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
                 .map_err(|e| e.to_string()),
-            UiCommand::LoadPayloadChunk { item_id, range } => {
-                match self.db.read_payload_slice(&item_id, range) {
-                    Ok(Some(slice)) => Ok(Some(CoreEvent::PayloadChunkLoaded(slice))),
-                    Ok(None) => Err(format!("payload blob '{item_id}' not found")),
-                    Err(e) => Err(e.to_string()),
-                }
-            }
+            UiCommand::LoadPayloadChunk {
+                thread_id,
+                item_id,
+                range,
+            } => match self.db.read_payload_slice(&thread_id, &item_id, range) {
+                Ok(Some(slice)) => Ok(Some(CoreEvent::PayloadChunkLoaded(slice))),
+                Ok(None) => Err(format!(
+                    "payload blob '{item_id}' in thread '{thread_id}' not found"
+                )),
+                Err(e) => Err(e.to_string()),
+            },
             UiCommand::SaveDraft { payload } => {
                 let draft_key = payload.draft_key.clone();
                 let version = payload.version;

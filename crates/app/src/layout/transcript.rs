@@ -315,6 +315,7 @@ impl WorkbenchShell {
                 && self.store.has_unloaded_payload_blob(&tool_id)
             {
                 self.dispatch_core_command(UiCommand::LoadPayloadChunk {
+                    thread_id: thread_id.clone(),
                     item_id: tool_id,
                     range: PayloadSliceRange::Bytes {
                         offset: 0,

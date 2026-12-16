@@ -297,6 +297,7 @@ pub enum UiCommand {
         limit: usize,
     },
     LoadPayloadChunk {
+        thread_id: String,
         item_id: String,
         range: PayloadSliceRange,
     },

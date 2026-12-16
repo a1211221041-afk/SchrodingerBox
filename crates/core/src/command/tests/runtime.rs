@@ -352,6 +352,7 @@ fn core_runtime_round_trip_persists_across_restart_and_evicts_cached_threads_on_
         // Load payload chunk on demand.
         handle
             .try_send(UiCommand::LoadPayloadChunk {
+                thread_id: thread_a_id.clone(),
                 item_id: "blob-diff-a".into(),
                 range: PayloadSliceRange::Lines {
                     start_line: 1,
@@ -1075,4 +1076,99 @@ fn wo_032_submit_prompt_persists_and_emits_user_references_with_clean_content() 
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn core_runtime_payload_blob_chunks_are_isolated_by_thread_and_item_id() {
+    let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: r"D:\WorkSpace\payload-iso".into(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    let mut create_thr = |title: &str| {
+        handle
+            .try_send(UiCommand::CreateThread {
+                workspace_id: ws_id.clone(),
+                title: title.into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                native_session_id: None,
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadCreated { thread, .. } => thread.id,
+            other => panic!("expected ThreadCreated, got {other:?}"),
+        }
+    };
+
+    let thr_a = create_thr("原线程");
+    let thr_b = create_thr("分叉线程");
+
+    for (tid, content) in [
+        (&thr_a, "alpha-0\nalpha-1\nalpha-2"),
+        (&thr_b, "beta-0\nbeta-1\nbeta-2\nbeta-3"),
+    ] {
+        handle
+            .try_send(UiCommand::PutPayloadBlob {
+                thread_id: tid.clone(),
+                item_id: "shared-diff-item".into(),
+                kind: PayloadBlobKind::UnifiedDiff,
+                content: content.into(),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PayloadBlobStored { meta } => {
+                assert_eq!(meta.thread_id, *tid);
+                assert_eq!(meta.item_id, "shared-diff-item");
+            }
+            other => panic!("expected PayloadBlobStored, got {other:?}"),
+        }
+    }
+
+    handle
+        .try_send(UiCommand::LoadPayloadChunk {
+            thread_id: thr_a.clone(),
+            item_id: "shared-diff-item".into(),
+            range: PayloadSliceRange::Lines {
+                start_line: 1,
+                line_count: 2,
+            },
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::PayloadChunkLoaded(slice) => {
+            assert_eq!(slice.thread_id, thr_a);
+            assert_eq!(slice.content, "alpha-1\nalpha-2");
+        }
+        other => panic!("expected PayloadChunkLoaded for thread A, got {other:?}"),
+    }
+
+    handle
+        .try_send(UiCommand::LoadPayloadChunk {
+            thread_id: thr_b.clone(),
+            item_id: "shared-diff-item".into(),
+            range: PayloadSliceRange::Lines {
+                start_line: 1,
+                line_count: 2,
+            },
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::PayloadChunkLoaded(slice) => {
+            assert_eq!(slice.thread_id, thr_b);
+            assert_eq!(slice.content, "beta-1\nbeta-2");
+        }
+        other => panic!("expected PayloadChunkLoaded for thread B, got {other:?}"),
+    }
+
+    handle.shutdown_sync();
 }
