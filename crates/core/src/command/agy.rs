@@ -1573,6 +1573,29 @@ impl CoreWorker {
                         plan: AgyPlanSnapshot { entries },
                     });
                 }
+                AgySessionUpdate::AvailableCommands { commands } => {
+                    if self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    let normalized = crate::model::normalize_agy_slash_commands(commands);
+                    let workspace_id = self
+                        .db
+                        .get_thread_metadata(&local_tid, now)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.workspace_id)
+                        .unwrap_or_default();
+                    if !workspace_id.trim().is_empty() {
+                        let _ = self
+                            .db
+                            .save_agy_workspace_commands(&workspace_id, &normalized, now);
+                    }
+                    self.emit(CoreEvent::AgyCommandsUpdated {
+                        workspace_id,
+                        thread_id: Some(local_tid),
+                        commands: normalized,
+                    });
+                }
                 AgySessionUpdate::Other { .. } => {}
             },
             AgyEvent::PermissionRequested(req) => {

@@ -5,6 +5,7 @@
 pub mod annotations;
 pub mod cards;
 pub mod composer;
+pub mod slash;
 pub mod transcript;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +48,14 @@ pub use composer::{
     ThreadReference, ThreadReferenceExcerpt, TurnMetrics, append_excerpt_to_draft_text,
     decide_composer_enter_action, format_compact_tokens, format_manual_thread_excerpt_block,
     sanitize_reference_short_label,
+};
+pub use slash::{
+    AgyCommandsSource, AgySlashCommand, ApplySlashTemplateOutcome, DEFAULT_FOLDED_AGY_COMMANDS,
+    SlashKeyAction, SlashMenuItem, SlashMenuProjection, SlashPromptTemplate, SlashTriggerMatch,
+    decide_slash_key_action, detect_slash_trigger, format_slash_template_markdown,
+    is_folded_agy_command, normalize_agy_slash_commands, normalize_slash_command_name,
+    parse_slash_template_json, parse_slash_template_markdown, replace_slash_trigger,
+    validate_slash_template_name,
 };
 pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,
@@ -282,6 +291,12 @@ pub struct InitialStoreSnapshot {
     /// Persisted default cloud Relay WSS URL (`M7-03`).
     #[serde(default)]
     pub peer_relay_url: Option<String>,
+    /// Workspace-scoped cached `agy` native slash commands hydrated from `app_preferences` (`V3-10`).
+    #[serde(default)]
+    pub agy_workspace_commands: BTreeMap<String, Vec<AgySlashCommand>>,
+    /// Persisted lightweight local `/` prompt templates (strictly 3 optional header fields, `V3-10`).
+    #[serde(default)]
+    pub slash_templates: Vec<SlashPromptTemplate>,
 }
 
 /// Accounting returned by [`WorkbenchStore::evict_inactive_thread_caches`] for verification and telemetry.
@@ -1186,6 +1201,12 @@ pub struct WorkbenchStore {
     pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
     /// Per-thread latest read-only agy execution plan snapshot (`V3-12`).
     pub agy_plans: BTreeMap<String, AgyPlanSnapshot>,
+    /// Workspace-scoped cached `agy` native slash commands (`app_preferences`, zero-process browse, `V3-10`).
+    pub agy_workspace_commands: BTreeMap<String, Vec<AgySlashCommand>>,
+    /// Live `agy` native slash commands emitted per active `agy` thread (`V3-10`).
+    pub agy_thread_commands: BTreeMap<String, Vec<AgySlashCommand>>,
+    /// User-authored local `/` prompt templates with strict 3-field optional headers (`V3-10`).
+    pub slash_templates: Vec<SlashPromptTemplate>,
     /// Per-thread disconnect recovery / explicit retry banners shown above the composer dock (`M1-09`).
     pub disconnect_banners: BTreeMap<String, DisconnectBannerState>,
     pub available_models: Vec<ModelOption>,
@@ -1262,6 +1283,9 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_workspace_commands: BTreeMap::new(),
+            agy_thread_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1313,6 +1337,9 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_workspace_commands: BTreeMap::new(),
+            agy_thread_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1960,6 +1987,9 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_workspace_commands: BTreeMap::new(),
+            agy_thread_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -2611,7 +2641,226 @@ impl WorkbenchStore {
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
         self.peer_relay_url = snapshot.peer_relay_url;
+        self.agy_workspace_commands = snapshot.agy_workspace_commands;
+        self.slash_templates = snapshot.slash_templates;
         self.apply_search_page(snapshot.threads_page, false);
+    }
+
+    /// Updates workspace-cached (and optionally live thread-scoped) `agy` slash commands (`V3-10`).
+    pub fn apply_agy_commands_updated(
+        &mut self,
+        workspace_id: String,
+        thread_id: Option<String>,
+        commands: Vec<AgySlashCommand>,
+    ) {
+        let normalized = normalize_agy_slash_commands(commands);
+        if !workspace_id.trim().is_empty() {
+            self.agy_workspace_commands
+                .insert(workspace_id, normalized.clone());
+        }
+        if let Some(tid) = thread_id
+            && !tid.trim().is_empty()
+        {
+            self.agy_thread_commands.insert(tid, normalized);
+        }
+    }
+
+    /// Replaces the local `/` 3-field prompt templates list hydrated from persistence (`V3-10`).
+    pub fn set_slash_templates(&mut self, templates: Vec<SlashPromptTemplate>) {
+        self.slash_templates = templates;
+    }
+
+    /// Upserts a validated local `/` prompt template in memory (used in demo/unit-test mode
+    /// or optimistic UI updates before persistence confirms).
+    pub fn upsert_slash_template_local(
+        &mut self,
+        template: SlashPromptTemplate,
+    ) -> Result<(), String> {
+        let validated = template.validated()?;
+        let key = validated.name.to_ascii_lowercase();
+        if let Some(existing) = self
+            .slash_templates
+            .iter_mut()
+            .find(|t| t.name.to_ascii_lowercase() == key)
+        {
+            *existing = validated;
+        } else {
+            self.slash_templates.push(validated);
+            self.slash_templates.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            });
+        }
+        Ok(())
+    }
+
+    /// Deletes a local `/` prompt template by name in memory.
+    pub fn delete_slash_template_local(&mut self, name: &str) -> bool {
+        let key = normalize_slash_command_name(name).to_ascii_lowercase();
+        let before = self.slash_templates.len();
+        self.slash_templates
+            .retain(|t| t.name.to_ascii_lowercase() != key);
+        self.slash_templates.len() != before
+    }
+
+    /// Resolves the `agy` native command list for the current composer context without ever
+    /// spawning `agy.EXE`:
+    /// - Active local `agy` thread with live commands -> `AgyCommandsSource::LiveSession`
+    /// - Active local `agy` thread without live commands yet, or blank empty-state session ->
+    ///   workspace cache from `agy_workspace_commands` (`AgyCommandsSource::WorkspaceCache`)
+    /// - Active Codex / Pi / remote thread -> empty (only local `/` templates apply)
+    pub fn effective_agy_commands(&self) -> (&[AgySlashCommand], AgyCommandsSource) {
+        if self.active_remote_thread.is_some() {
+            return (&[], AgyCommandsSource::Empty);
+        }
+        if let Some(tid) = self.active_thread_id.as_deref() {
+            let Some(thread) = self.threads.iter().find(|t| t.id == tid) else {
+                return (&[], AgyCommandsSource::Empty);
+            };
+            if thread.harness != HarnessKind::Agy {
+                return (&[], AgyCommandsSource::Empty);
+            }
+            if let Some(live) = self.agy_thread_commands.get(tid)
+                && !live.is_empty()
+            {
+                return (live.as_slice(), AgyCommandsSource::LiveSession);
+            }
+            if let Some(cached) = self.agy_workspace_commands.get(&thread.workspace_id)
+                && !cached.is_empty()
+            {
+                return (cached.as_slice(), AgyCommandsSource::WorkspaceCache);
+            }
+            return (&[], AgyCommandsSource::Empty);
+        }
+
+        // Blank / unstarted empty-state session: read同工作区缓存 with zero process spawn!
+        if let Some(cached) = self.agy_workspace_commands.get(&self.active_workspace_id)
+            && !cached.is_empty()
+        {
+            return (cached.as_slice(), AgyCommandsSource::WorkspaceCache);
+        }
+        (&[], AgyCommandsSource::Empty)
+    }
+
+    /// Builds the grouped `/` completion projection for the current composer context (`V3-10`).
+    pub fn build_slash_menu_projection(
+        &self,
+        query: &str,
+        folded_manually_expanded: bool,
+    ) -> SlashMenuProjection {
+        let (agy_cmds, agy_source) = self.effective_agy_commands();
+        SlashMenuProjection::build(
+            query,
+            &self.slash_templates,
+            agy_cmds,
+            agy_source,
+            folded_manually_expanded,
+        )
+    }
+
+    /// Applies a lightweight 3-field [`SlashPromptTemplate`] once to the composer configuration.
+    ///
+    /// Semantics (`V3-10`):
+    /// - In empty state (`active_thread_id.is_none()`): applies optional `harness`, `model`,
+    ///   and `thinking` directly to the composer so the next `SubmitPrompt` freezes those values.
+    /// - In an existing local thread: preserves the thread's fixed `harness`; if the template
+    ///   omits `harness` or matches the thread's harness, applies optional `model` and `thinking`.
+    ///   If the template specifies a different harness, inserts the body without corrupting the
+    ///   existing thread's harness and returns an explanatory notice.
+    /// - Freeze-on-send invariant: subsequent edits or deletion of the template never mutate any
+    ///   already-submitted message or created thread.
+    pub fn apply_slash_template(
+        &mut self,
+        template: &SlashPromptTemplate,
+    ) -> ApplySlashTemplateOutcome {
+        let mut applied_harness = None;
+        let mut applied_model = None;
+        let mut applied_thinking = None;
+        let mut notice = None;
+
+        if self.active_remote_thread.is_some() {
+            if template.harness.is_some() || template.model.is_some() || template.thinking.is_some()
+            {
+                notice = Some("远端会话已固定模型配置，仅插入模板正文".to_string());
+            }
+            return ApplySlashTemplateOutcome {
+                body: template.body.clone(),
+                applied_harness,
+                applied_model,
+                applied_thinking,
+                notice,
+            };
+        }
+
+        if let Some(active_tid) = self.active_thread_id.clone() {
+            let current_harness = self
+                .threads
+                .iter()
+                .find(|t| t.id == active_tid)
+                .map(|t| t.harness);
+            if let (Some(tpl_harness), Some(thread_harness)) = (template.harness, current_harness)
+                && tpl_harness != thread_harness
+            {
+                notice = Some(format!(
+                    "当前会话已绑定 {}，未切换为模板指定的 {}；已插入正文",
+                    thread_harness.label(),
+                    tpl_harness.label()
+                ));
+                return ApplySlashTemplateOutcome {
+                    body: template.body.clone(),
+                    applied_harness,
+                    applied_model,
+                    applied_thinking,
+                    notice,
+                };
+            }
+            if let Some(ref model_id) = template.model
+                && !model_id.trim().is_empty()
+            {
+                let trimmed = model_id.trim().to_string();
+                self.selected_model_id = trimmed.clone();
+                if let Some(thread) = self.active_thread_mut() {
+                    thread.model_id = Some(trimmed.clone());
+                }
+                applied_model = Some(trimmed);
+            }
+            if let Some(level) = template.thinking {
+                self.set_thinking_level(level);
+                applied_thinking = Some(level);
+            }
+        } else {
+            // Blank / unstarted session: apply all present optional 3 fields cleanly.
+            if let Some(h) = template.harness {
+                self.set_new_thread_harness(h);
+                applied_harness = Some(h);
+            }
+            if let Some(ref model_id) = template.model
+                && !model_id.trim().is_empty()
+            {
+                let trimmed = model_id.trim().to_string();
+                if template.harness.is_none()
+                    && let Some(found) = self.available_models.iter().find(|m| m.id == trimmed)
+                {
+                    self.selected_new_thread_harness = found.harness;
+                    applied_harness = Some(found.harness);
+                }
+                self.selected_model_id = trimmed.clone();
+                applied_model = Some(trimmed);
+            }
+            if let Some(level) = template.thinking {
+                self.set_thinking_level(level);
+                applied_thinking = Some(level);
+            }
+        }
+
+        ApplySlashTemplateOutcome {
+            body: template.body.clone(),
+            applied_harness,
+            applied_model,
+            applied_thinking,
+            notice,
+        }
     }
 
     pub fn set_local_host_identity(&mut self, identity: HostIdentitySummary) {

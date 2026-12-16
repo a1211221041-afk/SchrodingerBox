@@ -3200,3 +3200,423 @@ fn v3_13_agy_background_status_projects_task_and_subagent_details_with_tool_item
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_10_available_commands_update_cold_resume_workspace_cache_and_zero_spawn_blank_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::{
+        AgyCommandsSource, DEFAULT_FOLDED_AGY_COMMANDS, SlashMenuItem, SlashMenuProjection,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v3-10-slash-cache-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-v3-10-slash");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+
+    let make_agy_factory =
+        |agy_dir: PathBuf, workspace: PathBuf, load_replay: Option<usize>, interleave: bool|
+         -> AgyClientFactory {
+            Arc::new(move |req: &AgySessionLaunchRequest| {
+                let (mut cfg, _) = create_fake_agy_launch_config(
+                    &agy_dir,
+                    req.cwd.as_deref().unwrap_or(&workspace),
+                    false,
+                );
+                if let Some(count) = load_replay {
+                    cfg.env.push((
+                        "FAKE_AGY_LOAD_REPLAY_COUNT".to_string(),
+                        count.to_string(),
+                    ));
+                }
+                if interleave {
+                    cfg.env.push((
+                        "FAKE_AGY_LOAD_INTERLEAVE_EVENTS".to_string(),
+                        "1".to_string(),
+                    ));
+                }
+                AgyClient::spawn(&cfg)
+            })
+        };
+
+    // 1. Seed a real agy thread so session/load cold-resume can run and emit available_commands_update.
+    let handle1 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(make_agy_factory(agy_dir.clone(), workspace.clone(), None, false)),
+    );
+    let mut guard1 = EventSeqGuard::new();
+    handle1
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle1, &mut guard1).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+    handle1
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "seed agy thread for V3-10".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut saw_native_sid = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle1, &mut guard1).event {
+            CoreEvent::PromptSubmitted { thread, .. } if thread_id.is_empty() => {
+                thread_id = thread.id;
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(_),
+            } if t == thread_id => {
+                saw_native_sid = true;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id && saw_native_sid => break,
+            _ => {}
+        }
+    }
+    assert!(!thread_id.is_empty() && saw_native_sid);
+    handle1.shutdown();
+
+    // 2. Cold-resume session/load interleaving `available_commands_update`: verify it passes
+    //    through replay drain intact, emits CoreEvent::AgyCommandsUpdated, and persists workspace cache.
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(make_agy_factory(
+            agy_dir.clone(),
+            workspace.clone(),
+            Some(150),
+            true,
+        )),
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "trigger cold resume available_commands_update".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut live_commands = Vec::new();
+    let deadline2 = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline2 {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::AgyCommandsUpdated {
+                workspace_id,
+                thread_id: Some(t),
+                commands,
+            } if workspace_id == ws_id && t == thread_id => {
+                live_commands = commands;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id && !live_commands.is_empty() => break,
+            _ => {}
+        }
+    }
+    assert!(
+        live_commands.len() >= 7,
+        "expected >= 7 commands from cold-resumed available_commands_update, got {live_commands:?}"
+    );
+    handle2.shutdown();
+
+    // 3. Restart CoreRuntime with a spawn-counting agy factory: blank/unstarted session loads
+    //    workspace cache via InitialStateLoaded AND LoadWorkspaceAgyCommands with ZERO agy spawns!
+    let agy_spawn_count = Arc::new(AtomicUsize::new(0));
+    let counting_factory: AgyClientFactory = {
+        let count = Arc::clone(&agy_spawn_count);
+        Arc::new(move |_req: &AgySessionLaunchRequest| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err(HarnessError::new(
+                "agy.EXE MUST NOT be spawned when reading workspace slash cache!",
+            ))
+        })
+    };
+    let handle3 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(counting_factory),
+    );
+    let mut guard3 = EventSeqGuard::new();
+    handle3
+        .try_send(UiCommand::LoadInitialState {
+            thread_page_size: 20,
+        })
+        .unwrap();
+
+    let mut store = WorkbenchStore::empty_for_persistence();
+    let snap = match wait_event(&handle3, &mut guard3).event {
+        CoreEvent::InitialStateLoaded(snap) => snap,
+        other => panic!("expected InitialStateLoaded, got {other:?}"),
+    };
+    store.apply_initial_snapshot(snap);
+    store.active_workspace_id = ws_id.clone();
+    store.active_thread_id = None;
+
+    // Also test explicit LoadWorkspaceAgyCommands on blank session.
+    handle3
+        .try_send(UiCommand::LoadWorkspaceAgyCommands {
+            workspace_id: ws_id.clone(),
+        })
+        .unwrap();
+    match wait_event(&handle3, &mut guard3).event {
+        CoreEvent::AgyCommandsUpdated {
+            workspace_id,
+            thread_id: None,
+            commands,
+        } => {
+            assert_eq!(workspace_id, ws_id);
+            assert_eq!(commands.len(), live_commands.len());
+            store.apply_agy_commands_updated(workspace_id, None, commands);
+        }
+        other => panic!("expected AgyCommandsUpdated from workspace cache, got {other:?}"),
+    }
+    assert_eq!(
+        agy_spawn_count.load(Ordering::SeqCst),
+        0,
+        "blank session slash cache lookup MUST NOT spawn agy.EXE"
+    );
+
+    // Blank session uses WorkspaceCache; live session overrides with LiveSession.
+    let (blank_cmds, blank_src) = store.effective_agy_commands();
+    assert_eq!(blank_src, AgyCommandsSource::WorkspaceCache);
+    assert_eq!(blank_cmds.len(), live_commands.len());
+
+    // 4. Verify conflicting / high-token commands default-folded on browse, hit on search.
+    let browse: SlashMenuProjection = store.build_slash_menu_projection("", false);
+    assert!(!browse.folded_visible);
+    assert_eq!(browse.folded_commands.len(), DEFAULT_FOLDED_AGY_COMMANDS.len());
+    let browse_items = browse.selectable_items();
+    let browse_names: Vec<&str> = browse_items.iter().map(SlashMenuItem::command_name).collect();
+    assert!(browse_names.contains(&"plan"));
+    assert!(browse_names.contains(&"compact"));
+    for folded in DEFAULT_FOLDED_AGY_COMMANDS {
+        assert!(
+            !browse_names.contains(folded),
+            "'{folded}' must be folded by default when browsing"
+        );
+        let search = store.build_slash_menu_projection(folded, false);
+        assert!(search.folded_visible, "searching '{folded}' must expand folded section");
+        let search_items = search.selectable_items();
+        assert!(
+            search_items.iter().any(|i| i.command_name() == *folded),
+            "searching '{folded}' must hit folded command"
+        );
+    }
+
+    // Live session takes precedence over workspace cache once a live update arrives.
+    store.active_thread_id = Some(thread_id.clone());
+    store.apply_agy_commands_updated(
+        ws_id,
+        Some(thread_id),
+        vec![crate::model::AgySlashCommand::new(
+            "live-only-skill",
+            "Live skill",
+            None,
+        )],
+    );
+    let (live_slice, live_src) = store.effective_agy_commands();
+    assert_eq!(live_src, AgyCommandsSource::LiveSession);
+    assert_eq!(live_slice.len(), 1);
+    assert_eq!(live_slice[0].name, "live-only-skill");
+
+    handle3.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_10_slash_templates_strict_3_fields_and_freeze_on_send() {
+    use crate::model::{
+        SlashPromptTemplate, parse_slash_template_json, parse_slash_template_markdown,
+    };
+
+    // 1. Strict 3-field validation rejects Roles-style pollution in both Markdown and JSON.
+    let parsed = parse_slash_template_markdown(
+        "arch-review",
+        "架构评审",
+        "---\nharness: agy\nmodel: gemini-2.5-pro\nthinking: max\n---\n\n请审计模块边界与不变量。",
+    )
+    .expect("valid 3-field template");
+    assert_eq!(parsed.harness, Some(HarnessKind::Agy));
+    assert_eq!(parsed.model.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(parsed.thinking, Some(ThinkingLevel::Max));
+
+    let rejected_md = parse_slash_template_markdown(
+        "bad-role",
+        "",
+        "---\nharness: agy\navatar: builtin:otter\npersona: architect\ninherits: base\n---\n\n正文",
+    );
+    assert!(rejected_md.is_err());
+
+    let rejected_json = parse_slash_template_json(&serde_json::json!({
+        "name": "bad-json-role",
+        "body": "正文",
+        "harness": "Agy",
+        "role": "reviewer",
+        "avatar": "x"
+    }));
+    assert!(rejected_json.is_err());
+
+    // 2. End-to-end persistence + blank-session composer fill + freeze-on-send verification.
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v3-10-tpl-freeze-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-tpl");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::UpsertSlashTemplate {
+            template: parsed.clone(),
+        })
+        .unwrap();
+    let templates = match wait_event(&handle, &mut guard).event {
+        CoreEvent::SlashTemplatesUpdated { templates } => templates,
+        other => panic!("expected SlashTemplatesUpdated, got {other:?}"),
+    };
+    assert_eq!(templates, vec![parsed.clone()]);
+
+    // Populate composer once from template in blank empty state, then send.
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.active_workspace_id = ws_id.clone();
+    store.set_slash_templates(templates);
+    let outcome = store.apply_slash_template(&parsed);
+    assert_eq!(outcome.applied_harness, Some(HarnessKind::Agy));
+    assert_eq!(outcome.applied_model.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(outcome.applied_thinking, Some(ThinkingLevel::Max));
+    assert_eq!(store.active_harness(), HarnessKind::Agy);
+    assert_eq!(store.selected_model_id, "gemini-2.5-pro");
+    assert_eq!(store.thinking_level, ThinkingLevel::Max);
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: outcome.body.clone(),
+            harness: store.active_harness(),
+            model_id: Some(store.selected_model_id.clone()),
+            thinking_level: Some(store.thinking_level),
+            origin: SubmitOrigin::user(None, 1),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let (created_thread, submitted_item) = match wait_event(&handle, &mut guard).event {
+        CoreEvent::PromptSubmitted {
+            thread, user_item, ..
+        } => (thread, user_item),
+        other => panic!("expected PromptSubmitted, got {other:?}"),
+    };
+    assert_eq!(created_thread.harness, HarnessKind::Agy);
+    assert_eq!(created_thread.model_id.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(created_thread.thinking_level, Some(ThinkingLevel::Max));
+
+    // Mutate AND then delete the template afterwards: already-sent message & thread stay frozen!
+    let mutated = SlashPromptTemplate {
+        name: "arch-review".into(),
+        description: "已修改版本".into(),
+        body: "完全不同的新正文".into(),
+        harness: Some(HarnessKind::Pi),
+        model: Some("claude-sonnet-4".into()),
+        thinking: Some(ThinkingLevel::Low),
+    };
+    handle
+        .try_send(UiCommand::UpsertSlashTemplate { template: mutated })
+        .unwrap();
+    let _ = wait_event(&handle, &mut guard);
+
+    handle
+        .try_send(UiCommand::DeleteSlashTemplate {
+            name: "arch-review".into(),
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::SlashTemplatesUpdated { templates } => assert!(templates.is_empty()),
+        other => panic!("expected SlashTemplatesUpdated after delete, got {other:?}"),
+    }
+
+    // Read back persisted thread & user message from SQLite: strictly frozen!
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: created_thread.id.clone(),
+            tail_limit: 20,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadSelected {
+            thread, tail_page, ..
+        } => {
+            assert_eq!(thread.harness, HarnessKind::Agy);
+            assert_eq!(thread.model_id.as_deref(), Some("gemini-2.5-pro"));
+            assert_eq!(thread.thinking_level, Some(ThinkingLevel::Max));
+            assert_eq!(tail_page.items.len(), 1);
+            assert_eq!(tail_page.items[0].item, submitted_item.item);
+            match &tail_page.items[0].item {
+                TranscriptItem::UserMessage { content, .. } => {
+                    assert_eq!(content, "请审计模块边界与不变量。");
+                }
+                other => panic!("expected UserMessage, got {other:?}"),
+            }
+        }
+        other => panic!("expected ThreadSelected, got {other:?}"),
+    }
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

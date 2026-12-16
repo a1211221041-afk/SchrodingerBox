@@ -1148,6 +1148,27 @@ impl CoreWorker {
                 .set_background_host_mode(enabled, now)
                 .map(|saved| Some(CoreEvent::BackgroundHostModeChanged { enabled: saved }))
                 .map_err(|e| e.to_string()),
+            UiCommand::LoadWorkspaceAgyCommands { workspace_id } => self
+                .db
+                .load_agy_workspace_commands(&workspace_id)
+                .map(|commands| {
+                    Some(CoreEvent::AgyCommandsUpdated {
+                        workspace_id,
+                        thread_id: None,
+                        commands,
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::UpsertSlashTemplate { template } => self
+                .db
+                .upsert_slash_template(template, now)
+                .map(|templates| Some(CoreEvent::SlashTemplatesUpdated { templates }))
+                .map_err(|e| e.to_string()),
+            UiCommand::DeleteSlashTemplate { name } => self
+                .db
+                .delete_slash_template(&name, now)
+                .map(|templates| Some(CoreEvent::SlashTemplatesUpdated { templates }))
+                .map_err(|e| e.to_string()),
             UiCommand::GetLocalHostIdentity => Ok(Some(CoreEvent::LocalHostIdentityLoaded(
                 self.host_identity.summary(),
             ))),

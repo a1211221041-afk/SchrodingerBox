@@ -20,12 +20,12 @@ use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
 use crate::model::{
-    AgyBackgroundStatus, AgyPlanSnapshot, DraftAnnotation, DraftPayload, HarnessKind,
-    InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta,
-    PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
-    SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
-    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, TranscriptItem,
-    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    AgyBackgroundStatus, AgyPlanSnapshot, AgySlashCommand, DraftAnnotation, DraftPayload,
+    HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind,
+    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
+    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
+    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary,
+    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -407,6 +407,19 @@ pub enum UiCommand {
         thread_id: String,
         mode_id: String,
     },
+    /// Reads workspace-cached `agy` slash commands from SQLite `app_preferences` without ever
+    /// spawning `agy.EXE` (`V3-10`).
+    LoadWorkspaceAgyCommands {
+        workspace_id: String,
+    },
+    /// Creates or updates a local `/` 3-field prompt template persisted in `app_preferences` (`V3-10`).
+    UpsertSlashTemplate {
+        template: SlashPromptTemplate,
+    },
+    /// Deletes a local `/` prompt template by name from `app_preferences` (`V3-10`).
+    DeleteSlashTemplate {
+        name: String,
+    },
     /// Extracts a strictly byte-bounded read-only excerpt from a referenced thread for manual
     /// insertion into the composer draft when the source is offline or tool-less (`M4-09`).
     ExtractThreadReferenceExcerpt {
@@ -553,6 +566,9 @@ impl UiCommand {
             Self::ConfirmDisconnectRetry { .. } => "ConfirmDisconnectRetry",
             Self::DismissDisconnectRetry { .. } => "DismissDisconnectRetry",
             Self::SetAgySessionMode { .. } => "SetAgySessionMode",
+            Self::LoadWorkspaceAgyCommands { .. } => "LoadWorkspaceAgyCommands",
+            Self::UpsertSlashTemplate { .. } => "UpsertSlashTemplate",
+            Self::DeleteSlashTemplate { .. } => "DeleteSlashTemplate",
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
             Self::GetLocalHostIdentity => "GetLocalHostIdentity",
@@ -685,6 +701,17 @@ pub enum CoreEvent {
     AgyPlanUpdated {
         thread_id: String,
         plan: AgyPlanSnapshot,
+    },
+    /// Native `agy` slash commands updated from live ACP `available_commands_update` or workspace
+    /// cache (`thread_id == None` when loaded from workspace cache without spawning `agy.EXE`, `V3-10`).
+    AgyCommandsUpdated {
+        workspace_id: String,
+        thread_id: Option<String>,
+        commands: Vec<AgySlashCommand>,
+    },
+    /// Full sorted list of persisted local `/` 3-field prompt templates after upsert/delete (`V3-10`).
+    SlashTemplatesUpdated {
+        templates: Vec<SlashPromptTemplate>,
     },
     /// Emitted when an in-flight turn suffers an abnormal disconnect; awaits `thread/read` check (`M1-09`).
     DisconnectCheckPending {

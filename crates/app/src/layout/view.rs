@@ -12,6 +12,7 @@ use workbench_core::model::SidebarNavTab;
 use workbench_core::store::unix_epoch_ms;
 
 use crate::composer::DraggedThreadRef;
+use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::right_panel::{RightPanelRenderProps, render_right_panel};
 use crate::sidebar::{
     PeerManagerModalProps, SidebarRenderProps, SidebarRowPressTarget, render_peer_manager_modal,
@@ -115,6 +116,26 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .slash_template_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .slash_template_desc_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .slash_template_model_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .slash_template_body_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .question_inputs
                 .values()
                 .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
@@ -198,6 +219,10 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.slash_template_modal_open {
+                self.close_slash_template_manager(cx);
+                return;
+            }
             if self.peer_manager_open {
                 self.close_peer_manager_modal(cx);
                 return;
@@ -208,6 +233,10 @@ impl WorkbenchShell {
             }
             if self.thread_context_menu.take().is_some() {
                 cx.notify();
+                return;
+            }
+            if self.is_slash_menu_open(cx) {
+                self.dismiss_slash_menu(cx);
                 return;
             }
             if self.composer_menu.take().is_some() {
@@ -351,12 +380,15 @@ impl Render for WorkbenchShell {
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
-        let active_scope = if self.peer_manager_open {
+        let active_scope = if self.peer_manager_open || self.slash_template_modal_open {
             self.peer_modal_selection_scope
         } else {
             self.transcript.selection_scope
         };
         TextSelection::activate_scope(active_scope, window, cx);
+        // Sync per-render unified `/` autocomplete overlay state for `render_composer_card`.
+        let slash_overlay_state = self.compute_slash_overlay_state(cx);
+        cx.set_global(slash_overlay_state);
         let active_draft_key = self.store.active_composer_draft_key();
         let has_draft_annotations = !self
             .store
@@ -426,6 +458,16 @@ impl Render for WorkbenchShell {
         let collapsed_parent_threads = self.collapsed_parent_threads.clone();
         let peer_host_groups = self.peer_host_groups.clone();
         let peer_manager_open = self.peer_manager_open;
+        let slash_template_modal_open = self.slash_template_modal_open;
+        let slash_template_editing_original_name =
+            self.slash_template_editing_original_name.clone();
+        let slash_template_name_input = self.slash_template_name_input.clone();
+        let slash_template_desc_input = self.slash_template_desc_input.clone();
+        let slash_template_model_input = self.slash_template_model_input.clone();
+        let slash_template_body_textarea = self.slash_template_body_textarea.clone();
+        let slash_template_harness = self.slash_template_harness;
+        let slash_template_thinking = self.slash_template_thinking;
+        let slash_template_feedback = self.slash_template_feedback.clone();
         let issued_pairing_code = self.issued_pairing_code.clone();
         let peer_modal_feedback = self.peer_modal_feedback.clone();
         let copied_key = self.transcript.copied_feedback_key().map(str::to_string);
@@ -443,6 +485,7 @@ impl Render for WorkbenchShell {
             .flex_row()
             .overflow_hidden()
             .when(resizing, |el| el.cursor(CursorStyle::ResizeLeftRight))
+            .capture_key_down(cx.listener(Self::on_shell_capture_key_down))
             .on_key_down(cx.listener(Self::on_shell_key_down))
             .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
             .on_drag_move::<DraggedThreadRef>(cx.listener(
@@ -579,6 +622,25 @@ impl Render for WorkbenchShell {
                         now_ms: unix_epoch_ms(),
                         feedback: peer_modal_feedback.as_ref(),
                         copied_key: copied_key.as_deref(),
+                    },
+                    window,
+                    cx,
+                ))
+            })
+            // Root-level lightweight 3-field `/` prompt template manager modal (`V3-10`)
+            .when(slash_template_modal_open, |root| {
+                root.child(render_slash_template_modal(
+                    &theme,
+                    SlashTemplateModalProps {
+                        templates: &store_snapshot.slash_templates,
+                        editing_original_name: slash_template_editing_original_name.as_deref(),
+                        name_input: &slash_template_name_input,
+                        desc_input: &slash_template_desc_input,
+                        model_input: &slash_template_model_input,
+                        body_textarea: &slash_template_body_textarea,
+                        selected_harness: slash_template_harness,
+                        selected_thinking: slash_template_thinking,
+                        feedback: slash_template_feedback.as_ref(),
                     },
                     window,
                     cx,

@@ -1,15 +1,18 @@
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Window};
+use gpui::{Context, Focusable as _, KeyDownEvent, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, SubmitOrigin, ThinkingLevel, ThreadReference,
-    ThreadReferenceExcerpt, TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text,
-    format_manual_thread_excerpt_block,
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, HarnessKind, SlashKeyAction, SlashMenuItem,
+    SlashPromptTemplate, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
+    TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text, decide_slash_key_action,
+    detect_slash_trigger, format_manual_thread_excerpt_block, parse_slash_template_markdown,
+    replace_slash_trigger,
 };
 use workbench_core::store::truncate_utf8_bytes;
 
 use crate::composer::ComposerPopupMenu;
+use crate::composer::slash::SlashMenuOverlayState;
 
 use super::WorkbenchShell;
 
@@ -257,6 +260,9 @@ impl WorkbenchShell {
     }
 
     pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.slash_menu_dismissed_text.as_deref() != Some(text.as_str()) {
+            self.slash_menu_dismissed_text = None;
+        }
         let active_key = self.store.active_composer_draft_key();
         if self.store.draft_for(active_key.as_deref()) == text {
             return;
@@ -484,6 +490,7 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_composer_menu(&mut self, menu: ComposerPopupMenu, cx: &mut Context<Self>) {
+        self.slash_menu_manual_open = false;
         self.composer_menu = if self.composer_menu == Some(menu) {
             None
         } else {
@@ -583,6 +590,8 @@ impl WorkbenchShell {
             return;
         }
         self.composer_menu = None;
+        self.slash_menu_manual_open = false;
+        self.slash_menu_dismissed_text = None;
         self.thread_context_menu = None;
         self.annotation_popover = None;
         self.draft_save_task = None;
@@ -785,11 +794,397 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.slash_menu_manual_open = false;
+        self.slash_menu_dismissed_text = None;
+        self.slash_menu_selected_index = 0;
         let active_key = self.store.active_composer_draft_key();
         let draft = self.store.draft_for(active_key.as_deref()).to_string();
         if self.composer_textarea.read(cx).value().as_ref() != draft.as_str() {
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
         }
+    }
+
+    pub(super) fn compute_slash_overlay_state(&mut self, cx: &Context<Self>) -> SlashMenuOverlayState {
+        if self.slash_template_modal_open || self.peer_manager_open || self.composer_menu.is_some()
+        {
+            return SlashMenuOverlayState::default();
+        }
+        let snapshot = self.composer_textarea.read(cx);
+        let text = snapshot.value().to_string();
+        let cursor = snapshot.cursor();
+        let trigger = detect_slash_trigger(&text, cursor);
+
+        let (open, query) = if let Some(ref tr) = trigger {
+            let dismissed = self.slash_menu_dismissed_text.as_deref() == Some(text.as_str());
+            if dismissed && !self.slash_menu_manual_open {
+                (false, String::new())
+            } else {
+                (true, tr.query.clone())
+            }
+        } else if self.slash_menu_manual_open {
+            (true, String::new())
+        } else {
+            (false, String::new())
+        };
+
+        if !open {
+            return SlashMenuOverlayState::default();
+        }
+
+        let projection = self
+            .store
+            .build_slash_menu_projection(&query, self.slash_folded_expanded);
+        let total = projection.selectable_items().len();
+        if total == 0 {
+            self.slash_menu_selected_index = 0;
+        } else if self.slash_menu_selected_index >= total {
+            self.slash_menu_selected_index = total - 1;
+        }
+        SlashMenuOverlayState {
+            open: true,
+            projection,
+            selected_index: self.slash_menu_selected_index,
+        }
+    }
+
+    pub(super) fn is_slash_menu_open(&mut self, cx: &Context<Self>) -> bool {
+        self.compute_slash_overlay_state(cx).open
+    }
+
+    pub(super) fn dismiss_slash_menu(&mut self, cx: &mut Context<Self>) {
+        self.slash_menu_manual_open = false;
+        let text = self.composer_textarea.read(cx).value().to_string();
+        self.slash_menu_dismissed_text = Some(text);
+        cx.notify();
+    }
+
+    pub fn toggle_slash_menu_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        if self.slash_menu_manual_open {
+            self.slash_menu_manual_open = false;
+        } else {
+            self.slash_menu_dismissed_text = None;
+            self.slash_menu_manual_open = true;
+            self.slash_menu_selected_index = 0;
+            // Read workspace cache from SQLite on demand (strictly zero `agy.EXE` spawn!).
+            if self.core_handle.is_some() && !self.store.active_workspace_id.trim().is_empty() {
+                self.dispatch_core_command(UiCommand::LoadWorkspaceAgyCommands {
+                    workspace_id: self.store.active_workspace_id.clone(),
+                });
+            }
+            self.composer_textarea
+                .update(cx, |ta, cx| ta.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_slash_folded_section(&mut self, cx: &mut Context<Self>) {
+        self.slash_folded_expanded = !self.slash_folded_expanded;
+        cx.notify();
+    }
+
+    pub(super) fn on_shell_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.slash_template_modal_open || self.peer_manager_open {
+            return;
+        }
+        let textarea_read = self.composer_textarea.read(cx);
+        let composer_focused = textarea_read.focus_handle(cx).is_focused(window);
+        if !composer_focused {
+            return;
+        }
+        // Strict Microsoft Pinyin IME guard: NEVER intercept keys while composing!
+        let is_composing = textarea_read.is_composing();
+        if is_composing {
+            return;
+        }
+        let overlay = self.compute_slash_overlay_state(cx);
+        let selectable_len = overlay.projection.selectable_items().len();
+        let mods = &event.keystroke.modifiers;
+        let ctrl_or_alt = mods.control || mods.alt || mods.platform;
+        match decide_slash_key_action(
+            overlay.open,
+            is_composing,
+            selectable_len > 0,
+            &event.keystroke.key,
+            mods.shift,
+            ctrl_or_alt,
+        ) {
+            SlashKeyAction::PassThrough => {}
+            SlashKeyAction::MovePrev => {
+                if selectable_len > 0 {
+                    self.slash_menu_selected_index = if self.slash_menu_selected_index == 0 {
+                        selectable_len - 1
+                    } else {
+                        self.slash_menu_selected_index - 1
+                    };
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            SlashKeyAction::MoveNext => {
+                if selectable_len > 0 {
+                    self.slash_menu_selected_index =
+                        (self.slash_menu_selected_index + 1) % selectable_len;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            SlashKeyAction::AcceptSelected => {
+                self.select_slash_menu_index(overlay.selected_index, window, cx);
+                cx.stop_propagation();
+            }
+            SlashKeyAction::Dismiss => {
+                self.dismiss_slash_menu(cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    pub fn select_slash_menu_index(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Strict IME guard: never mutate textarea value while an IME marked range is active.
+        if self.composer_textarea.read(cx).is_composing() {
+            return;
+        }
+        let overlay = self.compute_slash_overlay_state(cx);
+        let items = overlay.projection.selectable_items();
+        let Some(item) = items.get(idx).cloned() else {
+            return;
+        };
+
+        let snapshot = self.composer_textarea.read(cx);
+        let current_text = snapshot.value().to_string();
+        let cursor = snapshot.cursor();
+        let trigger = detect_slash_trigger(&current_text, cursor);
+
+        let new_text = match item {
+            SlashMenuItem::AgyCommand { command, .. } => {
+                let inserted = format!("/{} ", command.name);
+                // Blank session selecting an agy native command aligns target harness to Agy
+                // without spawning `agy.EXE` until the user actually submits.
+                if self.store.active_thread_id.is_none()
+                    && self.store.active_remote_thread.is_none()
+                    && self.store.selected_new_thread_harness != HarnessKind::Agy
+                {
+                    self.store.set_new_thread_harness(HarnessKind::Agy);
+                }
+                if let Some(ref tr) = trigger {
+                    replace_slash_trigger(&current_text, tr, &inserted).0
+                } else if current_text.trim().is_empty() {
+                    inserted
+                } else {
+                    format!("{inserted}{current_text}")
+                }
+            }
+            SlashMenuItem::LocalTemplate(template) => {
+                let outcome = self.store.apply_slash_template(&template);
+                if let Some(tid) = self.store.active_thread_id.clone()
+                    && (outcome.applied_model.is_some() || outcome.applied_thinking.is_some())
+                {
+                    self.dispatch_core_command(UiCommand::UpdateThreadConfig {
+                        thread_id: tid,
+                        model_id: Some(self.store.selected_model_id.clone()),
+                        thinking_level: Some(self.store.thinking_level),
+                    });
+                }
+                if let Some(notice) = outcome.notice {
+                    self.last_core_error = Some(notice);
+                }
+                if let Some(ref tr) = trigger {
+                    replace_slash_trigger(&current_text, tr, &outcome.body).0
+                } else if current_text.trim().is_empty() {
+                    outcome.body
+                } else {
+                    format!("{current_text}\n{}", outcome.body)
+                }
+            }
+        };
+
+        self.slash_menu_manual_open = false;
+        self.slash_menu_dismissed_text = Some(new_text.clone());
+        self.slash_menu_selected_index = 0;
+
+        let active_key = self.store.active_composer_draft_key();
+        let payload = self
+            .store
+            .set_draft_text(active_key.as_deref(), new_text.clone());
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.composer_textarea.update(cx, |textarea, cx| {
+            textarea.set_value(new_text, window, cx);
+            textarea.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn open_slash_template_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.slash_menu_manual_open = false;
+        self.slash_template_modal_open = true;
+        self.slash_template_feedback = None;
+        if let Some(first) = self.store.slash_templates.first().cloned() {
+            self.edit_slash_template(first, window, cx);
+        } else {
+            self.begin_new_slash_template(window, cx);
+        }
+    }
+
+    pub fn close_slash_template_manager(&mut self, cx: &mut Context<Self>) {
+        self.slash_template_modal_open = false;
+        self.slash_template_feedback = None;
+        cx.notify();
+    }
+
+    pub fn begin_new_slash_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.slash_template_editing_original_name = None;
+        self.slash_template_harness = None;
+        self.slash_template_thinking = None;
+        self.slash_template_feedback = None;
+        self.slash_template_name_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.slash_template_desc_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.slash_template_model_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.slash_template_body_textarea
+            .update(cx, |ta, cx| ta.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn edit_slash_template(
+        &mut self,
+        tpl: SlashPromptTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.slash_template_editing_original_name = Some(tpl.name.clone());
+        self.slash_template_harness = tpl.harness;
+        self.slash_template_thinking = tpl.thinking;
+        self.slash_template_feedback = None;
+        self.slash_template_name_input
+            .update(cx, |inp, cx| inp.set_value(tpl.name, window, cx));
+        self.slash_template_desc_input
+            .update(cx, |inp, cx| inp.set_value(tpl.description, window, cx));
+        self.slash_template_model_input.update(cx, |inp, cx| {
+            inp.set_value(tpl.model.unwrap_or_default(), window, cx)
+        });
+        self.slash_template_body_textarea
+            .update(cx, |ta, cx| ta.set_value(tpl.body, window, cx));
+        cx.notify();
+    }
+
+    pub fn set_slash_template_harness(
+        &mut self,
+        harness: Option<HarnessKind>,
+        cx: &mut Context<Self>,
+    ) {
+        self.slash_template_harness = harness;
+        cx.notify();
+    }
+
+    pub fn set_slash_template_thinking(
+        &mut self,
+        thinking: Option<ThinkingLevel>,
+        cx: &mut Context<Self>,
+    ) {
+        self.slash_template_thinking = thinking;
+        cx.notify();
+    }
+
+    pub fn save_slash_template_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_name = self.slash_template_name_input.read(cx).value().to_string();
+        let raw_desc = self.slash_template_desc_input.read(cx).value().to_string();
+        let raw_model = self.slash_template_model_input.read(cx).value().to_string();
+        let raw_body = self
+            .slash_template_body_textarea
+            .read(cx)
+            .value()
+            .to_string();
+
+        let form_model = (!raw_model.trim().is_empty()).then(|| raw_model.trim().to_string());
+        let parsed_res = if raw_body.trim_start().starts_with("---\n")
+            || raw_body.trim_start().starts_with("---\r\n")
+        {
+            parse_slash_template_markdown(&raw_name, &raw_desc, &raw_body).map(|mut tpl| {
+                if tpl.harness.is_none() {
+                    tpl.harness = self.slash_template_harness;
+                }
+                if tpl.model.is_none() {
+                    tpl.model = form_model;
+                }
+                if tpl.thinking.is_none() {
+                    tpl.thinking = self.slash_template_thinking;
+                }
+                tpl
+            })
+        } else {
+            SlashPromptTemplate {
+                name: raw_name,
+                description: raw_desc,
+                body: raw_body,
+                harness: self.slash_template_harness,
+                model: form_model,
+                thinking: self.slash_template_thinking,
+            }
+            .validated()
+        };
+
+        let template = match parsed_res {
+            Ok(tpl) => tpl,
+            Err(err) => {
+                self.slash_template_feedback = Some((true, err));
+                cx.notify();
+                return;
+            }
+        };
+
+        let renamed_from = self
+            .slash_template_editing_original_name
+            .as_deref()
+            .filter(|orig| !orig.eq_ignore_ascii_case(&template.name))
+            .map(str::to_string);
+
+        if let Some(old_name) = renamed_from {
+            self.store.delete_slash_template_local(&old_name);
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::DeleteSlashTemplate { name: old_name });
+            }
+        }
+        let saved_name = template.name.clone();
+        let _ = self.store.upsert_slash_template_local(template.clone());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::UpsertSlashTemplate {
+                template: template.clone(),
+            });
+        }
+        self.edit_slash_template(template, window, cx);
+        self.slash_template_feedback = Some((false, format!("已保存模板 /{saved_name}")));
+        cx.notify();
+    }
+
+    pub fn delete_slash_template(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.delete_slash_template_local(&name);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::DeleteSlashTemplate { name: name.clone() });
+        }
+        self.begin_new_slash_template(window, cx);
+        self.slash_template_feedback = Some((false, format!("已删除模板 /{name}")));
+        cx.notify();
     }
 }

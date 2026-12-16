@@ -324,6 +324,19 @@ impl WorkbenchShell {
             CoreEvent::AgyPlanUpdated { thread_id, plan } => {
                 self.store.apply_agy_plan_updated(thread_id, plan)
             }
+            CoreEvent::AgyCommandsUpdated {
+                workspace_id,
+                thread_id,
+                commands,
+            } => {
+                self.store
+                    .apply_agy_commands_updated(workspace_id, thread_id, commands);
+                true
+            }
+            CoreEvent::SlashTemplatesUpdated { templates } => {
+                self.store.set_slash_templates(templates);
+                true
+            }
             CoreEvent::DisconnectCheckPending {
                 thread_id,
                 native_session_id,
