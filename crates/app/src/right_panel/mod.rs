@@ -1,4 +1,4 @@
-//! Right paper sheet (`default 420 DIP`, `min 360 DIP`, sliding-pill "信息 / 改动" tabs, M0-11).
+//! Right paper sheet (`default 420 DIP`, `min 360 DIP`, sliding-pill "信息 / 改动 / 文件" tabs, M0-11 & V3-17).
 //!
 //! - Preserves fixed panel width (zero width jitter across tab switches), sliding active pill
 //!   background, and collapse/window controls.
@@ -7,6 +7,10 @@
 //!   "0 进程 / 待采样" when no active Harness is running).
 //! - "改动" tab: file-grouped read-only inline unified Diffs sourced exclusively from confirmed
 //!   succeeded tool changes, with `+N -M` totals, per-file collapse/expand, and clean empty state.
+//! - "文件" tab: local-only single-level lazy workspace file tree, bounded read-only Markdown/code
+//!   preview (`TextView` + `syntect`), right-click `@` path mention, and V3-11 annotation reuse.
+
+pub mod files;
 
 use std::collections::BTreeSet;
 
@@ -28,23 +32,69 @@ use workbench_core::theme::ThemeMode;
 
 use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
 use crate::layout::WorkbenchShell;
+use crate::right_panel::files::{FilesTabRenderProps, RightPanelFilesState, render_files_tab};
 use crate::theme::GpuiTheme;
 use crate::window::{drag_spacer, render_window_controls};
 
-const TAB_ITEM_WIDTH: f32 = 82.0;
+const TAB_ITEM_WIDTH: f32 = 66.0;
 const TAB_TRACK_PAD: f32 = 3.0;
 const TAB_ITEM_GAP: f32 = 2.0;
+
+/// Active tab inside the right panel paper sheet (`信息` / `改动` / `文件`, `V3-17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightPanelViewTab {
+    #[default]
+    Info,
+    Changes,
+    Files,
+}
+
+impl RightPanelViewTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Info => "信息",
+            Self::Changes => "改动",
+            Self::Files => "文件",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Info => 0,
+            Self::Changes => 1,
+            Self::Files => 2,
+        }
+    }
+
+    pub const fn to_core_tab(self) -> Option<RightPanelTab> {
+        match self {
+            Self::Info => Some(RightPanelTab::Info),
+            Self::Changes => Some(RightPanelTab::Changes),
+            Self::Files => None,
+        }
+    }
+}
+
+impl From<RightPanelTab> for RightPanelViewTab {
+    fn from(tab: RightPanelTab) -> Self {
+        match tab {
+            RightPanelTab::Info => Self::Info,
+            RightPanelTab::Changes => Self::Changes,
+        }
+    }
+}
 
 pub struct RightPanelRenderProps<'a> {
     pub metrics: &'a LayoutMetrics,
     pub chrome_mode: WindowChromeMode,
-    pub active_tab: RightPanelTab,
+    pub active_tab: RightPanelViewTab,
     pub slider_position: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub store: &'a WorkbenchStore,
     pub collapsed_diff_files: &'a BTreeSet<String>,
     pub agy_background_expanded: bool,
+    pub files: &'a RightPanelFilesState,
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
@@ -121,8 +171,8 @@ pub fn render_right_panel(
                         .child(tab_button(
                             "tab-right-info",
                             IconName::Info,
-                            RightPanelTab::Info,
-                            active_tab == RightPanelTab::Info,
+                            RightPanelViewTab::Info,
+                            active_tab == RightPanelViewTab::Info,
                             None,
                             false,
                             theme,
@@ -131,10 +181,20 @@ pub fn render_right_panel(
                         .child(tab_button(
                             "tab-right-changes",
                             IconName::GitCompare,
-                            RightPanelTab::Changes,
-                            active_tab == RightPanelTab::Changes,
+                            RightPanelViewTab::Changes,
+                            active_tab == RightPanelViewTab::Changes,
                             (confirmed_file_count > 0).then_some(confirmed_file_count),
                             has_unread_changes,
+                            theme,
+                            cx,
+                        ))
+                        .child(tab_button(
+                            "tab-right-files",
+                            IconName::Folder,
+                            RightPanelViewTab::Files,
+                            active_tab == RightPanelViewTab::Files,
+                            None,
+                            false,
                             theme,
                             cx,
                         )),
@@ -170,8 +230,32 @@ pub fn render_right_panel(
                     )
                 }),
         )
-        // Fixed-width scrollable tab content (switching tabs never alters panel width)
-        .child(
+        // Fixed-width tab content (switching tabs never alters panel width)
+        .child(if active_tab == RightPanelViewTab::Files {
+            let active_remote = props.store.active_remote_thread();
+            let active_ws = props.store.active_thread_workspace();
+            div()
+                .id("right-panel-files-body")
+                .flex_1()
+                .min_h(px(0.))
+                .p(px(12.))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(render_files_tab(
+                    theme,
+                    FilesTabRenderProps {
+                        is_remote: active_remote.is_some(),
+                        remote_host_label: active_remote.map(|r| r.host_display_name.as_str()),
+                        workspace_name: active_ws.map(|w| w.name.as_str()),
+                        workspace_path: active_ws.map(|w| w.path.as_str()),
+                        files: props.files,
+                        shell: props.shell.clone(),
+                    },
+                    cx,
+                ))
+                .into_any_element()
+        } else {
             div()
                 .id("right-panel-scroll-body")
                 .flex_1()
@@ -181,7 +265,7 @@ pub fn render_right_panel(
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .when(active_tab == RightPanelTab::Info, |body| {
+                .when(active_tab == RightPanelViewTab::Info, |body| {
                     body.child(render_info_tab(
                         theme,
                         props.store,
@@ -194,22 +278,23 @@ pub fn render_right_panel(
                         cx,
                     ))
                 })
-                .when(active_tab == RightPanelTab::Changes, |body| {
+                .when(active_tab == RightPanelViewTab::Changes, |body| {
                     body.child(render_changes_tab(
                         theme,
                         active_thread,
                         props.collapsed_diff_files,
                         props.shell.clone(),
                     ))
-                }),
-        )
+                })
+                .into_any_element()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn tab_button(
     id: &'static str,
     icon: IconName,
-    tab: RightPanelTab,
+    tab: RightPanelViewTab,
     selected: bool,
     badge_count: Option<usize>,
     unread_dot: bool,

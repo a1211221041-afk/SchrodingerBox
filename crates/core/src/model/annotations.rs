@@ -148,7 +148,14 @@ pub fn format_prompt_with_annotations(user_text: &str, annotations: &[DraftAnnot
         let num = idx + 1;
         let escaped_quote = escape_annotation_field(ann.quote.trim());
         let escaped_note = escape_annotation_field(ann.note.trim());
-        block.push_str(&format!("<annotation id=\"[#{num}]\">\n"));
+        if let Some(source_path) = super::files::parse_file_preview_annotation_target(&ann.target_item_id) {
+            let escaped_source = escape_annotation_field(source_path);
+            block.push_str(&format!(
+                "<annotation id=\"[#{num}]\" source=\"{escaped_source}\">\n"
+            ));
+        } else {
+            block.push_str(&format!("<annotation id=\"[#{num}]\">\n"));
+        }
         block.push_str("<quoted_excerpt>\n");
         block.push_str(&escaped_quote);
         block.push_str("\n</quoted_excerpt>\n");

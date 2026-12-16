@@ -7,13 +7,13 @@ use gpui::{
 };
 use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
-use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab};
+use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH};
 use workbench_core::model::SidebarNavTab;
 use workbench_core::store::unix_epoch_ms;
 
 use crate::composer::{ComposerAgyModeState, DraggedThreadRef};
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
-use crate::right_panel::{RightPanelRenderProps, render_right_panel};
+use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
 use crate::sidebar::{
     PeerManagerModalProps, SidebarRenderProps, SidebarRowPressTarget, render_peer_manager_modal,
     render_sidebar, render_thread_context_menu,
@@ -50,7 +50,7 @@ impl WorkbenchShell {
             Some(vw) => self.layout.metrics(vw, 900.0).right_panel_visible,
             None => self.last_right_panel_visible,
         };
-        right_visible && self.layout.right_panel_tab == RightPanelTab::Changes
+        right_visible && self.right_panel_tab == RightPanelViewTab::Changes
     }
 
     pub(super) fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>) {
@@ -159,23 +159,32 @@ impl WorkbenchShell {
 
     pub fn select_right_tab(
         &mut self,
-        tab: RightPanelTab,
+        tab: RightPanelViewTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let vw = f32::from(window.viewport_size().width);
-        if self.layout.right_panel_tab == tab {
+        if self.right_panel_tab == tab {
             self.clear_active_unread_changes_if_viewing(Some(vw));
+            if tab == RightPanelViewTab::Files {
+                self.ensure_right_files_root_loaded(cx);
+            }
             return;
         }
         let current_pos = self.current_tab_slider_position();
-        self.layout.set_right_panel_tab(tab);
+        self.right_panel_tab = tab;
+        if let Some(core_tab) = tab.to_core_tab() {
+            self.layout.set_right_panel_tab(core_tab);
+        }
         self.tab_anim = Some(TabSlideAnim {
             from: current_pos,
             to: tab.index() as f32,
             started_at: Instant::now(),
         });
         self.clear_active_unread_changes_if_viewing(Some(vw));
+        if tab == RightPanelViewTab::Files {
+            self.ensure_right_files_root_loaded(cx);
+        }
         cx.notify();
     }
 
@@ -189,7 +198,7 @@ impl WorkbenchShell {
                 let eased = 1.0 - (1.0 - t).powi(3);
                 anim.from + (anim.to - anim.from) * eased
             }
-            None => self.layout.right_panel_tab.index() as f32,
+            None => self.right_panel_tab.index() as f32,
         }
     }
 
@@ -416,23 +425,37 @@ impl Render for WorkbenchShell {
             .store
             .draft_annotations_for(active_draft_key.as_deref())
             .is_empty();
-        // Sync persistent annotation range highlights for the active thread and inspect whether
-        // a finalized-message selection should surface the floating "添加批注" action.
-        let floating_annotation_selection = if let Some(thread) = self.store.active_display_thread()
-        {
-            let draft_anns = self.store.draft_annotations_for(active_draft_key.as_deref());
-            self.transcript.text_views.retain_thread_items(thread);
-            self.transcript.text_views.sync_range_highlights(
-                thread,
-                draft_anns,
+        // Sync persistent annotation range highlights for the active thread and right-panel
+        // file/Artifact preview, and inspect whether a finalized selection should surface the
+        // floating "添加批注" action (`V3-11` & `V3-17`).
+        let draft_anns_snapshot = self
+            .store
+            .draft_annotations_for(active_draft_key.as_deref())
+            .to_vec();
+        let active_display_thread = self.store.active_display_thread();
+        if let Some(preview) = self.right_files.preview.as_mut() {
+            preview.sync_range_highlights(
+                active_display_thread,
+                &draft_anns_snapshot,
                 self.transcript.focused_annotation_id.as_deref(),
                 &theme,
                 cx,
             );
-            if self.annotation_popover.is_none()
-                && !self.peer_manager_open
-                && self.thread_context_menu.is_none()
-            {
+        }
+        let can_show_floating_annotate = self.annotation_popover.is_none()
+            && !self.peer_manager_open
+            && !self.slash_template_modal_open
+            && self.thread_context_menu.is_none();
+        let transcript_selection = if let Some(thread) = active_display_thread {
+            self.transcript.text_views.retain_thread_items(thread);
+            self.transcript.text_views.sync_range_highlights(
+                thread,
+                &draft_anns_snapshot,
+                self.transcript.focused_annotation_id.as_deref(),
+                &theme,
+                cx,
+            );
+            if can_show_floating_annotate {
                 self.transcript
                     .text_views
                     .inspect_annotatable_selection(thread, window, cx)
@@ -442,6 +465,19 @@ impl Render for WorkbenchShell {
         } else {
             None
         };
+        let floating_annotation_selection = transcript_selection.or_else(|| {
+            if can_show_floating_annotate
+                && metrics.right_panel_visible
+                && self.right_panel_tab == RightPanelViewTab::Files
+            {
+                self.right_files
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.inspect_annotatable_selection(window, cx))
+            } else {
+                None
+            }
+        });
         let composer_snapshot = self.composer_textarea.read(cx);
         let can_send = !composer_snapshot.value().trim().is_empty() || has_draft_annotations;
         let is_submitting = self.submit_guard.is_submitting();
@@ -600,13 +636,14 @@ impl Render for WorkbenchShell {
                     RightPanelRenderProps {
                         metrics: &metrics,
                         chrome_mode,
-                        active_tab: self.layout.right_panel_tab,
+                        active_tab: self.right_panel_tab,
                         slider_position: slider_pos,
                         viewport_width: vw,
                         viewport_height: vh,
                         store: &store_snapshot,
                         collapsed_diff_files: &collapsed_diff_files,
                         agy_background_expanded,
+                        files: &self.right_files,
                         shell: right_panel_shell,
                     },
                     window,

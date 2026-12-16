@@ -6,6 +6,7 @@
 mod automation;
 mod compose;
 mod events;
+mod files;
 mod navigation;
 mod peers;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use compose::{PendingSubmitKind, SUBMIT_GUARD_TIMEOUT};
 use gpui::{AppContext as _, Context, Entity, Subscription, Task, Window};
 use gpui_base::TextSelectionScopeId;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::tree::TreeEvent;
 #[cfg(test)]
 use peers::REMOTE_SYNC_IN_FLIGHT_TIMEOUT;
 use peers::{RemoteHostSyncTracker, extract_remote_error_host_id};
@@ -47,6 +49,8 @@ use workbench_core::theme::ThemeMode;
 
 use crate::AutomationConfig;
 use crate::composer::ComposerPopupMenu;
+use crate::right_panel::RightPanelViewTab;
+use crate::right_panel::files::RightPanelFilesState;
 use crate::sidebar::{
     PeerHostGroupState, PeerModalFeedback, ThreadContextMenuState, ThreadDragThresholdTracker,
 };
@@ -156,6 +160,8 @@ pub struct WorkbenchShell {
     collapsed_diff_files: BTreeSet<String>,
     expanded_agy_plan_threads: BTreeSet<String>,
     agy_background_card_expanded: bool,
+    right_panel_tab: RightPanelViewTab,
+    right_files: RightPanelFilesState,
     last_right_panel_visible: bool,
     resizing_right: bool,
     tab_anim: Option<TabSlideAnim>,
@@ -274,8 +280,21 @@ impl WorkbenchShell {
                 .auto_grow(4, 10)
                 .submit_on_enter(false)
         });
+        let right_panel_tab = RightPanelViewTab::from(config.initial_tab);
+        let right_files = RightPanelFilesState::new(cx);
 
         let mut subscriptions = vec![
+            cx.subscribe(
+                &right_files.tree_state,
+                |this, _, event: &TreeEvent, cx| match event {
+                    TreeEvent::Expanded(id) => {
+                        this.on_file_tree_dir_expanded(id.to_string(), cx);
+                    }
+                    TreeEvent::Collapsed(id) => {
+                        this.on_file_tree_dir_collapsed(id.to_string());
+                    }
+                },
+            ),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.on_window_activation_changed(window.is_window_active(), cx);
             }),
@@ -616,6 +635,8 @@ impl WorkbenchShell {
             collapsed_diff_files: BTreeSet::new(),
             expanded_agy_plan_threads: BTreeSet::new(),
             agy_background_card_expanded: false,
+            right_panel_tab,
+            right_files,
             last_right_panel_visible,
             resizing_right: false,
             tab_anim: None,

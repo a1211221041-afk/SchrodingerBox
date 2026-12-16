@@ -917,6 +917,9 @@ mod tests {
             assert!(cache.is_empty());
             assert_eq!(cache.len(), 0);
 
+            // 5. V3-17 right-panel `syntect` highlighter, Artifact annotation reuse, and preview cache eviction.
+            crate::right_panel::files::verify_v3_17_headless_preview_and_cache_eviction(cx);
+
             *verified_flag.lock().unwrap() = true;
             cx.quit();
         });

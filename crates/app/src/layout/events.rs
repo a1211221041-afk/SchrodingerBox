@@ -51,11 +51,13 @@ impl WorkbenchShell {
                     .update(cx, |input, cx| input.set_value(relay_val, window, cx));
                 self.initial_state_loaded = true;
                 self.sync_composer_from_store_draft(window, cx);
+                self.sync_right_files_workspace_state(cx);
                 true
             }
             CoreEvent::WorkspaceOpened { project, projects } => {
                 self.store.apply_workspace_opened(project, projects);
                 self.mention_pinned_loaded_key = None;
+                self.sync_right_files_workspace_state(cx);
                 true
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {
