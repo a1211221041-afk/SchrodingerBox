@@ -44,6 +44,7 @@ pub struct RightPanelRenderProps<'a> {
     pub viewport_height: f32,
     pub store: &'a WorkbenchStore,
     pub collapsed_diff_files: &'a BTreeSet<String>,
+    pub agy_background_expanded: bool,
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
@@ -189,6 +190,7 @@ pub fn render_right_panel(
                         props.viewport_width,
                         props.viewport_height,
                         dpi_pct,
+                        props.agy_background_expanded,
                         cx,
                     ))
                 })
@@ -295,6 +297,7 @@ fn render_info_tab(
     viewport_width: f32,
     viewport_height: f32,
     dpi_pct: i32,
+    agy_background_expanded: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let active_remote = store.active_remote_thread();
@@ -539,9 +542,14 @@ fn render_info_tab(
             readings.active_harness_processes,
             cx,
         ))
-        // Live agy background task / subagent / wake-observer keepalive card (`M3-03` / `M3-04`)
+        // Live agy background task / subagent / wake-observer keepalive card (`M3-03` / `M3-04` / `V3-13`)
         .when(active_harness == HarnessKind::Agy, |col| {
-            col.child(render_agy_background_card(theme, active_agy_bg))
+            col.child(render_agy_background_card(
+                theme,
+                active_agy_bg,
+                agy_background_expanded,
+                cx,
+            ))
         })
         // Optional close-to-tray background host mode policy card (`M5-04` / `M5-05`)
         .child(render_background_host_mode_card(
@@ -1384,9 +1392,14 @@ fn render_idle_reclaim_card(
 fn render_agy_background_card(
     theme: &GpuiTheme,
     status: Option<&AgyBackgroundStatus>,
+    expanded: bool,
+    cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let detached = status.map_or(0, |s| s.detached_task_count);
     let subagents = status.map_or(0, |s| s.running_subagent_count);
+    let tasks = status.map(|s| s.tasks.as_slice()).unwrap_or(&[]);
+    let subagent_items = status.map(|s| s.subagents.as_slice()).unwrap_or(&[]);
+    let detail_count = tasks.len() + subagent_items.len();
     let wake_observing = status.is_some_and(|s| s.wake_observing);
     let native_code = status
         .map(|s| s.native_status.as_str())
@@ -1408,6 +1421,11 @@ fn render_agy_background_card(
         "running" => "RUNNING（保活）",
         _ => "UNKNOWN（强制保活）",
     };
+    let toggle_icon = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
 
     div()
         .id("right-panel-agy-background-card")
@@ -1425,6 +1443,15 @@ fn render_agy_background_card(
         .gap(px(8.))
         .child(
             div()
+                .id("btn-toggle-agy-background-card")
+                .cursor_pointer()
+                .rounded(theme.r_sm)
+                .px(px(2.))
+                .py(px(1.))
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_agy_background_card_expanded(cx);
+                }))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1432,10 +1459,26 @@ fn render_agy_background_card(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("agy 后台与保活门禁"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .min_w(px(0.))
+                        .child(
+                            svg()
+                                .path(toggle_icon.path())
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child("agy 后台与保活门禁"),
+                        ),
                 )
                 .child(
                     div()
@@ -1443,6 +1486,7 @@ fn render_agy_background_card(
                         .h(px(18.))
                         .rounded(theme.r_xs)
                         .bg(badge_color.opacity(0.14))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .child(
@@ -1466,6 +1510,260 @@ fn render_agy_background_card(
             format!("{subagents} 个"),
             true,
         ))
+        .when(detail_count > 0 && !expanded, |card| {
+            card.child(
+                div()
+                    .id("btn-expand-agy-background-items")
+                    .cursor_pointer()
+                    .rounded(theme.r_sm)
+                    .px(px(8.))
+                    .py(px(5.))
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_agy_background_card_expanded(cx);
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.accent_ink)
+                            .child(format!("查看 {detail_count} 项运行中详情并跳转工具卡")),
+                    )
+                    .child(
+                        svg()
+                            .path(IconName::ChevronRight.path())
+                            .size(px(11.))
+                            .text_color(theme.accent_ink),
+                    ),
+            )
+        })
+        .when(expanded, |card| {
+            card.child(
+                div()
+                    .id("right-panel-agy-background-list")
+                    .rounded(theme.r_md)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(detail_count == 0, |list| {
+                        list.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.text_faint)
+                                .child("当前无运行中的脱离后台任务或 agy 原生子代理"),
+                        )
+                    })
+                    .children(tasks.iter().enumerate().map(|(idx, task)| {
+                        let jump_id = task.tool_item_id.clone();
+                        div()
+                            .id(SharedString::from(format!("agy-bg-task-{idx}")))
+                            .cursor_pointer()
+                            .rounded(theme.r_sm)
+                            .px(px(7.))
+                            .py(px(6.))
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_to_transcript_tool_item(jump_id.clone(), cx);
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .min_w(px(0.))
+                                            .flex_1()
+                                            .child(
+                                                svg()
+                                                    .path(IconName::Terminal.path())
+                                                    .size(px(11.))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.caution_ink),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text)
+                                                    .truncate()
+                                                    .child(task.summary.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .h(px(16.))
+                                                    .rounded(theme.r_xs)
+                                                    .bg(theme.caution.opacity(0.14))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(theme.caution_ink)
+                                                            .child(task.status.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path(IconName::ChevronRight.path())
+                                                    .size(px(11.))
+                                                    .text_color(theme.text_faint),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .text_size(px(10.))
+                                    .text_color(theme.text_faint)
+                                    .truncate()
+                                    .child(format!("后台任务 · {} · {}", task.tool_name, task.task_id)),
+                            )
+                    }))
+                    .children(subagent_items.iter().enumerate().map(|(idx, sub)| {
+                        let jump_id = sub.tool_item_id.clone();
+                        let role_label = sub
+                            .role
+                            .as_deref()
+                            .filter(|r| !r.trim().is_empty())
+                            .map(str::to_string);
+                        div()
+                            .id(SharedString::from(format!("agy-bg-subagent-{idx}")))
+                            .cursor_pointer()
+                            .rounded(theme.r_sm)
+                            .px(px(7.))
+                            .py(px(6.))
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_to_transcript_tool_item(jump_id.clone(), cx);
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .min_w(px(0.))
+                                            .flex_1()
+                                            .child(
+                                                svg()
+                                                    .path(IconName::Bot.path())
+                                                    .size(px(11.))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.accent_ink),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text)
+                                                    .truncate()
+                                                    .child(sub.description.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .h(px(16.))
+                                                    .rounded(theme.r_xs)
+                                                    .bg(theme.caution.opacity(0.14))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(theme.caution_ink)
+                                                            .child(sub.status.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path(IconName::ChevronRight.path())
+                                                    .size(px(11.))
+                                                    .text_color(theme.text_faint),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .when_some(role_label, |meta, role| {
+                                        meta.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(theme.r_xs)
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(9.5))
+                                                .text_color(theme.accent_ink)
+                                                .child(role),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .text_size(px(10.))
+                                            .text_color(theme.text_faint)
+                                            .truncate()
+                                            .child(format!("agy 子代理 · {}", sub.subagent_id)),
+                                    ),
+                            )
+                    })),
+            )
+        })
         .child(info_kv_row(
             theme,
             "唤醒观察窗口",

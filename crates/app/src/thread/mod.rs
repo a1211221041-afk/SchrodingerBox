@@ -22,10 +22,10 @@ use workbench_core::layout::{
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    ActiveRemoteThreadState, AgyBackgroundStatus, DraftAnnotation, HarnessKind, ScrollAnchorState,
-    ScrollCommand, StreamApplyResult, StreamDeltaBatcher, ThreadReference, ThreadRunState,
-    ThreadSummary, TranscriptItem, WorkbenchStore, parse_workbench_anchor_url,
-    resolve_assistant_annotation_context,
+    ActiveRemoteThreadState, AgyBackgroundStatus, AgyPlanSnapshot, AgyPlanStepStatus,
+    DraftAnnotation, HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult,
+    StreamDeltaBatcher, ThreadReference, ThreadRunState, ThreadSummary, TranscriptItem,
+    WorkbenchStore, parse_workbench_anchor_url, resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
 
@@ -315,6 +315,7 @@ pub struct ThreadSheetProps<'a> {
     pub show_jump_to_bottom: bool,
     pub show_load_earlier: bool,
     pub archived_pages_remaining: usize,
+    pub agy_plan_expanded: bool,
     pub core_error: Option<&'a str>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -340,6 +341,14 @@ pub fn render_thread_sheet(
         .active_thread()
         .filter(|t| t.harness == HarnessKind::Agy)
         .and_then(|t| store.agy_background_status_for(&t.id));
+    let active_agy_plan = if active_remote.is_none() {
+        store
+            .active_thread()
+            .filter(|t| t.harness == HarnessKind::Agy)
+            .and_then(|t| store.agy_plan_for(&t.id).map(|plan| (t.id.clone(), plan)))
+    } else {
+        None
+    };
     let is_agy_bg_listening_only = active_remote.is_none()
         && active_thread.is_some_and(|t| {
             t.harness == HarnessKind::Agy
@@ -415,6 +424,16 @@ pub fn render_thread_sheet(
             window,
             cx,
         ))
+        // V3-12: Lightweight collapsible single-line agy plan bar (zero footprint when absent/non-agy)
+        .when_some(active_agy_plan, |sheet, (tid, plan)| {
+            sheet.child(render_agy_plan_strip(
+                theme,
+                tid,
+                plan,
+                props.agy_plan_expanded,
+                cx,
+            ))
+        })
         // Either centered empty state (M0-05) or virtualized active thread transcript (M0-06/07)
         .when(active_thread.is_none(), |sheet| {
             sheet.child(render_empty_state(
@@ -522,6 +541,247 @@ pub fn render_thread_sheet(
                                 )),
                         ),
                 )
+        })
+}
+
+fn render_agy_plan_strip(
+    theme: &GpuiTheme,
+    thread_id: String,
+    plan: &AgyPlanSnapshot,
+    expanded: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let completed = plan.completed_count();
+    let total = plan.total_count();
+    let summary = plan.header_summary();
+    let progress_ratio = if total > 0 {
+        (completed as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_fill_px = (48.0 * progress_ratio).round();
+    let chevron_icon = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let all_done = total > 0 && completed == total;
+
+    div()
+        .id("thread-agy-plan-strip")
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .border_b_1()
+        .border_color(theme.line)
+        .bg(theme.inset.opacity(0.65))
+        .child(
+            div()
+                .id("btn-toggle-agy-plan")
+                .h(px(30.))
+                .px(px(14.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_agy_plan_expanded(thread_id.clone(), cx);
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            svg()
+                                .path(chevron_icon.path())
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if all_done { theme.good_ink } else { theme.text })
+                                .truncate()
+                                .child(summary),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .w(px(48.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(theme.line)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(px(bar_fill_px))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(if all_done { theme.good } else { theme.brand }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .child(format!("{completed}/{total}")),
+                        ),
+                ),
+        )
+        .when(expanded, |strip| {
+            strip.child(
+                div()
+                    .id("thread-agy-plan-steps")
+                    .max_h(px(196.))
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .py(px(6.))
+                    .bg(theme.panel)
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(plan.entries.iter().enumerate().map(|(idx, entry)| {
+                        let (icon, icon_color, badge_bg, badge_fg, text_color) = match entry.status {
+                            AgyPlanStepStatus::Completed => (
+                                IconName::CircleCheck,
+                                theme.good,
+                                theme.good.opacity(0.14),
+                                theme.good_ink,
+                                theme.text_muted,
+                            ),
+                            AgyPlanStepStatus::InProgress => (
+                                IconName::CircleDot,
+                                theme.brand,
+                                theme.accent_soft,
+                                theme.accent_ink,
+                                theme.text,
+                            ),
+                            AgyPlanStepStatus::Pending => (
+                                IconName::Circle,
+                                theme.text_faint,
+                                theme.inset,
+                                theme.text_faint,
+                                theme.text_muted,
+                            ),
+                            AgyPlanStepStatus::Skipped => (
+                                IconName::CircleX,
+                                theme.text_faint,
+                                theme.inset,
+                                theme.text_faint,
+                                theme.text_faint,
+                            ),
+                            AgyPlanStepStatus::Failed => (
+                                IconName::CircleAlert,
+                                theme.bad,
+                                theme.bad.opacity(0.14),
+                                theme.bad,
+                                theme.bad,
+                            ),
+                        };
+                        let priority = entry
+                            .priority
+                            .as_deref()
+                            .filter(|p| !p.trim().is_empty())
+                            .map(str::to_string);
+                        div()
+                            .id(SharedString::from(format!("agy-plan-step-{idx}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .py(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        svg()
+                                            .path(icon.path())
+                                            .size(px(12.))
+                                            .flex_shrink_0()
+                                            .text_color(icon_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .font_weight(if entry.status == AgyPlanStepStatus::InProgress {
+                                                gpui::FontWeight::MEDIUM
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(text_color)
+                                            .truncate()
+                                            .child(entry.content.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .flex_shrink_0()
+                                    .when_some(priority, |row, prio| {
+                                        row.child(
+                                            div()
+                                                .px(px(4.))
+                                                .h(px(15.))
+                                                .rounded(theme.r_xs)
+                                                .bg(theme.inset)
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .font(theme.fonts.mono_font.clone())
+                                                        .text_size(px(9.5))
+                                                        .text_color(theme.text_faint)
+                                                        .child(prio),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .h(px(15.))
+                                            .rounded(theme.r_xs)
+                                            .bg(badge_bg)
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .font(theme.fonts.mono_font.clone())
+                                                    .text_size(px(9.5))
+                                                    .text_color(badge_fg)
+                                                    .child(entry.status.code()),
+                                            ),
+                                    ),
+                            )
+                    })),
+            )
         })
 }
 

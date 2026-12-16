@@ -36,10 +36,10 @@ use crate::harness::{
     apply_sanitized_harness_env, thinking_level_from_agy,
 };
 use crate::model::{
-    ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
-    InteractionResolution, ModelOption, PendingInteractionKind, PendingInteractionRef,
-    QuestionDetail, QuestionOption, ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus,
-    UnifiedDiffFile,
+    AgyPlanEntry, AgyPlanStepStatus, ApprovalDetail, ApprovalTargetKind, HarnessKind,
+    InteractionCard, InteractionPayload, InteractionResolution, ModelOption,
+    PendingInteractionKind, PendingInteractionRef, QuestionDetail, QuestionOption, ThinkingLevel,
+    ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
 };
 use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_agy_binary};
 use crate::theme::ToolCategory;
@@ -652,7 +652,9 @@ pub enum AgySessionUpdate {
     ConfigUpdate { config_options: Vec<AgyConfigOption> },
     ModeUpdate { current_mode_id: String },
     SessionInfo { title: Option<String> },
-    /// Control/metadata `session/update` variants not yet specialized (e.g. `available_commands_update`, `plan`).
+    /// Standard ACP `sessionUpdate: "plan"` snapshot (`V3-12`).
+    Plan { entries: Vec<AgyPlanEntry> },
+    /// Control/metadata `session/update` variants not yet specialized (e.g. `available_commands_update`).
     Other { kind: String, raw: Value },
 }
 
@@ -660,8 +662,8 @@ impl AgySessionUpdate {
     /// Returns `true` ONLY for historical transcript content frames replayed during ACP
     /// `session/load` that must be discarded to avoid duplicating persisted SQLite rows.
     ///
-    /// Exhaustive match intentionally ensures control/metadata variants (including `Other`,
-    /// `available_commands_update`, `plan`, mode/config/usage/session info) are preserved.
+    /// Exhaustive match intentionally ensures control/metadata variants (including `Plan`,
+    /// `Other`, `available_commands_update`, mode/config/usage/session info) are preserved.
     pub fn is_historical_replay_frame(&self) -> bool {
         match self {
             Self::UserText { .. }
@@ -673,6 +675,7 @@ impl AgySessionUpdate {
             | Self::ConfigUpdate { .. }
             | Self::ModeUpdate { .. }
             | Self::SessionInfo { .. }
+            | Self::Plan { .. }
             | Self::Other { .. } => false,
         }
     }
@@ -2489,11 +2492,80 @@ pub fn parse_session_update(raw: &Value) -> Option<AgySessionUpdate> {
             let title = str_field(raw, "title");
             Some(AgySessionUpdate::SessionInfo { title })
         }
+        "plan" => {
+            let entries = parse_plan_entries_from_value(raw);
+            Some(AgySessionUpdate::Plan { entries })
+        }
         other => Some(AgySessionUpdate::Other {
             kind: other.to_string(),
             raw: raw.clone(),
         }),
     }
+}
+
+/// Returns `true` when an ACP `tool_call`/`tool_call_update` represents agy's native
+/// `update_steps` checklist tool (observed on live `agy.EXE v1.5.30`, `V3-12`).
+pub fn is_agy_plan_tool_call(tool: &AgyToolCallUpdate) -> bool {
+    let by_name = tool
+        .name
+        .as_deref()
+        .is_some_and(|n| compact_tool_name(n) == "updatesteps");
+    if by_name {
+        return true;
+    }
+    tool.title.as_deref().is_some_and(|t| {
+        let lower = t.trim().to_ascii_lowercase();
+        lower == "run update_steps" || compact_tool_name(&lower) == "updatesteps"
+    })
+}
+
+/// Extracts plan entries from an `update_steps` ACP tool frame (`args.steps` / `args.entries`, `V3-12`).
+pub fn extract_agy_plan_from_tool_call(tool: &AgyToolCallUpdate) -> Option<Vec<AgyPlanEntry>> {
+    if !is_agy_plan_tool_call(tool) {
+        return None;
+    }
+    let args = tool.args.as_ref()?;
+    let entries = parse_plan_entries_from_value(args);
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn parse_plan_entries_from_value(raw: &Value) -> Vec<AgyPlanEntry> {
+    if let Some(s) = raw.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(s)
+    {
+        return parse_plan_entries_from_value(&parsed);
+    }
+    let Some(arr) = raw
+        .get("entries")
+        .or_else(|| raw.get("steps"))
+        .and_then(Value::as_array)
+    else {
+        for wrapper in ["input", "arguments", "params", "parameters"] {
+            if let Some(inner) = raw.get(wrapper) {
+                let nested = parse_plan_entries_from_value(inner);
+                if !nested.is_empty() {
+                    return nested;
+                }
+            }
+        }
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let content = str_field(item, "content")
+                .or_else(|| str_field(item, "title"))
+                .or_else(|| str_field(item, "text"))?;
+            let status = str_field(item, "status")
+                .map(|s| AgyPlanStepStatus::parse_wire(&s))
+                .unwrap_or(AgyPlanStepStatus::Pending);
+            let priority = str_field(item, "priority");
+            Some(AgyPlanEntry {
+                content,
+                status,
+                priority,
+            })
+        })
+        .collect()
 }
 
 fn parse_permission_request(request_id: &Value, params: &Value) -> AgyPermissionRequest {
@@ -3708,6 +3780,86 @@ rl.on('line', async (line) => {
       return;
     }
 
+    if (promptText === 'PLAN_UPDATES') {
+      sendUpdate({
+        sessionUpdate: 'plan',
+        entries: [
+          { content: '核实协议字段', status: 'completed', priority: 'high' },
+          { content: '实现核心解析', status: 'in_progress', priority: 'medium' },
+          { content: '核对冷续逻辑', status: 'pending', priority: 'low' },
+        ],
+      });
+      sendUpdate({
+        sessionUpdate: 'plan',
+        entries: [
+          { content: '核实协议字段', status: 'completed', priority: 'high' },
+          { content: '实现核心解析', status: 'completed', priority: 'medium' },
+          { content: '核对冷续逻辑', status: 'in_progress', priority: 'high' },
+        ],
+      });
+      sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'PLAN_UPDATES_DONE' },
+      });
+      finishPrompt(entry, 'end_turn', { inputTokens: 20, outputTokens: 10, totalTokens: 30 });
+      return;
+    }
+
+    if (promptText === 'UPDATE_STEPS_PLAN') {
+      // Mirrors live `agy.EXE v1.5.30` wire capture: update_steps emitted via tool_call/tool_call_update.
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-plan-1',
+        name: 'update_steps',
+        kind: 'other',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        args: {
+          steps: [
+            { title: '步骤一：检查协议', status: 'in_progress' },
+            { title: '步骤二：解析字段', status: 'pending' },
+            { title: '步骤三：输出结论', status: 'pending' },
+          ],
+        },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-plan-1',
+        name: 'update_steps',
+        kind: 'other',
+        title: 'Run update_steps',
+        status: 'completed',
+        args: {
+          steps: [
+            { title: '步骤一：检查协议', status: 'in_progress' },
+            { title: '步骤二：解析字段', status: 'pending' },
+            { title: '步骤三：输出结论', status: 'pending' },
+          ],
+        },
+      });
+      sendUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-plan-2',
+        name: 'update_steps',
+        kind: 'other',
+        title: 'Run update_steps',
+        status: 'completed',
+        args: {
+          steps: [
+            { title: '步骤一：检查协议', status: 'done' },
+            { title: '步骤二：解析字段', status: 'in_progress' },
+            { title: '步骤三：输出结论', status: 'pending' },
+          ],
+        },
+      });
+      sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'UPDATE_STEPS_PLAN_DONE' },
+      });
+      finishPrompt(entry, 'end_turn', { inputTokens: 22, outputTokens: 12, totalTokens: 34 });
+      return;
+    }
+
     // Default echo reply
     sendUpdate({
       sessionUpdate: 'agent_message_chunk',
@@ -4202,9 +4354,9 @@ mod tests {
         assert!(all_events.iter().any(|ev| matches!(
             ev,
             AgyEvent::SessionUpdate {
-                update: AgySessionUpdate::Other { kind, .. },
+                update: AgySessionUpdate::Plan { entries },
                 ..
-            } if kind == "plan"
+            } if !entries.is_empty()
         )));
         assert!(all_events.iter().any(|ev| matches!(
             ev,
@@ -4288,6 +4440,82 @@ mod tests {
 
         client.shutdown(Duration::from_secs(2)).expect("shutdown");
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn v3_12_parse_plan_frame_and_update_steps_tool_fallback() {
+        // 1. Standard ACP `sessionUpdate: "plan"` must parse into `AgySessionUpdate::Plan` (never `Other`)
+        //    and MUST NOT be classified as a historical replay frame.
+        let standard_raw = json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "抓包核实", "status": "completed", "priority": "high" },
+                { "content": "实现计划进度条", "status": "in_progress", "priority": "medium" },
+                { "content": "回归全仓单测", "status": "pending", "priority": "low" }
+            ]
+        });
+        let parsed = parse_session_update(&standard_raw).expect("parse standard plan");
+        assert!(!parsed.is_historical_replay_frame());
+        match parsed {
+            AgySessionUpdate::Plan { entries } => {
+                assert_eq!(entries.len(), 3);
+                assert_eq!(entries[0].content, "抓包核实");
+                assert_eq!(entries[0].status, AgyPlanStepStatus::Completed);
+                assert_eq!(entries[0].priority.as_deref(), Some("high"));
+                assert_eq!(entries[1].status, AgyPlanStepStatus::InProgress);
+                assert_eq!(entries[2].status, AgyPlanStepStatus::Pending);
+            }
+            other => panic!("expected AgySessionUpdate::Plan, got {other:?}"),
+        }
+
+        // 2. Real `agy.EXE v1.5.30` wire capture: `update_steps` arrives as `tool_call` with `args.steps`
+        //    using `done` / `in_progress` / `pending` / `skipped` / `failed`.
+        let tool_raw = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1825613581821790261",
+            "name": "update_steps",
+            "kind": "other",
+            "title": "Run update_steps",
+            "status": "completed",
+            "args": {
+                "steps": [
+                    { "status": "done", "title": "步骤一：检查协议" },
+                    { "status": "in_progress", "title": "步骤二：解析字段" },
+                    { "status": "pending", "title": "步骤三：输出结论" },
+                    { "status": "skipped", "title": "可选步骤" },
+                    { "status": "failed", "title": "失败步骤" }
+                ]
+            }
+        });
+        let tool_update = match parse_session_update(&tool_raw).expect("parse update_steps tool") {
+            AgySessionUpdate::ToolCall(tc) => tc,
+            other => panic!("expected ToolCall, got {other:?}"),
+        };
+        assert!(is_agy_plan_tool_call(&tool_update));
+        let entries =
+            extract_agy_plan_from_tool_call(&tool_update).expect("extract update_steps plan");
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].content, "步骤一：检查协议");
+        assert_eq!(entries[0].status, AgyPlanStepStatus::Completed);
+        assert_eq!(entries[1].status, AgyPlanStepStatus::InProgress);
+        assert_eq!(entries[2].status, AgyPlanStepStatus::Pending);
+        assert_eq!(entries[3].status, AgyPlanStepStatus::Skipped);
+        assert_eq!(entries[4].status, AgyPlanStepStatus::Failed);
+
+        // Non-plan tool calls must never be hijacked.
+        let normal_tool = AgyToolCallUpdate {
+            tool_call_id: "call-cmd".into(),
+            name: Some("run_command".into()),
+            title: Some("Run cargo test".into()),
+            kind: Some("execute".into()),
+            status: Some("completed".into()),
+            args: Some(json!({ "CommandLine": "cargo test" })),
+            raw_output: None,
+            content: Vec::new(),
+            locations: Vec::new(),
+        };
+        assert!(!is_agy_plan_tool_call(&normal_tool));
+        assert!(extract_agy_plan_from_tool_call(&normal_tool).is_none());
     }
 
     #[cfg(windows)]

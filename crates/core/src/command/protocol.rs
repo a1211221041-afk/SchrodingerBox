@@ -20,11 +20,12 @@ use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
 use crate::model::{
-    AgyBackgroundStatus, DraftAnnotation, DraftPayload, HarnessKind, InitialStoreSnapshot,
-    InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
-    PayloadSliceRange, PeerTransportKind, SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin,
-    ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
-    ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    AgyBackgroundStatus, AgyPlanSnapshot, DraftAnnotation, DraftPayload, HarnessKind,
+    InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta,
+    PayloadSlice, PayloadSliceRange, PeerTransportKind, SequencedTranscriptItem, StopTurnOutcome,
+    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
+    ThreadSearchPage, ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
+    WorkspaceProject,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -668,6 +669,11 @@ pub enum CoreEvent {
     AgyBackgroundStatusUpdated {
         thread_id: String,
         status: AgyBackgroundStatus,
+    },
+    /// Latest read-only agy execution plan snapshot (overwrites in-place; never blocks Gate-4 reclaim, `V3-12`).
+    AgyPlanUpdated {
+        thread_id: String,
+        plan: AgyPlanSnapshot,
     },
     /// Emitted when an in-flight turn suffers an abnormal disconnect; awaits `thread/read` check (`M1-09`).
     DisconnectCheckPending {

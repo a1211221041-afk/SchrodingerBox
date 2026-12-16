@@ -7,8 +7,20 @@ use gpui_component::text::TextViewState;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, PayloadSliceRange,
-    StreamBatchFlush, TranscriptItem, resolve_assistant_annotation_context,
+    StreamBatchFlush, TranscriptItem, WorkbenchStore, resolve_assistant_annotation_context,
 };
+
+pub(crate) fn resolve_transcript_tool_item_index(
+    store: &WorkbenchStore,
+    tool_item_id: &str,
+) -> Option<usize> {
+    if tool_item_id.trim().is_empty() {
+        return None;
+    }
+    store
+        .active_display_thread()
+        .and_then(|thread| thread.find_transcript_item_index(tool_item_id))
+}
 
 use crate::thread::annotations::{AnnotatableSelection, PendingAnnotationPopover};
 
@@ -460,6 +472,32 @@ impl WorkbenchShell {
             .text_views
             .reveal_source_range(&ann.target_item_id, ann.primary_range(), cx);
         cx.notify();
+    }
+
+    pub fn toggle_agy_plan_expanded(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_agy_plan_threads.remove(&thread_id) {
+            self.expanded_agy_plan_threads.insert(thread_id);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_agy_background_card_expanded(&mut self, cx: &mut Context<Self>) {
+        self.agy_background_card_expanded = !self.agy_background_card_expanded;
+        cx.notify();
+    }
+
+    /// Scrolls the active thread's virtual transcript list to reveal a tool card by `tool_item_id` (`V3-13`).
+    pub fn jump_to_transcript_tool_item(
+        &mut self,
+        tool_item_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(row_ix) = resolve_transcript_tool_item_index(&self.store, &tool_item_id) else {
+            return false;
+        };
+        self.transcript.scroll_to_item(row_ix);
+        cx.notify();
+        true
     }
 
     pub fn on_transcript_scrolled(&mut self, cx: &mut Context<Self>) {

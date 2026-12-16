@@ -2608,3 +2608,496 @@ fn v3_08_agy_cold_resume_session_load_drains_2500_frames_without_deadlock_and_de
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_12_agy_plan_overwrites_without_transcript_spam_and_never_blocks_gate4_reclaim() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::{AgyPlanStepStatus, WorkbenchStore};
+    use crate::process::ProcessJob;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v3-12-agy-plan-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-v3-12");
+    let native_home = dir.join("agy-home");
+    let agy_dir = dir.join("agy-state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&native_home).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let last_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+    let last_job_for_factory = Arc::clone(&last_job);
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+
+    let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            false,
+        );
+        let client = AgyClient::spawn(&cfg)?;
+        *last_job_for_factory.lock().unwrap() = client.job();
+        Ok(client)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default()
+            .with_agy_native_home(Some(native_home.clone()))
+            .with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Trigger two standard ACP `plan` frames in one turn (with unfinished steps remaining).
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "PLAN_UPDATES".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut native_sid = String::new();
+    let mut plan_events = 0usize;
+    let mut saw_completed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !saw_completed {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => {
+                native_sid = sid;
+            }
+            CoreEvent::AgyPlanUpdated { thread_id: t, plan } if t == thread_id => {
+                plan_events += 1;
+                store.apply_agy_plan_updated(t, plan);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => {
+                saw_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_completed, "PLAN_UPDATES turn must complete");
+    assert_eq!(
+        plan_events, 2,
+        "both plan snapshots must arrive via CoreEvent::AgyPlanUpdated"
+    );
+
+    let latest_plan = store
+        .agy_plan_for(&thread_id)
+        .expect("latest plan snapshot stored");
+    assert_eq!(latest_plan.total_count(), 3);
+    assert_eq!(latest_plan.completed_count(), 2);
+    assert_eq!(latest_plan.entries[2].status, AgyPlanStepStatus::InProgress);
+    assert_eq!(latest_plan.header_summary(), "计划 2/3 · 核对冷续逻辑");
+
+    // Verify ZERO plan/tool spam items in SQLite transcript (only user + final assistant).
+    {
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let tail = db.load_transcript_tail(&thread_id, 50).unwrap();
+        let tool_count = tail
+            .items
+            .iter()
+            .filter(|s| matches!(s.item, TranscriptItem::ToolCall(_)))
+            .count();
+        assert_eq!(
+            tool_count, 0,
+            "standard ACP plan frames must not emit transcript tool bubbles"
+        );
+    }
+
+    // 2. With unfinished plan step (`in_progress`) still present and native status IDLE,
+    //    Gate-4 idle reclaim MUST NOT be blocked!
+    write_native_agy_summary_status(&native_home, &native_sid, "CASCADE_RUN_STATUS_IDLE", "");
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_reclaimed = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !saw_reclaimed {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+        {
+            assert_ne!(
+                report.phase,
+                ReclaimPhase::Blocked,
+                "unfinished plan snapshot must NEVER block Gate-4 reclaim, got blockers: {:?}",
+                report.blockers
+            );
+            if report.phase == ReclaimPhase::Reclaimed {
+                assert_eq!(report.alive_child_processes, 0);
+                saw_reclaimed = true;
+            }
+        }
+    }
+    assert!(
+        saw_reclaimed,
+        "agy reclaim must succeed despite unfinished plan entries"
+    );
+    if let Some(job) = last_job.lock().unwrap().clone() {
+        assert!(job.alive_pids().unwrap().is_empty());
+    }
+
+    // 3. Cold-resume and run real `agy.EXE v1.5.30` `update_steps` tool_call fallback twice in one turn.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "UPDATE_STEPS_PLAN".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_second_completed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !saw_second_completed {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::AgyPlanUpdated { thread_id: t, plan } if t == thread_id => {
+                store.apply_agy_plan_updated(t, plan);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => {
+                saw_second_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_second_completed, "UPDATE_STEPS_PLAN turn must complete");
+
+    let updated_plan = store
+        .agy_plan_for(&thread_id)
+        .expect("update_steps fallback must overwrite plan snapshot");
+    assert_eq!(updated_plan.total_count(), 3);
+    assert_eq!(updated_plan.completed_count(), 1);
+    assert_eq!(updated_plan.entries[0].status, AgyPlanStepStatus::Completed);
+    assert_eq!(
+        updated_plan.entries[1].status,
+        AgyPlanStepStatus::InProgress
+    );
+    assert_eq!(updated_plan.entries[2].status, AgyPlanStepStatus::Pending);
+    assert_eq!(
+        updated_plan.header_summary(),
+        "计划 1/3 · 步骤二：解析字段"
+    );
+
+    // Verify ZERO `update_steps` tool call bubbles leaked into SQLite transcript!
+    {
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let tail = db.load_transcript_tail(&thread_id, 50).unwrap();
+        let update_steps_bubbles = tail
+            .items
+            .iter()
+            .filter(|s| {
+                matches!(&s.item, TranscriptItem::ToolCall(rec) if rec.tool_name.contains("update_steps"))
+            })
+            .count();
+        assert_eq!(
+            update_steps_bubbles, 0,
+            "repeated update_steps calls must overwrite single plan snapshot without transcript spam"
+        );
+    }
+
+    // 4. Gate-4 reclaim MUST still pass immediately after `update_steps` with unfinished steps.
+    write_native_agy_summary_status(&native_home, &native_sid, "CASCADE_RUN_STATUS_IDLE", "");
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_second_reclaim = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !saw_second_reclaim {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Reclaimed
+        {
+            saw_second_reclaim = true;
+        }
+    }
+    assert!(
+        saw_second_reclaim,
+        "Gate-4 reclaim must remain unblocked after update_steps plan"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_13_agy_background_status_projects_task_and_subagent_details_with_tool_item_ids() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::WorkbenchStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v3-13-agy-bg-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-v3-13");
+    let native_home = dir.join("agy-home");
+    let agy_dir = dir.join("agy-state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&native_home).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+    let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            false,
+        );
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default()
+            .with_agy_native_home(Some(native_home.clone()))
+            .with_agy_wake_poll_interval(Duration::from_millis(60))
+            .with_agy_wake_expect_timeout(Duration::from_millis(800)),
+        None,
+        None,
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Spawn finite background tasks (`task-1` command + `task-3` timer; daemon/cron excluded).
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut native_sid = String::new();
+    let mut tool_ids_seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => {
+                native_sid = sid;
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::ToolCall(ref rec) = item.item {
+                    tool_ids_seen.push(rec.id.clone());
+                }
+            }
+            CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } if t == thread_id => {
+                let count = status.detached_task_count;
+                store.apply_agy_background_status_updated(t, status);
+                if count == 2 && !native_sid.is_empty() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bg_tasks = store
+        .agy_background_status_for(&thread_id)
+        .expect("bg status after task spawn");
+    assert_eq!(bg_tasks.detached_task_count, 2);
+    assert_eq!(bg_tasks.tasks.len(), 2);
+    for task in &bg_tasks.tasks {
+        assert!(!task.tool_item_id.is_empty());
+        assert!(!task.summary.is_empty());
+        assert_eq!(task.status, "运行中");
+        assert!(
+            tool_ids_seen.contains(&task.tool_item_id),
+            "projected task tool_item_id '{}' must match a real transcript ToolCall item",
+            task.tool_item_id
+        );
+    }
+
+    // 2. Spawn native agy subagent -> projected in `subagents` with role/description/tool_item_id,
+    //    and NEVER disguised as a Workbench delegation child thread.
+    let sub_id = "subagent-v313-0001";
+    write_native_agy_summary_status(
+        &native_home,
+        sub_id,
+        "CASCADE_RUN_STATUS_RUNNING",
+        &native_sid,
+    );
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: format!("SPAWN_SUBAGENT:{sub_id}"),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::ToolCall(ref rec) = item.item {
+                    tool_ids_seen.push(rec.id.clone());
+                }
+            }
+            CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } if t == thread_id => {
+                let subs = status.running_subagent_count;
+                store.apply_agy_background_status_updated(t, status);
+                if subs == 1 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bg_combined = store
+        .agy_background_status_for(&thread_id)
+        .expect("bg status with tasks + subagent");
+    assert_eq!(bg_combined.detached_task_count, 2);
+    assert_eq!(bg_combined.running_subagent_count, 1);
+    assert_eq!(bg_combined.detail_item_count(), 3);
+    assert_eq!(bg_combined.subagents.len(), 1);
+    let sub_item = &bg_combined.subagents[0];
+    assert_eq!(sub_item.subagent_id, sub_id);
+    assert_eq!(sub_item.role.as_deref(), Some("Background Auditor"));
+    assert_eq!(sub_item.status, "运行中");
+    assert!(
+        tool_ids_seen.contains(&sub_item.tool_item_id),
+        "projected subagent tool_item_id '{}' must match a real transcript ToolCall item",
+        sub_item.tool_item_id
+    );
+    // Strict ownership boundary: no fake Workbench delegation thread created for native agy subagent.
+    assert_eq!(
+        store.threads.len(),
+        1,
+        "native agy subagent MUST NOT be forged into a Workbench delegation thread"
+    );
+
+    // 3. Once native subagent transitions to IDLE, `subagents` list clears automatically.
+    write_native_agy_summary_status(
+        &native_home,
+        sub_id,
+        "CASCADE_RUN_STATUS_IDLE",
+        &native_sid,
+    );
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let CoreEvent::AgyBackgroundStatusUpdated {
+            thread_id: t,
+            status,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+        {
+            let subs = status.running_subagent_count;
+            store.apply_agy_background_status_updated(t, status);
+            if subs == 0 {
+                break;
+            }
+        }
+    }
+    let after_settle = store.agy_background_status_for(&thread_id).unwrap();
+    assert_eq!(after_settle.running_subagent_count, 0);
+    assert!(after_settle.subagents.is_empty());
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
