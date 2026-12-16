@@ -1,0 +1,2399 @@
+use super::super::*;
+use super::wait_event;
+use crate::model::{InteractionResolution, WorkbenchStore};
+
+#[test]
+fn pi_core_runtime_4_extension_ui_types_single_reply_inbox_sync_and_cold_resume() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-pi-4ui-cold-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-pi");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let pi_dir = dir.join("pi-state");
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let resumed_with_session_file = Arc::new(Mutex::new(Vec::<Option<PathBuf>>::new()));
+
+    let make_pi_factory = |pi_dir: PathBuf,
+                           ws: PathBuf,
+                           spawns: Arc<AtomicUsize>,
+                           seen_files: Arc<Mutex<Vec<Option<PathBuf>>>>|
+     -> PiClientFactory {
+        Arc::new(move |req: &PiSessionLaunchRequest| {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            seen_files.lock().unwrap().push(req.session_file.clone());
+            let (cfg, _) = create_fake_pi_launch_config(
+                &pi_dir,
+                req.cwd.as_deref().unwrap_or(&ws),
+                req.session_file.as_deref(),
+                false,
+            );
+            PiClient::spawn(&cfg)
+        })
+    };
+
+    let pi_factory = make_pi_factory(
+        pi_dir.clone(),
+        workspace.clone(),
+        Arc::clone(&spawn_count),
+        Arc::clone(&resumed_with_session_file),
+    );
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    store.set_new_thread_harness(HarnessKind::Pi);
+    assert_eq!(store.active_harness(), HarnessKind::Pi);
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "ALL_FOUR_UI".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut persisted_session_id = None;
+    let mut persisted_session_file = None;
+    let mut resolved_ui_count = 0usize;
+    let mut saw_editor_multiline = false;
+    let mut saw_final_text = String::new();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let ev = wait_event(&handle, &mut guard).event;
+        match ev {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::NativeSessionUpdated {
+                native_session_id, ..
+            } => {
+                persisted_session_id = native_session_id;
+            }
+            CoreEvent::NativeSessionFileUpdated {
+                thread_id: tid,
+                native_session_file,
+            } => {
+                persisted_session_file = native_session_file.clone();
+                store.apply_native_session_file_updated(&tid, native_session_file);
+            }
+            CoreEvent::ModelsLoaded { harness, models } => {
+                store.apply_models_loaded(harness, models);
+            }
+            CoreEvent::ThinkingLevelsLoaded { harness, levels } => {
+                store.apply_thinking_levels_loaded(harness, levels);
+            }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } => {
+                let iid = item.item.interaction_id().unwrap().to_string();
+                store.apply_interaction_requested(updated_thread, item.clone());
+                assert_eq!(
+                    store.pending_interaction_count(),
+                    1,
+                    "sidebar inbox badge must reflect active Pi extension_ui_request"
+                );
+
+                if let TranscriptItem::Interaction { card, .. } = &item.item {
+                    match &card.payload {
+                        crate::model::InteractionPayload::Approval(detail) => {
+                            assert_eq!(detail.target, crate::model::ApprovalTargetKind::Confirm);
+                            // Send twice to verify atomic single-consume write-back!
+                            handle
+                                .try_send(UiCommand::ResolveApproval {
+                                    thread_id: thread_id.clone(),
+                                    interaction_id: iid.clone(),
+                                    approved: true,
+                                    note: None,
+                                })
+                                .unwrap();
+                            handle
+                                .try_send(UiCommand::ResolveApproval {
+                                    thread_id: thread_id.clone(),
+                                    interaction_id: iid,
+                                    approved: false,
+                                    note: Some("duplicate must be ignored".into()),
+                                })
+                                .unwrap();
+                        }
+                        crate::model::InteractionPayload::Question(detail) => {
+                            if !detail.options.is_empty() {
+                                handle
+                                    .try_send(UiCommand::ResolveQuestion {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: iid.clone(),
+                                        selected_options: vec!["opt-1".into()],
+                                        free_text: None,
+                                    })
+                                    .unwrap();
+                                handle
+                                    .try_send(UiCommand::ResolveQuestion {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: iid,
+                                        selected_options: vec!["opt-0".into()],
+                                        free_text: None,
+                                    })
+                                    .unwrap();
+                            } else if detail.multiline {
+                                saw_editor_multiline = true;
+                                assert_eq!(detail.draft_free_text, "line1\nline2");
+                                handle
+                                    .try_send(UiCommand::ResolveQuestion {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: iid,
+                                        selected_options: Vec::new(),
+                                        free_text: Some("line1\nline2\nfinal".into()),
+                                    })
+                                    .unwrap();
+                            } else {
+                                handle
+                                    .try_send(UiCommand::ResolveQuestion {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: iid,
+                                        selected_options: Vec::new(),
+                                        free_text: Some("012".into()),
+                                    })
+                                    .unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                interaction_id,
+                resolution,
+            } => {
+                store.apply_interaction_resolved(updated_thread, &interaction_id, resolution);
+                assert_eq!(
+                    store.pending_interaction_count(),
+                    0,
+                    "inbox badge must decrement immediately after Pi UI resolution"
+                );
+                resolved_ui_count += 1;
+            }
+            CoreEvent::TranscriptItemUpserted { item, .. } => {
+                if let TranscriptItem::AssistantMessage { content, .. } = &item.item {
+                    saw_final_text = content.clone();
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(resolved_ui_count, 4);
+    assert!(saw_editor_multiline);
+    assert!(saw_final_text.contains("confirm=true"));
+    assert!(saw_final_text.contains("select=stable"));
+    assert!(saw_final_text.contains("input=012"));
+    assert!(saw_final_text.contains(r#"editor="line1\nline2\nfinal""#));
+    assert!(persisted_session_id.is_some());
+    let sf = persisted_session_file.expect("native_session_file must be persisted");
+    assert_eq!(store.native_session_file_for(&thread_id), Some(sf.as_str()));
+
+    // Verify strictly 4 extension_ui_response wire frames (zero duplicates!).
+    let log_content = std::fs::read_to_string(pi_dir.join("wire-log.jsonl")).unwrap();
+    let ui_resp_count = log_content
+        .lines()
+        .filter(|l| l.contains(r#""type":"extension_ui_response""#))
+        .count();
+    assert_eq!(ui_resp_count, 4, "duplicate extension_ui_response written to Pi");
+
+    handle.shutdown();
+
+    // Cold restart: reopen the exact same SQLite DB and verify `--session <native_session_file>` resume!
+    let pi_factory2 = make_pi_factory(
+        pi_dir.clone(),
+        workspace.clone(),
+        Arc::clone(&spawn_count),
+        Arc::clone(&resumed_with_session_file),
+    );
+    let handle2 = CoreRuntime::spawn_file_with_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        Some(pi_factory2),
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::LoadInitialState {
+            thread_page_size: 20,
+        })
+        .unwrap();
+    match wait_event(&handle2, &mut guard2).event {
+        CoreEvent::InitialStateLoaded(snap) => {
+            assert_eq!(
+                snap.native_session_files
+                    .get(&thread_id)
+                    .map(String::as_str),
+                Some(sf.as_str())
+            );
+        }
+        other => panic!("expected InitialStateLoaded, got {other:?}"),
+    }
+
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "冷重启后继续追问".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::ThreadStateUpdated {
+            state: ThreadRunState::Completed,
+            ..
+        } = wait_event(&handle2, &mut guard2).event
+        {
+            break;
+        }
+    }
+
+    let seen = resumed_with_session_file.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], None);
+    assert_eq!(seen[1], Some(PathBuf::from(&sf)));
+    drop(seen);
+
+    handle2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_stop_turn_and_crash_auto_settle_pending_ui_without_affecting_coexisting_codex() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-codex-pi-coexist-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("shared-ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    // Fake Codex in-memory stdio server
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut turn_n = 0usize;
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": { "userAgent": "codex-coexist/0.177", "codexHome": "C:\\codex", "platformFamily": "windows", "platformOs": "windows" }
+                        }),
+                    ),
+                    "initialized" => {}
+                    "thread/start" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": { "thread": { "id": "codex-coexist-1" }, "model": "gpt-5.3-codex" }
+                        }),
+                    ),
+                    "turn/start" => {
+                        turn_n += 1;
+                        let turn_id = format!("codex-turn-{turn_n}");
+                        let prompt = msg["params"]["input"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": turn_id, "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": "codex-coexist-1",
+                                    "turnId": turn_id,
+                                    "item": { "id": format!("codex-msg-{turn_n}"), "type": "agentMessage", "text": format!("Codex正常响应#{turn_n}: {prompt}") }
+                                }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": "codex-coexist-1",
+                                    "turn": { "id": turn_id, "status": "completed", "items": [], "durationMs": 15 }
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let pi_dir_clone = pi_dir.clone();
+    let ws_clone = workspace.clone();
+    let pi_factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+        let sub_dir = pi_dir_clone.join(&req.local_thread_id);
+        let (cfg, _) = create_fake_pi_launch_config(
+            &sub_dir,
+            req.cwd.as_deref().unwrap_or(&ws_clone),
+            req.session_file.as_deref(),
+            false,
+        );
+        PiClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        Some(codex_factory),
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Start a Codex thread in `shared-ws`.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "Codex 首轮探测".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.3-codex".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut codex_tid = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                codex_tid = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                turn_metrics,
+            } if thread_id == codex_tid => {
+                store.apply_thread_state_updated(
+                    &thread_id,
+                    ThreadRunState::Completed,
+                    turn_metrics,
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Start Pi thread #1 in the SAME workspace with WAIT_ABORT_UI, then StopTurn -> auto-settle!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "WAIT_ABORT_UI".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut pi_tid_1 = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                pi_tid_1 = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::ModelsLoaded { harness, models } => {
+                store.apply_models_loaded(harness, models);
+            }
+            CoreEvent::ThinkingLevelsLoaded { harness, levels } => {
+                store.apply_thinking_levels_loaded(harness, levels);
+            }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } => {
+                store.apply_interaction_requested(updated_thread, item);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(store.pending_interaction_count(), 1);
+
+    handle
+        .try_send(UiCommand::StopTurn {
+            thread_id: pi_tid_1.clone(),
+        })
+        .unwrap();
+    let mut saw_pi1_settled = false;
+    let mut saw_pi1_stopped = false;
+    while !(saw_pi1_settled && saw_pi1_stopped) {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                interaction_id,
+                resolution,
+            } if updated_thread.id == pi_tid_1 => {
+                assert!(matches!(resolution, InteractionResolution::Settled { .. }));
+                store.apply_interaction_resolved(updated_thread, &interaction_id, resolution);
+                saw_pi1_settled = true;
+            }
+            CoreEvent::TurnStopped {
+                updated_thread,
+                notice_item,
+                ..
+            } if updated_thread.id == pi_tid_1 => {
+                store.apply_turn_stopped(updated_thread, notice_item);
+                saw_pi1_stopped = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(store.pending_interaction_count(), 0);
+
+    // 3. Start Pi thread #2 with CRASH_ON_UI -> process exits abnormally, auto-settles UI card
+    //    with transcript notice and zero inbox leaks!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "CRASH_ON_UI".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut pi_tid_2 = String::new();
+    let mut saw_crash_settled = false;
+    let mut saw_crash_notice = false;
+    let crash_deadline = Instant::now() + Duration::from_secs(10);
+    while !(saw_crash_settled && saw_crash_notice) && Instant::now() < crash_deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                pi_tid_2 = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } => {
+                store.apply_interaction_requested(updated_thread, item);
+                assert_eq!(store.pending_interaction_count(), 1);
+            }
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                interaction_id,
+                resolution,
+            } if updated_thread.id == pi_tid_2 => {
+                assert!(matches!(
+                    resolution,
+                    InteractionResolution::Settled { ref reason } if reason.contains("断开")
+                ));
+                store.apply_interaction_resolved(updated_thread, &interaction_id, resolution);
+                saw_crash_settled = true;
+            }
+            CoreEvent::TranscriptItemAppended { thread_id, item }
+                if thread_id == pi_tid_2 =>
+            {
+                if let TranscriptItem::SystemNotice { content, .. } = &item.item
+                    && content.contains("Pi RPC 进程已退出")
+                    && content.contains("自动结清 1 项挂起交互")
+                {
+                    saw_crash_notice = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_crash_settled && saw_crash_notice);
+    assert_eq!(store.pending_interaction_count(), 0);
+
+    // 4. Coexisting Codex thread MUST stay completely unaffected after Pi crash!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(codex_tid.clone()),
+            content: "Pi 崩溃后校验 Codex 零干扰".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut codex_reply_2 = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted { thread_id, item }
+                if thread_id == codex_tid =>
+            {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    codex_reply_2 = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == codex_tid => break,
+            _ => {}
+        }
+    }
+    assert!(codex_reply_2.contains("Codex正常响应#2"));
+
+    // 5. Verify Codex + Pi coexist under the SAME workspace and composer model lists switch dynamically.
+    assert_eq!(store.thread_count_for_workspace(&store.active_workspace_id), 3);
+    assert!(store.select_thread(&codex_tid, None));
+    assert_eq!(store.active_harness(), HarnessKind::Codex);
+    assert!(
+        store
+            .active_available_models()
+            .iter()
+            .all(|m| m.harness == HarnessKind::Codex)
+    );
+    assert!(store.select_thread(&pi_tid_1, None));
+    assert_eq!(store.active_harness(), HarnessKind::Pi);
+    assert!(
+        store
+            .active_available_models()
+            .iter()
+            .all(|m| m.harness == HarnessKind::Pi)
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_rejects_mismatched_cwd_jsonl_session_file_before_spawning_subprocess() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-pi-bad-cwd-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let ws_a = dir.join("ws-a");
+    let ws_b = dir.join("ws-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+
+    let bad_session_file = dir.join("wrong-cwd.jsonl");
+    std::fs::write(
+        &bad_session_file,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-bad-1\",\"cwd\":\"{}\"}}\n",
+            ws_b.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let db_path = dir.join("workbench.db");
+    let thread_id = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let now = unix_epoch_ms();
+        let ws = db
+            .open_or_create_project(&ws_a.to_string_lossy(), now)
+            .unwrap();
+        let thr = db
+            .create_thread(&ws.id, "损坏 cwd 的 Pi 会话", HarnessKind::Pi, None, None, None, now)
+            .unwrap();
+        db.update_thread_native_session_with_file(
+            &thr.id,
+            Some("pi-bad-1"),
+            Some(&bad_session_file.to_string_lossy()),
+            now,
+        )
+        .unwrap();
+        (ws.id, thr.id)
+    };
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_count_f = Arc::clone(&spawn_count);
+    let pi_factory: PiClientFactory = Arc::new(move |_| {
+        spawn_count_f.fetch_add(1, Ordering::SeqCst);
+        Err(HarnessError::new("should never spawn when header validation fails"))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: thread_id.0,
+            thread_id: Some(thread_id.1),
+            content: "尝试冷续不一致 cwd 的会话".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    loop {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "PiSubmitPrompt"
+        {
+            assert!(message.contains("JSONL v3") || message.contains("cwd"), "{message}");
+            break;
+        }
+    }
+    assert_eq!(
+        spawn_count.load(Ordering::SeqCst),
+        0,
+        "invalid JSONL v3 header must fail fast BEFORE spawning Pi subprocess"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r012_pi_cold_restart_missing_message_id_preserves_prior_assistant_and_thinking_cards() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-r012-missing-msgid-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-r012");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    let make_factory = |pi_dir: PathBuf, ws: PathBuf| -> PiClientFactory {
+        Arc::new(move |req: &PiSessionLaunchRequest| {
+            let (cfg, _) = create_fake_pi_launch_config(
+                &pi_dir,
+                req.cwd.as_deref().unwrap_or(&ws),
+                req.session_file.as_deref(),
+                false,
+            );
+            PiClient::spawn(&cfg)
+        })
+    };
+
+    // Turn 1: `message_start` omits `id`/`responseId`, producing fallback assistant & thinking IDs.
+    let (ws_id, thread_id) = {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(make_factory(pi_dir.clone(), workspace.clone())),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "NO_MSG_ID 第1轮消息".into(),
+                harness: HarnessKind::Pi,
+                model_id: Some("anthropic/claude-sonnet-4".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let mut tid = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => tid = thread.id,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        handle.shutdown();
+        (ws_id, tid)
+    };
+
+    // Turn 2 after full cold restart: `message_start` again omits `id`/`responseId`;
+    // SQLite MUST preserve BOTH turn 1 and turn 2 assistant replies & thinking cards.
+    {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(make_factory(pi_dir.clone(), workspace.clone())),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "NO_MSG_ID 第2轮消息".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        loop {
+            if let CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } = wait_event(&handle, &mut guard).event
+            {
+                break;
+            }
+        }
+        handle.shutdown();
+    }
+
+    let db = WorkbenchDb::open(&db_path).expect("reopen sqlite db");
+    let tail = db.load_transcript_tail(&thread_id, 40).expect("load tail");
+
+    let assistant_msgs: Vec<(String, String)> = tail
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::AssistantMessage { id, content, .. } => {
+                Some((id.clone(), content.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_msgs.len(),
+        2,
+        "turn 2 must not overwrite turn 1 assistant message in SQLite: {assistant_msgs:?}"
+    );
+    assert_ne!(assistant_msgs[0].0, assistant_msgs[1].0);
+    assert!(assistant_msgs.iter().any(|(_, c)| c.contains("回复:NO_MSG_ID 第1轮消息")));
+    assert!(assistant_msgs.iter().any(|(_, c)| c.contains("回复:NO_MSG_ID 第2轮消息")));
+
+    let thinking_cards: Vec<(String, String)> = tail
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::ToolCall(rec) if rec.tool_name == "reasoning" => {
+                let detail = match &rec.payload {
+                    ToolPayload::Text { detail } => detail.clone(),
+                    _ => String::new(),
+                };
+                Some((rec.id.clone(), detail))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thinking_cards.len(),
+        2,
+        "turn 2 must not overwrite turn 1 thinking card in SQLite: {thinking_cards:?}"
+    );
+    assert_ne!(thinking_cards[0].0, thinking_cards[1].0);
+    assert!(thinking_cards.iter().any(|(_, d)| d.contains("思考:NO_MSG_ID 第1轮消息")));
+    assert!(thinking_cards.iter().any(|(_, d)| d.contains("思考:NO_MSG_ID 第2轮消息")));
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r012_pi_reused_peer_extension_ui_request_id_survives_multi_turn_and_cold_restart() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-r012-reuse-uiid-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-r012-ui");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    let make_factory = |pi_dir: PathBuf, ws: PathBuf| -> PiClientFactory {
+        Arc::new(move |req: &PiSessionLaunchRequest| {
+            let (cfg, _) = create_fake_pi_launch_config(
+                &pi_dir,
+                req.cwd.as_deref().unwrap_or(&ws),
+                req.session_file.as_deref(),
+                false,
+            );
+            PiClient::spawn(&cfg)
+        })
+    };
+
+    let mut seen_local_iids = Vec::new();
+    let (ws_id, thread_id) = {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(make_factory(pi_dir.clone(), workspace.clone())),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        let mut tid = String::new();
+        for (turn_label, approve) in [("REPEAT_UI_ID turn1", true), ("REPEAT_UI_ID turn2", false)]
+        {
+            handle
+                .try_send(UiCommand::SubmitPrompt {
+                    workspace_id: ws_id.clone(),
+                    thread_id: (!tid.is_empty()).then(|| tid.clone()),
+                    content: turn_label.into(),
+                    harness: HarnessKind::Pi,
+                    model_id: Some("anthropic/claude-sonnet-4".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
+                })
+                .unwrap();
+
+            let mut reply = String::new();
+            loop {
+                match wait_event(&handle, &mut guard).event {
+                    CoreEvent::PromptSubmitted { thread, .. } => tid = thread.id,
+                    CoreEvent::InteractionRequested { item, .. } => {
+                        let iid = item.item.interaction_id().unwrap().to_string();
+                        seen_local_iids.push(iid.clone());
+                        handle
+                            .try_send(UiCommand::ResolveApproval {
+                                thread_id: tid.clone(),
+                                interaction_id: iid,
+                                approved: approve,
+                                note: None,
+                            })
+                            .unwrap();
+                    }
+                    CoreEvent::TranscriptItemUpserted { item, .. } => {
+                        if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                            reply = content;
+                        }
+                    }
+                    CoreEvent::Error { operation, message } => {
+                        panic!("unexpected CoreEvent::Error({operation}): {message}");
+                    }
+                    CoreEvent::ThreadStateUpdated {
+                        state: ThreadRunState::Completed,
+                        ..
+                    } => break,
+                    _ => {}
+                }
+            }
+            assert!(
+                reply.contains(&format!("confirmed={approve}")),
+                "expected confirmed={approve} for {turn_label}, got: {reply}"
+            );
+        }
+
+        handle.shutdown();
+        (ws_id, tid)
+    };
+
+    // Turn 3 after cold restart on SAME SQLite DB, again reusing peer `req.id == "ui-1"`.
+    {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default(),
+            None,
+            Some(make_factory(pi_dir.clone(), workspace.clone())),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "REPEAT_UI_ID turn3".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let mut reply = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::InteractionRequested { item, .. } => {
+                    let iid = item.item.interaction_id().unwrap().to_string();
+                    seen_local_iids.push(iid.clone());
+                    handle
+                        .try_send(UiCommand::ResolveApproval {
+                            thread_id: thread_id.clone(),
+                            interaction_id: iid,
+                            approved: true,
+                            note: None,
+                        })
+                        .unwrap();
+                }
+                CoreEvent::TranscriptItemUpserted { item, .. } => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        reply = content;
+                    }
+                }
+                CoreEvent::Error { operation, message } => {
+                    panic!("unexpected CoreEvent::Error({operation}): {message}");
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert!(reply.contains("confirmed=true"), "got: {reply}");
+        handle.shutdown();
+    }
+
+    // Verify all 3 local interaction IDs are unique, persisted in SQLite, and wire responses
+    // echoed the original peer id `"ui-1"` with decisions [true, false, true].
+    let unique_iids: HashSet<&String> = seen_local_iids.iter().collect();
+    assert_eq!(seen_local_iids.len(), 3);
+    assert_eq!(unique_iids.len(), 3);
+
+    let db = WorkbenchDb::open(&db_path).expect("reopen sqlite db");
+    let tail = db.load_transcript_tail(&thread_id, 40).expect("load tail");
+    let persisted_interactions: Vec<String> = tail
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::Interaction { card, .. } => Some(card.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted_interactions, seen_local_iids);
+
+    let wire_log = std::fs::read_to_string(pi_dir.join("wire-log.jsonl")).unwrap();
+    let responses: Vec<serde_json::Value> = wire_log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"].as_str() == Some("extension_ui_response"))
+        .collect();
+    assert_eq!(responses.len(), 3);
+    assert!(responses.iter().all(|v| v["id"].as_str() == Some("ui-1")));
+    let confirmed_flags: Vec<Option<bool>> = responses
+        .iter()
+        .map(|v| v["confirmed"].as_bool())
+        .collect();
+    assert_eq!(confirmed_flags, vec![Some(true), Some(false), Some(true)]);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_03_pi_cold_resume_strictly_asserts_native_session_id_and_rejects_mismatch() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use crate::process::ProcessJob;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m203-sid-assert-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-sid");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    // 1. Create a normal Pi session and complete turn 1 to persist native_session_id + JSONL v3 file.
+    let (ws_id, thread_id, orig_sid, orig_file) = {
+        let pi_dir_c = pi_dir.clone();
+        let ws_c = workspace.clone();
+        let factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+            let (cfg, _) = create_fake_pi_launch_config(
+                &pi_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_c),
+                req.session_file.as_deref(),
+                false,
+            );
+            PiClient::spawn(&cfg)
+        });
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "M2-03 首轮建立原会话".into(),
+                harness: HarnessKind::Pi,
+                model_id: Some("anthropic/claude-sonnet-4".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let mut tid = String::new();
+        let mut sid = String::new();
+        let mut sfile = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => tid = thread.id,
+                CoreEvent::NativeSessionUpdated {
+                    native_session_id: Some(id),
+                    ..
+                } => sid = id,
+                CoreEvent::NativeSessionFileUpdated {
+                    native_session_file: Some(f),
+                    ..
+                } => sfile = f,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert!(!sid.is_empty());
+        assert!(PathBuf::from(&sfile).is_file());
+        handle.shutdown();
+        (ws_id, tid, sid, sfile)
+    };
+
+    // 2a. Tamper JSONL header `id` -> must fail fast BEFORE spawning Pi subprocess.
+    let original_jsonl = std::fs::read_to_string(&orig_file).unwrap();
+    let tampered_jsonl = original_jsonl.replacen(&orig_sid, "pi-tampered-header-id", 1);
+    std::fs::write(&orig_file, &tampered_jsonl).unwrap();
+    {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_f = Arc::clone(&spawns);
+        let factory: PiClientFactory = Arc::new(move |_| {
+            spawns_f.fetch_add(1, Ordering::SeqCst);
+            Err(HarnessError::new("must not spawn on header sessionId mismatch"))
+        });
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(thread_id.clone()),
+                content: "尝试冷续被篡改文件头的会话".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+                && operation == "PiSubmitPrompt"
+            {
+                assert!(
+                    message.contains("不一致") || message.contains(&orig_sid),
+                    "expected sessionId mismatch error, got: {message}"
+                );
+                break;
+            }
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        handle.shutdown();
+    }
+    // Restore authentic JSONL v3 file.
+    std::fs::write(&orig_file, &original_jsonl).unwrap();
+
+    // 2b. Live Pi subprocess returns a mismatched `sessionId` from `get_state` -> CoreWorker
+    //     must immediately terminate the Job Object (0 survivors), emit error, and preserve SQLite id.
+    {
+        let spawned_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+        let spawned_job_f = Arc::clone(&spawned_job);
+        let pi_dir_c = pi_dir.clone();
+        let ws_c = workspace.clone();
+        let factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+            let (mut cfg, _) = create_fake_pi_launch_config(
+                &pi_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_c),
+                req.session_file.as_deref(),
+                false,
+            );
+            cfg.env.push((
+                "FAKE_PI_OVERRIDE_SESSION_ID".to_string(),
+                "pi-wrong-server-id".to_string(),
+            ));
+            let client = PiClient::spawn(&cfg)?;
+            *spawned_job_f.lock().unwrap() = client.job();
+            Ok(client)
+        });
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(thread_id.clone()),
+                content: "校验服务端 get_state sessionId 不一致即终止".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+                && operation == "PiSubmitPrompt"
+            {
+                assert!(
+                    message.contains(&orig_sid) && message.contains("pi-wrong-server-id"),
+                    "expected explicit mismatch error naming expected & actual ids, got: {message}"
+                );
+                break;
+            }
+        }
+        let job = spawned_job
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("subprocess job captured");
+        assert!(
+            job.alive_pids().expect("query job").is_empty(),
+            "mismatched Pi subprocess must be terminated immediately with 0 Job survivors"
+        );
+        handle.shutdown();
+
+        // SQLite MUST still hold the original native_session_id (never silently overwritten).
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        let meta = db
+            .get_thread_metadata(&thread_id, unix_epoch_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.native_session_id.as_deref(), Some(orig_sid.as_str()));
+    }
+
+    // 2c. Authentic cold resume succeeds with strict sessionId match and records resume latency.
+    {
+        let pi_dir_c = pi_dir.clone();
+        let ws_c = workspace.clone();
+        let factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+            assert_eq!(
+                req.session_file.as_deref(),
+                Some(PathBuf::from(&orig_file).as_path())
+            );
+            let (cfg, _) = create_fake_pi_launch_config(
+                &pi_dir_c,
+                req.cwd.as_deref().unwrap_or(&ws_c),
+                req.session_file.as_deref(),
+                false,
+            );
+            PiClient::spawn(&cfg)
+        });
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "M2-03 正常冷续原会话".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let mut saw_resume_report = false;
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ProcessReclaimUpdated(report)
+                    if report.harness == HarnessKind::Pi
+                        && report.last_resume_latency_ms.is_some() =>
+                {
+                    assert_eq!(
+                        report.last_resumed_session_id.as_deref(),
+                        Some(orig_sid.as_str())
+                    );
+                    saw_resume_report = true;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: tid,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if tid == thread_id => break,
+                _ => {}
+            }
+        }
+        assert!(saw_resume_report, "cold resume must emit Pi resume latency report");
+        handle.shutdown();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_03_pi_empty_session_preserves_and_restores_model_and_thinking_across_cold_restart() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m203-empty-cfg-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-empty-cfg");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    let make_factory = |pi_dir: PathBuf, ws: PathBuf| -> PiClientFactory {
+        Arc::new(move |req: &PiSessionLaunchRequest| {
+            let (cfg, _) = create_fake_pi_launch_config(
+                &pi_dir,
+                req.cwd.as_deref().unwrap_or(&ws),
+                req.session_file.as_deref(),
+                false,
+            );
+            PiClient::spawn(&cfg)
+        })
+    };
+
+    // 1. Create an empty Pi session, switch to custom model + Max(xhigh) thinking, send ZERO messages.
+    let (ws_id, thread_id, orig_sid, orig_file) = {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(make_factory(pi_dir.clone(), workspace.clone())),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::CreateThread {
+                workspace_id: ws_id.clone(),
+                title: "空 Pi 会话配置保留".into(),
+                harness: HarnessKind::Pi,
+                model_id: Some("anthropic/claude-sonnet-4".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                native_session_id: None,
+            })
+            .unwrap();
+        let tid = match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadCreated { thread, .. } => thread.id,
+            other => panic!("expected ThreadCreated, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::PreparePiSession {
+                thread_id: tid.clone(),
+            })
+            .unwrap();
+        let mut sid = String::new();
+        let mut sfile = String::new();
+        while sid.is_empty() || sfile.is_empty() {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::NativeSessionUpdated {
+                    native_session_id: Some(id),
+                    ..
+                } => sid = id,
+                CoreEvent::NativeSessionFileUpdated {
+                    native_session_file: Some(f),
+                    ..
+                } => sfile = f,
+                _ => {}
+            }
+        }
+
+        // Switch custom model & thinking level on the empty Pi session (still 0 messages).
+        handle
+            .try_send(UiCommand::UpdateThreadConfig {
+                thread_id: tid.clone(),
+                model_id: Some("openai/gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ThreadConfigUpdated {
+                thread_id: t,
+                model_id,
+                thinking_level,
+            } = wait_event(&handle, &mut guard).event
+                && t == tid
+            {
+                assert_eq!(model_id.as_deref(), Some("openai/gpt-5.3-codex"));
+                assert_eq!(thinking_level, Some(ThinkingLevel::Max));
+                break;
+            }
+        }
+
+        handle.shutdown();
+        (ws_id, tid, sid, sfile)
+    };
+
+    // Verify the JSONL v3 file on disk is empty (0 message entries) and recorded the custom config.
+    let inspected = inspect_pi_session_file(
+        PathBuf::from(&orig_file).as_path(),
+        Some(&orig_sid),
+        Some(&workspace.to_string_lossy()),
+    )
+    .expect("empty JSONL v3 file validates");
+    assert!(inspected.is_empty_session);
+    assert_eq!(inspected.message_entry_count, 0);
+    let empty_cfg = inspected
+        .empty_config
+        .expect("empty_config extracted from JSONL v3");
+    assert_eq!(empty_cfg.model_ref().as_deref(), Some("openai/gpt-5.3-codex"));
+    assert_eq!(empty_cfg.thinking_level.as_deref(), Some("xhigh"));
+
+    // Clear SQLite model/thinking to prove JSONL v3 alone can restore & resync SQLite on cold resume!
+    {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        db.update_thread_config(&thread_id, None, None, unix_epoch_ms())
+            .unwrap();
+    }
+
+    // Clear wire log before cold restart so we can inspect exact cold-resume RPC calls.
+    let wire_log_path = pi_dir.join("wire-log.jsonl");
+    let _ = std::fs::remove_file(&wire_log_path);
+
+    // 2. Cold restart: PreparePiSession resumes the empty session, restores model/thinking via
+    //    set_model/set_thinking_level, resyncs SQLite, and subsequent first prompt runs with
+    //    `openai/gpt-5.3-codex|xhigh` on the EXACT same native session ID!
+    {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(make_factory(pi_dir.clone(), workspace.clone())),
+        );
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::PreparePiSession {
+                thread_id: thread_id.clone(),
+            })
+            .unwrap();
+        let mut saw_config_resynced = false;
+        let mut saw_resumed_report = false;
+        while !(saw_config_resynced && saw_resumed_report) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::ThreadConfigUpdated {
+                    thread_id: t,
+                    model_id,
+                    thinking_level,
+                } if t == thread_id => {
+                    assert_eq!(model_id.as_deref(), Some("openai/gpt-5.3-codex"));
+                    assert_eq!(thinking_level, Some(ThinkingLevel::Max));
+                    saw_config_resynced = true;
+                }
+                CoreEvent::ProcessReclaimUpdated(report)
+                    if report.harness == HarnessKind::Pi
+                        && report.last_resumed_session_id.as_deref()
+                            == Some(orig_sid.as_str()) =>
+                {
+                    assert!(report.message.contains("空会话"));
+                    saw_resumed_report = true;
+                }
+                CoreEvent::Error { operation, message } => {
+                    panic!("unexpected error in {operation}: {message}");
+                }
+                _ => {}
+            }
+        }
+
+        // Verify set_model & set_thinking_level were explicitly issued to restore empty-session state.
+        let log = std::fs::read_to_string(&wire_log_path).unwrap();
+        assert!(
+            log.contains(r#""type":"set_model""#)
+                && log.contains(r#""modelId":"gpt-5.3-codex""#),
+            "expected set_model restoration on empty session cold resume, log: {log}"
+        );
+        assert!(
+            log.contains(r#""type":"set_thinking_level""#)
+                && log.contains(r#""level":"xhigh""#),
+            "expected set_thinking_level restoration on empty session cold resume, log: {log}"
+        );
+
+        // Now send first prompt without explicit model/thinking override -> must keep custom config!
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(thread_id.clone()),
+                content: "空会话冷续后首条消息".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let mut reply = String::new();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::TranscriptItemUpserted {
+                    thread_id: t,
+                    item,
+                } if t == thread_id => {
+                    if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                        reply = content;
+                    }
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if t == thread_id => break,
+                _ => {}
+            }
+        }
+        assert!(
+            reply.contains("Pi(openai/gpt-5.3-codex|xhigh)"),
+            "empty session must retain custom model & thinking after cold resume, got: {reply}"
+        );
+
+        handle.shutdown();
+    }
+
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let meta = db
+        .get_thread_metadata(&thread_id, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.native_session_id.as_deref(), Some(orig_sid.as_str()));
+    assert_eq!(meta.model_id.as_deref(), Some("openai/gpt-5.3-codex"));
+    assert_eq!(meta.thinking_level, Some(ThinkingLevel::Max));
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_04_pi_auto_idle_reclaim_empty_session_zero_job_survivors_and_cold_resume() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use crate::process::ProcessJob;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m204-empty-auto-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-auto-empty");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_count_f = Arc::clone(&spawn_count);
+    let first_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+    let first_job_f = Arc::clone(&first_job);
+    let pi_dir_c = pi_dir.clone();
+    let ws_c = workspace.clone();
+
+    let factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+        let n = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+        let (mut cfg, _) = create_fake_pi_launch_config(
+            &pi_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            req.session_file.as_deref(),
+            false,
+        );
+        if n == 1 {
+            // Spawn a real grandchild inside the same Windows Job Object to prove full-tree drain.
+            cfg.env
+                .push(("FAKE_PI_SPAWN_GRANDCHILD".to_string(), "1".to_string()));
+        }
+        let client = PiClient::spawn(&cfg)?;
+        if n == 1 {
+            let job = client.job().expect("Job Object attached");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            *first_job_f.lock().unwrap() = Some(job);
+        }
+        Ok(client)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default()
+            .with_pi_idle_reclaim_timeout(Some(Duration::from_millis(160))),
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "边界1：空 Pi 会话自动空闲回收".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("openai/gpt-5.3-codex".into()),
+            thinking_level: Some(ThinkingLevel::Max),
+            native_session_id: None,
+        })
+        .unwrap();
+    let thread_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::PreparePiSession {
+            thread_id: thread_id.clone(),
+        })
+        .unwrap();
+
+    let mut orig_sid = String::new();
+    let mut saw_auto_reclaimed = false;
+    let auto_deadline = Instant::now() + Duration::from_secs(8);
+    while !saw_auto_reclaimed && Instant::now() < auto_deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::NativeSessionUpdated {
+                native_session_id: Some(sid),
+                ..
+            } => orig_sid = sid,
+            CoreEvent::ProcessReclaimUpdated(report)
+                if report.harness == HarnessKind::Pi
+                    && report.phase == ReclaimPhase::Reclaimed =>
+            {
+                assert!(report.auto_triggered, "must be triggered automatically by idle timer");
+                assert_eq!(report.alive_child_processes, 0);
+                assert!(!report.process_running);
+                saw_auto_reclaimed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(!orig_sid.is_empty());
+    assert!(
+        saw_auto_reclaimed,
+        "empty Pi session must be automatically reclaimed after idle threshold"
+    );
+    let job1 = first_job.lock().unwrap().clone().expect("job1 captured");
+    assert!(
+        job1.alive_pids().expect("query job1").is_empty(),
+        "Job Object (root + grandchild) must have 0 survivors after auto idle reclaim"
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+    // Now submit the first message -> cold-resumes the exact same native_session_id and
+    // preserves custom model & thinking level!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "自动回收后冷续首条消息".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut reply = String::new();
+    let mut resumed_sid = None;
+    let mut resume_latency = None;
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ProcessReclaimUpdated(report)
+                if report.harness == HarnessKind::Pi
+                    && report.last_resume_latency_ms.is_some() =>
+            {
+                resumed_sid = report.last_resumed_session_id;
+                resume_latency = report.last_resume_latency_ms;
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+    assert_eq!(resumed_sid.as_deref(), Some(orig_sid.as_str()));
+    assert!(resume_latency.is_some());
+    assert!(
+        reply.contains("Pi(openai/gpt-5.3-codex|xhigh)"),
+        "expected preserved empty-session config after auto reclaim + cold resume, got: {reply}"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_04_pi_pending_extension_ui_request_blocks_auto_and_manual_reclaim_until_resolved() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use crate::process::ProcessJob;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m204-ui-block-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-ui-block");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    type PidJobSlot = Arc<Mutex<Option<(u32, Arc<ProcessJob>)>>>;
+    let captured_job: PidJobSlot = Arc::new(Mutex::new(None));
+    let captured_job_f = Arc::clone(&captured_job);
+    let pi_dir_c = pi_dir.clone();
+    let ws_c = workspace.clone();
+
+    let factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+        let (cfg, _) = create_fake_pi_launch_config(
+            &pi_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            req.session_file.as_deref(),
+            false,
+        );
+        let client = PiClient::spawn(&cfg)?;
+        let pid = client.root_pid().expect("root pid");
+        let job = client.job().expect("job handle");
+        *captured_job_f.lock().unwrap() = Some((pid, job));
+        Ok(client)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default()
+            .with_pi_idle_reclaim_timeout(Some(Duration::from_millis(150))),
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "WAIT_UI_RECLAIM_BLOCK".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut interaction_id = String::new();
+    while interaction_id.is_empty() {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::InteractionRequested { item, .. } => {
+                interaction_id = item.item.interaction_id().unwrap().to_string();
+            }
+            _ => {}
+        }
+    }
+    let (root_pid, job) = captured_job.lock().unwrap().clone().expect("job captured");
+    assert!(job.alive_pids().unwrap().contains(&root_pid));
+
+    // 1. Wait for automatic idle-reclaim timer -> MUST be hard-blocked by PendingInteractions!
+    let mut saw_auto_blocked = false;
+    let auto_block_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_auto_blocked && Instant::now() < auto_block_deadline {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Pi
+            && report.phase == ReclaimPhase::Blocked
+            && report.auto_triggered
+        {
+            let kinds: Vec<ReclaimBlockerKind> =
+                report.blockers.iter().map(|b| b.kind).collect();
+            assert!(
+                kinds.contains(&ReclaimBlockerKind::PendingInteractions),
+                "auto reclaim must report PendingInteractions blocker, got: {kinds:?}"
+            );
+            assert!(report.process_running);
+            saw_auto_blocked = true;
+        }
+    }
+    assert!(saw_auto_blocked, "auto idle reclaim must be blocked while extension_ui_request is pending");
+    assert!(
+        job.alive_pids().unwrap().contains(&root_pid),
+        "Pi process MUST stay alive after auto reclaim block"
+    );
+
+    // 2. Manual reclaim while interaction is pending -> MUST ALSO be hard-blocked!
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Pi,
+        })
+        .unwrap();
+    let mut saw_manual_blocked = false;
+    let manual_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_manual_blocked && Instant::now() < manual_deadline {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Pi
+            && report.phase == ReclaimPhase::Blocked
+            && !report.auto_triggered
+        {
+            let kinds: Vec<ReclaimBlockerKind> =
+                report.blockers.iter().map(|b| b.kind).collect();
+            assert!(
+                kinds.contains(&ReclaimBlockerKind::PendingInteractions),
+                "manual reclaim must report PendingInteractions blocker, got: {kinds:?}"
+            );
+            assert!(report.process_running);
+            saw_manual_blocked = true;
+        }
+    }
+    assert!(saw_manual_blocked);
+    assert!(
+        job.alive_pids().unwrap().contains(&root_pid),
+        "Pi process MUST stay alive after manual reclaim block"
+    );
+
+    // 3. Resolve the pending extension_ui_request -> turn finishes -> auto idle reclaim succeeds!
+    handle
+        .try_send(UiCommand::ResolveApproval {
+            thread_id: thread_id.clone(),
+            interaction_id,
+            approved: true,
+            note: None,
+        })
+        .unwrap();
+
+    let mut saw_completed = false;
+    let mut saw_auto_reclaimed = false;
+    let settle_deadline = Instant::now() + Duration::from_secs(8);
+    while !(saw_completed && saw_auto_reclaimed) && Instant::now() < settle_deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => saw_completed = true,
+            CoreEvent::ProcessReclaimUpdated(report)
+                if report.harness == HarnessKind::Pi
+                    && report.phase == ReclaimPhase::Reclaimed =>
+            {
+                assert!(report.auto_triggered);
+                assert_eq!(report.alive_child_processes, 0);
+                saw_auto_reclaimed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_completed && saw_auto_reclaimed);
+    assert!(
+        job.alive_pids().unwrap().is_empty(),
+        "Job Object must drain to 0 survivors once interaction settles and idle timeout fires"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_04_pi_mid_reclaim_prompt_buffers_drains_job_to_zero_resumes_and_records_latency() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use crate::process::ProcessJob;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m204-mid-reclaim-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-mid-reclaim");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_count_f = Arc::clone(&spawn_count);
+    let first_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+    let first_job_f = Arc::clone(&first_job);
+    let seen_session_files: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_sf_f = Arc::clone(&seen_session_files);
+    let pi_dir_c = pi_dir.clone();
+    let ws_c = workspace.clone();
+
+    let factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+        let n = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+        seen_sf_f.lock().unwrap().push(req.session_file.clone());
+        let (mut cfg, _) = create_fake_pi_launch_config(
+            &pi_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            req.session_file.as_deref(),
+            false,
+        );
+        if n == 1 {
+            // Keep a measurable 280ms graceful-shutdown window + real grandchild in Job Object
+            // so SubmitPrompt arrives strictly mid-Reclaiming!
+            cfg.env
+                .push(("FAKE_PI_EXIT_DELAY_MS".to_string(), "280".to_string()));
+            cfg.env
+                .push(("FAKE_PI_SPAWN_GRANDCHILD".to_string(), "1".to_string()));
+        }
+        let client = PiClient::spawn(&cfg)?;
+        if n == 1 {
+            let job = client.job().expect("job1 handle");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            *first_job_f.lock().unwrap() = Some(job);
+        }
+        Ok(client)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Run turn 1 to establish native Pi session & JSONL v3 file.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "回收前首轮建立会话".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut orig_sid = String::new();
+    let mut orig_file = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id,
+            } => {
+                if let Some(ref id) = native_session_id {
+                    orig_sid = id.clone();
+                }
+                store.apply_native_session_updated(&t, native_session_id);
+            }
+            CoreEvent::NativeSessionFileUpdated {
+                thread_id: t,
+                native_session_file,
+            } => {
+                if let Some(ref f) = native_session_file {
+                    orig_file = f.clone();
+                }
+                store.apply_native_session_file_updated(&t, native_session_file);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                turn_metrics,
+            } if t == thread_id => {
+                store.apply_thread_state_updated(
+                    &t,
+                    ThreadRunState::Completed,
+                    turn_metrics,
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(!orig_sid.is_empty());
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    let job1 = first_job.lock().unwrap().clone().expect("job1 captured");
+    assert!(job1.alive_pids().unwrap().len() >= 2);
+
+    // 2. Begin Pi reclaim; as soon as `Reclaiming` report arrives, immediately send a new prompt!
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Pi,
+        })
+        .unwrap();
+
+    loop {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Pi
+            && report.phase == ReclaimPhase::Reclaiming
+        {
+            store.apply_process_reclaim_updated(report);
+            break;
+        }
+    }
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "回收途中暂存恢复验证消息".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_queued_during_reclaim = false;
+    let mut saw_reclaimed_zero = false;
+    let mut saw_resumed_with_latency = false;
+    let mut final_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ProcessReclaimUpdated(report) if report.harness == HarnessKind::Pi => {
+                if report.phase == ReclaimPhase::Reclaiming && report.queued_prompts == 1 {
+                    // Must still be single process while buffering mid-reclaim!
+                    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+                    saw_queued_during_reclaim = true;
+                } else if report.phase == ReclaimPhase::Reclaimed {
+                    assert_eq!(report.alive_child_processes, 0);
+                    assert!(
+                        job1.alive_pids().unwrap().is_empty(),
+                        "old Job Object must have 0 survivors before cold-resuming queued prompt"
+                    );
+                    saw_reclaimed_zero = true;
+                } else if report.phase == ReclaimPhase::Idle
+                    && let Some(latency_ms) = report.last_resume_latency_ms
+                {
+                    assert_eq!(
+                        report.last_resumed_session_id.as_deref(),
+                        Some(orig_sid.as_str())
+                    );
+                    assert!(
+                        latency_ms >= 10,
+                        "resume_latency_ms should measure real mid-reclaim wait + cold restart, got {latency_ms}"
+                    );
+                    saw_resumed_with_latency = true;
+                }
+                store.apply_process_reclaim_updated(report);
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    final_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id && saw_reclaimed_zero => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_queued_during_reclaim, "prompt must be buffered while Pi is Reclaiming");
+    assert!(saw_reclaimed_zero, "old Pi Job Object must drain to zero PIDs");
+    assert!(saw_resumed_with_latency, "cold resume must emit resume_latency_ms");
+    assert!(
+        final_reply.contains("回收途中暂存恢复验证消息"),
+        "buffered prompt must execute on resumed native Pi session, got: {final_reply}"
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+    let seen = seen_session_files.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], None);
+    assert_eq!(seen[1], Some(PathBuf::from(&orig_file)));
+    drop(seen);
+
+    // Verify right-panel Info store reflects Pi's cold-resume latency and original native session ID!
+    let pi_card_report = store.process_reclaim_for(HarnessKind::Pi);
+    assert!(pi_card_report.last_resume_latency_ms.is_some());
+    assert_eq!(
+        pi_card_report.last_resumed_session_id.as_deref(),
+        Some(orig_sid.as_str())
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r012_pi_stop_turn_then_immediate_submit_ignores_late_old_agent_end() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-r012-late-end-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-r012-turn-token");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    let pi_dir_c = pi_dir.clone();
+    let ws_c = workspace.clone();
+    let factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+        let (cfg, _) = create_fake_pi_launch_config(
+            &pi_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            req.session_file.as_deref(),
+            false,
+        );
+        PiClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Start turn 1 (`SLOW_ABORT_LATE_END`) which emits its aborted `agent_end` 120ms AFTER `abort`.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "SLOW_ABORT_LATE_END".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::StreamTextDelta { thread_id: t, .. } if t == thread_id => break,
+            _ => {}
+        }
+    }
+
+    // 2. StopTurn immediately followed by a brand-new SubmitPrompt BEFORE the stale `agent_end` arrives!
+    handle
+        .try_send(UiCommand::StopTurn {
+            thread_id: thread_id.clone(),
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::TurnStopped { updated_thread, .. } = wait_event(&handle, &mut guard).event
+            && updated_thread.id == thread_id
+        {
+            break;
+        }
+    }
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "DELAYED_FOLLOWUP 新回合防旧AgentEnd串扰验证".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    // Wait for the new turn to finish and assert NO premature Idle transition occurred from
+    // the stale aborted turn's late `agent_end`, and the new turn's real reply persisted!
+    let mut saw_new_turn_running = false;
+    let mut saw_premature_idle = false;
+    let mut new_turn_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state,
+                ..
+            } if t == thread_id => match state {
+                ThreadRunState::Running { .. } => saw_new_turn_running = true,
+                ThreadRunState::Idle if saw_new_turn_running => {
+                    saw_premature_idle = true;
+                }
+                ThreadRunState::Completed if saw_new_turn_running => break,
+                _ => {}
+            },
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    new_turn_reply = content;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_new_turn_running);
+    assert!(
+        !saw_premature_idle,
+        "late AgentEnd from stopped turn 1 must be ignored and must not reset turn 2 to Idle"
+    );
+    assert!(
+        new_turn_reply.contains("新回合防旧AgentEnd串扰验证"),
+        "turn 2 must complete cleanly with its own assistant message, got: {new_turn_reply}"
+    );
+
+    handle.shutdown();
+
+    // Ensure stale aborted turn text did not leak into SQLite transcript.
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let tail = db.load_transcript_tail(&thread_id, 40).unwrap();
+    let stale_leaked = tail.items.iter().any(|s| match &s.item {
+        TranscriptItem::AssistantMessage { content, .. } => {
+            content.contains("旧回合迟到的中止收尾")
+        }
+        _ => false,
+    });
+    assert!(!stale_leaked, "stale aborted turn content must not pollute transcript");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
