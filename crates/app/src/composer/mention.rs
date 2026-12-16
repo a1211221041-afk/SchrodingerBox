@@ -19,6 +19,7 @@ use workbench_core::model::{
 use crate::composer::format_reference_chip_title;
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
+use workbench_core::theme::SignalPriority;
 
 /// Per-render snapshot synced into GPUI Global state by `WorkbenchShell::render` before rendering
 /// the composer card, working identically in both `CenteredEmpty` and `BottomDock` placements.
@@ -133,11 +134,11 @@ pub fn render_mention_autocomplete_popover(
         .left(px(0.))
         .right(px(0.))
         .mb(px(8.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.floating)
         .border_1()
         .border_color(theme.line_strong)
-        .shadow(theme.sh_md.clone())
+        .shadow(theme.sh_floating.clone())
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -177,7 +178,7 @@ pub fn render_mention_autocomplete_popover(
                     div()
                         .px(px(6.))
                         .h(px(18.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -296,32 +297,26 @@ fn section_header(
                 .child(title.to_string()),
         )
         .when_some(badge, |row, label| {
+            let sig = theme.signal(SignalPriority::Running);
             row.child(
                 div()
                     .px(px(5.))
                     .h(px(16.))
-                    .rounded(theme.r_xs)
-                    .bg(if highlight {
-                        theme.accent_soft
-                    } else {
-                        theme.inset
-                    })
+                    .rounded(theme.r_chip)
+                    .bg(if highlight { sig.bg } else { theme.inset })
                     .border_1()
-                    .border_color(if highlight {
-                        theme.brand.opacity(0.35)
-                    } else {
-                        theme.line
-                    })
+                    .border_color(if highlight { sig.border } else { theme.line })
                     .flex()
                     .items_center()
                     .child(
                         div()
                             .text_size(px(9.5))
                             .text_color(if highlight {
-                                theme.accent_ink
+                                sig.ink
                             } else {
                                 theme.text_faint
                             })
+                            .font_features(theme.tabular_nums())
                             .child(label.to_string()),
                     ),
             )
@@ -339,9 +334,9 @@ fn render_file_row(
         .id(SharedString::from(format!("mention-file-row-{idx}")))
         .px(px(8.))
         .py(px(5.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_control)
         .cursor_pointer()
-        .when(is_selected, |r| r.bg(theme.accent_soft))
+        .when(is_selected, |r| r.bg(theme.active))
         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_mention_menu_index(idx, window, cx);
@@ -365,7 +360,7 @@ fn render_file_row(
                         .size(px(12.))
                         .flex_shrink_0()
                         .text_color(if is_selected {
-                            theme.accent_ink
+                            theme.text
                         } else {
                             theme.text_faint
                         }),
@@ -381,11 +376,7 @@ fn render_file_row(
                         } else {
                             gpui::FontWeight::NORMAL
                         })
-                        .text_color(if is_selected {
-                            theme.accent_ink
-                        } else {
-                            theme.text
-                        })
+                        .text_color(theme.text)
                         .truncate()
                         .child(rel_path.to_string()),
                 ),
@@ -411,19 +402,15 @@ fn render_thread_row(
         let label = cand.host_display_name.as_deref().unwrap_or(hid);
         format!("@{}", crate::sidebar::format_short_host_tag(label))
     });
-    let (tag_bg, tag_fg) = match cand.reference.harness {
-        HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
-        HarnessKind::Agy => (theme.good.opacity(0.16), theme.good_ink),
-        HarnessKind::Codex => (theme.inset, theme.text_muted),
-    };
+    let _ = HarnessKind::Codex;
 
     div()
         .id(SharedString::from(format!("mention-thread-row-{idx}")))
         .px(px(8.))
         .py(px(5.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_control)
         .cursor_pointer()
-        .when(is_selected, |r| r.bg(theme.accent_soft))
+        .when(is_selected, |r| r.bg(theme.active))
         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_mention_menu_index(idx, window, cx);
@@ -446,10 +433,10 @@ fn render_thread_row(
                         div()
                             .px(px(4.))
                             .h(px(15.))
-                            .rounded(theme.r_xs)
-                            .bg(theme.caution.opacity(0.16))
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset)
                             .border_1()
-                            .border_color(theme.caution.opacity(0.4))
+                            .border_color(theme.line)
                             .flex()
                             .items_center()
                             .flex_shrink_0()
@@ -457,7 +444,7 @@ fn render_thread_row(
                                 div()
                                     .text_size(px(9.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.caution_ink)
+                                    .text_color(theme.text_muted)
                                     .child(tag),
                             ),
                     )
@@ -466,8 +453,10 @@ fn render_thread_row(
                     div()
                         .px(px(4.))
                         .h(px(15.))
-                        .rounded(theme.r_xs)
-                        .bg(tag_bg)
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
@@ -475,7 +464,7 @@ fn render_thread_row(
                             div()
                                 .text_size(px(9.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(tag_fg)
+                                .text_color(theme.text_muted)
                                 .child(cand.reference.harness.label()),
                         ),
                 )
@@ -489,11 +478,7 @@ fn render_thread_row(
                         } else {
                             gpui::FontWeight::NORMAL
                         })
-                        .text_color(if is_selected {
-                            theme.accent_ink
-                        } else {
-                            theme.text
-                        })
+                        .text_color(theme.text)
                         .truncate()
                         .child(short_title),
                 ),
@@ -502,6 +487,7 @@ fn render_thread_row(
             div()
                 .text_size(px(10.))
                 .text_color(theme.text_ghost)
+                .font_features(theme.tabular_nums())
                 .flex_shrink_0()
                 .child(if cand.updated_label.is_empty() {
                     "芯片".to_string()
@@ -530,9 +516,9 @@ fn render_pinned_message_row(
         .id(SharedString::from(format!("mention-pinned-row-{idx}")))
         .px(px(8.))
         .py(px(5.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_control)
         .cursor_pointer()
-        .when(is_selected, |r| r.bg(theme.accent_soft))
+        .when(is_selected, |r| r.bg(theme.active))
         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_mention_menu_index(idx, window, cx);
@@ -559,10 +545,10 @@ fn render_pinned_message_row(
                             div()
                                 .px(px(4.))
                                 .h(px(15.))
-                                .rounded(theme.r_xs)
-                                .bg(theme.caution.opacity(0.16))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
                                 .border_1()
-                                .border_color(theme.caution.opacity(0.4))
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()
@@ -571,7 +557,8 @@ fn render_pinned_message_row(
                                         .font(theme.fonts.mono_font.clone())
                                         .text_size(px(9.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.caution_ink)
+                                        .text_color(theme.text_muted)
+                                        .font_features(theme.tabular_nums())
                                         .child(seq_badge),
                                 ),
                         )
@@ -589,7 +576,7 @@ fn render_pinned_message_row(
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if is_selected {
-                                    theme.accent_ink
+                                    theme.text
                                 } else {
                                     theme.text_muted
                                 })

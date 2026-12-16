@@ -2668,3 +2668,20 @@ fn v4_15_responsive_shell_layout_covers_empty_wide_medium_and_640x480_drawers() 
     assert!(m_back_wide.right_panel_visible);
 }
 
+#[test]
+fn wo_066_annotation_jump_uses_ensure_right_panel_visible_in_ultra_narrow_drawer_mode() {
+    use workbench_core::layout::{DrawerSide, LayoutState, WindowChromeMode};
+
+    let mut layout = LayoutState::new(WindowChromeMode::Custom);
+    layout.set_empty_state(false);
+    layout.sync_viewport_width(640.0);
+    assert!(!layout.metrics(640.0, 480.0).right_panel_visible);
+
+    // Simulates `open_file_preview_for_annotation_jump` calling `ensure_right_panel_visible(vw)`.
+    layout.ensure_right_panel_visible(640.0);
+    let metrics = layout.metrics(640.0, 480.0);
+    assert_eq!(metrics.active_drawer, Some(DrawerSide::Right));
+    assert!(metrics.right_panel_visible);
+    assert!(metrics.right_panel_is_drawer);
+}
+

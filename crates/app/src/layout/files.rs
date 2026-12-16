@@ -222,9 +222,9 @@ impl WorkbenchShell {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.layout.right_panel_narrow_suppressed = false;
-        self.layout.right_panel_user_open = Some(true);
-        self.last_right_panel_visible = true;
+        let vw = self.last_viewport_width;
+        self.layout.ensure_right_panel_visible(vw);
+        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
         self.right_panel_tab = RightPanelViewTab::Files;
         self.tab_anim = None;
         if self.store.active_remote_thread.is_some() {

@@ -31,6 +31,7 @@ use workbench_core::model::{
     parse_workbench_anchor_url, resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
+use workbench_core::theme::SignalPriority;
 
 use crate::cards::{render_interaction_card, render_tool_call_card};
 use crate::composer::{
@@ -424,11 +425,10 @@ pub fn render_thread_sheet(
         .h_full()
         .flex()
         .flex_col()
-        .rounded(theme.r_xl)
+        .rounded(theme.r_shell)
         .bg(theme.panel)
         .border_1()
         .border_color(theme.line)
-        .shadow(theme.sh_sm.clone())
         .overflow_hidden()
         // Exact 48 DIP thread header
         .child(render_thread_header(
@@ -672,12 +672,17 @@ fn render_agy_plan_strip(
                                         .w(px(bar_fill_px))
                                         .h_full()
                                         .rounded_full()
-                                        .bg(if all_done { theme.good } else { theme.brand }),
+                                        .bg(if all_done {
+                                            theme.signal_success
+                                        } else {
+                                            theme.signal_running
+                                        }),
                                 ),
                         )
                         .child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
                                 .text_size(px(10.5))
                                 .text_color(theme.text_faint)
                                 .child(format!("{completed}/{total}")),
@@ -699,42 +704,44 @@ fn render_agy_plan_strip(
                     .flex_col()
                     .gap(px(4.))
                     .children(plan.entries.iter().enumerate().map(|(idx, entry)| {
-                        let (icon, icon_color, badge_bg, badge_fg, text_color) = match entry.status {
+                        let (icon, priority, text_color) = match entry.status {
                             AgyPlanStepStatus::Completed => (
                                 IconName::CircleCheck,
-                                theme.good,
-                                theme.good.opacity(0.14),
-                                theme.good_ink,
+                                SignalPriority::Success,
                                 theme.text_muted,
                             ),
                             AgyPlanStepStatus::InProgress => (
                                 IconName::CircleDot,
-                                theme.brand,
-                                theme.accent_soft,
-                                theme.accent_ink,
+                                SignalPriority::Running,
                                 theme.text,
                             ),
                             AgyPlanStepStatus::Pending => (
                                 IconName::Circle,
-                                theme.text_faint,
-                                theme.inset,
-                                theme.text_faint,
+                                SignalPriority::Idle,
                                 theme.text_muted,
                             ),
                             AgyPlanStepStatus::Skipped => (
                                 IconName::CircleX,
-                                theme.text_faint,
-                                theme.inset,
-                                theme.text_faint,
+                                SignalPriority::Idle,
                                 theme.text_faint,
                             ),
                             AgyPlanStepStatus::Failed => (
                                 IconName::CircleAlert,
-                                theme.bad,
-                                theme.bad.opacity(0.14),
-                                theme.bad,
-                                theme.bad,
+                                SignalPriority::Error,
+                                theme.signal_error_ink,
                             ),
+                        };
+                        let sig = theme.signal(priority);
+                        let icon_color = if priority == SignalPriority::Idle {
+                            theme.text_faint
+                        } else {
+                            sig.dot
+                        };
+                        let badge_bg = sig.bg;
+                        let badge_fg = if priority == SignalPriority::Idle {
+                            theme.text_faint
+                        } else {
+                            sig.ink
                         };
                         let priority = entry
                             .priority
@@ -789,7 +796,7 @@ fn render_agy_plan_strip(
                                             div()
                                                 .px(px(4.))
                                                 .h(px(15.))
-                                                .rounded(theme.r_xs)
+                                                .rounded(theme.r_chip)
                                                 .bg(theme.inset)
                                                 .flex()
                                                 .items_center()
@@ -806,7 +813,7 @@ fn render_agy_plan_strip(
                                         div()
                                             .px(px(5.))
                                             .h(px(15.))
-                                            .rounded(theme.r_xs)
+                                            .rounded(theme.r_chip)
                                             .bg(badge_bg)
                                             .flex()
                                             .items_center()
@@ -869,17 +876,17 @@ fn render_disconnect_recovery_banner(
 
     let primary_tid = thread_id.to_string();
     let dismiss_tid = thread_id.to_string();
+    let warn_sig = theme.signal(SignalPriority::Pending);
 
     div()
         .id("disconnect-recovery-banner")
         .w_full()
         .px(px(12.))
         .py(px(10.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
-        .border_color(theme.caution.opacity(0.55))
-        .shadow(theme.sh_xs.clone())
+        .border_color(warn_sig.border)
         .flex()
         .flex_row()
         .items_center()
@@ -902,11 +909,11 @@ fn render_disconnect_recovery_banner(
                             svg()
                                 .path(IconName::CircleAlert.path())
                                 .size(px(14.))
-                                .text_color(theme.caution),
+                                .text_color(warn_sig.ink),
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.ui_sm_size))
+                                .text_size(px(theme.typo.ui_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .child(title),
@@ -915,7 +922,7 @@ fn render_disconnect_recovery_banner(
                 .when(!preview.is_empty(), |col| {
                     col.child(
                         div()
-                            .text_size(px(theme.typo.caption_size))
+                            .text_size(px(theme.typo.ui_sm_size))
                             .text_color(theme.text_muted)
                             .truncate()
                             .child(format!("待确认提问：{preview}")),
@@ -924,7 +931,7 @@ fn render_disconnect_recovery_banner(
                 .when(!reason.trim().is_empty(), |col| {
                     col.child(
                         div()
-                            .text_size(px(theme.typo.caption_size))
+                            .text_size(px(theme.typo.ui_sm_size))
                             .text_color(theme.text_faint)
                             .truncate()
                             .child(reason.to_string()),
@@ -943,9 +950,9 @@ fn render_disconnect_recovery_banner(
                         .id("btn-disconnect-recovery-primary")
                         .h(px(28.))
                         .px(px(10.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
-                        .bg(theme.brand)
+                        .bg(theme.ink)
                         .hover(|s| s.opacity(0.9))
                         .flex()
                         .items_center()
@@ -961,7 +968,7 @@ fn render_disconnect_recovery_banner(
                             div()
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.brand_fg)
+                                .text_color(theme.ink_fg)
                                 .child(primary_label),
                         ),
                 )
@@ -970,7 +977,7 @@ fn render_disconnect_recovery_banner(
                         .id("btn-disconnect-recovery-dismiss")
                         .h(px(28.))
                         .px(px(10.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
                         .bg(theme.inset)
                         .border_1()
@@ -1017,10 +1024,10 @@ fn render_thread_worktree_strip(
             div()
                 .px(px(6.))
                 .h(px(17.))
-                .rounded(theme.r_xs)
-                .bg(theme.accent_soft)
+                .rounded(theme.r_chip)
+                .bg(theme.panel)
                 .border_1()
-                .border_color(theme.brand.opacity(0.35))
+                .border_color(theme.line)
                 .flex()
                 .items_center()
                 .flex_shrink_0()
@@ -1029,7 +1036,7 @@ fn render_thread_worktree_strip(
                         .font(theme.fonts.mono_font.clone())
                         .text_size(px(10.))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.accent_ink)
+                        .text_color(theme.text_muted)
                         .child(branch_label),
                 ),
         )
@@ -1054,17 +1061,10 @@ fn render_thread_fork_strip(
 ) -> impl IntoElement {
     let is_fallback = fork.fork_mode == ForkMode::ExcerptFallback;
     let (pill_bg, pill_border, pill_fg) = if is_fallback {
-        (
-            theme.caution.opacity(0.16),
-            theme.caution.opacity(0.45),
-            theme.caution_ink,
-        )
+        let sig = theme.signal(SignalPriority::Pending);
+        (sig.bg, sig.border, sig.ink)
     } else {
-        (
-            theme.accent_soft,
-            theme.brand.opacity(0.38),
-            theme.accent_ink,
-        )
+        (theme.panel, theme.line, theme.text_muted)
     };
     let origin_summary = format_fork_origin_summary(fork);
     let source_tid = fork.forked_from_thread_id.clone();
@@ -1099,7 +1099,7 @@ fn render_thread_fork_strip(
                         .id("thread-fork-mode-pill")
                         .px(px(6.))
                         .h(px(18.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_chip)
                         .bg(pill_bg)
                         .border_1()
                         .border_color(pill_border)
@@ -1128,12 +1128,12 @@ fn render_thread_fork_strip(
                             .id("btn-jump-fork-origin")
                             .px(px(7.))
                             .h(px(20.))
-                            .rounded(theme.r_xs)
+                            .rounded(theme.r_chip)
                             .bg(theme.panel)
                             .border_1()
                             .border_color(theme.line)
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover).border_color(theme.brand.opacity(0.45)))
+                            .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1151,7 +1151,7 @@ fn render_thread_fork_strip(
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(theme.accent_ink)
+                                    .text_color(theme.text_muted)
                                     .child("· 回看原会话"),
                             ),
                     )
@@ -1168,9 +1168,9 @@ fn render_thread_fork_strip(
                     div()
                         .id("thread-fork-disk-disclaimer")
                         .ml_auto()
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.ui_sm_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.caution_ink)
+                        .text_color(theme.signal_pending_ink)
                         .child(FORK_DISK_DISCLAIMER),
                 ),
         )
@@ -1209,30 +1209,20 @@ fn render_thread_header(
     let has_pending = active_thread.is_some_and(ThreadSummary::has_pending_interactions);
     let is_running = active_thread.is_some_and(|t| t.state.is_running());
     let harness_label = active_harness.label();
-    let (badge_bg, badge_border, badge_fg) = match active_harness {
-        HarnessKind::Pi => (theme.accent_soft, theme.brand.opacity(0.4), theme.accent_ink),
-        HarnessKind::Agy => (
-            theme.good.opacity(0.14),
-            theme.good.opacity(0.4),
-            theme.good_ink,
-        ),
-        HarnessKind::Codex => (theme.raised, theme.line, theme.text_muted),
-    };
-
-        let is_compact_header = metrics.is_drawer_mode || metrics.main_width < 480.0;
-        let show_right_toggle_label = !metrics.right_panel_visible && !metrics.is_drawer_mode && metrics.main_width >= 480.0;
-        // Breadcrumb row
-        div()
-            .id("workbench-thread-header")
-            .h(px(THREAD_HEADER_HEIGHT))
-            .px(px(if metrics.is_drawer_mode { 10. } else { 12. }))
-            .border_b_1()
-            .border_color(theme.line)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(if is_compact_header { 6. } else { 8. }))
-            .flex_shrink_0()
+    let is_compact_header = metrics.is_drawer_mode || metrics.main_width < 480.0;
+    let show_right_toggle_label = !metrics.right_panel_visible && !metrics.is_drawer_mode && metrics.main_width >= 480.0;
+    // Breadcrumb row
+    div()
+        .id("workbench-thread-header")
+        .h(px(THREAD_HEADER_HEIGHT))
+        .px(px(if metrics.is_drawer_mode { 10. } else { 12. }))
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(if is_compact_header { 6. } else { 8. }))
+        .flex_shrink_0()
         // Reopen sidebar button when left sidebar is collapsed
         .when(!metrics.sidebar_visible, |header| {
             header.child(
@@ -1240,7 +1230,7 @@ fn render_thread_header(
                     .id("btn-reopen-sidebar")
                     .w(px(32.))
                     .h(px(32.))
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -1272,10 +1262,10 @@ fn render_thread_header(
                             .id("thread-header-remote-host-badge")
                             .px(px(7.))
                             .h(px(20.))
-                            .rounded(theme.r_xs)
-                            .bg(theme.caution.opacity(0.16))
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset)
                             .border_1()
-                            .border_color(theme.caution.opacity(0.45))
+                            .border_color(theme.line)
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1286,13 +1276,13 @@ fn render_thread_header(
                                     .w(px(6.))
                                     .h(px(6.))
                                     .rounded_full()
-                                    .bg(theme.good),
+                                    .bg(theme.signal_idle),
                             )
                             .child(
                                 div()
                                     .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.caution_ink)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
                                     .child(format!("远程 · {}", remote.host_display_name)),
                             ),
                     )
@@ -1325,10 +1315,10 @@ fn render_thread_header(
                         .id("thread-header-harness-badge")
                         .px(px(7.))
                         .h(px(20.))
-                        .rounded(theme.r_xs)
-                        .bg(badge_bg)
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
                         .border_1()
-                        .border_color(badge_border)
+                        .border_color(theme.line)
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1340,14 +1330,18 @@ fn render_thread_header(
                                     .w(px(6.))
                                     .h(px(6.))
                                     .rounded_full()
-                                    .bg(if has_pending { theme.brand } else { theme.good }),
+                                    .bg(if has_pending {
+                                        theme.signal_pending
+                                    } else {
+                                        theme.signal_running
+                                    }),
                             )
                         })
                         .child(
                             div()
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(badge_fg)
+                                .text_color(theme.text_muted)
                                 .child(harness_label.to_string()),
                         ),
                 )
@@ -1358,10 +1352,10 @@ fn render_thread_header(
                             .px(px(7.))
                             .h(px(20.))
                             .max_w(px(180.))
-                            .rounded(theme.r_xs)
-                            .bg(theme.accent_soft)
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset)
                             .border_1()
-                            .border_color(theme.brand.opacity(0.4))
+                            .border_color(theme.line)
                             .flex()
                             .items_center()
                             .flex_shrink_0()
@@ -1370,7 +1364,7 @@ fn render_thread_header(
                                     .font(theme.fonts.mono_font.clone())
                                     .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.accent_ink)
+                                    .text_color(theme.text_muted)
                                     .truncate()
                                     .child(format!("wt:{}", wt.branch)),
                             ),
@@ -1379,6 +1373,7 @@ fn render_thread_header(
                 .when_some(
                     active_agy_bg.filter(|bg| bg.keepalive_active || bg.is_listening()),
                     |row, bg| {
+                        let pending_sig = theme.signal(SignalPriority::Pending);
                         let pill_text = if bg.detached_task_count > 0 && bg.running_subagent_count > 0 {
                             format!(
                                 "后台监听中 · {} 任务 / {} 子代理",
@@ -1400,10 +1395,10 @@ fn render_thread_header(
                                 .id("thread-header-agy-keepalive-pill")
                                 .px(px(7.))
                                 .h(px(20.))
-                                .rounded(theme.r_xs)
-                                .bg(theme.caution.opacity(0.14))
+                                .rounded(theme.r_chip)
+                                .bg(pending_sig.bg)
                                 .border_1()
-                                .border_color(theme.caution.opacity(0.4))
+                                .border_color(pending_sig.border)
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1414,13 +1409,14 @@ fn render_thread_header(
                                         .w(px(6.))
                                         .h(px(6.))
                                         .rounded_full()
-                                        .bg(theme.caution),
+                                        .bg(pending_sig.dot),
                                 )
                                 .child(
                                     div()
+                                        .font_features(theme.tabular_nums())
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.caution_ink)
+                                        .text_color(pending_sig.ink)
                                         .child(pill_text),
                                 ),
                         )
@@ -1437,12 +1433,12 @@ fn render_thread_header(
                     .id("btn-fork-active-thread")
                     .h(px(28.))
                     .px(px(9.))
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover).border_color(theme.brand.opacity(0.4)))
+                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1455,7 +1451,7 @@ fn render_thread_header(
                         svg()
                             .path(IconName::GitCompare.path())
                             .size(px(13.))
-                            .text_color(theme.accent_ink),
+                            .text_color(theme.text_muted),
                     )
                     .child(
                         div()
@@ -1473,7 +1469,7 @@ fn render_thread_header(
                     .id("btn-close-remote-thread-view")
                     .h(px(28.))
                     .px(px(9.))
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -1512,7 +1508,7 @@ fn render_thread_header(
                     px(0.)
                 })
                 .when(!show_right_toggle_label, |el| el.w(px(32.)))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .cursor_pointer()
                 .flex()
                 .flex_row()
@@ -1521,9 +1517,10 @@ fn render_thread_header(
                 .gap(px(5.))
                 .flex_shrink_0()
                 .when(!metrics.right_panel_visible, |el| {
-                    el.bg(theme.accent_soft)
+                    el.bg(theme.inset)
                         .border_1()
-                        .border_color(theme.brand.opacity(0.35))
+                        .border_color(theme.line)
+                        .hover(|s| s.bg(theme.hover))
                 })
                 .when(metrics.right_panel_visible, |el| {
                     el.hover(|s| s.bg(theme.hover))
@@ -1535,18 +1532,14 @@ fn render_thread_header(
                     svg()
                         .path(right_toggle_icon.path())
                         .size(px(15.))
-                        .text_color(if metrics.right_panel_visible {
-                            theme.text_muted
-                        } else {
-                            theme.accent_ink
-                        }),
+                        .text_color(theme.text_muted),
                 )
                 .when(show_right_toggle_label, |el| {
                     el.child(
                         div()
                             .text_size(px(theme.typo.ui_sm_size))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.accent_ink)
+                            .text_color(theme.text)
                             .child("展开右栏"),
                     )
                 }),
@@ -1593,6 +1586,7 @@ fn render_empty_state(
 
     div()
         .id("workbench-empty-state")
+        .relative()
         .flex_1()
         .min_h(px(0.))
         .px(px(if is_narrow { 14. } else { 28. }))
@@ -1602,6 +1596,11 @@ fn render_empty_state(
         .items_center()
         .when(!is_short, |el| el.justify_center())
         .overflow_y_scroll()
+        // Empty-state-only 4-corner ultra-faint 1px `+` precision crosshairs (`V4-05`).
+        .child(render_empty_corner_crosshair(theme, true, true))
+        .child(render_empty_corner_crosshair(theme, true, false))
+        .child(render_empty_corner_crosshair(theme, false, true))
+        .child(render_empty_corner_crosshair(theme, false, false))
         .child(
             div()
                 .w_full()
@@ -1610,7 +1609,7 @@ fn render_empty_state(
                 .flex_col()
                 .items_center()
                 .gap(px(if is_short { 10. } else { 18. }))
-                // Centered product emblem + title
+                // Centered product emblem + title (`✧` + `许愿机`)
                 .child(
                     div()
                         .flex()
@@ -1621,18 +1620,17 @@ fn render_empty_state(
                             div()
                                 .w(px(44.))
                                 .h(px(44.))
-                                .rounded(theme.r_lg)
+                                .rounded(theme.r_shell)
                                 .bg(theme.ink)
-                                .shadow(theme.sh_sm.clone())
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(
                                     div()
-                                        .text_size(px(16.))
+                                        .text_size(px(20.))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(theme.ink_fg)
-                                        .child("HW"),
+                                        .child("✧"),
                                 ),
                         )
                         .child(
@@ -1640,20 +1638,20 @@ fn render_empty_state(
                                 .text_size(px(22.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child("Harness Workbench"),
+                                .child("许愿机"),
                         )
                         .child(
                             div()
                                 .text_size(px(theme.typo.ui_size))
                                 .text_color(theme.text_muted)
-                                .child("选择目标 Harness 与本地工作区，输入第一条任务开始新会话"),
+                                .child("选择工作区，告诉我你想完成什么。"),
                         ),
                 )
                 // Target Harness segmented pill selector (`Codex` / `Pi` / `agy`, M3-01)
                 .child(
                     div()
                         .p(px(3.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_dock)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -1673,13 +1671,15 @@ fn render_empty_state(
                                     )))
                                     .h(px(28.))
                                     .px(px(14.))
-                                    .rounded(theme.r_sm)
+                                    .rounded(theme.r_control)
                                     .cursor_pointer()
-                                    .when(selected, |el| {
-                                        el.bg(theme.accent_soft)
-                                            .border_1()
-                                            .border_color(theme.brand.opacity(0.55))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.line_strong
+                                    } else {
+                                        theme.panel.opacity(0.0)
                                     })
+                                    .when(selected, |el| el.bg(theme.panel))
                                     .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_new_thread_harness(target, cx);
@@ -1693,7 +1693,7 @@ fn render_empty_state(
                                             .path(IconName::Bot.path())
                                             .size(px(12.))
                                             .text_color(if selected {
-                                                theme.accent_ink
+                                                theme.text
                                             } else {
                                                 theme.text_faint
                                             }),
@@ -1707,7 +1707,7 @@ fn render_empty_state(
                                                 gpui::FontWeight::MEDIUM
                                             })
                                             .text_color(if selected {
-                                                theme.accent_ink
+                                                theme.text
                                             } else {
                                                 theme.text_muted
                                             })
@@ -1739,16 +1739,16 @@ fn render_empty_state(
                                         .id(SharedString::from(format!("empty-ws-pick-{}", ws.id)))
                                         .h(px(32.))
                                         .px(px(11.))
-                                        .rounded(theme.r_md)
+                                        .rounded(theme.r_control)
                                         .cursor_pointer()
                                         .bg(if is_selected {
-                                            theme.accent_soft
+                                            theme.active
                                         } else {
                                             theme.raised
                                         })
                                         .border_1()
                                         .border_color(if is_selected {
-                                            theme.brand.opacity(0.6)
+                                            theme.line_strong
                                         } else {
                                             theme.line
                                         })
@@ -1769,7 +1769,7 @@ fn render_empty_state(
                                                 })
                                                 .size(px(13.))
                                                 .text_color(if is_selected {
-                                                    theme.accent_ink
+                                                    theme.text
                                                 } else {
                                                     theme.text_faint
                                                 }),
@@ -1783,7 +1783,7 @@ fn render_empty_state(
                                                     gpui::FontWeight::NORMAL
                                                 })
                                                 .text_color(if is_selected {
-                                                    theme.accent_ink
+                                                    theme.text
                                                 } else {
                                                     theme.text_muted
                                                 })
@@ -1795,16 +1795,16 @@ fn render_empty_state(
                                         .id("btn-empty-pick-workspace")
                                         .h(px(32.))
                                         .px(px(11.))
-                                        .rounded(theme.r_md)
+                                        .rounded(theme.r_control)
                                         .cursor_pointer()
                                         .bg(if store.workspaces.is_empty() {
-                                            theme.accent_soft
+                                            theme.panel
                                         } else {
                                             theme.inset
                                         })
                                         .border_1()
                                         .border_color(if store.workspaces.is_empty() {
-                                            theme.brand.opacity(0.45)
+                                            theme.line_strong
                                         } else {
                                             theme.line
                                         })
@@ -1820,13 +1820,13 @@ fn render_empty_state(
                                             svg()
                                                 .path(IconName::FolderPlus.path())
                                                 .size(px(13.))
-                                                .text_color(theme.accent_ink),
+                                                .text_color(theme.text_muted),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(theme.typo.ui_sm_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.accent_ink)
+                                                .text_color(theme.text)
                                                 .child(if store.workspaces.is_empty() {
                                                     "选择本地工作区目录…"
                                                 } else {
@@ -1841,7 +1841,7 @@ fn render_empty_state(
                                     .id("btn-empty-open-projects")
                                     .px(px(8.))
                                     .py(px(3.))
-                                    .rounded(theme.r_sm)
+                                    .rounded(theme.r_control)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.hover))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1944,7 +1944,7 @@ fn render_thread_transcript_body(
                     .py(px(12.))
                     .w_full()
                     .max_w(px(640.))
-                    .rounded(theme.r_lg)
+                    .rounded(theme.r_shell)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -1970,9 +1970,9 @@ fn render_thread_transcript_body(
                     )
                     .child(
                         div()
-                            .text_size(px(theme.typo.caption_size))
+                            .text_size(px(theme.typo.ui_sm_size))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.caution_ink)
+                            .text_color(theme.signal_pending_ink)
                             .child(format!("注意：{FORK_DISK_DISCLAIMER}。")),
                     ),
             )
@@ -2161,11 +2161,11 @@ fn render_thread_transcript_body(
                             .id("btn-load-earlier-history")
                             .h(px(30.))
                             .px(px(12.))
-                            .rounded_full()
+                            .rounded(theme.r_control)
                             .bg(theme.floating)
                             .border_1()
                             .border_color(theme.line_strong)
-                            .shadow(theme.sh_sm.clone())
+                            .shadow(theme.sh_floating.clone())
                             .cursor_pointer()
                             .flex()
                             .flex_row()
@@ -2179,10 +2179,11 @@ fn render_thread_transcript_body(
                                 svg()
                                     .path(IconName::RotateCcw.path())
                                     .size(px(12.))
-                                    .text_color(theme.accent_ink),
+                                    .text_color(theme.text_muted),
                             )
                             .child(
                                 div()
+                                    .font_features(theme.tabular_nums())
                                     .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text)
@@ -2208,17 +2209,17 @@ fn render_thread_transcript_body(
                             .id("btn-jump-to-bottom")
                             .h(px(32.))
                             .px(px(13.))
-                            .rounded_full()
+                            .rounded(theme.r_control)
                             .bg(theme.floating)
                             .border_1()
-                            .border_color(theme.brand.opacity(0.55))
-                            .shadow(theme.sh_md.clone())
+                            .border_color(theme.line_strong)
+                            .shadow(theme.sh_floating.clone())
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
-                            .hover(|s| s.bg(theme.accent_soft))
+                            .hover(|s| s.bg(theme.hover))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.jump_transcript_to_bottom(cx);
                             }))
@@ -2226,13 +2227,13 @@ fn render_thread_transcript_body(
                                 svg()
                                     .path(IconName::ArrowDown.path())
                                     .size(px(13.))
-                                    .text_color(theme.accent_ink),
+                                    .text_color(theme.text),
                             )
                             .child(
                                 div()
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.accent_ink)
+                                    .text_color(theme.text)
                                     .child("回到底部"),
                             ),
                     ),
@@ -2389,7 +2390,7 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
         .w_full()
         .px(px(12.))
         .py(px(8.))
-        .rounded(theme.r_md)
+        .rounded(theme.r_control)
         .bg(theme.inset)
         .border_1()
         .border_color(theme.line)
@@ -2422,10 +2423,54 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
         )
         .child(
             div()
+                .font_features(theme.tabular_nums())
                 .text_size(px(10.5))
                 .text_color(theme.text_faint)
                 .flex_shrink_0()
                 .child(timestamp.to_string()),
+        )
+}
+
+/// Renders one ultra-faint 1px `+` precision crosshair mark strictly in a corner of the empty-state canvas (`V4-05`).
+fn render_empty_corner_crosshair(
+    theme: &GpuiTheme,
+    top: bool,
+    left: bool,
+) -> impl IntoElement {
+    let color = theme.line.opacity(0.85);
+    let mut anchor = div()
+        .absolute()
+        .w(px(9.))
+        .h(px(9.));
+    anchor = if top {
+        anchor.top(px(14.))
+    } else {
+        anchor.bottom(px(14.))
+    };
+    anchor = if left {
+        anchor.left(px(14.))
+    } else {
+        anchor.right(px(14.))
+    };
+
+    anchor
+        .child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(4.))
+                .w(px(9.))
+                .h(px(1.))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(4.))
+                .top(px(0.))
+                .w(px(1.))
+                .h(px(9.))
+                .bg(color),
         )
 }
 
@@ -2460,7 +2505,7 @@ fn render_user_message(
                 .max_w(px(580.))
                 .px(px(14.))
                 .py(px(10.))
-                .rounded(theme.r_lg)
+                .rounded(theme.r_shell)
                 .bg(if is_search_target {
                     theme.caution.opacity(0.09)
                 } else {
@@ -2523,6 +2568,7 @@ fn render_user_message(
                         .gap(px(8.))
                         .child(
                             div()
+                                .font_features(theme.tabular_nums())
                                 .text_size(px(10.5))
                                 .text_color(theme.text_faint)
                                 .child(timestamp.to_string()),
@@ -2567,7 +2613,7 @@ fn render_user_message_images(
 
             div()
                 .id(SharedString::from(format!("user-msg-img-{item_id}-{idx}")))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(theme.line)
@@ -2641,10 +2687,10 @@ fn render_readonly_user_annotations(
                 )))
                 .px(px(8.))
                 .py(px(5.))
-                .rounded(theme.r_sm)
+                .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
-                .border_color(theme.brand.opacity(0.32))
+                .border_color(theme.line)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2671,16 +2717,19 @@ fn render_readonly_user_annotations(
                             div()
                                 .px(px(4.))
                                 .h(px(15.))
-                                .rounded(theme.r_xs)
-                                .bg(theme.accent_soft)
+                                .rounded(theme.r_chip)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()
                                 .child(
                                     div()
+                                        .font_features(theme.tabular_nums())
                                         .text_size(px(9.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_ink)
+                                        .text_color(theme.text_muted)
                                         .child(format!("#{num}")),
                                 ),
                         )
@@ -2723,11 +2772,6 @@ fn render_readonly_reference_chips(
         .children(references.iter().enumerate().map(|(idx, reference)| {
             let short_title = format_reference_chip_title(&reference.title);
             let remote_host_tag = format_reference_host_tag(reference, paired_peers);
-            let (tag_bg, tag_fg) = match reference.harness {
-                HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
-                HarnessKind::Agy => (theme.good.opacity(0.16), theme.good_ink),
-                HarnessKind::Codex => (theme.inset, theme.text_muted),
-            };
 
             div()
                 .id(SharedString::from(format!(
@@ -2736,14 +2780,10 @@ fn render_readonly_reference_chips(
                 .h(px(22.))
                 .px(px(6.))
                 .max_w(px(320.))
-                .rounded(theme.r_sm)
-                .bg(theme.accent_soft)
+                .rounded(theme.r_control)
+                .bg(theme.inset)
                 .border_1()
-                .border_color(if remote_host_tag.is_some() {
-                    theme.caution.opacity(0.55)
-                } else {
-                    theme.brand.opacity(0.38)
-                })
+                .border_color(theme.line)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -2753,10 +2793,10 @@ fn render_readonly_reference_chips(
                         div()
                             .px(px(4.))
                             .h(px(15.))
-                            .rounded(theme.r_xs)
-                            .bg(theme.caution.opacity(0.18))
+                            .rounded(theme.r_chip)
+                            .bg(theme.panel)
                             .border_1()
-                            .border_color(theme.caution.opacity(0.42))
+                            .border_color(theme.line)
                             .flex()
                             .items_center()
                             .flex_shrink_0()
@@ -2764,7 +2804,7 @@ fn render_readonly_reference_chips(
                                 div()
                                     .text_size(px(9.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.caution_ink)
+                                    .text_color(theme.text_muted)
                                     .child(host_tag),
                             ),
                     )
@@ -2773,8 +2813,10 @@ fn render_readonly_reference_chips(
                     div()
                         .px(px(4.))
                         .h(px(15.))
-                        .rounded(theme.r_xs)
-                        .bg(tag_bg)
+                        .rounded(theme.r_chip)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
@@ -2782,7 +2824,7 @@ fn render_readonly_reference_chips(
                             div()
                                 .text_size(px(9.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(tag_fg)
+                                .text_color(theme.text_muted)
                                 .child(reference.harness.label()),
                         ),
                 )
@@ -2863,15 +2905,15 @@ fn render_assistant_message(
                                     .id("btn-tv-copy-code")
                                     .h(px(22.))
                                     .px(px(7.))
-                                    .rounded(theme.r_sm)
+                                    .rounded(theme.r_control)
                                     .bg(if is_copied {
-                                        theme.good.opacity(0.14)
+                                        theme.signal_success.opacity(0.12)
                                     } else {
                                         theme.panel.opacity(0.92)
                                     })
                                     .border_1()
                                     .border_color(if is_copied {
-                                        theme.good.opacity(0.45)
+                                        theme.signal_success.opacity(0.42)
                                     } else {
                                         theme.line
                                     })
@@ -2948,6 +2990,7 @@ fn render_assistant_message(
                 .gap(px(8.))
                 .child(
                     div()
+                        .font_features(theme.tabular_nums())
                         .text_size(px(10.5))
                         .text_color(theme.text_faint)
                         .child(timestamp.to_string()),
@@ -2959,11 +3002,17 @@ fn render_assistant_message(
                             .flex_row()
                             .items_center()
                             .gap(px(4.))
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(theme.brand))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(theme.signal_running),
+                            )
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(theme.accent_ink)
+                                    .text_color(theme.signal_running_ink)
                                     .child("流式输出中"),
                             ),
                     )
@@ -3100,7 +3149,7 @@ fn render_running_footer(theme: &GpuiTheme, action: &str) -> impl IntoElement {
                 .w(px(7.))
                 .h(px(7.))
                 .rounded_full()
-                .bg(theme.good)
+                .bg(theme.signal_running)
                 .flex_shrink_0(),
         )
         .child(
@@ -3122,10 +3171,11 @@ fn render_completed_footer(theme: &GpuiTheme, label: &str) -> impl IntoElement {
             svg()
                 .path(IconName::CircleCheck.path())
                 .size(px(13.))
-                .text_color(theme.good),
+                .text_color(theme.signal_success),
         )
         .child(
             div()
+                .font_features(theme.tabular_nums())
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child(label.to_string()),

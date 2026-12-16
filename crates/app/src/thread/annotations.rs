@@ -486,13 +486,13 @@ pub fn render_floating_annotate_button(
         .top(px(y))
         .h(px(BTN_H))
         .px(px(11.))
-        .rounded_full()
+        .rounded(theme.r_control)
         .bg(theme.floating)
         .border_1()
-        .border_color(theme.brand.opacity(0.65))
-        .shadow(theme.sh_md.clone())
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
         .cursor_pointer()
-        .hover(|s| s.bg(theme.accent_soft))
+        .hover(|s| s.bg(theme.hover))
         .flex()
         .flex_row()
         .items_center()
@@ -510,13 +510,13 @@ pub fn render_floating_annotate_button(
             svg()
                 .path(IconName::Pencil.path())
                 .size(px(12.))
-                .text_color(theme.accent_ink),
+                .text_color(theme.text),
         )
         .child(
             div()
                 .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.accent_ink)
+                .text_color(theme.text)
                 .child("添加批注"),
         )
         .keep_text_selection("keep-floating-add-annotation-btn")
@@ -567,11 +567,11 @@ pub fn render_annotation_popover(
         .top(px(y))
         .w(px(POP_W))
         .p(px(12.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.floating)
         .border_1()
-        .border_color(theme.brand.opacity(0.55))
-        .shadow(theme.sh_md.clone())
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -596,7 +596,7 @@ pub fn render_annotation_popover(
                             svg()
                                 .path(IconName::Pencil.path())
                                 .size(px(12.))
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
@@ -611,7 +611,7 @@ pub fn render_annotation_popover(
                         .id("btn-close-annotation-popover")
                         .w(px(22.))
                         .h(px(22.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
                         .flex()
@@ -632,10 +632,10 @@ pub fn render_annotation_popover(
             div()
                 .px(px(8.))
                 .py(px(5.))
-                .rounded(theme.r_sm)
+                .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_l_2()
-                .border_color(theme.caution.opacity(0.75))
+                .border_color(theme.signal_pending.opacity(0.75))
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_muted)
                 .truncate()
@@ -646,7 +646,7 @@ pub fn render_annotation_popover(
                 .w_full()
                 .px(px(8.))
                 .py(px(4.))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(theme.line_strong)
@@ -665,7 +665,7 @@ pub fn render_annotation_popover(
                         .id("btn-cancel-annotation-popover")
                         .h(px(26.))
                         .px(px(10.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -689,9 +689,9 @@ pub fn render_annotation_popover(
                         .id("btn-confirm-annotation-popover")
                         .h(px(26.))
                         .px(px(11.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .bg(if can_confirm {
-                            theme.brand
+                            theme.ink
                         } else {
                             theme.raised
                         })
@@ -711,7 +711,7 @@ pub fn render_annotation_popover(
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if can_confirm {
-                                    theme.brand_fg
+                                    theme.ink_fg
                                 } else {
                                     theme.text_ghost
                                 })
@@ -760,12 +760,12 @@ pub fn render_anchor_jump_pills(
                     )))
                     .h(px(20.))
                     .px(px(7.))
-                    .rounded_full()
-                    .bg(theme.accent_soft)
+                    .rounded(theme.r_chip)
+                    .bg(theme.inset)
                     .border_1()
-                    .border_color(theme.brand.opacity(0.4))
+                    .border_color(theme.line)
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.brand.opacity(0.22)))
+                    .hover(|s| s.bg(theme.hover))
                     .flex()
                     .items_center()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -780,9 +780,10 @@ pub fn render_anchor_jump_pills(
                     })
                     .child(
                         div()
+                            .font_features(theme.tabular_nums())
                             .text_size(px(10.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.accent_ink)
+                            .text_color(theme.text_muted)
                             .child(label),
                     ),
             )

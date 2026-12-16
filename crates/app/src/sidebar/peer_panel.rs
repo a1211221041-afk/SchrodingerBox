@@ -14,6 +14,7 @@ use workbench_core::model::{
     PeerConnectionStatus, PeerTransportKind, WorkbenchStore,
 };
 use workbench_core::peer::{IssuedPairingCode, RemoteThreadSummary};
+use workbench_core::theme::SignalPriority;
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
@@ -188,11 +189,11 @@ pub fn render_peer_manager_modal(
                 .w(px(560.))
                 .max_w_full()
                 .max_h(px(660.))
-                .rounded(theme.r_xl)
+                .rounded(theme.r_dock)
                 .bg(theme.floating)
                 .border_1()
                 .border_color(theme.line_strong)
-                .shadow(theme.sh_md.clone())
+                .shadow(theme.sh_dock.clone())
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -222,7 +223,7 @@ pub fn render_peer_manager_modal(
                                     svg()
                                         .path(IconName::Globe.path())
                                         .size(px(15.))
-                                        .text_color(theme.accent_ink),
+                                        .text_color(theme.text_muted),
                                 )
                                 .child(
                                     div()
@@ -237,7 +238,7 @@ pub fn render_peer_manager_modal(
                                 .id("btn-close-peer-modal")
                                 .w(px(28.))
                                 .h(px(28.))
-                                .rounded(theme.r_md)
+                                .rounded(theme.r_control)
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -267,30 +268,24 @@ pub fn render_peer_manager_modal(
                         .gap(px(12.))
                         // Feedback strip
                         .when_some(props.feedback, |col, fb| {
-                            let (bg, border, fg, text) = match fb {
-                                PeerModalFeedback::Success(msg) => (
-                                    theme.good.opacity(0.14),
-                                    theme.good.opacity(0.42),
-                                    theme.good_ink,
-                                    msg.as_str(),
-                                ),
-                                PeerModalFeedback::Error(msg) => (
-                                    theme.bad.opacity(0.14),
-                                    theme.bad.opacity(0.45),
-                                    theme.bad,
-                                    msg.as_str(),
-                                ),
+                            let (sig, text) = match fb {
+                                PeerModalFeedback::Success(msg) => {
+                                    (theme.signal(SignalPriority::Success), msg.as_str())
+                                }
+                                PeerModalFeedback::Error(msg) => {
+                                    (theme.signal(SignalPriority::Error), msg.as_str())
+                                }
                             };
                             col.child(
                                 div()
                                     .px(px(10.))
                                     .py(px(7.))
-                                    .rounded(theme.r_md)
-                                    .bg(bg)
+                                    .rounded(theme.r_control)
+                                    .bg(sig.bg)
                                     .border_1()
-                                    .border_color(border)
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(fg)
+                                    .border_color(sig.border)
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .text_color(sig.ink)
                                     .child(text.to_string()),
                             )
                         })
@@ -360,7 +355,7 @@ fn render_local_identity_card(
     let code_copied = copied_key == Some("peer-issued-code");
 
     div()
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -386,7 +381,7 @@ fn render_local_identity_card(
                     div()
                         .px(px(6.))
                         .h(px(18.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -395,6 +390,7 @@ fn render_local_identity_card(
                         .child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
                                 .text_size(px(10.))
                                 .text_color(theme.text_faint)
                                 .child(listen_label.to_string()),
@@ -510,12 +506,12 @@ fn render_local_identity_card(
                         .id("btn-generate-pairing-code")
                         .h(px(28.))
                         .px(px(10.))
-                        .rounded(theme.r_md)
-                        .bg(theme.accent_soft)
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
                         .border_1()
-                        .border_color(theme.brand.opacity(0.45))
+                        .border_color(theme.line_strong)
                         .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
+                        .hover(|s| s.bg(theme.hover))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -527,13 +523,13 @@ fn render_local_identity_card(
                             svg()
                                 .path(IconName::Sparkles.path())
                                 .size(px(12.))
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text),
                         )
                         .child(
                             div()
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.accent_ink)
+                                .text_color(theme.text)
                                 .child("生成一次性配对码"),
                         ),
                 )
@@ -542,8 +538,13 @@ fn render_local_identity_card(
                         format_pairing_countdown(code.payload.expires_at_ms, now_ms);
                     row.child(
                         div()
+                            .font_features(theme.tabular_nums())
                             .text_size(px(theme.typo.caption_size))
-                            .text_color(if expired { theme.bad } else { theme.good_ink })
+                            .text_color(if expired {
+                                theme.signal_error_ink
+                            } else {
+                                theme.text_muted
+                            })
                             .child(countdown),
                     )
                 }),
@@ -563,7 +564,7 @@ fn render_local_identity_card(
                 div()
                     .px(px(9.))
                     .py(px(7.))
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -610,17 +611,14 @@ fn render_relay_config_card(
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty());
     let (badge_bg, badge_border, badge_fg, badge_label) = if store.peer_relay_connected {
-        (
-            theme.good.opacity(0.14),
-            theme.good.opacity(0.42),
-            theme.good_ink,
-            "Relay 已注册",
-        )
+        let sig = theme.signal(SignalPriority::Success);
+        (sig.bg, sig.border, sig.ink, "Relay 已注册")
     } else if has_configured {
+        let sig = theme.signal(SignalPriority::Pending);
         (
-            theme.caution.opacity(0.16),
-            theme.caution.opacity(0.45),
-            theme.caution_ink,
+            sig.bg,
+            sig.border,
+            sig.ink,
             store
                 .peer_relay_status_message
                 .as_deref()
@@ -631,7 +629,7 @@ fn render_relay_config_card(
     };
 
     div()
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -657,7 +655,7 @@ fn render_relay_config_card(
                     div()
                         .px(px(6.))
                         .h(px(18.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_chip)
                         .bg(badge_bg)
                         .border_1()
                         .border_color(badge_border)
@@ -687,11 +685,11 @@ fn render_relay_config_card(
                         .min_w(px(0.))
                         .h(px(30.))
                         .px(px(8.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(if input_focused {
-                            theme.brand.opacity(0.75)
+                            theme.line_strong
                         } else {
                             theme.line
                         })
@@ -709,12 +707,12 @@ fn render_relay_config_card(
                         .id("btn-save-peer-relay-url")
                         .h(px(30.))
                         .px(px(11.))
-                        .rounded(theme.r_sm)
-                        .bg(theme.accent_soft)
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
                         .border_1()
-                        .border_color(theme.brand.opacity(0.45))
+                        .border_color(theme.line_strong)
                         .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
+                        .hover(|s| s.bg(theme.hover))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -726,7 +724,7 @@ fn render_relay_config_card(
                             div()
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.accent_ink)
+                                .text_color(theme.text)
                                 .child("保存"),
                         ),
                 ),
@@ -747,7 +745,7 @@ fn render_consume_pairing_card(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     div()
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -774,11 +772,11 @@ fn render_consume_pairing_card(
                         .min_w(px(0.))
                         .h(px(30.))
                         .px(px(8.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(if input_focused {
-                            theme.brand.opacity(0.75)
+                            theme.line_strong
                         } else {
                             theme.line
                         })
@@ -796,15 +794,15 @@ fn render_consume_pairing_card(
                         .id("btn-consume-pairing-code")
                         .h(px(30.))
                         .px(px(12.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .bg(if has_code_input {
-                            theme.brand
+                            theme.ink
                         } else {
                             theme.inset
                         })
                         .border_1()
                         .border_color(if has_code_input {
-                            theme.brand
+                            theme.ink
                         } else {
                             theme.line
                         })
@@ -824,7 +822,7 @@ fn render_consume_pairing_card(
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if has_code_input {
-                                    theme.brand_fg
+                                    theme.ink_fg
                                 } else {
                                     theme.text_ghost
                                 })
@@ -840,7 +838,7 @@ fn render_paired_peers_card(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     div()
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -856,6 +854,7 @@ fn render_paired_peers_card(
                 .justify_between()
                 .child(
                     div()
+                        .font_features(theme.tabular_nums())
                         .text_size(px(theme.typo.ui_sm_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
@@ -873,7 +872,7 @@ fn render_paired_peers_card(
                 div()
                     .px(px(10.))
                     .py(px(12.))
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -894,11 +893,11 @@ fn render_paired_peers_card(
                 .id(SharedString::from(format!("paired-peer-row-{idx}")))
                 .px(px(10.))
                 .py(px(8.))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(if peer.revoked {
-                    theme.bad.opacity(0.35)
+                    theme.signal_error.opacity(0.42)
                 } else {
                     theme.line
                 })
@@ -946,13 +945,13 @@ fn render_paired_peers_card(
                                         )))
                                         .h(px(22.))
                                         .px(px(7.))
-                                        .rounded(theme.r_xs)
+                                        .rounded(theme.r_chip)
                                         .bg(theme.panel)
                                         .border_1()
                                         .border_color(if peer.revoked {
-                                            theme.good.opacity(0.45)
+                                            theme.signal_success.opacity(0.45)
                                         } else {
-                                            theme.caution.opacity(0.45)
+                                            theme.signal_pending.opacity(0.45)
                                         })
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.hover))
@@ -970,9 +969,9 @@ fn render_paired_peers_card(
                                                 .text_size(px(10.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(if peer.revoked {
-                                                    theme.good_ink
+                                                    theme.signal_success_ink
                                                 } else {
-                                                    theme.caution_ink
+                                                    theme.signal_pending_ink
                                                 })
                                                 .child(if peer.revoked {
                                                     "恢复"
@@ -986,12 +985,12 @@ fn render_paired_peers_card(
                                         .id(SharedString::from(format!("btn-peer-remove-{idx}")))
                                         .h(px(22.))
                                         .px(px(7.))
-                                        .rounded(theme.r_xs)
-                                        .bg(theme.bad.opacity(0.12))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.signal_error.opacity(0.12))
                                         .border_1()
-                                        .border_color(theme.bad.opacity(0.4))
+                                        .border_color(theme.signal_error.opacity(0.4))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(theme.bad.opacity(0.2)))
+                                        .hover(|s| s.bg(theme.signal_error.opacity(0.2)))
                                         .flex()
                                         .items_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1001,7 +1000,7 @@ fn render_paired_peers_card(
                                             div()
                                                 .text_size(px(10.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.bad)
+                                                .text_color(theme.signal_error_ink)
                                                 .child("解除配对"),
                                         ),
                                 ),
@@ -1026,7 +1025,7 @@ fn render_shared_workspaces_card(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     div()
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -1043,6 +1042,7 @@ fn render_shared_workspaces_card(
                 .gap(px(8.))
                 .child(
                     div()
+                        .font_features(theme.tabular_nums())
                         .text_size(px(theme.typo.ui_sm_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
@@ -1060,7 +1060,7 @@ fn render_shared_workspaces_card(
                 div()
                     .px(px(10.))
                     .py(px(10.))
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -1082,11 +1082,11 @@ fn render_shared_workspaces_card(
                 .id(SharedString::from(format!("shared-ws-row-{idx}")))
                 .px(px(10.))
                 .py(px(7.))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(if is_enabled {
-                    theme.good.opacity(0.4)
+                    theme.line_strong
                 } else {
                     theme.line
                 })
@@ -1122,16 +1122,16 @@ fn render_shared_workspaces_card(
                                 .id(SharedString::from(format!("btn-toggle-shared-ws-{idx}")))
                                 .h(px(22.))
                                 .px(px(8.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_chip)
                                 .cursor_pointer()
                                 .bg(if is_enabled {
-                                    theme.good.opacity(0.18)
+                                    theme.active
                                 } else {
                                     theme.panel
                                 })
                                 .border_1()
                                 .border_color(if is_enabled {
-                                    theme.good.opacity(0.45)
+                                    theme.line_strong
                                 } else {
                                     theme.line
                                 })
@@ -1152,7 +1152,7 @@ fn render_shared_workspaces_card(
                                         .text_size(px(10.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(if is_enabled {
-                                            theme.good_ink
+                                            theme.text
                                         } else {
                                             theme.text_muted
                                         })
@@ -1175,7 +1175,7 @@ fn render_shared_workspaces_card(
                                     .min_w(px(0.))
                                     .font(theme.fonts.mono_font.clone())
                                     .text_size(px(10.))
-                                    .text_color(theme.accent_ink)
+                                    .text_color(theme.text_muted)
                                     .truncate()
                                     .child(format!("ID: {sw_id}")),
                             )
@@ -1196,18 +1196,23 @@ fn render_shared_workspaces_card(
         }))
 }
 
+/// Maps peer host connection status to the unified 5-level `SignalPriority`.
+/// Normal online and idle hosts strictly stay neutral gray (`SignalPriority::Idle`).
+fn peer_status_priority(status: PeerConnectionStatus) -> SignalPriority {
+    match status {
+        PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked => SignalPriority::Error,
+        PeerConnectionStatus::Reconnecting => SignalPriority::Pending,
+        PeerConnectionStatus::Online | PeerConnectionStatus::Idle => SignalPriority::Idle,
+    }
+}
+
 pub fn render_peer_status_dot(theme: &GpuiTheme, status: PeerConnectionStatus) -> impl IntoElement {
-    let color = match status {
-        PeerConnectionStatus::Online => theme.good,
-        PeerConnectionStatus::Reconnecting => theme.caution,
-        PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked => theme.bad,
-        PeerConnectionStatus::Idle => theme.text_ghost,
-    };
+    let sig = theme.signal(peer_status_priority(status));
     div()
         .w(px(6.5))
         .h(px(6.5))
         .rounded_full()
-        .bg(color)
+        .bg(sig.dot)
         .flex_shrink_0()
 }
 
@@ -1215,31 +1220,14 @@ pub fn render_peer_status_pill(
     theme: &GpuiTheme,
     status: PeerConnectionStatus,
 ) -> impl IntoElement {
-    let (bg, border, fg) = match status {
-        PeerConnectionStatus::Online => (
-            theme.good.opacity(0.14),
-            theme.good.opacity(0.38),
-            theme.good_ink,
-        ),
-        PeerConnectionStatus::Reconnecting => (
-            theme.caution.opacity(0.16),
-            theme.caution.opacity(0.45),
-            theme.caution_ink,
-        ),
-        PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked => (
-            theme.bad.opacity(0.14),
-            theme.bad.opacity(0.4),
-            theme.bad,
-        ),
-        PeerConnectionStatus::Idle => (theme.inset, theme.line, theme.text_faint),
-    };
+    let sig = theme.signal(peer_status_priority(status));
     div()
         .px(px(5.))
         .h(px(16.))
-        .rounded(theme.r_xs)
-        .bg(bg)
+        .rounded(theme.r_chip)
+        .bg(sig.bg)
         .border_1()
-        .border_color(border)
+        .border_color(sig.border)
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -1247,32 +1235,19 @@ pub fn render_peer_status_pill(
             div()
                 .text_size(px(9.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(fg)
+                .text_color(sig.ink)
                 .child(status.label()),
         )
 }
 
 pub fn render_transport_badge(theme: &GpuiTheme, transport: PeerTransportKind) -> impl IntoElement {
-    let (bg, border, fg) = match transport {
-        PeerTransportKind::TailscaleDirect => (
-            theme.accent_soft,
-            theme.brand.opacity(0.38),
-            theme.accent_ink,
-        ),
-        PeerTransportKind::Relay => (
-            theme.caution.opacity(0.16),
-            theme.caution.opacity(0.42),
-            theme.caution_ink,
-        ),
-        PeerTransportKind::Direct => (theme.inset, theme.line, theme.text_faint),
-    };
     div()
         .px(px(4.))
         .h(px(15.))
-        .rounded(theme.r_xs)
-        .bg(bg)
+        .rounded(theme.r_chip)
+        .bg(theme.inset)
         .border_1()
-        .border_color(border)
+        .border_color(theme.line)
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -1280,7 +1255,7 @@ pub fn render_transport_badge(theme: &GpuiTheme, transport: PeerTransportKind) -
             div()
                 .text_size(px(9.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(fg)
+                .text_color(theme.text_muted)
                 .child(transport.label()),
         )
 }
@@ -1291,15 +1266,16 @@ fn small_copy_button(
     theme: &GpuiTheme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let copied_sig = theme.signal(SignalPriority::Success);
     div()
         .id(id.into())
         .h(px(20.))
         .px(px(6.))
-        .rounded(theme.r_xs)
+        .rounded(theme.r_chip)
         .bg(theme.panel)
         .border_1()
         .border_color(if copied {
-            theme.good.opacity(0.45)
+            copied_sig.border
         } else {
             theme.line
         })
@@ -1320,7 +1296,7 @@ fn small_copy_button(
                 })
                 .size(px(10.))
                 .text_color(if copied {
-                    theme.good_ink
+                    copied_sig.ink
                 } else {
                     theme.text_faint
                 }),
@@ -1329,7 +1305,7 @@ fn small_copy_button(
             div()
                 .text_size(px(9.5))
                 .text_color(if copied {
-                    theme.good_ink
+                    copied_sig.ink
                 } else {
                     theme.text_muted
                 })

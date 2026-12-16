@@ -11,6 +11,54 @@ pub const ACCENT_HUE_DEG: u16 = 205;
 /// Envelope scale factor converting Oryn `superellipse(1.6)` radii to standard GPUI circular radii.
 pub const RADIUS_FALLBACK_SCALE: f32 = 0.70;
 
+/// Unified 5-level visual priority for semantic status indicators (`V4-06`).
+///
+/// Ordered strictly from highest urgency to lowest:
+/// 1. `Error`: failed / disconnected / revoked (alert red)
+/// 2. `Pending`: awaiting user approval / answer / warning (amber)
+/// 3. `Running`: actively executing / streaming (electric cyan)
+/// 4. `Success`: explicitly succeeded / completed (emerald)
+/// 5. `Idle`: normal online / idle / inactive (neutral zinc gray)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignalPriority {
+    Error = 1,
+    Pending = 2,
+    Running = 3,
+    Success = 4,
+    Idle = 5,
+}
+
+impl SignalPriority {
+    /// Returns the higher-urgency priority between `self` and `other`.
+    pub const fn highest(self, other: Self) -> Self {
+        if (self as u8) <= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Maps thread activity booleans to a single canonical 5-level visual priority.
+    pub const fn from_thread_state(
+        has_error: bool,
+        has_pending: bool,
+        is_running: bool,
+        is_completed: bool,
+    ) -> Self {
+        if has_error {
+            Self::Error
+        } else if has_pending {
+            Self::Pending
+        } else if is_running {
+            Self::Running
+        } else if is_completed {
+            Self::Success
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 /// Active theme polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -276,6 +324,51 @@ impl ColorPalette {
             ToolCategory::Agent => self.cat_agent,
         }
     }
+
+    /// Resolves `(dot_or_fill_rgb, accessible_ink_rgb)` for a 5-level [`SignalPriority`].
+    pub const fn signal_pair(self, priority: SignalPriority) -> (u32, u32) {
+        match priority {
+            SignalPriority::Error => (self.signal_error, self.signal_error_ink),
+            SignalPriority::Pending => (self.signal_pending, self.signal_pending_ink),
+            SignalPriority::Running => (self.signal_running, self.signal_running_ink),
+            SignalPriority::Success => (self.signal_success, self.signal_success_ink),
+            SignalPriority::Idle => (self.signal_idle, self.signal_idle_ink),
+        }
+    }
+
+    /// Picks whichever of `0x09090b` (near-black) or `0xffffff` (pure white) yields higher
+    /// WCAG 2.1 contrast against `bg_rgb` (used for `gpui_component` semantic `*_foreground`).
+    pub fn on_signal_fg(self, bg_rgb: u32) -> u32 {
+        const DARK_INK: u32 = 0x09090b;
+        const LIGHT_INK: u32 = 0xffffff;
+        if contrast_ratio(DARK_INK, bg_rgb) >= contrast_ratio(LIGHT_INK, bg_rgb) {
+            DARK_INK
+        } else {
+            LIGHT_INK
+        }
+    }
+}
+
+/// Architectural precision corner radius ladder (`12 / 10 / 6 / 4 DIP`, `V4-05`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArchitecturalRadii {
+    /// `12 DIP`: primary columns, cards, and floating popovers (`r_shell`).
+    pub shell: f32,
+    /// `10 DIP`: composer dock and modal dialogs (`r_dock`).
+    pub dock: f32,
+    /// `6 DIP`: buttons, text inputs, menu items, and tree rows (`r_control`).
+    pub control: f32,
+    /// `4 DIP`: badges, tags, status pills, and mini icon buttons (`r_chip`).
+    pub chip: f32,
+}
+
+impl ArchitecturalRadii {
+    pub const DEFAULT: Self = Self {
+        shell: 12.0,
+        dock: 10.0,
+        control: 6.0,
+        chip: 4.0,
+    };
 }
 
 /// Converts an Oryn `superellipse(1.6)` radius into its GPUI circular fallback radius (`* 0.70`, rounded).
@@ -542,5 +635,66 @@ mod tests {
         assert_eq!(UI_FONT_STACK[0], "Mona Sans");
         assert!(UI_FONT_STACK.contains(&"Microsoft YaHei UI"));
         assert!(MONO_FONT_STACK.contains(&"Consolas"));
+    }
+
+    #[test]
+    fn architectural_radii_follow_12_10_6_4_ladder() {
+        let r = ArchitecturalRadii::DEFAULT;
+        assert_eq!(r.shell, 12.0);
+        assert_eq!(r.dock, 10.0);
+        assert_eq!(r.control, 6.0);
+        assert_eq!(r.chip, 4.0);
+    }
+
+    #[test]
+    fn signal_priority_ordering_and_foreground_wcag_aa_contrast() {
+        assert!(SignalPriority::Error < SignalPriority::Pending);
+        assert!(SignalPriority::Pending < SignalPriority::Running);
+        assert!(SignalPriority::Running < SignalPriority::Success);
+        assert!(SignalPriority::Success < SignalPriority::Idle);
+        assert_eq!(
+            SignalPriority::highest(SignalPriority::Idle, SignalPriority::Pending),
+            SignalPriority::Pending
+        );
+        assert_eq!(
+            SignalPriority::from_thread_state(false, true, true, true),
+            SignalPriority::Pending
+        );
+        assert_eq!(
+            SignalPriority::from_thread_state(false, false, false, false),
+            SignalPriority::Idle
+        );
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let p = ColorPalette::for_mode(mode);
+            assert_eq!(p.signal_pair(SignalPriority::Error), (p.signal_error, p.signal_error_ink));
+            assert_eq!(
+                p.signal_pair(SignalPriority::Pending),
+                (p.signal_pending, p.signal_pending_ink)
+            );
+            assert_eq!(
+                p.signal_pair(SignalPriority::Running),
+                (p.signal_running, p.signal_running_ink)
+            );
+            assert_eq!(
+                p.signal_pair(SignalPriority::Success),
+                (p.signal_success, p.signal_success_ink)
+            );
+            assert_eq!(p.signal_pair(SignalPriority::Idle), (p.signal_idle, p.signal_idle_ink));
+
+            for (name, bg) in [
+                ("bad", p.bad),
+                ("good", p.good),
+                ("caution", p.caution),
+                ("signal_running", p.signal_running),
+            ] {
+                let fg = p.on_signal_fg(bg);
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{mode:?} on_signal_fg for {name} ({bg:#08x} -> {fg:#08x}) contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
     }
 }

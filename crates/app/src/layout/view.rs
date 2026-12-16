@@ -392,6 +392,7 @@ impl Render for WorkbenchShell {
         let is_empty_state = self.store.active_display_thread().is_none();
         self.layout.set_empty_state(is_empty_state);
         self.layout.sync_viewport_width(vw);
+        self.last_viewport_width = vw;
         let metrics = self.layout.metrics(vw, vh);
         self.last_right_panel_visible = metrics.right_panel_visible;
 
@@ -751,7 +752,7 @@ impl Render for WorkbenchShell {
                             .bottom(px(metrics.outer_gap))
                             .left(px(metrics.outer_gap))
                             .right(px(metrics.outer_gap))
-                            .rounded_b(theme.r_xl)
+                            .rounded_b(theme.r_shell)
                             .bg(gpui::Hsla::black().opacity(0.35))
                             .cursor_pointer()
                             .on_mouse_down(
@@ -772,8 +773,8 @@ impl Render for WorkbenchShell {
                         .top(px(metrics.outer_gap))
                         .bottom(px(metrics.outer_gap))
                         .left(px(metrics.outer_gap))
-                        .rounded(theme.r_2xl)
-                        .shadow(theme.sh_md.clone())
+                        .rounded(theme.r_shell)
+                        .shadow(theme.sh_floating.clone())
                         .child(render_sidebar(
                             &theme,
                             SidebarRenderProps {
@@ -799,8 +800,8 @@ impl Render for WorkbenchShell {
                         .top(px(metrics.outer_gap))
                         .bottom(px(metrics.outer_gap))
                         .right(px(metrics.outer_gap))
-                        .rounded(theme.r_xl)
-                        .shadow(theme.sh_md.clone())
+                        .rounded(theme.r_shell)
+                        .shadow(theme.sh_floating.clone())
                         .child(render_right_panel(
                             &theme,
                             RightPanelRenderProps {

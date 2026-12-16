@@ -28,7 +28,7 @@ use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::{
     AgyBackgroundStatus, HarnessKind, MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore,
 };
-use workbench_core::theme::ThemeMode;
+use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
 use crate::layout::WorkbenchShell;
@@ -119,11 +119,10 @@ pub fn render_right_panel(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .rounded(theme.r_xl)
+        .rounded(theme.r_shell)
         .bg(theme.panel)
         .border_1()
         .border_color(theme.line)
-        .shadow(theme.sh_sm.clone())
         .overflow_hidden()
         // 48 DIP tab bar + drag area + Windows controls (or panel close X in native titlebar mode)
         .child(
@@ -137,12 +136,12 @@ pub fn render_right_panel(
                 .items_center()
                 .gap(px(6.))
                 .flex_shrink_0()
-                // Sliding-pill segmented tab strip ("信息" | "改动")
+                // Sliding-pill segmented tab strip ("信息" | "改动" | "文件")
                 .child(
                     div()
                         .relative()
                         .p(px(TAB_TRACK_PAD))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -159,14 +158,13 @@ pub fn render_right_panel(
                                 .left(px(slider_left))
                                 .w(px(TAB_ITEM_WIDTH))
                                 .h(px(28.))
-                                .rounded(theme.r_sm)
+                                .rounded(theme.r_control)
                                 .bg(match theme.mode {
                                     ThemeMode::Dark => theme.active,
                                     ThemeMode::Light => theme.panel,
                                 })
                                 .border_1()
-                                .border_color(theme.line_strong)
-                                .shadow(theme.sh_xs.clone()),
+                                .border_color(theme.line_strong),
                         )
                         .child(tab_button(
                             "tab-right-info",
@@ -208,7 +206,7 @@ pub fn render_right_panel(
                             .id("btn-close-right-panel")
                             .w(px(WINDOW_CONTROL_SIZE))
                             .h(px(WINDOW_CONTROL_SIZE))
-                            .rounded(theme.r_md)
+                            .rounded(theme.r_control)
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -314,7 +312,7 @@ fn tab_button(
         theme.text_muted
     };
     let icon_color = if selected {
-        theme.accent_ink
+        theme.text
     } else {
         theme.text_faint
     };
@@ -324,7 +322,7 @@ fn tab_button(
         .relative()
         .w(px(TAB_ITEM_WIDTH))
         .h(px(28.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_control)
         .cursor_pointer()
         .flex()
         .flex_row()
@@ -351,20 +349,23 @@ fn tab_button(
                 div()
                     .px(px(4.))
                     .h(px(15.))
-                    .rounded(theme.r_xs)
-                    .bg(theme.accent_soft)
+                    .rounded(theme.r_chip)
+                    .bg(theme.panel)
+                    .border_1()
+                    .border_color(theme.line)
                     .flex()
                     .items_center()
                     .child(
                         div()
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.accent_ink)
+                            .text_color(theme.text_muted)
+                            .font_features(theme.tabular_nums())
                             .child(count.to_string()),
                     ),
             )
         })
-        // Teal unread-changes dot in the top-right corner of the "改动" tab (`M1-06`).
+        // Electric cyan unread-changes dot in the top-right corner of the "改动" tab (`M1-06`).
         .when(unread_dot, |row| {
             row.child(
                 div()
@@ -375,7 +376,7 @@ fn tab_button(
                     .w(px(7.))
                     .h(px(7.))
                     .rounded_full()
-                    .bg(theme.brand),
+                    .bg(theme.signal_running),
             )
         })
 }
@@ -405,31 +406,37 @@ fn render_info_tab(
         Some(thread) => {
             if thread.has_pending_interactions() {
                 (
-                    theme.brand,
+                    theme.signal(SignalPriority::Pending).dot,
                     "待审批".to_string(),
                     format!("{} 项挂起交互等待你处理", thread.pending_interactions.len()),
                 )
             } else if let Some(bg) = active_agy_bg
                 && bg.is_listening()
             {
-                (theme.caution, "后台监听中".to_string(), bg.summary.clone())
+                (
+                    theme.signal(SignalPriority::Pending).dot,
+                    "后台监听中".to_string(),
+                    bg.summary.clone(),
+                )
             } else {
                 match &thread.state {
-                    ThreadRunState::Running { action_summary } => {
-                        (theme.good, "运行中".to_string(), action_summary.clone())
-                    }
+                    ThreadRunState::Running { action_summary } => (
+                        theme.signal(SignalPriority::Running).dot,
+                        "运行中".to_string(),
+                        action_summary.clone(),
+                    ),
                     ThreadRunState::NeedsAttention => (
-                        theme.brand,
+                        theme.signal(SignalPriority::Pending).dot,
                         "待审批".to_string(),
                         "等待用户确认".to_string(),
                     ),
                     ThreadRunState::Completed => (
-                        theme.good,
+                        theme.signal(SignalPriority::Success).dot,
                         "已完成".to_string(),
                         format!("最近更新 · {}", thread.updated_label),
                     ),
                     ThreadRunState::Idle => (
-                        theme.text_faint,
+                        theme.signal(SignalPriority::Idle).dot,
                         "空闲".to_string(),
                         format!("上次活动 · {}", thread.updated_label),
                     ),
@@ -437,7 +444,7 @@ fn render_info_tab(
             }
         }
         None => (
-            theme.text_faint,
+            theme.signal(SignalPriority::Idle).dot,
             "新会话草稿".to_string(),
             "选择本地工作区并输入第一条任务".to_string(),
         ),
@@ -559,7 +566,7 @@ fn render_info_tab(
         // Process tree peak breakdown strip (strictly factual, zero fabricated numbers)
         .child(
             div()
-                .rounded(theme.r_lg)
+                .rounded(theme.r_shell)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(theme.line)
@@ -588,6 +595,7 @@ fn render_info_tab(
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
+                                .font_features(theme.tabular_nums())
                                 .child(if readings.active_harness_processes > 0 {
                                     format!(
                                         "当前 {} · 峰值 {} · {} 进程",
@@ -608,7 +616,7 @@ fn render_info_tab(
                                 .id("btn-refresh-memory-sample")
                                 .w(px(22.))
                                 .h(px(22.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_control)
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -654,7 +662,7 @@ fn render_info_tab(
         // Workspace & Harness context card
         .child(
             div()
-                .rounded(theme.r_lg)
+                .rounded(theme.r_shell)
                 .bg(theme.raised)
                 .border_1()
                 .border_color(theme.line)
@@ -679,15 +687,17 @@ fn render_info_tab(
                             div()
                                 .px(px(7.))
                                 .h(px(20.))
-                                .rounded(theme.r_xs)
-                                .bg(theme.accent_soft)
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .child(
                                     div()
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.accent_ink)
+                                        .text_color(theme.text_muted)
                                         .child(harness_label),
                                 ),
                         ),
@@ -745,7 +755,7 @@ fn render_info_tab(
         // Viewport / DPI & quick visual debug actions
         .child(
             div()
-                .rounded(theme.r_lg)
+                .rounded(theme.r_shell)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(theme.line)
@@ -771,6 +781,7 @@ fn render_info_tab(
                                 .font(theme.fonts.mono_font.clone())
                                 .text_size(px(10.5))
                                 .text_color(theme.text_faint)
+                                .font_features(theme.tabular_nums())
                                 .child(format!(
                                     "{}×{} · {}% · 右栏 {} DIP",
                                     viewport_width.round() as i32,
@@ -796,7 +807,7 @@ fn render_info_tab(
                                 .id("btn-info-toggle-theme")
                                 .flex_1()
                                 .h(px(30.))
-                                .rounded(theme.r_md)
+                                .rounded(theme.r_control)
                                 .bg(theme.panel)
                                 .border_1()
                                 .border_color(theme.line)
@@ -820,7 +831,7 @@ fn render_info_tab(
                                 .id("btn-info-reset-width")
                                 .flex_1()
                                 .h(px(30.))
-                                .rounded(theme.r_md)
+                                .rounded(theme.r_control)
                                 .bg(theme.panel)
                                 .border_1()
                                 .border_color(theme.line)
@@ -872,6 +883,7 @@ fn render_changes_tab(
                         .text_size(px(theme.typo.ui_sm_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
+                        .font_features(theme.tabular_nums())
                         .child(if confirmed_files.is_empty() {
                             "本回合已确认改动".to_string()
                         } else {
@@ -888,7 +900,7 @@ fn render_changes_tab(
                     .w_full()
                     .px(px(14.))
                     .py(px(26.))
-                    .rounded(theme.r_lg)
+                    .rounded(theme.r_shell)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -900,7 +912,7 @@ fn render_changes_tab(
                         div()
                             .w(px(34.))
                             .h(px(34.))
-                            .rounded(theme.r_md)
+                            .rounded(theme.r_control)
                             .bg(theme.raised)
                             .border_1()
                             .border_color(theme.line)
@@ -958,7 +970,7 @@ fn render_multi_host_summary_card(
 
     div()
         .id("card-multi-host-summary")
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -983,7 +995,7 @@ fn render_multi_host_summary_card(
                             svg()
                                 .path(IconName::Globe.path())
                                 .size(px(13.))
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
@@ -997,15 +1009,18 @@ fn render_multi_host_summary_card(
                     div()
                         .px(px(6.))
                         .h(px(18.))
-                        .rounded(theme.r_xs)
-                        .bg(theme.accent_soft)
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
                         .flex()
                         .items_center()
                         .child(
                             div()
                                 .text_size(px(10.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.accent_ink)
+                                .text_color(theme.text_muted)
+                                .font_features(theme.tabular_nums())
                                 .child(format!("{active_peers}/{total_peers} 主机")),
                         ),
                 ),
@@ -1015,14 +1030,14 @@ fn render_multi_host_summary_card(
             theme,
             "共享白名单",
             format!("{enabled_shared} 个本机工作区已开放"),
-            false,
+            true,
         ))
         .child(
             div()
                 .id("btn-right-panel-open-peer-manager")
                 .h(px(28.))
                 .px(px(10.))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .bg(theme.panel)
                 .border_1()
                 .border_color(theme.line)
@@ -1038,7 +1053,7 @@ fn render_multi_host_summary_card(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.accent_ink)
+                        .text_color(theme.text)
                         .child("管理配对码、远程主机与共享工作区"),
                 ),
         )
@@ -1050,7 +1065,7 @@ fn render_background_host_mode_card(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let (status_dot, status_text_color, status_label) = if background_host_mode {
-        (theme.good, theme.good_ink, "托盘常驻中")
+        (theme.text_muted, theme.text, "托盘常驻中")
     } else {
         (theme.text_faint, theme.text_faint, "常规桌面")
     };
@@ -1059,14 +1074,15 @@ fn render_background_host_mode_card(
     } else {
         "关闭主窗立即执行 CoreHandle::shutdown() 并清空全部子进程树（0 残留）"
     };
+    let quit_sig = theme.signal(SignalPriority::Error);
 
     div()
         .id("card-background-host-mode")
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(if background_host_mode {
-            theme.good.opacity(0.42)
+            theme.line_strong
         } else {
             theme.line
         })
@@ -1092,7 +1108,7 @@ fn render_background_host_mode_card(
                                 .path(IconName::ShieldCheck.path())
                                 .size(px(13.))
                                 .text_color(if background_host_mode {
-                                    theme.good_ink
+                                    theme.text
                                 } else {
                                     theme.text_faint
                                 }),
@@ -1109,15 +1125,15 @@ fn render_background_host_mode_card(
                     div()
                         .px(px(7.))
                         .h(px(20.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_chip)
                         .bg(if background_host_mode {
-                            theme.good.opacity(0.16)
+                            theme.active
                         } else {
                             theme.inset
                         })
                         .border_1()
                         .border_color(if background_host_mode {
-                            theme.good.opacity(0.4)
+                            theme.line_strong
                         } else {
                             theme.line
                         })
@@ -1159,16 +1175,16 @@ fn render_background_host_mode_card(
                         .flex_1()
                         .h(px(30.))
                         .px(px(10.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
                         .bg(if background_host_mode {
-                            theme.accent_soft
+                            theme.active
                         } else {
                             theme.panel
                         })
                         .border_1()
                         .border_color(if background_host_mode {
-                            theme.brand.opacity(0.45)
+                            theme.line_strong
                         } else {
                             theme.line
                         })
@@ -1183,11 +1199,7 @@ fn render_background_host_mode_card(
                             div()
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if background_host_mode {
-                                    theme.accent_ink
-                                } else {
-                                    theme.text
-                                })
+                                .text_color(theme.text)
                                 .child(if background_host_mode {
                                     "关闭后台被控模式"
                                 } else {
@@ -1201,11 +1213,11 @@ fn render_background_host_mode_card(
                             .id("btn-explicit-quit-workbench")
                             .h(px(30.))
                             .px(px(10.))
-                            .rounded(theme.r_md)
+                            .rounded(theme.r_control)
                             .cursor_pointer()
                             .bg(theme.panel)
                             .border_1()
-                            .border_color(theme.bad.opacity(0.45))
+                            .border_color(quit_sig.border)
                             .hover(|s| s.bg(theme.close_hover_bg()))
                             .flex()
                             .items_center()
@@ -1217,7 +1229,7 @@ fn render_background_host_mode_card(
                                 div()
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.bad)
+                                    .text_color(quit_sig.ink)
                                     .child("彻底退出"),
                             ),
                     )
@@ -1239,27 +1251,27 @@ fn render_idle_reclaim_card(
         }
         HarnessKind::Codex => report.process_running || active_harness_processes > 0,
     };
-    let (status_color, status_text_color, status_label) = match report.phase {
-        ReclaimPhase::Reclaiming => (theme.caution, theme.caution_ink, "回收中"),
+    let (status_sig, status_label) = match report.phase {
+        ReclaimPhase::Reclaiming => (theme.signal(SignalPriority::Running), "回收中"),
         ReclaimPhase::Reclaimed => (
-            theme.good,
-            theme.good_ink,
+            theme.signal(SignalPriority::Success),
             if report.auto_triggered {
                 "已自动回收"
             } else {
                 "已回收"
             },
         ),
-        ReclaimPhase::Blocked => (theme.caution, theme.caution_ink, "门禁拦截"),
-        ReclaimPhase::Failed => (theme.bad, theme.bad, "回收异常"),
+        ReclaimPhase::Blocked => (theme.signal(SignalPriority::Pending), "门禁拦截"),
+        ReclaimPhase::Failed => (theme.signal(SignalPriority::Error), "回收异常"),
         ReclaimPhase::Idle => {
             if harness_running {
-                (theme.good, theme.good_ink, "运行中")
+                (theme.signal(SignalPriority::Running), "运行中")
             } else {
-                (theme.text_faint, theme.text_faint, "未启动")
+                (theme.signal(SignalPriority::Idle), "未启动")
             }
         }
     };
+    let pending_sig = theme.signal(SignalPriority::Pending);
     let summary_text = if !report.message.trim().is_empty() {
         report.message.clone()
     } else if harness_running {
@@ -1290,11 +1302,11 @@ fn render_idle_reclaim_card(
     let hidden_blocker_count = report.blockers.len().saturating_sub(visible_blockers.len());
 
     div()
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(if report.phase == ReclaimPhase::Blocked {
-            theme.caution.opacity(0.45)
+            pending_sig.border
         } else {
             theme.line
         })
@@ -1320,7 +1332,7 @@ fn render_idle_reclaim_card(
                                 .w(px(7.))
                                 .h(px(7.))
                                 .rounded_full()
-                                .bg(status_color)
+                                .bg(status_sig.dot)
                                 .flex_shrink_0(),
                         )
                         .child(
@@ -1334,15 +1346,15 @@ fn render_idle_reclaim_card(
                             div()
                                 .px(px(6.))
                                 .h(px(18.))
-                                .rounded(theme.r_xs)
-                                .bg(status_color.opacity(0.14))
+                                .rounded(theme.r_chip)
+                                .bg(status_sig.bg)
                                 .flex()
                                 .items_center()
                                 .child(
                                     div()
                                         .text_size(px(10.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(status_text_color)
+                                        .text_color(status_sig.ink)
                                         .child(status_label),
                                 ),
                         ),
@@ -1352,7 +1364,7 @@ fn render_idle_reclaim_card(
                         .id("btn-reclaim-idle-process")
                         .h(px(26.))
                         .px(px(9.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .bg(if is_reclaiming {
                             theme.inset
                         } else {
@@ -1383,7 +1395,7 @@ fn render_idle_reclaim_card(
                                 .text_color(if is_reclaiming {
                                     theme.text_ghost
                                 } else {
-                                    theme.accent_ink
+                                    theme.text_muted
                                 }),
                         )
                         .child(
@@ -1411,6 +1423,7 @@ fn render_idle_reclaim_card(
             div()
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_muted)
+                .font_features(theme.tabular_nums())
                 .child(summary_text),
         )
         .when(report.queued_prompts > 0, |card| {
@@ -1418,10 +1431,13 @@ fn render_idle_reclaim_card(
                 div()
                     .px(px(8.))
                     .py(px(5.))
-                    .rounded(theme.r_sm)
-                    .bg(theme.accent_soft)
+                    .rounded(theme.r_control)
+                    .bg(pending_sig.bg)
+                    .border_1()
+                    .border_color(pending_sig.border)
                     .text_size(px(theme.typo.caption_size))
-                    .text_color(theme.accent_ink)
+                    .text_color(pending_sig.ink)
+                    .font_features(theme.tabular_nums())
                     .child(format!(
                         "回收期间已暂存 {} 条消息，旧进程归零后自动恢复并发送",
                         report.queued_prompts
@@ -1432,10 +1448,10 @@ fn render_idle_reclaim_card(
             card.child(
                 div()
                     .p(px(8.))
-                    .rounded(theme.r_sm)
+                    .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
-                    .border_color(theme.caution.opacity(0.35))
+                    .border_color(pending_sig.border)
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -1450,7 +1466,7 @@ fn render_idle_reclaim_card(
                                     .path(IconName::ShieldAlert.path())
                                     .size(px(11.))
                                     .flex_shrink_0()
-                                    .text_color(theme.caution_ink),
+                                    .text_color(pending_sig.ink),
                             )
                             .child(
                                 div()
@@ -1467,6 +1483,7 @@ fn render_idle_reclaim_card(
                             div()
                                 .text_size(px(10.))
                                 .text_color(theme.text_faint)
+                                .font_features(theme.tabular_nums())
                                 .child(format!("另有 {hidden_blocker_count} 项拦截原因")),
                         )
                     }),
@@ -1498,16 +1515,16 @@ fn render_agy_background_card(
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown");
     let keepalive = status.is_some_and(|s| s.keepalive_active);
-    let (badge_color, badge_fg, badge_text) = if status.is_some_and(AgyBackgroundStatus::is_listening)
-    {
-        (theme.caution, theme.caution_ink, "后台监听中")
+    let (badge_sig, badge_text) = if status.is_some_and(AgyBackgroundStatus::is_listening) {
+        (theme.signal(SignalPriority::Pending), "后台监听中")
     } else if keepalive {
-        (theme.caution, theme.caution_ink, "状态未知保活")
+        (theme.signal(SignalPriority::Pending), "状态未知保活")
     } else if status.is_some() {
-        (theme.good, theme.good_ink, "已结清")
+        (theme.signal(SignalPriority::Success), "已结清")
     } else {
-        (theme.text_faint, theme.text_faint, "未建立会话")
+        (theme.signal(SignalPriority::Idle), "未建立会话")
     };
+    let run_sig = theme.signal(SignalPriority::Running);
     let native_label = match native_code {
         "idle" => "IDLE（可回收）",
         "running" => "RUNNING（保活）",
@@ -1521,11 +1538,11 @@ fn render_agy_background_card(
 
     div()
         .id("right-panel-agy-background-card")
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(if keepalive {
-            theme.caution.opacity(0.42)
+            badge_sig.border
         } else {
             theme.line
         })
@@ -1537,7 +1554,7 @@ fn render_agy_background_card(
             div()
                 .id("btn-toggle-agy-background-card")
                 .cursor_pointer()
-                .rounded(theme.r_sm)
+                .rounded(theme.r_control)
                 .px(px(2.))
                 .py(px(1.))
                 .hover(|s| s.bg(theme.hover))
@@ -1576,8 +1593,8 @@ fn render_agy_background_card(
                     div()
                         .px(px(6.))
                         .h(px(18.))
-                        .rounded(theme.r_xs)
-                        .bg(badge_color.opacity(0.14))
+                        .rounded(theme.r_chip)
+                        .bg(badge_sig.bg)
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1585,7 +1602,7 @@ fn render_agy_background_card(
                             div()
                                 .text_size(px(10.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(badge_fg)
+                                .text_color(badge_sig.ink)
                                 .child(badge_text),
                         ),
                 ),
@@ -1607,7 +1624,7 @@ fn render_agy_background_card(
                 div()
                     .id("btn-expand-agy-background-items")
                     .cursor_pointer()
-                    .rounded(theme.r_sm)
+                    .rounded(theme.r_control)
                     .px(px(8.))
                     .py(px(5.))
                     .bg(theme.inset)
@@ -1624,14 +1641,15 @@ fn render_agy_background_card(
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(theme.accent_ink)
+                            .text_color(theme.text)
+                            .font_features(theme.tabular_nums())
                             .child(format!("查看 {detail_count} 项运行中详情并跳转工具卡")),
                     )
                     .child(
                         svg()
                             .path(IconName::ChevronRight.path())
                             .size(px(11.))
-                            .text_color(theme.accent_ink),
+                            .text_color(theme.text_muted),
                     ),
             )
         })
@@ -1639,7 +1657,7 @@ fn render_agy_background_card(
             card.child(
                 div()
                     .id("right-panel-agy-background-list")
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -1660,7 +1678,7 @@ fn render_agy_background_card(
                         div()
                             .id(SharedString::from(format!("agy-bg-task-{idx}")))
                             .cursor_pointer()
-                            .rounded(theme.r_sm)
+                            .rounded(theme.r_control)
                             .px(px(7.))
                             .py(px(6.))
                             .bg(theme.panel)
@@ -1693,7 +1711,7 @@ fn render_agy_background_card(
                                                     .path(IconName::Terminal.path())
                                                     .size(px(11.))
                                                     .flex_shrink_0()
-                                                    .text_color(theme.caution_ink),
+                                                    .text_color(run_sig.ink),
                                             )
                                             .child(
                                                 div()
@@ -1715,14 +1733,14 @@ fn render_agy_background_card(
                                                 div()
                                                     .px(px(5.))
                                                     .h(px(16.))
-                                                    .rounded(theme.r_xs)
-                                                    .bg(theme.caution.opacity(0.14))
+                                                    .rounded(theme.r_chip)
+                                                    .bg(run_sig.bg)
                                                     .flex()
                                                     .items_center()
                                                     .child(
                                                         div()
                                                             .text_size(px(9.5))
-                                                            .text_color(theme.caution_ink)
+                                                            .text_color(run_sig.ink)
                                                             .child(task.status.clone()),
                                                     ),
                                             )
@@ -1753,7 +1771,7 @@ fn render_agy_background_card(
                         div()
                             .id(SharedString::from(format!("agy-bg-subagent-{idx}")))
                             .cursor_pointer()
-                            .rounded(theme.r_sm)
+                            .rounded(theme.r_control)
                             .px(px(7.))
                             .py(px(6.))
                             .bg(theme.panel)
@@ -1786,7 +1804,7 @@ fn render_agy_background_card(
                                                     .path(IconName::Bot.path())
                                                     .size(px(11.))
                                                     .flex_shrink_0()
-                                                    .text_color(theme.accent_ink),
+                                                    .text_color(run_sig.ink),
                                             )
                                             .child(
                                                 div()
@@ -1808,14 +1826,14 @@ fn render_agy_background_card(
                                                 div()
                                                     .px(px(5.))
                                                     .h(px(16.))
-                                                    .rounded(theme.r_xs)
-                                                    .bg(theme.caution.opacity(0.14))
+                                                    .rounded(theme.r_chip)
+                                                    .bg(run_sig.bg)
                                                     .flex()
                                                     .items_center()
                                                     .child(
                                                         div()
                                                             .text_size(px(9.5))
-                                                            .text_color(theme.caution_ink)
+                                                            .text_color(run_sig.ink)
                                                             .child(sub.status.clone()),
                                                     ),
                                             )
@@ -1837,10 +1855,12 @@ fn render_agy_background_card(
                                         meta.child(
                                             div()
                                                 .px(px(4.))
-                                                .rounded(theme.r_xs)
-                                                .bg(theme.accent_soft)
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.inset)
+                                                .border_1()
+                                                .border_color(theme.line)
                                                 .text_size(px(9.5))
-                                                .text_color(theme.accent_ink)
+                                                .text_color(theme.text_muted)
                                                 .child(role),
                                         )
                                     })
@@ -1909,7 +1929,10 @@ fn info_kv_row(
         .child(
             div()
                 .min_w(px(0.))
-                .when(mono, |el| el.font(theme.fonts.mono_font.clone()))
+                .when(mono, |el| {
+                    el.font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                })
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_muted)
                 .truncate()
@@ -1927,7 +1950,7 @@ fn metric_card(
     div()
         .flex_1()
         .min_w(px(0.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -1960,6 +1983,7 @@ fn metric_card(
                 .text_size(px(19.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text)
+                .font_features(theme.tabular_nums())
                 .child(value),
         )
         .child(

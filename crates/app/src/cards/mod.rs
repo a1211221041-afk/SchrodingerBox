@@ -20,7 +20,7 @@ use workbench_core::model::{
     QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
     UnifiedDiffFile, extract_markdown_artifact_path,
 };
-use workbench_core::theme::{ThemeMode, ToolCategory};
+use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 
 use crate::layout::{WorkbenchShell, question_input_key};
 use crate::theme::GpuiTheme;
@@ -91,7 +91,7 @@ pub fn render_unified_diff_file(
                 .path(IconName::FileDiff.path())
                 .size(px(12.))
                 .flex_shrink_0()
-                .text_color(theme.accent_ink),
+                .text_color(theme.text_muted),
         )
         .child(
             div()
@@ -109,7 +109,7 @@ pub fn render_unified_diff_file(
     div()
         .id(element_id)
         .w_full()
-        .rounded(theme.r_md)
+        .rounded(theme.r_control)
         .bg(theme.inset)
         .border_1()
         .border_color(theme.line)
@@ -187,6 +187,7 @@ pub fn render_unified_diff_file(
                                         div()
                                             .w(px(34.))
                                             .flex_shrink_0()
+                                            .font_features(theme.tabular_nums())
                                             .text_size(px(10.5))
                                             .text_color(match line.kind {
                                                 DiffLineKind::Added => theme.good_ink.opacity(0.85),
@@ -229,6 +230,7 @@ pub fn render_diff_stat_pair(
         .gap(px(5.))
         .flex_shrink_0()
         .font(theme.fonts.mono_font.clone())
+        .font_features(theme.tabular_nums())
         .text_size(px(theme.typo.caption_size))
         .font_weight(gpui::FontWeight::MEDIUM)
         .child(div().text_color(theme.good_ink).child(format!("+{additions}")))
@@ -255,8 +257,8 @@ pub fn render_tool_call_card(
     let cat_color = theme.category_color(record.category);
     let cat_bg = theme.category_tile_bg(record.category);
     let border_color = match record.status {
-        ToolStatus::Failed => theme.bad.opacity(0.45),
-        ToolStatus::Running => theme.brand.opacity(0.45),
+        ToolStatus::Failed => theme.signal_error.opacity(0.45),
+        ToolStatus::Running => theme.signal_running.opacity(0.45),
         ToolStatus::Succeeded => theme.line,
     };
 
@@ -275,7 +277,7 @@ pub fn render_tool_call_card(
     div()
         .id(SharedString::from(format!("tool-card-{}", record.id)))
         .w_full()
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(border_color)
@@ -307,7 +309,7 @@ pub fn render_tool_call_card(
                     div()
                         .w(px(24.))
                         .h(px(24.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .bg(cat_bg)
                         .flex()
                         .items_center()
@@ -345,6 +347,7 @@ pub fn render_tool_call_card(
                     row.child(
                         div()
                             .font(theme.fonts.mono_font.clone())
+                            .font_features(theme.tabular_nums())
                             .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_faint)
                             .flex_shrink_0()
@@ -360,12 +363,12 @@ pub fn render_tool_call_card(
                             .id(btn_id)
                             .h(px(22.))
                             .px(px(8.))
-                            .rounded(theme.r_xs)
-                            .bg(theme.accent_soft)
+                            .rounded(theme.r_chip)
+                            .bg(theme.panel)
                             .border_1()
-                            .border_color(theme.brand.opacity(0.4))
+                            .border_color(theme.line_strong)
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme.brand.opacity(0.22)))
+                            .hover(|s| s.bg(theme.hover))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -381,13 +384,13 @@ pub fn render_tool_call_card(
                                 svg()
                                     .path(IconName::FileText.path())
                                     .size(px(11.))
-                                    .text_color(theme.accent_ink),
+                                    .text_color(theme.text_muted),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.accent_ink)
+                                    .text_color(theme.text)
                                     .child("预览"),
                             ),
                     )
@@ -424,23 +427,29 @@ fn render_tool_status_cluster(
                         .h(px(12.))
                         .rounded_full()
                         .border_2()
-                        .border_color(theme.brand)
+                        .border_color(theme.signal_running)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(div().w(px(4.)).h(px(4.)).rounded_full().bg(theme.brand)),
+                        .child(
+                            div()
+                                .w(px(4.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(theme.signal_running),
+                        ),
                 )
                 .child(
                     div()
                         .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.accent_ink)
+                        .text_color(theme.signal_running_ink)
                         .child(status.label()),
                 )
                 .into_any_element(),
             ToolStatus::Succeeded => svg()
                 .path(IconName::CircleCheck.path())
                 .size(px(14.))
-                .text_color(theme.good)
+                .text_color(theme.signal_success)
                 .into_any_element(),
             ToolStatus::Failed => div()
                 .flex()
@@ -451,13 +460,13 @@ fn render_tool_status_cluster(
                     svg()
                         .path(IconName::CircleX.path())
                         .size(px(14.))
-                        .text_color(theme.bad),
+                        .text_color(theme.signal_error),
                 )
                 .child(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.bad)
+                        .text_color(theme.signal_error_ink)
                         .child(status.label()),
                 )
                 .into_any_element(),
@@ -518,29 +527,26 @@ fn render_tool_expanded_body(
                                     .child(format!("$ {command}")),
                             )
                             .when_some(*exit_code, |row, code| {
-                                let ok = code == 0;
+                                let sig = theme.signal(if code == 0 {
+                                    SignalPriority::Success
+                                } else {
+                                    SignalPriority::Error
+                                });
                                 row.child(
                                     div()
                                         .px(px(6.))
                                         .h(px(18.))
-                                        .rounded(theme.r_xs)
-                                        .bg(if ok {
-                                            theme.good.opacity(0.14)
-                                        } else {
-                                            theme.bad.opacity(0.14)
-                                        })
+                                        .rounded(theme.r_chip)
+                                        .bg(sig.bg)
                                         .flex()
                                         .items_center()
                                         .flex_shrink_0()
                                         .child(
                                             div()
                                                 .font(theme.fonts.mono_font.clone())
+                                                .font_features(theme.tabular_nums())
                                                 .text_size(px(10.5))
-                                                .text_color(if ok {
-                                                    theme.good_ink
-                                                } else {
-                                                    theme.bad
-                                                })
+                                                .text_color(sig.ink)
                                                 .child(format!("exit {code}")),
                                         ),
                                 )
@@ -678,13 +684,15 @@ pub fn render_interaction_card(
 ) -> impl IntoElement {
     let resolved = card.is_resolved();
     let positive = card.resolution.as_ref().is_some_and(|r| r.is_positive());
+    let pending_sig = theme.signal(SignalPriority::Pending);
+    let success_sig = theme.signal(SignalPriority::Success);
 
     let (card_bg, border_color) = if !resolved && is_focused {
-        (theme.accent_soft, theme.brand)
+        (theme.raised, pending_sig.dot)
     } else if !resolved {
-        (theme.raised, theme.brand.opacity(0.55))
+        (theme.raised, pending_sig.border)
     } else if positive {
-        (theme.raised, theme.good.opacity(0.45))
+        (theme.raised, success_sig.border)
     } else {
         (theme.raised, theme.line_strong)
     };
@@ -693,14 +701,14 @@ pub fn render_interaction_card(
         match (&card.payload, &card.resolution) {
             (InteractionPayload::Approval(detail), None) => (
                 IconName::ShieldAlert,
-                theme.accent_ink,
-                theme.brand.opacity(0.16),
+                pending_sig.ink,
+                pending_sig.bg,
                 detail.target.label().to_string(),
             ),
             (InteractionPayload::Question(detail), None) => (
                 IconName::CircleAlert,
-                theme.accent_ink,
-                theme.brand.opacity(0.16),
+                pending_sig.ink,
+                pending_sig.bg,
                 if detail.has_structured_prompts() {
                     format!("待提问 · {} 题", detail.prompts.len())
                 } else if detail.multiline {
@@ -715,8 +723,8 @@ pub fn render_interaction_card(
             ),
             (_, Some(res)) if res.is_positive() => (
                 IconName::ShieldCheck,
-                theme.good_ink,
-                theme.good.opacity(0.14),
+                success_sig.ink,
+                success_sig.bg,
                 res.badge().to_string(),
             ),
             (_, Some(res)) => (
@@ -731,7 +739,7 @@ pub fn render_interaction_card(
         .id(SharedString::from(format!("interaction-card-{}", card.id)))
         .w_full()
         .p(px(14.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(card_bg)
         .border_1()
         .border_color(border_color)
@@ -749,7 +757,7 @@ pub fn render_interaction_card(
                     div()
                         .w(px(28.))
                         .h(px(28.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .bg(icon_bg)
                         .flex()
                         .items_center()
@@ -777,7 +785,8 @@ pub fn render_interaction_card(
                                 .gap(px(6.))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(px(theme.typo.ui_sm_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(icon_color)
                                         .child(badge_label),
@@ -786,18 +795,18 @@ pub fn render_interaction_card(
                                     row.child(
                                         div()
                                             .px(px(6.))
-                                            .h(px(16.))
-                                            .rounded(theme.r_xs)
-                                            .bg(theme.caution.opacity(0.16))
+                                            .h(px(18.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.inset)
                                             .border_1()
-                                            .border_color(theme.caution.opacity(0.45))
+                                            .border_color(theme.line)
                                             .flex()
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(px(10.5))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme.caution_ink)
+                                                    .text_color(theme.text_muted)
                                                     .child(format!("@{host_label}")),
                                             ),
                                     )
@@ -806,16 +815,18 @@ pub fn render_interaction_card(
                                     row.child(
                                         div()
                                             .px(px(6.))
-                                            .h(px(16.))
-                                            .rounded(theme.r_xs)
-                                            .bg(theme.brand)
+                                            .h(px(18.))
+                                            .rounded(theme.r_chip)
+                                            .bg(pending_sig.bg)
+                                            .border_1()
+                                            .border_color(pending_sig.border)
                                             .flex()
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(px(10.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.brand_fg)
+                                                    .text_color(pending_sig.ink)
                                                     .child("已从收件箱定位"),
                                             ),
                                     )
@@ -876,11 +887,12 @@ fn render_approval_body(
         .flex()
         .flex_col()
         .gap(px(9.))
-        // Reason / summary copy
+        // Reason / summary copy (13 DIP for clear approval readability)
         .when_some(detail.reason.as_deref(), |col, reason| {
             col.child(
                 div()
-                    .text_size(px(theme.typo.ui_sm_size))
+                    .text_size(px(theme.typo.ui_size))
+                    .line_height(px(theme.typo.ui_line_height))
                     .text_color(theme.text_muted)
                     .child(reason.to_string()),
             )
@@ -892,7 +904,7 @@ fn render_approval_body(
                     div()
                         .w_full()
                         .p(px(10.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -910,7 +922,7 @@ fn render_approval_body(
                             well.child(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.ui_sm_size))
                                     .text_color(theme.text_faint)
                                     .truncate()
                                     .child(format!("cwd: {dir}")),
@@ -934,6 +946,7 @@ fn render_approval_body(
         })
         // Pending action buttons OR immutable post-resolution audit strip
         .when(card.is_pending(), |col| {
+            let err_sig = theme.signal(SignalPriority::Error);
             col.child(
                 div()
                     .pt(px(2.))
@@ -946,8 +959,8 @@ fn render_approval_body(
                             .id(SharedString::from(format!("btn-approve-{}", card.id)))
                             .h(px(30.))
                             .px(px(14.))
-                            .rounded(theme.r_md)
-                            .bg(theme.brand)
+                            .rounded(theme.r_control)
+                            .bg(theme.ink)
                             .cursor_pointer()
                             .flex()
                             .flex_row()
@@ -970,13 +983,13 @@ fn render_approval_body(
                                 svg()
                                     .path(IconName::Check.path())
                                     .size(px(13.))
-                                    .text_color(theme.brand_fg),
+                                    .text_color(theme.ink_fg),
                             )
                             .child(
                                 div()
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.brand_fg)
+                                    .text_color(theme.ink_fg)
                                     .child(detail.target.confirm_label()),
                             ),
                     )
@@ -985,16 +998,16 @@ fn render_approval_body(
                             .id(SharedString::from(format!("btn-reject-{}", card.id)))
                             .h(px(30.))
                             .px(px(14.))
-                            .rounded(theme.r_md)
+                            .rounded(theme.r_control)
                             .bg(theme.panel)
                             .border_1()
-                            .border_color(theme.bad.opacity(0.45))
+                            .border_color(err_sig.border)
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(5.))
-                            .hover(|s| s.bg(theme.bad.opacity(0.10)))
+                            .hover(|s| s.bg(err_sig.bg))
                             .on_click(move |_, _window, cx| {
                                 cx.stop_propagation();
                                 let _ = reject_shell.update(cx, |this, cx| {
@@ -1011,13 +1024,13 @@ fn render_approval_body(
                                 svg()
                                     .path(IconName::X.path())
                                     .size(px(13.))
-                                    .text_color(theme.bad),
+                                    .text_color(err_sig.ink),
                             )
                             .child(
                                 div()
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.bad)
+                                    .text_color(err_sig.ink)
                                     .child(detail.target.reject_label()),
                             ),
                     ),
@@ -1074,7 +1087,8 @@ fn render_question_body(
         .when(!is_multi_prompt, |col| {
             col.child(
                 div()
-                    .text_size(px(theme.typo.ui_sm_size))
+                    .text_size(px(theme.typo.ui_size))
+                    .line_height(px(theme.typo.ui_line_height))
                     .text_color(theme.text_muted)
                     .child(detail.prompt.clone()),
             )
@@ -1118,15 +1132,15 @@ fn render_question_body(
                             .id(SharedString::from(format!("btn-submit-q-{}", card.id)))
                             .h(px(30.))
                             .px(px(14.))
-                            .rounded(theme.r_md)
+                            .rounded(theme.r_control)
                             .bg(if can_submit {
-                                theme.brand
+                                theme.ink
                             } else {
                                 theme.inset
                             })
                             .border_1()
                             .border_color(if can_submit {
-                                theme.brand
+                                theme.ink
                             } else {
                                 theme.line
                             })
@@ -1153,7 +1167,7 @@ fn render_question_body(
                                     .path(IconName::Check.path())
                                     .size(px(13.))
                                     .text_color(if can_submit {
-                                        theme.brand_fg
+                                        theme.ink_fg
                                     } else {
                                         theme.text_ghost
                                     }),
@@ -1163,7 +1177,7 @@ fn render_question_body(
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(if can_submit {
-                                        theme.brand_fg
+                                        theme.ink_fg
                                     } else {
                                         theme.text_ghost
                                     })
@@ -1175,7 +1189,7 @@ fn render_question_body(
                             .id(SharedString::from(format!("btn-cancel-q-{}", card.id)))
                             .h(px(30.))
                             .px(px(12.))
-                            .rounded(theme.r_md)
+                            .rounded(theme.r_control)
                             .bg(theme.panel)
                             .border_1()
                             .border_color(theme.line)
@@ -1233,7 +1247,7 @@ fn render_prompt_section(
         )))
         .w_full()
         .p(px(10.))
-        .rounded(theme.r_md)
+        .rounded(theme.r_control)
         .bg(theme.inset)
         .border_1()
         .border_color(theme.line)
@@ -1258,26 +1272,27 @@ fn render_prompt_section(
                             div()
                                 .px(px(5.))
                                 .h(px(17.))
-                                .rounded(theme.r_xs)
-                                .bg(theme.accent_soft)
+                                .rounded(theme.r_chip)
+                                .bg(theme.panel)
                                 .border_1()
-                                .border_color(theme.brand.opacity(0.4))
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()
                                 .child(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
+                                        .font_features(theme.tabular_nums())
                                         .text_size(px(10.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_ink)
+                                        .text_color(theme.text)
                                         .child(format!("Q{}", prompt_index + 1)),
                                 ),
                         )
                         .when(!header_text.is_empty(), |row| {
                             row.child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .truncate()
@@ -1289,7 +1304,7 @@ fn render_prompt_section(
                     div()
                         .px(px(5.))
                         .h(px(16.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_chip)
                         .bg(theme.panel)
                         .border_1()
                         .border_color(theme.line)
@@ -1307,7 +1322,8 @@ fn render_prompt_section(
         .when(!item.question.trim().is_empty(), |col| {
             col.child(
                 div()
-                    .text_size(px(theme.typo.ui_sm_size))
+                    .text_size(px(theme.typo.ui_size))
+                    .line_height(px(theme.typo.ui_line_height))
                     .text_color(theme.text_muted)
                     .child(item.question.clone()),
             )
@@ -1377,15 +1393,15 @@ fn render_question_options_list(
                 .w_full()
                 .px(px(10.))
                 .py(px(8.))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .bg(if is_selected {
-                    theme.accent_soft
+                    theme.active
                 } else {
                     theme.panel
                 })
                 .border_1()
                 .border_color(if is_selected {
-                    theme.brand.opacity(0.6)
+                    theme.line_strong
                 } else {
                     theme.line
                 })
@@ -1393,7 +1409,7 @@ fn render_question_options_list(
                     row.cursor_pointer()
                         .hover(|s| {
                             if is_selected {
-                                s.bg(theme.accent_soft)
+                                s.bg(theme.active)
                             } else {
                                 s.bg(theme.hover)
                             }
@@ -1421,7 +1437,7 @@ fn render_question_options_list(
                         .mt(px(2.))
                         .flex_shrink_0()
                         .text_color(if is_selected {
-                            theme.accent_ink
+                            theme.text
                         } else {
                             theme.text_faint
                         }),
@@ -1435,7 +1451,7 @@ fn render_question_options_list(
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(theme.typo.ui_sm_size))
+                                .text_size(px(theme.typo.ui_size))
                                 .font_weight(if is_selected {
                                     gpui::FontWeight::SEMIBOLD
                                 } else {
@@ -1447,7 +1463,7 @@ fn render_question_options_list(
                         .when_some(opt.description.as_deref(), |col, desc| {
                             col.child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(px(theme.typo.ui_sm_size))
                                     .text_color(theme.text_faint)
                                     .child(desc.to_string()),
                             )
@@ -1461,7 +1477,7 @@ fn render_question_input_box(theme: &GpuiTheme, input_entity: Entity<InputState>
         .w_full()
         .h(px(32.))
         .px(px(10.))
-        .rounded(theme.r_md)
+        .rounded(theme.r_control)
         .bg(theme.panel)
         .border_1()
         .border_color(theme.line)
@@ -1483,7 +1499,7 @@ fn render_question_textarea_box(
         .w_full()
         .min_h(px(84.))
         .p(px(10.))
-        .rounded(theme.r_md)
+        .rounded(theme.r_control)
         .bg(theme.panel)
         .border_1()
         .border_color(theme.line)
@@ -1529,22 +1545,19 @@ fn render_resolution_audit_strip(
     summary: &str,
     positive: bool,
 ) -> impl IntoElement {
+    let sig = theme.signal(if positive {
+        SignalPriority::Success
+    } else {
+        SignalPriority::Idle
+    });
     div()
         .w_full()
         .px(px(10.))
         .py(px(7.))
-        .rounded(theme.r_md)
-        .bg(if positive {
-            theme.good.opacity(0.11)
-        } else {
-            theme.inset
-        })
+        .rounded(theme.r_control)
+        .bg(sig.bg)
         .border_1()
-        .border_color(if positive {
-            theme.good.opacity(0.35)
-        } else {
-            theme.line
-        })
+        .border_color(sig.border)
         .flex()
         .flex_row()
         .items_center()
@@ -1558,23 +1571,15 @@ fn render_resolution_audit_strip(
                 })
                 .size(px(13.))
                 .flex_shrink_0()
-                .text_color(if positive {
-                    theme.good_ink
-                } else {
-                    theme.text_muted
-                }),
+                .text_color(sig.ink),
         )
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .text_size(px(theme.typo.caption_size))
+                .text_size(px(theme.typo.ui_sm_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(if positive {
-                    theme.good_ink
-                } else {
-                    theme.text_muted
-                })
+                .text_color(sig.ink)
                 .child(summary.to_string()),
         )
 }

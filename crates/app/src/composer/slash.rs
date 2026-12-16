@@ -17,6 +17,7 @@ use workbench_core::model::{
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
+use workbench_core::theme::SignalPriority;
 
 /// Per-render snapshot synced into GPUI Global state by `WorkbenchShell::render` before rendering
 /// the composer card, avoiding invasive prop threading through `thread/mod.rs`.
@@ -229,11 +230,11 @@ pub fn render_slash_autocomplete_popover(
         .left(px(0.))
         .right(px(0.))
         .mb(px(8.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.floating)
         .border_1()
         .border_color(theme.line_strong)
-        .shadow(theme.sh_md.clone())
+        .shadow(theme.sh_floating.clone())
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -274,7 +275,7 @@ pub fn render_slash_autocomplete_popover(
                         .id("btn-open-slash-template-manager")
                         .px(px(7.))
                         .h(px(22.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -291,7 +292,7 @@ pub fn render_slash_autocomplete_popover(
                             svg()
                                 .path(IconName::Plus.path())
                                 .size(px(10.5))
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
@@ -328,9 +329,9 @@ pub fn render_slash_autocomplete_popover(
                                 .id(SharedString::from(format!("slash-tpl-row-{idx}")))
                                 .px(px(8.))
                                 .py(px(6.))
-                                .rounded(theme.r_sm)
+                                .rounded(theme.r_control)
                                 .cursor_pointer()
-                                .when(is_selected, |r| r.bg(theme.accent_soft))
+                                .when(is_selected, |r| r.bg(theme.active))
                                 .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_slash_menu_index(idx, window, cx);
@@ -358,11 +359,7 @@ pub fn render_slash_autocomplete_popover(
                                                         .font(theme.fonts.mono_font.clone())
                                                         .text_size(px(theme.typo.ui_sm_size))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(if is_selected {
-                                                            theme.accent_ink
-                                                        } else {
-                                                            theme.text
-                                                        })
+                                                        .text_color(theme.text)
                                                         .child(tpl.display_command()),
                                                 )
                                                 .when_some(summary, |row, cfg| {
@@ -370,7 +367,7 @@ pub fn render_slash_autocomplete_popover(
                                                         div()
                                                             .px(px(5.))
                                                             .h(px(16.))
-                                                            .rounded(theme.r_xs)
+                                                            .rounded(theme.r_chip)
                                                             .bg(theme.inset)
                                                             .border_1()
                                                             .border_color(theme.line)
@@ -436,7 +433,7 @@ pub fn render_slash_autocomplete_popover(
                             .mt(px(2.))
                             .px(px(8.))
                             .py(px(5.))
-                            .rounded(theme.r_sm)
+                            .rounded(theme.r_control)
                             .bg(theme.inset)
                             .border_1()
                             .border_color(theme.line)
@@ -467,26 +464,28 @@ pub fn render_slash_autocomplete_popover(
                                             .text_size(px(theme.typo.caption_size))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.text_muted)
+                                            .font_features(theme.tabular_nums())
                                             .child(toggle_label),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let sig = theme.signal(SignalPriority::Pending);
                                 div()
                                     .px(px(5.))
                                     .h(px(16.))
-                                    .rounded(theme.r_xs)
-                                    .bg(theme.caution.opacity(0.14))
+                                    .rounded(theme.r_chip)
+                                    .bg(sig.bg)
                                     .border_1()
-                                    .border_color(theme.caution.opacity(0.38))
+                                    .border_color(sig.border)
                                     .flex()
                                     .items_center()
                                     .child(
                                         div()
                                             .text_size(px(9.5))
-                                            .text_color(theme.caution_ink)
+                                            .text_color(sig.ink)
                                             .child("冲突/高耗"),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
                     .children(folded_rows.into_iter().map(|(idx, cmd)| {
                         render_agy_command_row(theme, idx, &cmd, idx == state.selected_index, true, cx)
@@ -534,21 +533,22 @@ fn section_header(
                 .child(title.to_string()),
         )
         .when_some(badge, |row, label| {
+            let live_sig = theme.signal(SignalPriority::Success);
             row.child(
                 div()
                     .px(px(5.))
                     .h(px(16.))
-                    .rounded(theme.r_xs)
+                    .rounded(theme.r_chip)
                     .bg(if badge_live {
-                        theme.good.opacity(0.15)
+                        live_sig.bg
                     } else {
-                        theme.accent_soft
+                        theme.inset
                     })
                     .border_1()
                     .border_color(if badge_live {
-                        theme.good.opacity(0.4)
+                        live_sig.border
                     } else {
-                        theme.brand.opacity(0.32)
+                        theme.line
                     })
                     .flex()
                     .items_center()
@@ -557,9 +557,9 @@ fn section_header(
                             .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(if badge_live {
-                                theme.good_ink
+                                live_sig.ink
                             } else {
-                                theme.accent_ink
+                                theme.text_muted
                             })
                             .child(label.to_string()),
                     ),
@@ -579,9 +579,9 @@ fn render_agy_command_row(
         .id(SharedString::from(format!("slash-agy-row-{idx}")))
         .px(px(8.))
         .py(px(6.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_control)
         .cursor_pointer()
-        .when(is_selected, |r| r.bg(theme.accent_soft))
+        .when(is_selected, |r| r.bg(theme.active))
         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_slash_menu_index(idx, window, cx);
@@ -609,11 +609,7 @@ fn render_agy_command_row(
                                 .font(theme.fonts.mono_font.clone())
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if is_selected {
-                                    theme.accent_ink
-                                } else {
-                                    theme.text
-                                })
+                                .text_color(theme.text)
                                 .child(cmd.display_command()),
                         )
                         .when_some(cmd.input_hint.as_ref(), |row, hint| {
@@ -637,19 +633,20 @@ fn render_agy_command_row(
                 }),
         )
         .when(is_folded, |row| {
+            let sig = theme.signal(SignalPriority::Pending);
             row.child(
                 div()
                     .px(px(5.))
                     .h(px(16.))
-                    .rounded(theme.r_xs)
-                    .bg(theme.caution.opacity(0.14))
+                    .rounded(theme.r_chip)
+                    .bg(sig.bg)
                     .flex()
                     .items_center()
                     .flex_shrink_0()
                     .child(
                         div()
                             .text_size(px(9.5))
-                            .text_color(theme.caution_ink)
+                            .text_color(sig.ink)
                             .child("高耗"),
                     ),
             )
@@ -684,11 +681,11 @@ pub fn render_slash_template_modal(
                 .w(px(680.))
                 .max_w_full()
                 .max_h(px(580.))
-                .rounded(theme.r_xl)
+                .rounded(theme.r_dock)
                 .bg(theme.floating)
                 .border_1()
                 .border_color(theme.line_strong)
-                .shadow(theme.sh_md.clone())
+                .shadow(theme.sh_dock.clone())
                 .overflow_hidden()
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .flex()
@@ -729,7 +726,7 @@ pub fn render_slash_template_modal(
                                 .id("btn-close-slash-template-modal")
                                 .w(px(26.))
                                 .h(px(26.))
-                                .rounded(theme.r_sm)
+                                .rounded(theme.r_control)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
                                 .flex()
@@ -769,12 +766,12 @@ pub fn render_slash_template_modal(
                                         .id("btn-new-slash-template")
                                         .px(px(10.))
                                         .h(px(28.))
-                                        .rounded(theme.r_md)
-                                        .bg(theme.accent_soft)
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
                                         .border_1()
-                                        .border_color(theme.brand.opacity(0.4))
+                                        .border_color(theme.line_strong)
                                         .cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
+                                        .hover(|s| s.bg(theme.hover))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.begin_new_slash_template(window, cx);
                                         }))
@@ -787,13 +784,13 @@ pub fn render_slash_template_modal(
                                             svg()
                                                 .path(IconName::Plus.path())
                                                 .size(px(12.))
-                                                .text_color(theme.accent_ink),
+                                                .text_color(theme.text_muted),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_ink)
+                                                .text_color(theme.text)
                                                 .child("新建本地模板"),
                                         ),
                                 )
@@ -827,9 +824,9 @@ pub fn render_slash_template_modal(
                                                     )))
                                                     .px(px(8.))
                                                     .py(px(6.))
-                                                    .rounded(theme.r_sm)
+                                                    .rounded(theme.r_control)
                                                     .cursor_pointer()
-                                                    .when(active, |r| r.bg(theme.accent_soft))
+                                                    .when(active, |r| r.bg(theme.active))
                                                     .when(!active, |r| {
                                                         r.hover(|s| s.bg(theme.hover))
                                                     })
@@ -850,11 +847,7 @@ pub fn render_slash_template_modal(
                                                             .font(theme.fonts.mono_font.clone())
                                                             .text_size(px(theme.typo.ui_sm_size))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(if active {
-                                                                theme.accent_ink
-                                                            } else {
-                                                                theme.text
-                                                            })
+                                                            .text_color(theme.text)
                                                             .truncate()
                                                             .child(tpl.display_command()),
                                                     )
@@ -938,15 +931,15 @@ pub fn render_slash_template_modal(
                                                             )))
                                                             .px(px(8.))
                                                             .h(px(24.))
-                                                            .rounded(theme.r_sm)
+                                                            .rounded(theme.r_control)
                                                             .bg(if active {
-                                                                theme.accent_soft
+                                                                theme.active
                                                             } else {
                                                                 theme.inset
                                                             })
                                                             .border_1()
                                                             .border_color(if active {
-                                                                theme.brand.opacity(0.55)
+                                                                theme.line_strong
                                                             } else {
                                                                 theme.line
                                                             })
@@ -967,7 +960,7 @@ pub fn render_slash_template_modal(
                                                                         theme.typo.caption_size,
                                                                     ))
                                                                     .text_color(if active {
-                                                                        theme.accent_ink
+                                                                        theme.text
                                                                     } else {
                                                                         theme.text_muted
                                                                     })
@@ -1018,15 +1011,15 @@ pub fn render_slash_template_modal(
                                                             )))
                                                             .px(px(8.))
                                                             .h(px(24.))
-                                                            .rounded(theme.r_sm)
+                                                            .rounded(theme.r_control)
                                                             .bg(if active {
-                                                                theme.accent_soft
+                                                                theme.active
                                                             } else {
                                                                 theme.inset
                                                             })
                                                             .border_1()
                                                             .border_color(if active {
-                                                                theme.brand.opacity(0.55)
+                                                                theme.line_strong
                                                             } else {
                                                                 theme.line
                                                             })
@@ -1047,7 +1040,7 @@ pub fn render_slash_template_modal(
                                                                         theme.typo.caption_size,
                                                                     ))
                                                                     .text_color(if active {
-                                                                        theme.accent_ink
+                                                                        theme.text
                                                                     } else {
                                                                         theme.text_muted
                                                                     })
@@ -1069,7 +1062,7 @@ pub fn render_slash_template_modal(
                                         ))
                                         .child(
                                             div()
-                                                .rounded(theme.r_md)
+                                                .rounded(theme.r_control)
                                                 .bg(theme.inset)
                                                 .border_1()
                                                 .border_color(theme.line)
@@ -1083,28 +1076,21 @@ pub fn render_slash_template_modal(
                                 )
                                 // Feedback banner
                                 .when_some(props.feedback, |col, (is_err, msg)| {
+                                    let fb_sig = if *is_err {
+                                        theme.signal(SignalPriority::Error)
+                                    } else {
+                                        theme.signal(SignalPriority::Success)
+                                    };
                                     col.child(
                                         div()
                                             .px(px(10.))
                                             .py(px(6.))
-                                            .rounded(theme.r_sm)
-                                            .bg(if *is_err {
-                                                theme.bad.opacity(0.14)
-                                            } else {
-                                                theme.good.opacity(0.14)
-                                            })
+                                            .rounded(theme.r_control)
+                                            .bg(fb_sig.bg)
                                             .border_1()
-                                            .border_color(if *is_err {
-                                                theme.bad.opacity(0.45)
-                                            } else {
-                                                theme.good.opacity(0.42)
-                                            })
+                                            .border_color(fb_sig.border)
                                             .text_size(px(theme.typo.caption_size))
-                                            .text_color(if *is_err {
-                                                theme.bad
-                                            } else {
-                                                theme.good_ink
-                                            })
+                                            .text_color(fb_sig.ink)
                                             .child(msg.clone()),
                                     )
                                 })
@@ -1121,17 +1107,20 @@ pub fn render_slash_template_modal(
                                             div().when(is_editing, |wrap| {
                                                 let name_to_del =
                                                     delete_target.clone().unwrap_or_default();
+                                                let del_sig = theme.signal(SignalPriority::Error);
                                                 wrap.child(
                                                     div()
                                                         .id("btn-delete-slash-template")
                                                         .px(px(10.))
                                                         .h(px(28.))
-                                                        .rounded(theme.r_md)
-                                                        .bg(theme.bad.opacity(0.14))
+                                                        .rounded(theme.r_control)
+                                                        .bg(del_sig.bg)
                                                         .border_1()
-                                                        .border_color(theme.bad.opacity(0.45))
+                                                        .border_color(del_sig.border)
                                                         .cursor_pointer()
-                                                        .hover(|s| s.bg(theme.bad.opacity(0.22)))
+                                                        .hover(move |s| {
+                                                            s.bg(del_sig.dot.opacity(0.22))
+                                                        })
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.delete_slash_template(
@@ -1151,7 +1140,7 @@ pub fn render_slash_template_modal(
                                                                 .font_weight(
                                                                     gpui::FontWeight::MEDIUM,
                                                                 )
-                                                                .text_color(theme.bad)
+                                                                .text_color(del_sig.ink)
                                                                 .child("删除模板"),
                                                         ),
                                                 )
@@ -1168,7 +1157,7 @@ pub fn render_slash_template_modal(
                                                         .id("btn-cancel-slash-template")
                                                         .px(px(10.))
                                                         .h(px(28.))
-                                                        .rounded(theme.r_md)
+                                                        .rounded(theme.r_control)
                                                         .bg(theme.inset)
                                                         .border_1()
                                                         .border_color(theme.line)
@@ -1197,8 +1186,8 @@ pub fn render_slash_template_modal(
                                                         .id("btn-save-slash-template")
                                                         .px(px(12.))
                                                         .h(px(28.))
-                                                        .rounded(theme.r_md)
-                                                        .bg(theme.brand)
+                                                        .rounded(theme.r_control)
+                                                        .bg(theme.ink)
                                                         .cursor_pointer()
                                                         .hover(|s| s.opacity(0.9))
                                                         .on_click(cx.listener(
@@ -1218,7 +1207,7 @@ pub fn render_slash_template_modal(
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
-                                                                .text_color(theme.brand_fg)
+                                                                .text_color(theme.ink_fg)
                                                                 .child("保存模板"),
                                                         ),
                                                 ),

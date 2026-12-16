@@ -26,7 +26,7 @@ use workbench_core::model::{
     WorkbenchStore, WorktreePolicy,
 };
 use workbench_core::peer::{RemotePendingInteraction, RemoteThreadSummary};
-use workbench_core::theme::ThemeMode;
+use workbench_core::theme::{SignalPriority, ThemeMode};
 
 pub use peer_panel::{
     PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, filter_remote_threads,
@@ -373,11 +373,10 @@ pub fn render_sidebar(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .rounded(theme.r_2xl)
+        .rounded(theme.r_shell)
         .bg(theme.panel)
         .border_1()
         .border_color(theme.line)
-        .shadow(theme.sh_sm.clone())
         .overflow_hidden()
         // Brand row (48 DIP)
         .child(
@@ -394,7 +393,7 @@ pub fn render_sidebar(
                     div()
                         .w(px(24.))
                         .h(px(24.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .bg(theme.ink)
                         .flex()
                         .items_center()
@@ -402,10 +401,10 @@ pub fn render_sidebar(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(13.))
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme.ink_fg)
-                                .child("HW"),
+                                .child("✧"),
                         ),
                 )
                 .child(
@@ -413,7 +412,7 @@ pub fn render_sidebar(
                         .text_size(px(14.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child("Harness"),
+                        .child("许愿机"),
                 )
                 .child(drag_spacer(props.chrome_mode))
                 // Runtime Dark / Light theme switch
@@ -422,7 +421,7 @@ pub fn render_sidebar(
                         .id("btn-toggle-theme")
                         .w(px(28.))
                         .h(px(28.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -445,7 +444,7 @@ pub fn render_sidebar(
                         .id("btn-collapse-sidebar")
                         .w(px(28.))
                         .h(px(28.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -468,7 +467,7 @@ pub fn render_sidebar(
                         .id("btn-new-thread")
                         .w(px(28.))
                         .h(px(28.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .bg(theme.ink)
                         .cursor_pointer()
                         .flex()
@@ -500,11 +499,11 @@ pub fn render_sidebar(
                     div()
                         .h(px(32.))
                         .px(px(9.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(if search_focused {
-                            theme.brand.opacity(0.75)
+                            theme.line_strong
                         } else {
                             theme.line
                         })
@@ -518,7 +517,7 @@ pub fn render_sidebar(
                                 .size(px(13.))
                                 .flex_shrink_0()
                                 .text_color(if search_focused {
-                                    theme.accent_ink
+                                    theme.text
                                 } else {
                                     theme.text_faint
                                 }),
@@ -540,7 +539,7 @@ pub fn render_sidebar(
                                     .id("btn-clear-sidebar-search")
                                     .w(px(20.))
                                     .h(px(20.))
-                                    .rounded(theme.r_xs)
+                                    .rounded(theme.r_chip)
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -567,13 +566,13 @@ pub fn render_sidebar(
                             )
                         }),
                 )
-                // Inbox filter button with teal pending-count badge
+                // Inbox filter button with semantic pending-count badge
                 .child(
                     div()
                         .id("btn-sidebar-inbox-filter")
                         .h(px(32.))
                         .px(px(10.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
                         .flex()
                         .flex_row()
@@ -581,11 +580,11 @@ pub fn render_sidebar(
                         .gap(px(8.))
                         .border_1()
                         .border_color(if inbox_active {
-                            theme.brand.opacity(0.45)
+                            theme.line_strong
                         } else {
                             theme.panel.opacity(0.0)
                         })
-                        .when(inbox_active, |el| el.bg(theme.accent_soft))
+                        .when(inbox_active, |el| el.bg(theme.active))
                         .when(!inbox_active, |el| el.hover(|s| s.bg(theme.hover)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_inbox_filter(cx);
@@ -595,7 +594,7 @@ pub fn render_sidebar(
                                 .path(IconName::Inbox.path())
                                 .size(px(14.))
                                 .text_color(if inbox_active {
-                                    theme.accent_ink
+                                    theme.text
                                 } else {
                                     theme.text_muted
                                 }),
@@ -609,11 +608,7 @@ pub fn render_sidebar(
                                 } else {
                                     gpui::FontWeight::NORMAL
                                 })
-                                .text_color(if inbox_active {
-                                    theme.accent_ink
-                                } else {
-                                    theme.text
-                                })
+                                .text_color(theme.text)
                                 .child(if inbox_active {
                                     "收件箱 · 仅看待处理"
                                 } else {
@@ -644,16 +639,16 @@ pub fn render_sidebar(
                                         .min_w(px(0.))
                                         .h(px(26.))
                                         .px(px(6.))
-                                        .rounded(theme.r_sm)
+                                        .rounded(theme.r_control)
                                         .cursor_pointer()
                                         .bg(if is_active_new {
-                                            theme.accent_soft
+                                            theme.active
                                         } else {
                                             theme.inset
                                         })
                                         .border_1()
                                         .border_color(if is_active_new {
-                                            theme.brand.opacity(0.45)
+                                            theme.line_strong
                                         } else {
                                             theme.line
                                         })
@@ -674,7 +669,7 @@ pub fn render_sidebar(
                                                 .size(px(10.5))
                                                 .flex_shrink_0()
                                                 .text_color(if is_active_new {
-                                                    theme.accent_ink
+                                                    theme.text
                                                 } else {
                                                     theme.text_faint
                                                 }),
@@ -682,9 +677,13 @@ pub fn render_sidebar(
                                         .child(
                                             div()
                                                 .text_size(px(theme.typo.caption_size))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .font_weight(if is_active_new {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
                                                 .text_color(if is_active_new {
-                                                    theme.accent_ink
+                                                    theme.text
                                                 } else {
                                                     theme.text_muted
                                                 })
@@ -739,19 +738,11 @@ pub fn render_sidebar(
                         .id("btn-sidebar-open-peer-manager")
                         .h(px(28.))
                         .px(px(9.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
-                        .bg(if active_peers > 0 {
-                            theme.accent_soft
-                        } else {
-                            theme.inset
-                        })
+                        .bg(theme.inset)
                         .border_1()
-                        .border_color(if active_peers > 0 {
-                            theme.brand.opacity(0.38)
-                        } else {
-                            theme.line
-                        })
+                        .border_color(theme.line)
                         .hover(|s| s.bg(theme.hover))
                         .flex()
                         .flex_row()
@@ -774,17 +765,18 @@ pub fn render_sidebar(
                                         .size(px(12.))
                                         .flex_shrink_0()
                                         .text_color(if active_peers > 0 {
-                                            theme.accent_ink
+                                            theme.text_muted
                                         } else {
                                             theme.text_faint
                                         }),
                                 )
                                 .child(
                                     div()
+                                        .font_features(theme.tabular_nums())
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if active_peers > 0 {
-                                            theme.accent_ink
+                                            theme.text
                                         } else {
                                             theme.text_muted
                                         })
@@ -817,16 +809,12 @@ pub fn render_sidebar(
                         .id("btn-sidebar-background-host-toggle")
                         .h(px(28.))
                         .px(px(9.))
-                        .rounded(theme.r_md)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
-                        .bg(if bg_mode {
-                            theme.good.opacity(0.12)
-                        } else {
-                            theme.inset
-                        })
+                        .bg(theme.inset)
                         .border_1()
                         .border_color(if bg_mode {
-                            theme.good.opacity(0.38)
+                            theme.line_strong
                         } else {
                             theme.line
                         })
@@ -852,14 +840,18 @@ pub fn render_sidebar(
                                         .h(px(6.))
                                         .rounded_full()
                                         .flex_shrink_0()
-                                        .bg(if bg_mode { theme.good } else { theme.text_faint }),
+                                        .bg(if bg_mode {
+                                            theme.signal_idle_ink
+                                        } else {
+                                            theme.text_ghost
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if bg_mode {
-                                            theme.good_ink
+                                            theme.text
                                         } else {
                                             theme.text_muted
                                         })
@@ -875,15 +867,15 @@ pub fn render_sidebar(
                             div()
                                 .px(px(5.))
                                 .h(px(16.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_chip)
                                 .bg(if bg_mode {
-                                    theme.good.opacity(0.22)
+                                    theme.ink
                                 } else {
                                     theme.panel
                                 })
                                 .border_1()
                                 .border_color(if bg_mode {
-                                    theme.good.opacity(0.45)
+                                    theme.ink
                                 } else {
                                     theme.line
                                 })
@@ -895,7 +887,7 @@ pub fn render_sidebar(
                                         .text_size(px(10.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(if bg_mode {
-                                            theme.good_ink
+                                            theme.ink_fg
                                         } else {
                                             theme.text_faint
                                         })
@@ -904,7 +896,7 @@ pub fn render_sidebar(
                         ),
                 )
         })
-        // Bottom floating capsule navigation ("线程" | "项目")
+        // Bottom segmented navigation ("线程" | "项目")
         .child(
             div()
                 .px(px(10.))
@@ -914,11 +906,10 @@ pub fn render_sidebar(
                 .child(
                     div()
                         .p(px(4.))
-                        .rounded(theme.r_xl)
-                        .bg(theme.floating)
+                        .rounded(theme.r_dock)
+                        .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
-                        .shadow(theme.sh_xs.clone())
                         .flex()
                         .flex_row()
                         .gap(px(4.))
@@ -991,7 +982,7 @@ fn render_threads_body(
                         .id("btn-host-group-local")
                         .px(px(8.))
                         .h(px(26.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
                         .bg(theme.inset)
                         .border_1()
@@ -1020,7 +1011,7 @@ fn render_threads_body(
                                 .w(px(6.5))
                                 .h(px(6.5))
                                 .rounded_full()
-                                .bg(theme.good)
+                                .bg(theme.signal_idle)
                                 .flex_shrink_0(),
                         )
                         .child(
@@ -1078,8 +1069,8 @@ fn render_threads_body(
                                                 div()
                                                     .w(px(18.))
                                                     .h(px(18.))
-                                                    .rounded(theme.r_xs)
-                                                    .bg(theme.accent_soft)
+                                                    .rounded(theme.r_chip)
+                                                    .bg(theme.inset)
                                                     .border_1()
                                                     .border_color(theme.line)
                                                     .flex()
@@ -1090,7 +1081,7 @@ fn render_threads_body(
                                                         div()
                                                             .text_size(px(10.))
                                                             .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(theme.accent_ink)
+                                                            .text_color(theme.text_muted)
                                                             .child(ws_badge),
                                                     ),
                                             )
@@ -1110,7 +1101,7 @@ fn render_threads_body(
                                                     )))
                                                     .w(px(20.))
                                                     .h(px(20.))
-                                                    .rounded(theme.r_xs)
+                                                    .rounded(theme.r_chip)
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
@@ -1169,7 +1160,7 @@ fn render_threads_body(
                                         .id("btn-load-more-threads")
                                         .h(px(30.))
                                         .px(px(10.))
-                                        .rounded(theme.r_md)
+                                        .rounded(theme.r_control)
                                         .bg(theme.inset)
                                         .border_1()
                                         .border_color(theme.line)
@@ -1183,9 +1174,10 @@ fn render_threads_body(
                                         }))
                                         .child(
                                             div()
+                                                .font_features(theme.tabular_nums())
                                                 .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.accent_ink)
+                                                .text_color(theme.text_muted)
                                                 .child(format!("加载更多会话（{loaded}/{total}）")),
                                         ),
                                 )
@@ -1241,14 +1233,14 @@ fn render_remote_host_group(
                 .id(SharedString::from(format!("btn-host-group-remote-{idx}")))
                 .px(px(8.))
                 .h(px(28.))
-                .rounded(theme.r_sm)
+                .rounded(theme.r_control)
                 .cursor_pointer()
                 .bg(if expanded { theme.raised } else { theme.inset })
                 .border_1()
                 .border_color(if peer.revoked {
-                    theme.bad.opacity(0.35)
+                    theme.signal_error.opacity(0.45)
                 } else if expanded {
-                    theme.brand.opacity(0.35)
+                    theme.line_strong
                 } else {
                     theme.line
                 })
@@ -1294,7 +1286,7 @@ fn render_remote_host_group(
                             .id(SharedString::from(format!("btn-refresh-remote-host-{idx}")))
                             .w(px(18.))
                             .h(px(18.))
-                            .rounded(theme.r_xs)
+                            .rounded(theme.r_chip)
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -1329,12 +1321,12 @@ fn render_remote_host_group(
                             div()
                                 .px(px(8.))
                                 .py(px(6.))
-                                .rounded(theme.r_sm)
-                                .bg(theme.bad.opacity(0.08))
+                                .rounded(theme.r_control)
+                                .bg(theme.signal_error.opacity(0.08))
                                 .border_1()
-                                .border_color(theme.bad.opacity(0.3))
+                                .border_color(theme.signal_error.opacity(0.35))
                                 .text_size(px(10.5))
-                                .text_color(theme.bad)
+                                .text_color(theme.signal_error_ink)
                                 .child("该主机已吊销，请在「多主机联动」中恢复或解除配对。"),
                         )
                     })
@@ -1343,7 +1335,7 @@ fn render_remote_host_group(
                             div()
                                 .px(px(8.))
                                 .py(px(7.))
-                                .rounded(theme.r_sm)
+                                .rounded(theme.r_control)
                                 .bg(theme.inset)
                                 .text_size(px(10.5))
                                 .text_color(theme.text_faint)
@@ -1355,10 +1347,10 @@ fn render_remote_host_group(
                             div()
                                 .px(px(8.))
                                 .py(px(6.))
-                                .rounded(theme.r_sm)
-                                .bg(theme.bad.opacity(0.09))
+                                .rounded(theme.r_control)
+                                .bg(theme.signal_error.opacity(0.09))
                                 .border_1()
-                                .border_color(theme.bad.opacity(0.32))
+                                .border_color(theme.signal_error.opacity(0.35))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1369,7 +1361,7 @@ fn render_remote_host_group(
                                         .flex_1()
                                         .min_w(px(0.))
                                         .text_size(px(10.))
-                                        .text_color(theme.bad)
+                                        .text_color(theme.signal_error_ink)
                                         .truncate()
                                         .child(err),
                                 )
@@ -1380,7 +1372,7 @@ fn render_remote_host_group(
                                         )))
                                         .px(px(6.))
                                         .h(px(18.))
-                                        .rounded(theme.r_xs)
+                                        .rounded(theme.r_chip)
                                         .bg(theme.panel)
                                         .border_1()
                                         .border_color(theme.line)
@@ -1414,7 +1406,7 @@ fn render_remote_host_group(
                                 div()
                                     .px(px(8.))
                                     .py(px(6.))
-                                    .rounded(theme.r_sm)
+                                    .rounded(theme.r_control)
                                     .bg(theme.inset)
                                     .text_size(px(10.5))
                                     .text_color(theme.text_faint)
@@ -1445,7 +1437,7 @@ fn render_remote_host_group(
                                 )))
                                 .h(px(26.))
                                 .px(px(8.))
-                                .rounded(theme.r_sm)
+                                .rounded(theme.r_control)
                                 .bg(theme.inset)
                                 .border_1()
                                 .border_color(theme.line)
@@ -1465,7 +1457,7 @@ fn render_remote_host_group(
                                     div()
                                         .text_size(px(10.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.accent_ink)
+                                        .text_color(theme.text_muted)
                                         .child(if loading {
                                             "加载中…"
                                         } else {
@@ -1513,11 +1505,11 @@ fn render_remote_thread_row(
         .w_full()
         .px(px(9.))
         .py(px(7.))
-        .rounded(if is_selected { theme.r_lg } else { theme.r_sm })
+        .rounded(theme.r_control)
         .cursor_pointer()
         .border_1()
         .border_color(if is_selected {
-            theme.brand.opacity(0.42)
+            theme.line_strong
         } else {
             theme.panel.opacity(0.0)
         })
@@ -1606,7 +1598,7 @@ fn render_remote_thread_row(
                                 .w(px(7.))
                                 .h(px(7.))
                                 .rounded_full()
-                                .bg(theme.brand)
+                                .bg(theme.signal_pending)
                                 .flex_shrink_0(),
                         )
                     }
@@ -1623,7 +1615,7 @@ fn render_remote_thread_row(
                     div()
                         .px(px(4.))
                         .h(px(14.))
-                        .rounded(theme.r_xs)
+                        .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
@@ -1679,7 +1671,7 @@ fn render_needs_you_section(
                     svg()
                         .path(IconName::Hand.path())
                         .size(px(12.))
-                        .text_color(theme.accent_ink),
+                        .text_color(theme.signal_pending_ink),
                 )
                 .child(
                     div()
@@ -1711,18 +1703,19 @@ fn render_needs_you_section(
             let is_selected = store.active_remote_thread.is_none()
                 && store.active_thread_id.as_deref() == Some(thread.id.as_str())
                 && store.focused_interaction_id.is_some();
+            let pending_sig = theme.signal(SignalPriority::Pending);
 
             div()
                 .id(SharedString::from(format!("needs-you-{}", thread.id)))
                 .px(px(10.))
                 .py(px(7.))
-                .rounded(theme.r_sm)
+                .rounded(theme.r_control)
                 .cursor_pointer()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .when(is_selected, |el| el.bg(theme.accent_soft))
+                .when(is_selected, |el| el.bg(theme.active))
                 .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
@@ -1732,7 +1725,7 @@ fn render_needs_you_section(
                         .w(px(7.))
                         .h(px(7.))
                         .rounded_full()
-                        .bg(theme.brand)
+                        .bg(pending_sig.dot)
                         .flex_shrink_0(),
                 )
                 .child(
@@ -1755,15 +1748,17 @@ fn render_needs_you_section(
                     div()
                         .px(px(5.))
                         .h(px(17.))
-                        .rounded(theme.r_xs)
-                        .bg(theme.accent_soft)
+                        .rounded(theme.r_chip)
+                        .bg(pending_sig.bg)
+                        .border_1()
+                        .border_color(pending_sig.border)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(theme.accent_ink)
+                                .text_color(pending_sig.ink)
                                 .child(badge),
                         ),
                 )
@@ -1792,7 +1787,7 @@ fn render_remote_inbox_section(
                     svg()
                         .path(IconName::Globe.path())
                         .size(px(12.))
-                        .text_color(theme.caution_ink),
+                        .text_color(theme.signal_pending_ink),
                 )
                 .child(
                     div()
@@ -1832,23 +1827,24 @@ fn render_remote_inbox_row(
     let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
         v.host_id == item.host_id && v.summary.thread_id == item.thread_id
     }) && store.focused_interaction_id.as_deref() == Some(item.interaction_id.as_str());
+    let pending_sig = theme.signal(SignalPriority::Pending);
 
     div()
         .id(SharedString::from(element_id))
         .px(px(10.))
         .py(px(7.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_control)
         .cursor_pointer()
         .flex()
         .flex_col()
         .gap(px(4.))
         .border_1()
         .border_color(if is_selected {
-            theme.brand.opacity(0.45)
+            theme.line_strong
         } else {
             theme.panel.opacity(0.0)
         })
-        .when(is_selected, |el| el.bg(theme.accent_soft))
+        .when(is_selected, |el| el.bg(theme.active))
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_remote_thread_at_interaction(
@@ -1871,7 +1867,7 @@ fn render_remote_inbox_row(
                         .w(px(7.))
                         .h(px(7.))
                         .rounded_full()
-                        .bg(theme.brand)
+                        .bg(pending_sig.dot)
                         .flex_shrink_0(),
                 )
                 .child(
@@ -1888,15 +1884,17 @@ fn render_remote_inbox_row(
                     div()
                         .px(px(5.))
                         .h(px(17.))
-                        .rounded(theme.r_xs)
-                        .bg(theme.accent_soft)
+                        .rounded(theme.r_chip)
+                        .bg(pending_sig.bg)
+                        .border_1()
+                        .border_color(pending_sig.border)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(theme.accent_ink)
+                                .text_color(pending_sig.ink)
                                 .child(item.kind.badge()),
                         ),
                 ),
@@ -1912,10 +1910,10 @@ fn render_remote_inbox_row(
                     div()
                         .px(px(4.))
                         .h(px(15.))
-                        .rounded(theme.r_xs)
-                        .bg(theme.caution.opacity(0.16))
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
                         .border_1()
-                        .border_color(theme.caution.opacity(0.42))
+                        .border_color(theme.line)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
@@ -1923,7 +1921,7 @@ fn render_remote_inbox_row(
                             div()
                                 .text_size(px(9.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.caution_ink)
+                                .text_color(theme.text_muted)
                                 .child(host_tag),
                         ),
                 )
@@ -2022,11 +2020,11 @@ fn render_thread_row(
         .min_w(px(0.))
         .px(px(if depth > 0 { 8. } else { 10. }))
         .py(px(if depth > 0 { 6.5 } else { 8. }))
-        .rounded(if is_selected { theme.r_lg } else { theme.r_sm })
+        .rounded(theme.r_control)
         .cursor_pointer()
         .border_1()
         .border_color(if is_selected {
-            theme.line
+            theme.line_strong
         } else {
             theme.panel.opacity(0.0)
         })
@@ -2090,7 +2088,7 @@ fn render_thread_row(
                             .id(toggle_id)
                             .w(px(16.))
                             .h(px(16.))
-                            .rounded(theme.r_xs)
+                            .rounded(theme.r_chip)
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -2141,7 +2139,7 @@ fn render_thread_row(
                         div()
                             .px(px(4.))
                             .h(px(15.))
-                            .rounded(theme.r_xs)
+                            .rounded(theme.r_chip)
                             .bg(theme.inset)
                             .border_1()
                             .border_color(theme.line)
@@ -2150,6 +2148,7 @@ fn render_thread_row(
                             .flex_shrink_0()
                             .child(
                                 div()
+                                    .font_features(theme.tabular_nums())
                                     .text_size(px(9.5))
                                     .text_color(theme.text_faint)
                                     .child(format!("+{}", node.child_count)),
@@ -2166,7 +2165,7 @@ fn render_thread_row(
                                 .w(px(7.))
                                 .h(px(7.))
                                 .rounded_full()
-                                .bg(theme.brand)
+                                .bg(theme.signal_pending)
                                 .flex_shrink_0(),
                         )
                     }
@@ -2179,25 +2178,14 @@ fn render_thread_row(
                 .flex_row()
                 .items_center()
                 .gap(px(5.))
-                .child({
-                    let (badge_bg, badge_border, badge_fg) = match thread.harness {
-                        HarnessKind::Pi => {
-                            (theme.accent_soft, theme.brand.opacity(0.35), theme.accent_ink)
-                        }
-                        HarnessKind::Agy => (
-                            theme.good.opacity(0.14),
-                            theme.good.opacity(0.38),
-                            theme.good_ink,
-                        ),
-                        HarnessKind::Codex => (theme.inset, theme.line, theme.text_faint),
-                    };
+                .child(
                     div()
                         .px(px(4.))
                         .h(px(15.))
-                        .rounded(theme.r_xs)
-                        .bg(badge_bg)
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
                         .border_1()
-                        .border_color(badge_border)
+                        .border_color(theme.line)
                         .flex()
                         .items_center()
                         .flex_shrink_0()
@@ -2205,10 +2193,10 @@ fn render_thread_row(
                             div()
                                 .text_size(px(9.5))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(badge_fg)
+                                .text_color(theme.text_muted)
                                 .child(thread.harness.label()),
-                        )
-                })
+                        ),
+                )
                 .when_some(delegation_badge, |row, badge| {
                     row.child(render_delegation_badge(theme, badge))
                 })
@@ -2218,10 +2206,10 @@ fn render_thread_row(
                             .px(px(4.))
                             .h(px(15.))
                             .max_w(px(108.))
-                            .rounded(theme.r_xs)
-                            .bg(theme.accent_soft)
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset)
                             .border_1()
-                            .border_color(theme.brand.opacity(0.35))
+                            .border_color(theme.line)
                             .flex()
                             .items_center()
                             .flex_shrink_0()
@@ -2230,7 +2218,7 @@ fn render_thread_row(
                                     .font(theme.fonts.mono_font.clone())
                                     .text_size(px(9.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.accent_ink)
+                                    .text_color(theme.text_muted)
                                     .truncate()
                                     .child(format!("wt:{}", wt.branch)),
                             ),
@@ -2242,7 +2230,7 @@ fn render_thread_row(
                         .min_w(px(0.))
                         .text_size(px(theme.typo.caption_size))
                         .text_color(if has_pending {
-                            theme.accent_ink
+                            theme.signal_pending_ink
                         } else if is_running {
                             theme.text_muted
                         } else {
@@ -2276,18 +2264,19 @@ fn render_thread_row(
                         div()
                             .px(px(4.))
                             .h(px(14.))
-                            .rounded(theme.r_xs)
-                            .bg(theme.caution.opacity(0.16))
+                            .rounded(theme.r_chip)
+                            .bg(theme.signal_pending.opacity(0.14))
                             .border_1()
-                            .border_color(theme.caution.opacity(0.38))
+                            .border_color(theme.signal_pending.opacity(0.4))
                             .flex()
                             .items_center()
                             .flex_shrink_0()
                             .child(
                                 div()
+                                    .font_features(theme.tabular_nums())
                                     .text_size(px(9.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.caution_ink)
+                                    .text_color(theme.signal_pending_ink)
                                     .child(if match_count > 1 {
                                         format!("{} · {}处", hit.role.label(), match_count)
                                     } else {
@@ -2350,38 +2339,23 @@ fn render_thread_row(
 }
 
 fn render_delegation_badge(theme: &GpuiTheme, badge: DelegationBadge) -> impl IntoElement {
-    let (bg, border, fg) = match badge {
-        DelegationBadge::Running => (
-            theme.good.opacity(0.14),
-            theme.good.opacity(0.38),
-            theme.good_ink,
-        ),
-        DelegationBadge::NeedsApproval => (
-            theme.accent_soft,
-            theme.brand.opacity(0.42),
-            theme.accent_ink,
-        ),
-        DelegationBadge::Completed => (theme.inset, theme.line, theme.text_muted),
-        DelegationBadge::Failed => (
-            theme.bad.opacity(0.14),
-            theme.bad.opacity(0.45),
-            theme.bad,
-        ),
-        DelegationBadge::Cancelled => (theme.inset, theme.line, theme.text_faint),
-        DelegationBadge::UnknownDispatch => (
-            theme.caution.opacity(0.18),
-            theme.caution.opacity(0.5),
-            theme.caution_ink,
-        ),
+    let priority = match badge {
+        DelegationBadge::Failed => SignalPriority::Error,
+        DelegationBadge::NeedsApproval | DelegationBadge::UnknownDispatch => {
+            SignalPriority::Pending
+        }
+        DelegationBadge::Running => SignalPriority::Running,
+        DelegationBadge::Completed | DelegationBadge::Cancelled => SignalPriority::Idle,
     };
+    let sig = theme.signal(priority);
 
     div()
         .px(px(4.))
         .h(px(15.))
-        .rounded(theme.r_xs)
-        .bg(bg)
+        .rounded(theme.r_chip)
+        .bg(sig.bg)
         .border_1()
-        .border_color(border)
+        .border_color(sig.border)
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -2389,7 +2363,7 @@ fn render_delegation_badge(theme: &GpuiTheme, badge: DelegationBadge) -> impl In
             div()
                 .text_size(px(9.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(fg)
+                .text_color(sig.ink)
                 .child(badge.label()),
         )
 }
@@ -2434,11 +2408,11 @@ pub fn render_thread_context_menu(
                 .top(px(clamped_y))
                 .w(px(MENU_W))
                 .p(px(5.))
-                .rounded(theme.r_lg)
+                .rounded(theme.r_shell)
                 .bg(theme.floating)
                 .border_1()
                 .border_color(theme.line_strong)
-                .shadow(theme.sh_md.clone())
+                .shadow(theme.sh_floating.clone())
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -2460,7 +2434,7 @@ pub fn render_thread_context_menu(
                             div()
                                 .px(px(4.))
                                 .h(px(14.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
                                 .border_color(theme.line)
@@ -2484,17 +2458,17 @@ pub fn render_thread_context_menu(
                                     div()
                                         .px(px(4.))
                                         .h(px(14.))
-                                        .rounded(theme.r_xs)
-                                        .bg(theme.accent_soft)
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.inset)
                                         .border_1()
-                                        .border_color(theme.brand.opacity(0.35))
+                                        .border_color(theme.line)
                                         .flex()
                                         .items_center()
                                         .flex_shrink_0()
                                         .child(
                                             div()
                                                 .text_size(px(9.0))
-                                                .text_color(theme.accent_ink)
+                                                .text_color(theme.text_muted)
                                                 .child(format!(
                                                     "@{}",
                                                     format_short_host_tag(host_id)
@@ -2518,9 +2492,9 @@ pub fn render_thread_context_menu(
                         .id("btn-ctx-reference-thread")
                         .h(px(30.))
                         .px(px(8.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.accent_soft))
+                        .hover(|s| s.bg(theme.hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.attach_reference_to_active_composer(attach_ref.clone(), cx);
                         }))
@@ -2532,7 +2506,7 @@ pub fn render_thread_context_menu(
                             svg()
                                 .path(IconName::Plus.path())
                                 .size(px(13.))
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
@@ -2547,9 +2521,9 @@ pub fn render_thread_context_menu(
                         .id("btn-ctx-fork-thread")
                         .h(px(30.))
                         .px(px(8.))
-                        .rounded(theme.r_sm)
+                        .rounded(theme.r_control)
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.accent_soft))
+                        .hover(|s| s.bg(theme.hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.fork_thread(
                                 fork_tid.clone(),
@@ -2567,7 +2541,7 @@ pub fn render_thread_context_menu(
                             svg()
                                 .path(IconName::GitCompare.path())
                                 .size(px(13.))
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
@@ -2590,7 +2564,7 @@ fn render_thread_state_dot(
             .w(px(7.))
             .h(px(7.))
             .rounded_full()
-            .bg(theme.brand)
+            .bg(theme.signal_pending)
             .flex_shrink_0()
             .into_any_element();
     }
@@ -2599,7 +2573,14 @@ fn render_thread_state_dot(
             .w(px(7.))
             .h(px(7.))
             .rounded_full()
-            .bg(theme.good)
+            .bg(theme.signal_running)
+            .flex_shrink_0()
+            .into_any_element(),
+        ThreadRunState::NeedsAttention => div()
+            .w(px(7.))
+            .h(px(7.))
+            .rounded_full()
+            .bg(theme.signal_pending)
             .flex_shrink_0()
             .into_any_element(),
         ThreadRunState::Completed => svg()
@@ -2608,7 +2589,7 @@ fn render_thread_state_dot(
             .flex_shrink_0()
             .text_color(theme.text_faint)
             .into_any_element(),
-        ThreadRunState::Idle | ThreadRunState::NeedsAttention => div()
+        ThreadRunState::Idle => div()
             .w(px(6.))
             .h(px(6.))
             .rounded_full()
@@ -2636,7 +2617,7 @@ fn render_empty_filter_notice(
     div()
         .px(px(12.))
         .py(px(18.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.inset)
         .border_1()
         .border_color(theme.line)
@@ -2656,7 +2637,7 @@ fn render_empty_filter_notice(
                     .id("btn-clear-all-filters")
                     .px(px(10.))
                     .h(px(26.))
-                    .rounded(theme.r_md)
+                    .rounded(theme.r_control)
                     .bg(theme.panel)
                     .border_1()
                     .border_color(theme.line)
@@ -2670,7 +2651,7 @@ fn render_empty_filter_notice(
                     .child(
                         div()
                             .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.accent_ink)
+                            .text_color(theme.text)
                             .child("清除筛选"),
                     ),
             )
@@ -2695,11 +2676,11 @@ fn render_projects_body(
         .child(
             div()
                 .p(px(8.))
-                .rounded(theme.r_lg)
+                .rounded(theme.r_shell)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(if path_focused {
-                    theme.brand.opacity(0.75)
+                    theme.line_strong
                 } else {
                     theme.line
                 })
@@ -2723,7 +2704,7 @@ fn render_projects_body(
                                     svg()
                                         .path(IconName::FolderPlus.path())
                                         .size(px(13.))
-                                        .text_color(theme.accent_ink),
+                                        .text_color(theme.text_muted),
                                 )
                                 .child(
                                     div()
@@ -2740,17 +2721,17 @@ fn render_projects_body(
                         .id("btn-pick-local-workspace")
                         .h(px(30.))
                         .px(px(10.))
-                        .rounded(theme.r_sm)
-                        .bg(theme.accent_soft)
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
                         .border_1()
-                        .border_color(theme.brand.opacity(0.45))
+                        .border_color(theme.line_strong)
                         .cursor_pointer()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
-                        .hover(|s| s.opacity(0.9))
+                        .hover(|s| s.bg(theme.hover))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.prompt_open_local_workspace(window, cx);
                         }))
@@ -2758,13 +2739,13 @@ fn render_projects_body(
                             svg()
                                 .path(IconName::FolderOpen.path())
                                 .size(px(13.))
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text),
                         )
                         .child(
                             div()
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.accent_ink)
+                                .text_color(theme.text)
                                 .child("选择本地文件夹…"),
                         ),
                 )
@@ -2781,7 +2762,7 @@ fn render_projects_body(
                                 .min_w(px(0.))
                                 .h(px(28.))
                                 .px(px(8.))
-                                .rounded(theme.r_sm)
+                                .rounded(theme.r_control)
                                 .bg(theme.panel)
                                 .border_1()
                                 .border_color(theme.line)
@@ -2799,10 +2780,10 @@ fn render_projects_body(
                                 .id("btn-add-local-workspace")
                                 .h(px(28.))
                                 .px(px(10.))
-                                .rounded(theme.r_sm)
-                                .bg(if has_path { theme.brand } else { theme.raised })
+                                .rounded(theme.r_control)
+                                .bg(if has_path { theme.ink } else { theme.raised })
                                 .border_1()
-                                .border_color(if has_path { theme.brand } else { theme.line })
+                                .border_color(if has_path { theme.ink } else { theme.line })
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2819,7 +2800,7 @@ fn render_projects_body(
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if has_path {
-                                            theme.brand_fg
+                                            theme.ink_fg
                                         } else {
                                             theme.text_ghost
                                         })
@@ -2832,6 +2813,7 @@ fn render_projects_body(
         .child(
             div()
                 .px(px(8.))
+                .font_features(theme.tabular_nums())
                 .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text_faint)
@@ -2853,12 +2835,12 @@ fn render_projects_body(
                 .id(SharedString::from(format!("project-card-{}", ws.id)))
                 .px(px(10.))
                 .py(px(9.))
-                .rounded(theme.r_lg)
+                .rounded(theme.r_shell)
                 .cursor_pointer()
                 .bg(if is_active { theme.active } else { theme.raised })
                 .border_1()
                 .border_color(if is_active {
-                    theme.brand.opacity(0.5)
+                    theme.line_strong
                 } else {
                     theme.line
                 })
@@ -2879,11 +2861,17 @@ fn render_projects_body(
                             div()
                                 .w(px(20.))
                                 .h(px(20.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_chip)
                                 .bg(if is_active {
-                                    theme.brand
+                                    theme.ink
                                 } else {
-                                    theme.accent_soft
+                                    theme.inset
+                                })
+                                .border_1()
+                                .border_color(if is_active {
+                                    theme.ink
+                                } else {
+                                    theme.line
                                 })
                                 .flex()
                                 .items_center()
@@ -2894,9 +2882,9 @@ fn render_projects_body(
                                         .text_size(px(10.))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(if is_active {
-                                            theme.brand_fg
+                                            theme.ink_fg
                                         } else {
-                                            theme.accent_ink
+                                            theme.text_muted
                                         })
                                         .child(ws.short_badge.clone()),
                                 ),
@@ -2916,7 +2904,7 @@ fn render_projects_body(
                                 .id(SharedString::from(format!("btn-project-new-{}", ws.id)))
                                 .px(px(7.))
                                 .h(px(22.))
-                                .rounded(theme.r_sm)
+                                .rounded(theme.r_control)
                                 .bg(theme.panel)
                                 .border_1()
                                 .border_color(theme.line)
@@ -2960,9 +2948,10 @@ fn render_projects_body(
                         .justify_between()
                         .child(
                             div()
+                                .font_features(theme.tabular_nums())
                                 .text_size(px(theme.typo.caption_size))
                                 .text_color(if is_active {
-                                    theme.accent_ink
+                                    theme.text_muted
                                 } else {
                                     theme.text_faint
                                 })
@@ -2986,15 +2975,15 @@ fn render_projects_body(
                                         )))
                                         .px(px(6.))
                                         .h(px(19.))
-                                        .rounded(theme.r_xs)
+                                        .rounded(theme.r_chip)
                                         .bg(if is_shared {
-                                            theme.good.opacity(0.16)
+                                            theme.active
                                         } else {
                                             theme.inset
                                         })
                                         .border_1()
                                         .border_color(if is_shared {
-                                            theme.good.opacity(0.42)
+                                            theme.line_strong
                                         } else {
                                             theme.line
                                         })
@@ -3019,7 +3008,7 @@ fn render_projects_body(
                                                 .text_size(px(9.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(if is_shared {
-                                                    theme.good_ink
+                                                    theme.text
                                                 } else {
                                                     theme.text_faint
                                                 })
@@ -3048,27 +3037,28 @@ fn render_projects_body(
                         .when(ws.is_unity_project, |col| {
                             let ws_id_forbid = ws.id.clone();
                             let already_forbid = ws.worktree_policy == WorktreePolicy::Forbid;
+                            let warn_sig = theme.signal(SignalPriority::Pending);
                             col.child(
                                 div()
                                     .id(SharedString::from(format!("unity-hint-{}", ws.id)))
-                                    .px(px(7.))
-                                    .py(px(4.))
-                                    .rounded(theme.r_xs)
-                                    .bg(theme.caution.opacity(0.14))
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .rounded(theme.r_control)
+                                    .bg(warn_sig.bg)
                                     .border_1()
-                                    .border_color(theme.caution.opacity(0.45))
+                                    .border_color(warn_sig.border)
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(5.))
+                                    .gap(px(6.))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
-                                            .text_size(px(10.))
+                                            .text_size(px(theme.typo.ui_sm_size))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.caution_ink)
+                                            .text_color(warn_sig.ink)
                                             .child("检测到 Unity 工程，建议禁用 Worktree"),
                                     )
                                     .when(!already_forbid, |banner| {
@@ -3078,12 +3068,10 @@ fn render_projects_body(
                                                     "btn-unity-forbid-{}",
                                                     ws.id
                                                 )))
-                                                .px(px(5.))
-                                                .h(px(17.))
-                                                .rounded(theme.r_xs)
-                                                .bg(theme.caution.opacity(0.24))
-                                                .border_1()
-                                                .border_color(theme.caution.opacity(0.6))
+                                                .px(px(6.))
+                                                .h(px(20.))
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.ink)
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
@@ -3102,9 +3090,9 @@ fn render_projects_body(
                                                 }))
                                                 .child(
                                                     div()
-                                                        .text_size(px(9.5))
+                                                        .text_size(px(10.))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(theme.caution_ink)
+                                                        .text_color(theme.ink_fg)
                                                         .child("一键禁用"),
                                                 ),
                                         )
@@ -3136,20 +3124,14 @@ fn render_projects_body(
                                             let ws_id_policy = ws.id.clone();
                                             let (bg, border, fg) = if selected {
                                                 match policy {
-                                                    WorktreePolicy::Forbid => (
-                                                        theme.bad.opacity(0.16),
-                                                        theme.bad.opacity(0.45),
-                                                        theme.bad,
-                                                    ),
-                                                    WorktreePolicy::Prefer => (
-                                                        theme.good.opacity(0.16),
-                                                        theme.good.opacity(0.42),
-                                                        theme.good_ink,
-                                                    ),
-                                                    WorktreePolicy::Allow => (
-                                                        theme.accent_soft,
-                                                        theme.brand.opacity(0.42),
-                                                        theme.accent_ink,
+                                                    WorktreePolicy::Forbid => {
+                                                        let err = theme.signal(SignalPriority::Error);
+                                                        (err.bg, err.border, err.ink)
+                                                    }
+                                                    WorktreePolicy::Prefer | WorktreePolicy::Allow => (
+                                                        theme.active,
+                                                        theme.line_strong,
+                                                        theme.text,
                                                     ),
                                                 }
                                             } else {
@@ -3163,7 +3145,7 @@ fn render_projects_body(
                                                 )))
                                                 .px(px(5.))
                                                 .h(px(18.))
-                                                .rounded(theme.r_xs)
+                                                .rounded(theme.r_chip)
                                                 .bg(bg)
                                                 .border_1()
                                                 .border_color(border)
@@ -3204,7 +3186,7 @@ fn neutral_count_pill(theme: &GpuiTheme, count: usize) -> impl IntoElement {
     div()
         .px(px(6.))
         .h(px(18.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_chip)
         .border_1()
         .border_color(theme.line)
         .flex()
@@ -3213,6 +3195,7 @@ fn neutral_count_pill(theme: &GpuiTheme, count: usize) -> impl IntoElement {
         .flex_shrink_0()
         .child(
             div()
+                .font_features(theme.tabular_nums())
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child(count.to_string()),
@@ -3221,31 +3204,20 @@ fn neutral_count_pill(theme: &GpuiTheme, count: usize) -> impl IntoElement {
 
 fn inbox_count_pill(theme: &GpuiTheme, count: usize, emphasized: bool) -> impl IntoElement {
     let has_items = count > 0;
-    let bg = if has_items && emphasized {
-        theme.brand
+    let pending_sig = theme.signal(SignalPriority::Pending);
+    let (bg, fg, border) = if has_items && emphasized {
+        (theme.ink, theme.ink_fg, theme.ink)
     } else if has_items {
-        theme.accent_soft
+        (pending_sig.bg, pending_sig.ink, pending_sig.border)
     } else {
-        theme.inset
-    };
-    let fg = if has_items && emphasized {
-        theme.brand_fg
-    } else if has_items {
-        theme.accent_ink
-    } else {
-        theme.text_faint
-    };
-    let border = if has_items {
-        theme.brand.opacity(0.4)
-    } else {
-        theme.line
+        (theme.inset, theme.text_faint, theme.line)
     };
 
     div()
         .px(px(6.))
         .min_w(px(20.))
         .h(px(18.))
-        .rounded(theme.r_sm)
+        .rounded(theme.r_chip)
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -3255,6 +3227,7 @@ fn inbox_count_pill(theme: &GpuiTheme, count: usize, emphasized: bool) -> impl I
         .flex_shrink_0()
         .child(
             div()
+                .font_features(theme.tabular_nums())
                 .text_size(px(theme.typo.caption_size))
                 .font_weight(if has_items {
                     gpui::FontWeight::SEMIBOLD
@@ -3275,7 +3248,7 @@ fn nav_capsule_item(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let fg = if selected {
-        theme.accent_ink
+        theme.text
     } else {
         theme.text_muted
     };
@@ -3283,15 +3256,21 @@ fn nav_capsule_item(
     div()
         .id(id)
         .flex_1()
-        .h(px(36.))
-        .rounded(theme.r_lg)
+        .h(px(34.))
+        .rounded(theme.r_control)
         .cursor_pointer()
+        .border_1()
+        .border_color(if selected {
+            theme.line_strong
+        } else {
+            theme.panel.opacity(0.0)
+        })
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .gap(px(6.))
-        .when(selected, |el| el.bg(theme.accent_soft))
+        .when(selected, |el| el.bg(theme.panel))
         .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.set_sidebar_nav(section, cx);

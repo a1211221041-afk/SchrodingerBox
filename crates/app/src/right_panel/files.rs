@@ -22,12 +22,13 @@ use gpui_kit_assets::IconName;
 use workbench_core::model::{
     DraftAnnotation, FilePreviewContent, FilePreviewDocument, FileTreeNodeKind,
     REMOTE_FILE_BROWSE_BLOCKED_MESSAGE, ThreadSummary, TranscriptItem, WorkspaceDirListing,
-    format_file_size_label, is_markdown_path,
+    format_file_size_label,
 };
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 use crate::thread::annotations::AnnotatableSelection;
+use workbench_core::theme::SignalPriority;
 
 const LAZY_PLACEHOLDER_PREFIX: &str = "__wb_lazy__:";
 const EMPTY_PLACEHOLDER_PREFIX: &str = "__wb_empty__:";
@@ -447,7 +448,7 @@ pub fn render_files_tab(
                 .w_full()
                 .px(px(10.))
                 .py(px(7.))
-                .rounded(theme.r_md)
+                .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(theme.line)
@@ -470,7 +471,7 @@ pub fn render_files_tab(
                                 .path(IconName::Folder.path())
                                 .size(px(13.))
                                 .flex_shrink_0()
-                                .text_color(theme.accent_ink),
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
@@ -486,7 +487,7 @@ pub fn render_files_tab(
                             div()
                                 .px(px(5.))
                                 .h(px(16.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_chip)
                                 .bg(theme.raised)
                                 .border_1()
                                 .border_color(theme.line)
@@ -514,7 +515,7 @@ pub fn render_files_tab(
                                     .id("btn-files-toggle-tree")
                                     .h(px(22.))
                                     .px(px(7.))
-                                    .rounded(theme.r_xs)
+                                    .rounded(theme.r_control)
                                     .bg(theme.panel)
                                     .border_1()
                                     .border_color(theme.line)
@@ -542,7 +543,7 @@ pub fn render_files_tab(
                                 .id("btn-files-refresh-tree")
                                 .w(px(22.))
                                 .h(px(22.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_control)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
                                 .flex()
@@ -568,7 +569,7 @@ pub fn render_files_tab(
                     .w_full()
                     .when(has_preview_area, |el| el.h(px(220.)).flex_shrink_0())
                     .when(!has_preview_area, |el| el.flex_1().min_h(px(160.)))
-                    .rounded(theme.r_lg)
+                    .rounded(theme.r_shell)
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.line)
@@ -579,7 +580,7 @@ pub fn render_files_tab(
                         div()
                             .p(px(12.))
                             .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.bad)
+                            .text_color(theme.signal(SignalPriority::Error).ink)
                             .child(err.clone())
                             .into_any_element()
                     } else if is_root_loading && !props.files.loaded_dirs.contains_key("") {
@@ -622,10 +623,6 @@ pub fn render_files_tab(
                                     };
                                     let icon_color = if is_placeholder {
                                         tree_theme.text_ghost
-                                    } else if is_folder {
-                                        tree_theme.caution_ink
-                                    } else if is_markdown_path(&id_str) {
-                                        tree_theme.accent_ink
                                     } else {
                                         tree_theme.text_muted
                                     };
@@ -641,9 +638,9 @@ pub fn render_files_tab(
                                         .h(px(26.))
                                         .px(px(6.))
                                         .pl(indent)
-                                        .rounded(tree_theme.r_sm)
+                                        .rounded(tree_theme.r_control)
                                         .when(is_active_file, |item| {
-                                            item.bg(tree_theme.accent_soft)
+                                            item.bg(tree_theme.active)
                                         })
                                         .when(!is_folder && !is_placeholder, |item| {
                                             item.cursor_pointer().on_click(move |_, _, cx| {
@@ -783,6 +780,7 @@ pub fn render_files_tab(
                                     div()
                                         .text_size(px(10.))
                                         .text_color(theme.text_faint)
+                                        .font_features(theme.tabular_nums())
                                         .flex_shrink_0()
                                         .child(notes.join(" · ")),
                                 )
@@ -826,7 +824,7 @@ fn render_file_preview_pane(
         .w_full()
         .flex_1()
         .min_h(px(0.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
@@ -874,15 +872,17 @@ fn render_file_preview_pane(
                                         div()
                                             .px(px(5.))
                                             .h(px(15.))
-                                            .rounded(theme.r_xs)
-                                            .bg(theme.accent_soft)
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.inset)
+                                            .border_1()
+                                            .border_color(theme.line)
                                             .flex()
                                             .items_center()
                                             .child(
                                                 div()
                                                     .text_size(px(9.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.accent_ink)
+                                                    .text_color(theme.text_muted)
                                                     .child(label),
                                             ),
                                     )
@@ -893,6 +893,7 @@ fn render_file_preview_pane(
                                             .font(theme.fonts.mono_font.clone())
                                             .text_size(px(10.))
                                             .text_color(theme.text_faint)
+                                            .font_features(theme.tabular_nums())
                                             .child(sz),
                                     )
                                 })
@@ -919,12 +920,12 @@ fn render_file_preview_pane(
                                     .id("btn-preview-mention-path")
                                     .h(px(22.))
                                     .px(px(7.))
-                                    .rounded(theme.r_xs)
-                                    .bg(theme.accent_soft)
+                                    .rounded(theme.r_control)
+                                    .bg(theme.panel)
                                     .border_1()
-                                    .border_color(theme.brand.opacity(0.35))
+                                    .border_color(theme.line_strong)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.brand.opacity(0.22)))
+                                    .hover(|s| s.bg(theme.hover))
                                     .flex()
                                     .items_center()
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -938,7 +939,7 @@ fn render_file_preview_pane(
                                         div()
                                             .text_size(px(10.))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.accent_ink)
+                                            .text_color(theme.text)
                                             .child("@ 引用"),
                                     ),
                             )
@@ -948,7 +949,7 @@ fn render_file_preview_pane(
                                 .id("btn-close-file-preview")
                                 .w(px(22.))
                                 .h(px(22.))
-                                .rounded(theme.r_xs)
+                                .rounded(theme.r_control)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
                                 .flex()
@@ -968,15 +969,17 @@ fn render_file_preview_pane(
         )
         // Truncation banner when file exceeds safe 512 KiB preview limit
         .when(is_truncated, |pane| {
+            let sig = theme.signal(SignalPriority::Pending);
             pane.child(
                 div()
                     .px(px(10.))
                     .py(px(5.))
-                    .bg(theme.caution.opacity(0.14))
+                    .bg(sig.bg)
                     .border_b_1()
-                    .border_color(theme.caution.opacity(0.35))
+                    .border_color(sig.border)
                     .text_size(px(10.5))
-                    .text_color(theme.caution_ink)
+                    .text_color(sig.ink)
+                    .font_features(theme.tabular_nums())
                     .flex_shrink_0()
                     .child("文件超过 512 KiB 上限，仅只读预览前 512 KiB（已安全截断）"),
             )
@@ -991,14 +994,15 @@ fn render_file_preview_pane(
                 .p(px(12.))
                 .overflow_y_scroll()
                 .child(if let Some(ref err) = files.preview_error {
+                    let err_sig = theme.signal(SignalPriority::Error);
                     div()
                         .p(px(10.))
-                        .rounded(theme.r_md)
-                        .bg(theme.bad.opacity(0.10))
+                        .rounded(theme.r_control)
+                        .bg(err_sig.bg)
                         .border_1()
-                        .border_color(theme.bad.opacity(0.35))
+                        .border_color(err_sig.border)
                         .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.bad)
+                        .text_color(err_sig.ink)
                         .child(err.clone())
                         .into_any_element()
                 } else if files.preview_loading_path.is_some() && files.preview.is_none() {
@@ -1013,7 +1017,7 @@ fn render_file_preview_pane(
                         FilePreviewContent::Binary { reason } => div()
                             .w_full()
                             .p(px(14.))
-                            .rounded(theme.r_md)
+                            .rounded(theme.r_control)
                             .bg(theme.inset)
                             .border_1()
                             .border_color(theme.line)
@@ -1088,14 +1092,15 @@ fn render_remote_blocked_state(
     theme: &GpuiTheme,
     remote_host_label: Option<&str>,
 ) -> impl IntoElement {
+    let warn_sig = theme.signal(SignalPriority::Pending);
     div()
         .id("right-files-remote-blocked")
         .w_full()
         .p(px(16.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.inset)
         .border_1()
-        .border_color(theme.caution.opacity(0.45))
+        .border_color(warn_sig.border)
         .flex()
         .flex_col()
         .items_center()
@@ -1104,7 +1109,7 @@ fn render_remote_blocked_state(
             svg()
                 .path(IconName::ShieldAlert.path())
                 .size(px(20.))
-                .text_color(theme.caution_ink),
+                .text_color(warn_sig.ink),
         )
         .child(
             div()
@@ -1131,7 +1136,7 @@ fn render_no_workspace_state(theme: &GpuiTheme) -> impl IntoElement {
         .id("right-files-no-workspace")
         .w_full()
         .p(px(18.))
-        .rounded(theme.r_lg)
+        .rounded(theme.r_shell)
         .bg(theme.inset)
         .border_1()
         .border_color(theme.line)

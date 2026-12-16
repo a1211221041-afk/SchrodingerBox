@@ -1,6 +1,7 @@
 //! GPUI visual tokens derived from `workbench_core::theme` (`shadcn/ui` Zinc Dark & Light).
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use gpui::{
     App, BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global,
@@ -9,11 +10,28 @@ use gpui::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use workbench_core::theme::{
-    ColorPalette, MONO_FONT_STACK, RadiusScale, ThemeMode, ToolCategory, TypographyScale,
-    UI_FONT_STACK,
+    ArchitecturalRadii, ColorPalette, MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory,
+    TypographyScale, UI_FONT_STACK,
 };
 
 pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
+
+/// DirectWrite OpenType `tnum` (tabular lining figures) feature set preventing horizontal jitter
+/// on live counters, elapsed timers, context percentages, memory metrics, and diff stats (`V4-05`).
+pub fn tabular_nums_features() -> FontFeatures {
+    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
+        LazyLock::new(|| Arc::new(vec![("tnum".into(), 1)]));
+    FontFeatures(TNUM.clone())
+}
+
+/// Resolved `(dot/accent, accessible_ink, soft_bg, border)` colors for one [`SignalPriority`].
+#[derive(Debug, Clone, Copy)]
+pub struct SignalColors {
+    pub dot: Hsla,
+    pub ink: Hsla,
+    pub bg: Hsla,
+    pub border: Hsla,
+}
 
 /// Resolved font family names and fallback stacks queried from DirectWrite at startup.
 #[derive(Debug, Clone)]
@@ -96,6 +114,7 @@ pub struct GpuiTheme {
     pub accent_fg: Hsla,
 
     pub brand: Hsla,
+    #[allow(dead_code)]
     pub brand_fg: Hsla,
     pub accent_soft: Hsla,
     pub accent_ink: Hsla,
@@ -103,41 +122,50 @@ pub struct GpuiTheme {
     pub good: Hsla,
     pub good_ink: Hsla,
     pub caution: Hsla,
+    #[allow(dead_code)]
     pub caution_ink: Hsla,
     pub bad: Hsla,
     #[allow(dead_code)]
     pub bad_ink: Hsla,
 
     pub signal_running: Hsla,
-    #[allow(dead_code)]
     pub signal_running_ink: Hsla,
-    #[allow(dead_code)]
     pub signal_pending: Hsla,
-    #[allow(dead_code)]
     pub signal_pending_ink: Hsla,
-    #[allow(dead_code)]
     pub signal_error: Hsla,
-    #[allow(dead_code)]
     pub signal_error_ink: Hsla,
-    #[allow(dead_code)]
     pub signal_success: Hsla,
-    #[allow(dead_code)]
     pub signal_success_ink: Hsla,
-    #[allow(dead_code)]
     pub signal_idle: Hsla,
-    #[allow(dead_code)]
     pub signal_idle_ink: Hsla,
 
+    /// Architectural precision radii (`12 / 10 / 6 / 4 DIP`, `V4-05`).
+    pub r_shell: Pixels,
+    pub r_dock: Pixels,
+    pub r_control: Pixels,
+    pub r_chip: Pixels,
+
+    #[allow(dead_code)]
     pub r_xs: Pixels,
+    #[allow(dead_code)]
     pub r_sm: Pixels,
     pub r_md: Pixels,
     pub r_lg: Pixels,
+    #[allow(dead_code)]
     pub r_xl: Pixels,
+    #[allow(dead_code)]
     pub r_2xl: Pixels,
 
+    #[allow(dead_code)]
     pub sh_xs: Vec<BoxShadow>,
+    #[allow(dead_code)]
     pub sh_sm: Vec<BoxShadow>,
+    #[allow(dead_code)]
     pub sh_md: Vec<BoxShadow>,
+    /// Restrained drop shadow (+ Dark mode top 1px `white 7%` inner bevel) for floating popovers/menus.
+    pub sh_floating: Vec<BoxShadow>,
+    /// Restrained drop shadow (+ Dark mode top 1px `white 7%` inner bevel) for composer dock & modals.
+    pub sh_dock: Vec<BoxShadow>,
 
     pub typo: TypographyScale,
     pub fonts: FontConfig,
@@ -148,58 +176,43 @@ impl Global for GpuiTheme {}
 impl GpuiTheme {
     pub fn new(mode: ThemeMode, fonts: FontConfig) -> Self {
         let p = ColorPalette::for_mode(mode);
-        let r = RadiusScale::ORYN_GPUI_FALLBACK;
+        let r = ArchitecturalRadii::DEFAULT;
         let floating = Hsla::from(rgb(p.floating_surface(mode)));
         let black = Hsla::from(rgb(0x000000));
+        let white = Hsla::from(rgb(0xffffff));
 
-        let (sh_xs, sh_sm, sh_md) = match mode {
-            ThemeMode::Light => (
-                vec![BoxShadow {
-                    color: black.opacity(0.05),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }],
-                vec![BoxShadow {
-                    color: black.opacity(0.05),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }],
-                vec![BoxShadow {
-                    color: black.opacity(0.08),
+        // Hierarchy noise reduction (`V4-05`): primary sheets & cards use 1px hairline borders
+        // (`sh_xs` / `sh_sm` cleared); only floating layers/popovers/composer keep restrained shadows
+        // plus a crisp top 1px `white 7%` inner highlight bevel in Dark mode.
+        let sh_floating = match mode {
+            ThemeMode::Light => vec![BoxShadow {
+                color: black.opacity(0.08),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(12.),
+                spread_radius: px(-2.),
+                inset: false,
+            }],
+            ThemeMode::Dark => vec![
+                BoxShadow {
+                    color: black.opacity(0.36),
                     offset: point(px(0.), px(6.)),
-                    blur_radius: px(18.),
+                    blur_radius: px(14.),
                     spread_radius: px(-2.),
                     inset: false,
-                }],
-            ),
-            ThemeMode::Dark => (
-                vec![BoxShadow {
-                    color: black.opacity(0.24),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(3.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }],
-                vec![BoxShadow {
-                    color: black.opacity(0.32),
+                },
+                BoxShadow {
+                    color: white.opacity(0.07),
                     offset: point(px(0.), px(2.)),
-                    blur_radius: px(8.),
+                    blur_radius: px(0.),
                     spread_radius: px(0.),
-                    inset: false,
-                }],
-                vec![BoxShadow {
-                    color: black.opacity(0.46),
-                    offset: point(px(0.), px(8.)),
-                    blur_radius: px(22.),
-                    spread_radius: px(-2.),
-                    inset: false,
-                }],
-            ),
+                    inset: true,
+                },
+            ],
         };
+        let sh_dock = sh_floating.clone();
+        let sh_md = sh_floating.clone();
+        let sh_xs = Vec::new();
+        let sh_sm = Vec::new();
 
         Self {
             mode,
@@ -241,17 +254,68 @@ impl GpuiTheme {
             signal_success_ink: Hsla::from(rgb(p.signal_success_ink)),
             signal_idle: Hsla::from(rgb(p.signal_idle)),
             signal_idle_ink: Hsla::from(rgb(p.signal_idle_ink)),
-            r_xs: px(r.xs),
-            r_sm: px(r.sm),
-            r_md: px(r.md),
-            r_lg: px(r.lg),
-            r_xl: px(r.xl),
-            r_2xl: px(r.xxl),
+            r_shell: px(r.shell),
+            r_dock: px(r.dock),
+            r_control: px(r.control),
+            r_chip: px(r.chip),
+            r_xs: px(r.chip),
+            r_sm: px(r.control),
+            r_md: px(r.control),
+            r_lg: px(r.shell),
+            r_xl: px(r.shell),
+            r_2xl: px(r.shell),
             sh_xs,
             sh_sm,
             sh_md,
+            sh_floating,
+            sh_dock,
             typo: TypographyScale::DEFAULT,
             fonts,
+        }
+    }
+
+    /// DirectWrite `tnum` OpenType feature set for numeric stability (`V4-05`).
+    pub fn tabular_nums(&self) -> FontFeatures {
+        tabular_nums_features()
+    }
+
+    /// Maps a 5-level [`SignalPriority`] to consistent `(dot, ink, bg, border)` tokens (`V4-06`).
+    pub fn signal(&self, priority: SignalPriority) -> SignalColors {
+        let (soft_alpha, border_alpha) = match self.mode {
+            ThemeMode::Light => (0.12, 0.42),
+            ThemeMode::Dark => (0.16, 0.48),
+        };
+        match priority {
+            SignalPriority::Error => SignalColors {
+                dot: self.signal_error,
+                ink: self.signal_error_ink,
+                bg: self.signal_error.opacity(soft_alpha),
+                border: self.signal_error.opacity(border_alpha),
+            },
+            SignalPriority::Pending => SignalColors {
+                dot: self.signal_pending,
+                ink: self.signal_pending_ink,
+                bg: self.signal_pending.opacity(soft_alpha),
+                border: self.signal_pending.opacity(border_alpha),
+            },
+            SignalPriority::Running => SignalColors {
+                dot: self.signal_running,
+                ink: self.signal_running_ink,
+                bg: self.signal_running.opacity(soft_alpha),
+                border: self.signal_running.opacity(border_alpha),
+            },
+            SignalPriority::Success => SignalColors {
+                dot: self.signal_success,
+                ink: self.signal_success_ink,
+                bg: self.signal_success.opacity(soft_alpha),
+                border: self.signal_success.opacity(border_alpha),
+            },
+            SignalPriority::Idle => SignalColors {
+                dot: self.signal_idle,
+                ink: self.text_muted,
+                bg: self.inset,
+                border: self.line,
+            },
         }
     }
 
@@ -268,33 +332,24 @@ impl GpuiTheme {
     }
 
     /// Semantic `(background, border, foreground)` capsule colors for `agy` ACP execution modes (`V3-09`).
+    /// Keeps routine modes neutral grayscale (`V4-06`), reserving amber warning only for `auto`.
     pub fn agy_mode_badge_colors(&self, mode_id: &str, open: bool) -> (Hsla, Hsla, Hsla) {
         let normalized = mode_id.trim().to_ascii_lowercase();
         let (soft_alpha, border_alpha) = match self.mode {
             ThemeMode::Light => (0.14, 0.45),
-            ThemeMode::Dark => (0.20, 0.52),
+            ThemeMode::Dark => (0.18, 0.50),
         };
         match normalized.as_str() {
             "auto" => (
-                self.caution
+                self.signal_pending
                     .opacity(if open { soft_alpha + 0.06 } else { soft_alpha }),
-                self.caution.opacity(if open { 0.72 } else { border_alpha }),
-                self.caution_ink,
-            ),
-            "accept-edits" | "accept_edits" | "acceptedits" => (
-                self.good
-                    .opacity(if open { soft_alpha + 0.06 } else { soft_alpha }),
-                self.good.opacity(if open { 0.68 } else { border_alpha }),
-                self.good_ink,
-            ),
-            "plan" => (
-                self.accent_soft,
-                self.brand.opacity(if open { 0.68 } else { 0.42 }),
-                self.accent_ink,
+                self.signal_pending
+                    .opacity(if open { 0.72 } else { border_alpha }),
+                self.signal_pending_ink,
             ),
             _ => {
                 if open {
-                    (self.accent_soft, self.brand.opacity(0.55), self.accent_ink)
+                    (self.active, self.line_strong, self.text)
                 } else {
                     (self.inset, self.line, self.text_muted)
                 }
@@ -621,19 +676,25 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
         comp.colors.scrollbar_thumb_hover = synced_theme.text_faint.opacity(0.75);
 
         comp.colors.danger = synced_theme.bad;
-        comp.colors.danger_foreground = synced_theme.ink_fg;
+        comp.colors.danger_foreground =
+            Hsla::from(rgb(synced_theme.palette.on_signal_fg(synced_theme.palette.bad)));
         comp.colors.success = synced_theme.good;
-        comp.colors.success_foreground = synced_theme.ink_fg;
+        comp.colors.success_foreground =
+            Hsla::from(rgb(synced_theme.palette.on_signal_fg(synced_theme.palette.good)));
         comp.colors.warning = synced_theme.caution;
-        comp.colors.warning_foreground = synced_theme.ink_fg;
+        comp.colors.warning_foreground = Hsla::from(rgb(synced_theme
+            .palette
+            .on_signal_fg(synced_theme.palette.caution)));
         comp.colors.info = synced_theme.signal_running;
-        comp.colors.info_foreground = synced_theme.brand_fg;
+        comp.colors.info_foreground = Hsla::from(rgb(synced_theme
+            .palette
+            .on_signal_fg(synced_theme.palette.signal_running)));
 
         comp.font_family = synced_theme.fonts.ui_font.family.clone();
         comp.mono_font_family = synced_theme.fonts.mono_font.family.clone();
         comp.mono_font_size = px(synced_theme.typo.code_size);
-        comp.radius = synced_theme.r_md;
-        comp.radius_lg = synced_theme.r_lg;
+        comp.radius = synced_theme.r_control;
+        comp.radius_lg = synced_theme.r_shell;
         comp.highlight_theme = highlight_theme;
     });
 }
@@ -735,5 +796,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn v4_05_and_v4_06_theme_radii_bevel_tnum_signals_and_component_fg_contrast() {
+        use workbench_core::theme::contrast_ratio;
+
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+
+        let dark = GpuiTheme::new(ThemeMode::Dark, fonts.clone());
+        let light = GpuiTheme::new(ThemeMode::Light, fonts);
+
+        // 1. Architectural radius ladder 12 / 10 / 6 / 4 DIP
+        for theme in [&dark, &light] {
+            assert_eq!(theme.r_shell, px(12.0));
+            assert_eq!(theme.r_dock, px(10.0));
+            assert_eq!(theme.r_control, px(6.0));
+            assert_eq!(theme.r_chip, px(4.0));
+            assert!(theme.sh_xs.is_empty());
+            assert!(theme.sh_sm.is_empty());
+            assert_eq!(
+                theme.tabular_nums().tag_value_list(),
+                &[("tnum".to_string(), 1u32)]
+            );
+            assert_eq!(
+                theme.signal(SignalPriority::Error).dot,
+                theme.signal_error
+            );
+            assert_eq!(
+                theme.signal(SignalPriority::Pending).dot,
+                theme.signal_pending
+            );
+            assert_eq!(
+                theme.signal(SignalPriority::Running).dot,
+                theme.signal_running
+            );
+            assert_eq!(
+                theme.signal(SignalPriority::Success).dot,
+                theme.signal_success
+            );
+            assert_eq!(theme.signal(SignalPriority::Idle).dot, theme.signal_idle);
+        }
+
+        // 2. Dark floating & dock containers carry 1px top white 6-8% inset highlight; light does not.
+        assert!(dark.sh_dock.iter().any(|s| s.inset && (s.color.a - 0.07).abs() < 0.015));
+        assert!(dark.sh_floating.iter().any(|s| s.inset && (s.color.a - 0.07).abs() < 0.015));
+        assert!(light.sh_dock.iter().all(|s| !s.inset));
+        assert!(light.sh_floating.iter().all(|s| !s.inset));
+
+        // 3. gpui_component semantic foregrounds meet WCAG AA (>= 4.5:1) in both Light & Dark.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let p = ColorPalette::for_mode(mode);
+            assert!(contrast_ratio(p.on_signal_fg(p.bad), p.bad) >= 4.5);
+            assert!(contrast_ratio(p.on_signal_fg(p.good), p.good) >= 4.5);
+            assert!(contrast_ratio(p.on_signal_fg(p.caution), p.caution) >= 4.5);
+            assert!(contrast_ratio(p.on_signal_fg(p.signal_running), p.signal_running) >= 4.5);
+        }
     }
 }
