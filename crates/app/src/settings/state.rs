@@ -1020,5 +1020,69 @@ mod tests {
         assert!(explicit_plan.close_settings_window);
         assert!(!explicit_plan.update_tray_hidden);
         assert!(explicit_plan.quit_app);
+
+        // 5. Unknown closed window id is a pure no-op.
+        let unknown_plan = plan_dual_window_close(main_id, settings_id, 999, true, false);
+        assert_eq!(unknown_plan.target, DualWindowCloseTarget::Unknown);
+        assert!(!unknown_plan.flush_main_draft);
+        assert!(!unknown_plan.close_settings_window);
+        assert!(!unknown_plan.update_tray_hidden);
+        assert!(!unknown_plan.quit_app);
+
+        // 6. Main window closed without any open settings window does not request settings close.
+        let main_only_plan = plan_dual_window_close(main_id, None, 100, true, false);
+        assert_eq!(main_only_plan.target, DualWindowCloseTarget::MainWindow);
+        assert!(main_only_plan.flush_main_draft);
+        assert!(!main_only_plan.close_settings_window);
+        assert!(main_only_plan.update_tray_hidden);
+    }
+
+    #[test]
+    fn plan_settings_open_directly_covers_spawn_coalesce_and_focus_transitions() {
+        let mut opening = false;
+        let mut last_section = SettingsSection::Appearance;
+
+        assert_eq!(
+            plan_settings_open(
+                false,
+                &mut opening,
+                &mut last_section,
+                Some(SettingsSection::Workspaces)
+            ),
+            SettingsOpenAction::SpawnWindow(SettingsSection::Workspaces)
+        );
+        assert!(opening);
+        assert_eq!(last_section, SettingsSection::Workspaces);
+
+        // Rapid calls while opening coalesce and update `last_section` without spawning again.
+        for section in [
+            SettingsSection::Peers,
+            SettingsSection::Engines,
+            SettingsSection::Monitor,
+        ] {
+            assert_eq!(
+                plan_settings_open(false, &mut opening, &mut last_section, Some(section)),
+                SettingsOpenAction::CoalescedInFlight(section)
+            );
+            assert!(opening);
+        }
+        assert_eq!(last_section, SettingsSection::Monitor);
+
+        // Once opened (`has_window == true`), `None` keeps `last_section`, `Some(...)` switches.
+        opening = false;
+        assert_eq!(
+            plan_settings_open(true, &mut opening, &mut last_section, None),
+            SettingsOpenAction::FocusAndSwitch(SettingsSection::Monitor)
+        );
+        assert_eq!(
+            plan_settings_open(
+                true,
+                &mut opening,
+                &mut last_section,
+                Some(SettingsSection::Background)
+            ),
+            SettingsOpenAction::FocusAndSwitch(SettingsSection::Background)
+        );
+        assert_eq!(last_section, SettingsSection::Background);
     }
 }

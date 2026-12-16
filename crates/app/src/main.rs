@@ -596,13 +596,10 @@ pub fn open_or_focus_settings(section: Option<SettingsSection>, cx: &mut App) {
         SettingsOpenAction::SpawnWindow(target) => target,
     };
 
-    let initial_snapshot = {
-        let active_shell = cx.global::<AppHostState>().active_shell.clone();
-        active_shell
-            .and_then(|weak| weak.upgrade())
-            .map(|shell| shell.read(cx).build_settings_snapshot(cx))
-            .unwrap_or_else(|| SettingsSnapshot::from_theme(current_theme_mode(cx)))
-    };
+    // Never synchronously call `active_shell.read(cx)` here: callers inside a `WorkbenchShell`
+    // listener already hold a lease on `WorkbenchShell` and would trigger `double_lease_panic`.
+    // Start with the lightweight global theme snapshot, then hydrate full store state after `await`.
+    let initial_snapshot = SettingsSnapshot::from_theme(current_theme_mode(cx));
 
     let options = build_settings_window_options(target_section.label(), cx);
     cx.spawn(async move |cx| {
@@ -669,15 +666,31 @@ pub fn open_or_focus_settings(section: Option<SettingsSection>, cx: &mut App) {
 }
 
 /// Convenience entry point opening or focusing the Settings window directly at `section`.
-#[allow(dead_code)]
 pub fn open_settings_section(section: SettingsSection, cx: &mut App) {
     open_or_focus_settings(Some(section), cx);
 }
 
-/// Executes an explicit full exit (from system tray 「彻底退出」 or in-window exit action),
-/// unconditionally flushing pending drafts, tearing down both windows, the tray icon,
-/// `CoreRuntime`, and all child processes (`M5-04`/`M5-05`/`V4-23`).
+/// Requests an explicit full exit (from system tray 「彻底退出」 or in-window exit action).
+///
+/// Defers cross-window draft flushing and window teardown via `cx.defer` so invoking this from
+/// inside an active entity listener (`WorkbenchShell::request_explicit_quit`) never triggers
+/// `double_lease_panic("update", "WorkbenchShell")`.
 pub fn request_explicit_app_exit(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        cx.quit();
+        return;
+    }
+    {
+        let host = cx.global_mut::<AppHostState>();
+        if host.explicit_exit_requested {
+            return;
+        }
+        host.explicit_exit_requested = true;
+    }
+    cx.defer(execute_explicit_app_exit);
+}
+
+fn execute_explicit_app_exit(cx: &mut App) {
     if !cx.has_global::<AppHostState>() {
         cx.quit();
         return;
@@ -1055,15 +1068,24 @@ fn main() {
                         let host = cx.global_mut::<AppHostState>();
                         let _ = host.tray.sync(true, true);
                     }
-                    if let Some(settings_handle) = settings_to_close {
+                    if plan.close_settings_window
+                        && let Some(settings_handle) = settings_to_close
+                    {
                         cx.defer(move |cx| {
                             let _ = settings_handle.update(cx, |_, window, _| {
                                 window.remove_window();
                             });
                         });
                     }
+                    if plan.quit_app {
+                        cx.set_quit_mode(QuitMode::LastWindowClosed);
+                        shutdown_host_resources(cx);
+                        cx.quit();
+                    }
                 }
-                _ => {}
+                DualWindowCloseTarget::SettingsWindow
+                | DualWindowCloseTarget::MainWindow
+                | DualWindowCloseTarget::Unknown => {}
             }
         })
         .detach();

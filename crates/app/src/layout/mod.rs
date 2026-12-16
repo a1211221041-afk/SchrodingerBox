@@ -905,7 +905,11 @@ impl WorkbenchShell {
     }
 
     /// Explicit full exit trigger (withdraws tray icon, shuts down `CoreRuntime`, quits app).
+    ///
+    /// Flushes any pending 250ms draft directly on `self` before deferring cross-window teardown so
+    /// invoking this from a `cx.listener` never triggers `double_lease_panic("update", "WorkbenchShell")`.
     pub fn request_explicit_quit(&mut self, cx: &mut Context<Self>) {
+        let _ = self.flush_pending_draft_sync();
         crate::request_explicit_app_exit(cx);
     }
 
@@ -927,13 +931,14 @@ impl WorkbenchShell {
         }
     }
 
-    #[allow(dead_code)]
     pub fn open_settings(
         &mut self,
         section: Option<crate::settings::SettingsSection>,
         cx: &mut Context<Self>,
     ) {
-        crate::open_or_focus_settings(section, cx);
+        cx.defer(move |cx| {
+            crate::open_or_focus_settings(section, cx);
+        });
     }
 
     #[allow(dead_code)]
@@ -942,7 +947,9 @@ impl WorkbenchShell {
         section: crate::settings::SettingsSection,
         cx: &mut Context<Self>,
     ) {
-        crate::open_settings_section(section, cx);
+        cx.defer(move |cx| {
+            crate::open_settings_section(section, cx);
+        });
     }
 
     #[allow(dead_code)]
