@@ -427,16 +427,8 @@ impl CoreWorker {
         else {
             return resp;
         };
-        let model_id = arguments
-            .get("model_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let thinking_level = arguments
-            .get("thinking_level")
-            .and_then(serde_json::Value::as_str)
-            .and_then(ThinkingLevel::from_code);
+        let (model_id, thinking_level) = parse_delegate_model_and_thinking(arguments)
+            .unwrap_or((None, None));
 
         let origin = SubmitOrigin::Delegation {
             request_id: delegation_id.clone(),

@@ -36,7 +36,8 @@ use crate::harness::{HarnessError, apply_sanitized_harness_env};
 use crate::model::{
     ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
     InteractionResolution, ModelOption, PendingInteractionKind, PendingInteractionRef,
-    QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    QuestionDetail, QuestionOption, ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus,
+    UnifiedDiffFile,
 };
 use crate::process::{ManagedProcessTree, ProcessJob, discover_pi_binary};
 use crate::theme::ToolCategory;
@@ -618,12 +619,40 @@ impl PiNativeModel {
     }
 }
 
-/// Splits a workbench model identifier (`provider/modelId` or bare `modelId`) into `(provider, modelId)`
-/// suitable for Pi's `set_model` RPC command.
+/// Resolves a workbench model identifier (`provider/modelId` or bare `modelId`) against Pi's live
+/// model catalog into `(provider, modelId)` suitable for Pi's `set_model` RPC command (`V3-04`).
+///
+/// Never guesses fallback providers (`anthropic`/`openai`/`google`/`default`):
+/// - When `catalog` is non-empty, `model_ref` MUST match an entry in `catalog` (either by
+///   `provider/id` or by bare `id`); otherwise returns `None`.
+/// - When `catalog` is empty, only explicit `provider/id` references with both segments non-empty
+///   are accepted; bare model IDs return `None`.
 pub fn split_pi_model_ref(model_ref: &str, catalog: &[PiNativeModel]) -> Option<(String, String)> {
     let trimmed = model_ref.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if !catalog.is_empty() {
+        if let Some((provider, id)) = trimmed.split_once('/') {
+            let p = provider.trim();
+            let mid = id.trim();
+            if p.is_empty() || mid.is_empty() {
+                return None;
+            }
+            return catalog
+                .iter()
+                .find(|m| {
+                    (m.provider.eq_ignore_ascii_case(p) && m.id.eq_ignore_ascii_case(mid))
+                        || m.model_ref().eq_ignore_ascii_case(trimmed)
+                })
+                .map(|found| (found.provider.clone(), found.id.clone()));
+        }
+        return catalog
+            .iter()
+            .find(|m| {
+                m.id.eq_ignore_ascii_case(trimmed) || m.model_ref().eq_ignore_ascii_case(trimmed)
+            })
+            .map(|found| (found.provider.clone(), found.id.clone()));
     }
     if let Some((provider, id)) = trimmed.split_once('/')
         && !provider.trim().is_empty()
@@ -631,22 +660,40 @@ pub fn split_pi_model_ref(model_ref: &str, catalog: &[PiNativeModel]) -> Option<
     {
         return Some((provider.trim().to_string(), id.trim().to_string()));
     }
-    if let Some(found) = catalog.iter().find(|m| {
-        m.id.eq_ignore_ascii_case(trimmed) || m.model_ref().eq_ignore_ascii_case(trimmed)
-    }) {
-        return Some((found.provider.clone(), found.id.clone()));
+    None
+}
+
+/// Strictly validates a requested Pi [`ThinkingLevel`] against the live thinking-level catalog and
+/// model reasoning capability (`V3-04`), returning the Pi wire string or an explicit error.
+pub fn validate_pi_thinking_level(
+    catalog: &[PiNativeModel],
+    available_levels: &[ThinkingLevel],
+    requested_model: Option<&str>,
+    level: ThinkingLevel,
+) -> Result<&'static str, HarnessError> {
+    if !available_levels.is_empty() && !available_levels.contains(&level) {
+        let supported: Vec<&str> = available_levels.iter().map(|l| l.code()).collect();
+        return Err(HarnessError::new(format!(
+            "Pi 当前会话不支持思考档位 '{}'（支持列表：[{}]）",
+            level.code(),
+            supported.join(", ")
+        )));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let inferred_provider = if lower.starts_with("claude") {
-        "anthropic"
-    } else if lower.starts_with("gpt") || lower.starts_with("o3") || lower.starts_with("o4") {
-        "openai"
-    } else if lower.starts_with("gemini") {
-        "google"
-    } else {
-        "default"
-    };
-    Some((inferred_provider.to_string(), trimmed.to_string()))
+    if level != ThinkingLevel::Off
+        && let Some(model_ref) = requested_model.map(str::trim).filter(|s| !s.is_empty())
+        && let Some((provider, id)) = split_pi_model_ref(model_ref, catalog)
+        && let Some(found) = catalog.iter().find(|m| {
+            m.provider.eq_ignore_ascii_case(&provider) && m.id.eq_ignore_ascii_case(&id)
+        })
+        && !found.reasoning
+    {
+        return Err(HarnessError::new(format!(
+            "Pi 模型 '{}' 不支持思考模式（无法启用思考档位 '{}'）",
+            found.model_ref(),
+            level.code()
+        )));
+    }
+    Ok(crate::harness::pi_thinking_level_str(level))
 }
 
 /// Optional context-window telemetry reported inside Pi `get_state`.
@@ -3542,5 +3589,103 @@ mod tests {
         assert!(branched.empty_config.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v3_04_pi_split_model_ref_never_guesses_fallback_and_validates_thinking_level() {
+        let catalog = vec![
+            PiNativeModel {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-4".into(),
+                name: Some("Claude Sonnet 4".into()),
+                reasoning: true,
+                api: None,
+                context_window: Some(200_000),
+            },
+            PiNativeModel {
+                provider: "openai".into(),
+                id: "gpt-4o-mini".into(),
+                name: Some("GPT-4o Mini".into()),
+                reasoning: false,
+                api: None,
+                context_window: Some(128_000),
+            },
+        ];
+
+        // Exact provider/id and bare catalog match succeed.
+        assert_eq!(
+            split_pi_model_ref("anthropic/claude-sonnet-4", &catalog),
+            Some(("anthropic".into(), "claude-sonnet-4".into()))
+        );
+        assert_eq!(
+            split_pi_model_ref("claude-sonnet-4", &catalog),
+            Some(("anthropic".into(), "claude-sonnet-4".into()))
+        );
+
+        // Unknown models MUST return None (never guess anthropic/openai/google/default).
+        for unknown in [
+            "claude-does-not-exist",
+            "gpt-99-fake",
+            "gemini-99-fake",
+            "mystery-local-model",
+            "openai/nonexistent",
+        ] {
+            assert_eq!(
+                split_pi_model_ref(unknown, &catalog),
+                None,
+                "unknown Pi model '{unknown}' must not fall back or guess provider"
+            );
+        }
+
+        // Empty catalog rejects bare names (never guesses) and only accepts explicit provider/id.
+        assert_eq!(split_pi_model_ref("claude-sonnet-4", &[]), None);
+        assert_eq!(split_pi_model_ref("gpt-5", &[]), None);
+        assert_eq!(split_pi_model_ref("gemini-4", &[]), None);
+        assert_eq!(split_pi_model_ref("mystery", &[]), None);
+        assert_eq!(
+            split_pi_model_ref("custom/model-1", &[]),
+            Some(("custom".into(), "model-1".into()))
+        );
+
+        // Thinking level validation rejects unsupported levels and non-reasoning models.
+        let levels = vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High];
+        assert!(
+            validate_pi_thinking_level(
+                &catalog,
+                &levels,
+                Some("anthropic/claude-sonnet-4"),
+                ThinkingLevel::Max
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pi_thinking_level(
+                &catalog,
+                &levels,
+                Some("openai/gpt-4o-mini"),
+                ThinkingLevel::High
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_pi_thinking_level(
+                &catalog,
+                &levels,
+                Some("openai/gpt-4o-mini"),
+                ThinkingLevel::Off
+            )
+            .unwrap(),
+            "off"
+        );
+        assert_eq!(
+            validate_pi_thinking_level(
+                &catalog,
+                &levels,
+                Some("anthropic/claude-sonnet-4"),
+                ThinkingLevel::High
+            )
+            .unwrap(),
+            "high"
+        );
     }
 }

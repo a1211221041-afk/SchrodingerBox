@@ -313,27 +313,204 @@ impl CoreWorker {
                 };
                 let view = req.view.trim().to_ascii_lowercase();
                 let canonical_uri = format!("thread://{local_host_id}/{}", meta.id);
+                if view != "result" && view != "messages" {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        format!("unsupported thread_read view '{}'", req.view),
+                    );
+                }
+                if let (Some(a), Some(c)) = (req.at_seq, req.cursor_seq)
+                    && a != c
+                {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        format!("conflicting at_seq ({a}) and cursor_seq ({c})"),
+                    );
+                }
+                let pinned_seq = req.at_seq.or(req.cursor_seq);
+                let expected_sha256 = match req.expected_sha256.as_deref() {
+                    None => None,
+                    Some(raw) => match normalize_sha256_hex(raw) {
+                        Ok(norm) => Some(norm),
+                        Err(_) => {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                format!(
+                                    "invalid expected_sha256 '{}' (expected 64-character hex SHA-256 digest)",
+                                    raw.trim()
+                                ),
+                            );
+                        }
+                    },
+                };
+
+                if let Some(target_seq) = pinned_seq {
+                    if req.before_seq.is_some() || req.after_seq.is_some() {
+                        return PeerRpcControlReply::err(
+                            400,
+                            "invalid_payload",
+                            "at_seq/cursor_seq cannot be combined with before_seq or after_seq",
+                        );
+                    }
+                    let (default_budget, hard_cap) = if view == "messages" {
+                        (
+                            DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES,
+                            MAX_THREAD_READ_MESSAGES_MAX_BYTES,
+                        )
+                    } else {
+                        (
+                            DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
+                            MAX_THREAD_READ_RESULT_MAX_BYTES,
+                        )
+                    };
+                    let max_bytes = req.max_bytes.unwrap_or(default_budget).clamp(1, hard_cap);
+                    let pinned_view =
+                        match self.db.read_thread_item_at_seq(&meta.id, target_seq, max_bytes) {
+                            Ok(v) => v,
+                            Err(StoreError::InvalidInput(msg)) => {
+                                return PeerRpcControlReply::err(409, "item_not_readable", msg);
+                            }
+                            Err(err) => {
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "store_error",
+                                    err.to_string(),
+                                );
+                            }
+                        };
+                    let Some(item) = pinned_view.item else {
+                        return PeerRpcControlReply::err(
+                            404,
+                            "not_found",
+                            format!("item_seq {target_seq} not found in thread '{}'", meta.id),
+                        );
+                    };
+                    if let Some(ref expected) = expected_sha256
+                        && expected != &item.content_sha256
+                    {
+                        return PeerRpcControlReply::err(
+                            409,
+                            "content_drift_detected",
+                            format!(
+                                "content drift detected at item_seq {}: expected sha256 {}, actual {}",
+                                item.item_seq, expected, item.content_sha256
+                            ),
+                        );
+                    }
+                    let checksum_verified = expected_sha256.is_some();
+                    if view == "messages" {
+                        let item_seq = item.item_seq;
+                        let content_sha256 = item.content_sha256.clone();
+                        let total_bytes = item.byte_len;
+                        let truncated = item.truncated;
+                        return PeerRpcControlReply::ok(serde_json::json!({
+                            "ok": true,
+                            "view": "messages",
+                            "host_id": local_host_id,
+                            "thread_id": meta.id,
+                            "uri": canonical_uri,
+                            "title": meta.title,
+                            "harness": meta.harness.code(),
+                            "pinned_seq": target_seq,
+                            "item_seq": item_seq,
+                            "content_sha256": content_sha256,
+                            "checksum_verified": checksum_verified,
+                            "drifted": false,
+                            "earliest_seq": Some(item_seq),
+                            "latest_seq": pinned_view.latest_seq,
+                            "next_before_seq": serde_json::Value::Null,
+                            "next_after_seq": Some(item_seq),
+                            "has_more": false,
+                            "total_bytes": total_bytes,
+                            "max_bytes": pinned_view.max_bytes,
+                            "truncated": truncated,
+                            "messages": [item],
+                        }));
+                    }
+                    return PeerRpcControlReply::ok(serde_json::json!({
+                        "ok": true,
+                        "view": "result",
+                        "host_id": local_host_id,
+                        "thread_id": meta.id,
+                        "uri": canonical_uri,
+                        "title": meta.title,
+                        "harness": meta.harness.code(),
+                        "pinned_seq": target_seq,
+                        "item_seq": item.item_seq,
+                        "content_sha256": item.content_sha256,
+                        "checksum_verified": checksum_verified,
+                        "drifted": false,
+                        "latest_seq": pinned_view.latest_seq,
+                        "max_bytes": pinned_view.max_bytes,
+                        "result": item,
+                    }));
+                }
+
                 if view == "result" {
                     let max_bytes = req
                         .max_bytes
                         .unwrap_or(DEFAULT_THREAD_READ_RESULT_MAX_BYTES)
                         .clamp(1, MAX_THREAD_READ_RESULT_MAX_BYTES);
                     match self.db.read_thread_result(&meta.id, max_bytes) {
-                        Ok(rv) => PeerRpcControlReply::ok(serde_json::json!({
-                            "ok": true,
-                            "view": "result",
-                            "host_id": local_host_id,
-                            "thread_id": meta.id,
-                            "uri": canonical_uri,
-                            "title": meta.title,
-                            "harness": meta.harness.code(),
-                            "latest_seq": rv.latest_seq,
-                            "max_bytes": rv.max_bytes,
-                            "result": rv.result,
-                        })),
+                        Ok(rv) => {
+                            if let Some(ref expected) = expected_sha256 {
+                                match rv.result.as_ref() {
+                                    None => {
+                                        return PeerRpcControlReply::err(
+                                            409,
+                                            "content_drift_detected",
+                                            format!(
+                                                "no finalized assistant result in thread '{}' to match expected sha256 {expected}",
+                                                meta.id
+                                            ),
+                                        );
+                                    }
+                                    Some(res) if &res.content_sha256 != expected => {
+                                        return PeerRpcControlReply::err(
+                                            409,
+                                            "content_drift_detected",
+                                            format!(
+                                                "content drift detected at item_seq {}: expected sha256 {}, actual {}",
+                                                res.item_seq, expected, res.content_sha256
+                                            ),
+                                        );
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                            let item_seq = rv.result.as_ref().map(|r| r.item_seq);
+                            let content_sha256 =
+                                rv.result.as_ref().map(|r| r.content_sha256.clone());
+                            PeerRpcControlReply::ok(serde_json::json!({
+                                "ok": true,
+                                "view": "result",
+                                "host_id": local_host_id,
+                                "thread_id": meta.id,
+                                "uri": canonical_uri,
+                                "title": meta.title,
+                                "harness": meta.harness.code(),
+                                "item_seq": item_seq,
+                                "content_sha256": content_sha256,
+                                "checksum_verified": expected_sha256.is_some(),
+                                "drifted": false,
+                                "latest_seq": rv.latest_seq,
+                                "max_bytes": rv.max_bytes,
+                                "result": rv.result,
+                            }))
+                        }
                         Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
                     }
-                } else if view == "messages" {
+                } else {
+                    if expected_sha256.is_some() {
+                        return PeerRpcControlReply::err(
+                            400,
+                            "invalid_payload",
+                            "expected_sha256 in 'messages' view requires at_seq or cursor_seq",
+                        );
+                    }
                     if req.before_seq.is_some() && req.after_seq.is_some() {
                         return PeerRpcControlReply::err(
                             400,
@@ -373,12 +550,6 @@ impl CoreWorker {
                         })),
                         Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
                     }
-                } else {
-                    PeerRpcControlReply::err(
-                        400,
-                        "invalid_payload",
-                        format!("unsupported thread_read view '{}'", req.view),
-                    )
                 }
             }
             METHOD_DELEGATE_START => {
@@ -437,8 +608,13 @@ impl CoreWorker {
                     }
                 };
 
-                let computed_hash =
-                    canonical_remote_delegate_payload_hash(&shared_ws_id, req.harness, &req.prompt);
+                let computed_hash = canonical_remote_delegate_payload_hash_with_config(
+                    &shared_ws_id,
+                    req.harness,
+                    &req.prompt,
+                    req.model_id.as_deref(),
+                    req.thinking_level,
+                );
                 let payload_hash = req
                     .payload_hash
                     .as_deref()

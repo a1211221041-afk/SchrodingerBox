@@ -88,9 +88,9 @@ pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
     "at $WORKBENCH_CLI_PATH (in PowerShell use $env:WORKBENCH_CLI_PATH) through your shell tool rather than ",
     "any external host CLI. ",
     "Real workbench-cli subcommands: ",
-    "delegate start --prompt TEXT [--harness codex/pi/agy] [--request-id ID] [--workspace ID] [--host ID] [--watch true] [--watch-timeout-ms MS]; ",
+    "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/low/medium/high/max] [--request-id ID] [--workspace ID] [--host ID] [--watch true] [--watch-timeout-ms MS]; ",
     "thread status [--delegation-id ID] [--request-id ID] [--thread-id ID] [--limit N]; ",
-    "thread read --thread-id ID_OR_URI [--view result/messages] [--host ID] [--workspace ID] [--before-seq SEQ] [--after-seq SEQ] [--limit N] [--max-bytes N]; ",
+    "thread read --thread-id ID_OR_URI [--view result/messages] [--at-seq SEQ] [--expected-sha256 HEX] [--host ID] [--workspace ID] [--before-seq SEQ] [--after-seq SEQ] [--limit N] [--max-bytes N]; ",
     "thread send --thread-id ID_OR_URI --message TEXT [--host ID] [--workspace ID]; ",
     "thread watch --thread-id ID_OR_URI [--notify-thread-id ID] [--watch-timeout-ms MS] [--delegation-id ID]; ",
     "thread watches [--thread-id ID] [--notify-thread-id ID] [--state STATE] [--include-terminal] [--limit N]; ",
@@ -134,14 +134,123 @@ pub fn apply_sanitized_harness_env(cmd: &mut Command, extra_env: &[(String, Stri
 }
 
 /// Maps workbench [`ThinkingLevel`] to Codex `ReasoningEffort` strings accepted by `turn/start`.
+///
+/// Explicitly distinguishes `Some(ThinkingLevel::Off)` (`Some("none")`) from `None` (`None`,
+/// meaning unspecified so Codex uses the model default).
 pub const fn codex_reasoning_effort(level: Option<ThinkingLevel>) -> Option<&'static str> {
     match level {
-        Some(ThinkingLevel::Off) | None => None,
+        None => None,
+        Some(ThinkingLevel::Off) => Some("none"),
         Some(ThinkingLevel::Low) => Some("low"),
         Some(ThinkingLevel::Medium) => Some("medium"),
         Some(ThinkingLevel::High) => Some("high"),
         Some(ThinkingLevel::Max) => Some("xhigh"),
     }
+}
+
+/// Validates an explicit Codex [`ThinkingLevel`] against one [`codex::CodexModelInfo`]'s
+/// `supported_reasoning_efforts` list (`V3-04`), returning the exact wire effort string or a
+/// descriptive error (never silently downgrading or ignoring unsupported efforts).
+pub fn resolve_codex_reasoning_effort_for_model(
+    model: &codex::CodexModelInfo,
+    level: Option<ThinkingLevel>,
+) -> Result<Option<String>, HarnessError> {
+    let Some(level) = level else {
+        return Ok(None);
+    };
+    let desired = codex_reasoning_effort(Some(level)).expect("Some(level) maps to wire effort");
+    if model.supported_reasoning_efforts.is_empty() {
+        if model.default_reasoning_effort.is_none() && level != ThinkingLevel::Off {
+            return Err(HarnessError::new(format!(
+                "Codex 模型 '{}' 未声明支持思考档位 '{}'",
+                model.model,
+                level.code()
+            )));
+        }
+        return Ok(Some(desired.to_string()));
+    }
+    let matched = model.supported_reasoning_efforts.iter().find(|candidate| {
+        let c = candidate.trim().to_ascii_lowercase();
+        match level {
+            ThinkingLevel::Off => c == "none" || c == "off",
+            ThinkingLevel::Low => c == "low",
+            ThinkingLevel::Medium => c == "medium",
+            ThinkingLevel::High => c == "high",
+            ThinkingLevel::Max => c == "xhigh" || c == "max",
+        }
+    });
+    match matched {
+        Some(wire) => Ok(Some(wire.clone())),
+        None => Err(HarnessError::new(format!(
+            "Codex 模型 '{}' 不支持思考档位 '{}'（支持列表：[{}]）",
+            model.model,
+            level.code(),
+            model.supported_reasoning_efforts.join(", ")
+        ))),
+    }
+}
+
+/// Strictly validates optional Codex `model_id` and `thinking_level` against the live model
+/// catalog (`V3-04`).
+///
+/// - When `requested_model` is `Some` and `catalog` is populated, the model must exist in `catalog`.
+/// - `requested_thinking == None` defers to the server default (`Ok((_, None))`).
+/// - `requested_thinking == Some(level)` is strictly validated against the resolved model's
+///   `supported_reasoning_efforts` (including rejecting `ThinkingLevel::Off` when `"none"`/`"off"`
+///   is unsupported).
+pub fn validate_codex_model_and_effort(
+    catalog: &[codex::CodexModelInfo],
+    requested_model: Option<&str>,
+    requested_thinking: Option<ThinkingLevel>,
+) -> Result<(Option<String>, Option<String>), HarnessError> {
+    let mut matched_model: Option<&codex::CodexModelInfo> = None;
+    let resolved_model = match requested_model {
+        None => {
+            matched_model = catalog
+                .iter()
+                .find(|m| m.is_default)
+                .or_else(|| (catalog.len() == 1).then(|| &catalog[0]));
+            None
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(HarnessError::new("Codex model_id 不能为空"));
+            }
+            if !catalog.is_empty() {
+                let Some(found) = catalog.iter().find(|m| {
+                    m.model.eq_ignore_ascii_case(trimmed) || m.id.eq_ignore_ascii_case(trimmed)
+                }) else {
+                    let available: Vec<&str> = catalog
+                        .iter()
+                        .filter(|m| !m.hidden)
+                        .map(|m| m.model.as_str())
+                        .collect();
+                    return Err(HarnessError::new(format!(
+                        "Codex 模型 '{trimmed}' 不在当前可用模型目录中（可用列表：[{}]）",
+                        available.join(", ")
+                    )));
+                };
+                matched_model = Some(found);
+                let canonical = if !found.model.trim().is_empty() {
+                    found.model.clone()
+                } else {
+                    found.id.clone()
+                };
+                Some(canonical)
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+
+    let resolved_effort = match (matched_model, requested_thinking) {
+        (_, None) => None,
+        (Some(info), Some(level)) => resolve_codex_reasoning_effort_for_model(info, Some(level))?,
+        (None, Some(level)) => codex_reasoning_effort(Some(level)).map(str::to_string),
+    };
+
+    Ok((resolved_model, resolved_effort))
 }
 
 /// Maps workbench [`ThinkingLevel`] to Pi RPC `set_thinking_level` wire values.
@@ -454,5 +563,90 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn v3_04_codex_reasoning_effort_distinguishes_off_vs_none_and_validates_supported_efforts() {
+        assert_eq!(codex_reasoning_effort(None), None);
+        assert_eq!(codex_reasoning_effort(Some(ThinkingLevel::Off)), Some("none"));
+        assert_eq!(codex_reasoning_effort(Some(ThinkingLevel::Low)), Some("low"));
+        assert_eq!(
+            codex_reasoning_effort(Some(ThinkingLevel::Medium)),
+            Some("medium")
+        );
+        assert_eq!(
+            codex_reasoning_effort(Some(ThinkingLevel::High)),
+            Some("high")
+        );
+        assert_eq!(
+            codex_reasoning_effort(Some(ThinkingLevel::Max)),
+            Some("xhigh")
+        );
+
+        let catalog = vec![
+            codex::CodexModelInfo {
+                id: "gpt-5.3-codex".into(),
+                model: "gpt-5.3-codex".into(),
+                display_name: "GPT-5.3 Codex".into(),
+                description: String::new(),
+                default_reasoning_effort: Some("high".into()),
+                supported_reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                is_default: true,
+                hidden: false,
+            },
+            codex::CodexModelInfo {
+                id: "gpt-5.4-fast".into(),
+                model: "gpt-5.4-fast".into(),
+                display_name: "GPT-5.4 Fast".into(),
+                description: String::new(),
+                default_reasoning_effort: Some("none".into()),
+                supported_reasoning_efforts: vec!["none".into(), "low".into()],
+                is_default: false,
+                hidden: false,
+            },
+        ];
+
+        // Unspecified thinking level (`None`) defers to default even when `Off` is unsupported.
+        assert_eq!(
+            validate_codex_model_and_effort(&catalog, Some("gpt-5.3-codex"), None).unwrap(),
+            (Some("gpt-5.3-codex".into()), None)
+        );
+        // Explicit `Off` on model that does NOT support `"none"` MUST fail.
+        let err_off = validate_codex_model_and_effort(
+            &catalog,
+            Some("gpt-5.3-codex"),
+            Some(ThinkingLevel::Off),
+        )
+        .expect_err("gpt-5.3-codex does not support Off");
+        assert!(err_off.message.contains("off"));
+
+        // Explicit `Max` on model that only supports low/medium/high MUST fail.
+        let err_max = validate_codex_model_and_effort(
+            &catalog,
+            Some("gpt-5.3-codex"),
+            Some(ThinkingLevel::Max),
+        )
+        .expect_err("gpt-5.3-codex does not support Max");
+        assert!(err_max.message.contains("max"));
+
+        // Explicit `Off` on model supporting `"none"` succeeds with `"none"`.
+        assert_eq!(
+            validate_codex_model_and_effort(
+                &catalog,
+                Some("gpt-5.4-fast"),
+                Some(ThinkingLevel::Off),
+            )
+            .unwrap(),
+            (Some("gpt-5.4-fast".into()), Some("none".into()))
+        );
+
+        // Unknown model MUST fail.
+        let err_unknown = validate_codex_model_and_effort(
+            &catalog,
+            Some("gpt-nonexistent"),
+            Some(ThinkingLevel::High),
+        )
+        .expect_err("unknown codex model must fail");
+        assert!(err_unknown.message.contains("gpt-nonexistent"));
     }
 }

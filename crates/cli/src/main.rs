@@ -365,6 +365,22 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     "--harness" => {
                         args_map.insert("harness".into(), Value::String(val));
                     }
+                    "--model" | "--model-id" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(format!(
+                                "flag '{k}' requires a non-empty model ID"
+                            )));
+                        }
+                        args_map.insert("model_id".into(), Value::String(trimmed.to_string()));
+                    }
+                    "--thinking" | "--thinking-level" => {
+                        let normalized = normalize_thinking_level_flag(&val, &k)?;
+                        args_map.insert(
+                            "thinking_level".into(),
+                            Value::String(normalized.to_string()),
+                        );
+                    }
                     "--workspace-id" | "--workspace" | "--shared-workspace-id" => {
                         args_map.insert("workspace_id".into(), Value::String(val));
                     }
@@ -426,6 +442,31 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                     }
                     "--view" => {
                         args_map.insert("view".into(), Value::String(val));
+                    }
+                    "--at-seq" | "--cursor-seq" => {
+                        let n = val.trim().parse::<i64>().map_err(|err| {
+                            CliError::usage(format!("invalid {k} '{val}': {err}"))
+                        })?;
+                        if let Some(existing) = args_map.get("at_seq").and_then(Value::as_i64)
+                            && existing != n
+                        {
+                            return Err(CliError::usage(format!(
+                                "conflicting --at-seq ({existing}) and --cursor-seq ({n})"
+                            )));
+                        }
+                        args_map.insert("at_seq".into(), Value::Number(n.into()));
+                    }
+                    "--expected-sha256" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::usage(
+                                "flag '--expected-sha256' requires a non-empty SHA-256 hex digest",
+                            ));
+                        }
+                        args_map.insert(
+                            "expected_sha256".into(),
+                            Value::String(trimmed.to_string()),
+                        );
                     }
                     "--before-seq" => {
                         let n = val.trim().parse::<i64>().map_err(|err| {
@@ -717,6 +758,19 @@ fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool, CliError> {
     }
 }
 
+fn normalize_thinking_level_flag(raw: &str, flag: &str) -> Result<&'static str, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok("off"),
+        "low" => Ok("low"),
+        "medium" => Ok("medium"),
+        "high" => Ok("high"),
+        "max" => Ok("max"),
+        other => Err(CliError::usage(format!(
+            "invalid thinking level '{other}' for '{flag}' (expected off, low, medium, high, or max)"
+        ))),
+    }
+}
+
 fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<String, CliError> {
     let Some(val) = raw_args.get(*idx + 1) else {
         return Err(CliError::usage(format!("flag '{flag}' requires a value")));
@@ -740,8 +794,8 @@ fn print_usage() {
             "  -h, --help               Show this help\n",
             "  -V, --version            Show version\n\n",
             "SUBCOMMANDS:\n",
-            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--workspace <id>] [--host <id>] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
-            "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
+            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|max] [--workspace <id>] [--host <id>] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
+            "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
             "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
             "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
             "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
@@ -1434,5 +1488,92 @@ mod tests {
                 "instructions missing CLI phrase: {phrase}"
             );
         }
+    }
+
+    #[test]
+    fn v3_04_and_v3_05_cli_parses_model_thinking_and_pinned_thread_read_flags() {
+        let del = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--prompt",
+            "audit",
+            "--harness",
+            "codex",
+            "--model",
+            "gpt-5.3-codex",
+            "--thinking",
+            "MAX",
+            "--request-id",
+            "req-cli-m1",
+        ]))
+        .expect("delegate start with --model and --thinking");
+        match del.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "delegate_start");
+                assert_eq!(args["model_id"], "gpt-5.3-codex");
+                assert_eq!(args["thinking_level"], "max");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let bad_thinking = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--prompt",
+            "audit",
+            "--thinking",
+            "turbo",
+        ]))
+        .expect_err("invalid --thinking must fail");
+        assert_eq!(bad_thinking.exit_code, EXIT_USAGE);
+
+        let empty_model = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--prompt",
+            "audit",
+            "--model",
+            "   ",
+        ]))
+        .expect_err("empty --model must fail");
+        assert_eq!(empty_model.exit_code, EXIT_USAGE);
+
+        let digest = "a".repeat(64);
+        let read_pinned = parse_args(&to_args(&[
+            "thread",
+            "read",
+            "--thread-id",
+            "thread://thr-42",
+            "--cursor-seq",
+            "7",
+            "--expected-sha256",
+            &digest,
+        ]))
+        .expect("thread read with --cursor-seq and --expected-sha256");
+        match read_pinned.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "thread_read");
+                assert_eq!(args["at_seq"], 7);
+                assert_eq!(args["expected_sha256"], digest);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let conflicting_seq = parse_args(&to_args(&[
+            "thread",
+            "read",
+            "--thread-id",
+            "thr-42",
+            "--at-seq",
+            "7",
+            "--cursor-seq",
+            "8",
+        ]))
+        .expect_err("conflicting --at-seq and --cursor-seq must fail");
+        assert_eq!(conflicting_seq.exit_code, EXIT_USAGE);
     }
 }

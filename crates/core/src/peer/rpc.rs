@@ -37,19 +37,43 @@ pub const METHOD_THREAD_TRANSCRIPT_SNAPSHOT: &str = "thread_transcript_snapshot"
 /// against `CoreWorker` and capture the initial snapshot.
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
 
-/// Computes the canonical remote delegation `payload_hash` shared between caller and callee.
+/// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
+/// including optional `model_id` and `thinking_level` so distinct model/thinking parameters under
+/// the same `request_id` trigger `409 Conflict` rather than false idempotent replays (`V3-04`).
+pub fn canonical_remote_delegate_payload_hash_with_config(
+    shared_workspace_id: &str,
+    harness: HarnessKind,
+    prompt: &str,
+    model_id: Option<&str>,
+    thinking_level: Option<ThinkingLevel>,
+) -> String {
+    let normalized_model = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let normalized_thinking = thinking_level.map(ThinkingLevel::code);
+    let canonical = json!({
+        "shared_workspace_id": shared_workspace_id.trim(),
+        "harness": harness.code(),
+        "prompt": prompt,
+        "model_id": normalized_model,
+        "thinking_level": normalized_thinking,
+    })
+    .to_string();
+    compute_payload_hash(&canonical)
+}
+
+/// Computes the canonical remote delegation `payload_hash` when no explicit `model_id` or
+/// `thinking_level` override is specified.
 pub fn canonical_remote_delegate_payload_hash(
     shared_workspace_id: &str,
     harness: HarnessKind,
     prompt: &str,
 ) -> String {
-    let canonical = json!({
-        "shared_workspace_id": shared_workspace_id.trim(),
-        "harness": harness.code(),
-        "prompt": prompt,
-    })
-    .to_string();
-    compute_payload_hash(&canonical)
+    canonical_remote_delegate_payload_hash_with_config(
+        shared_workspace_id,
+        harness,
+        prompt,
+        None,
+        None,
+    )
 }
 
 /// Structured RPC error returned across the Peer RPC wire.
@@ -325,6 +349,12 @@ pub struct ReadRemoteThreadParams {
     #[serde(default = "default_read_view")]
     pub view: String,
     #[serde(default)]
+    pub at_seq: Option<i64>,
+    #[serde(default)]
+    pub cursor_seq: Option<i64>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
     pub before_seq: Option<i64>,
     #[serde(default)]
     pub after_seq: Option<i64>,
@@ -545,5 +575,43 @@ mod tests {
             .await
             .expect_err("oversized frame must fail");
         assert!(matches!(err, PeerError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn v3_04_canonical_remote_delegate_payload_hash_distinguishes_model_and_thinking() {
+        let base = canonical_remote_delegate_payload_hash("sws-1", HarnessKind::Codex, "check");
+        let base_explicit_none = canonical_remote_delegate_payload_hash_with_config(
+            "sws-1",
+            HarnessKind::Codex,
+            "check",
+            None,
+            None,
+        );
+        assert_eq!(base, base_explicit_none);
+
+        let with_model_a = canonical_remote_delegate_payload_hash_with_config(
+            "sws-1",
+            HarnessKind::Codex,
+            "check",
+            Some("gpt-5.3-codex"),
+            Some(ThinkingLevel::High),
+        );
+        let with_model_b = canonical_remote_delegate_payload_hash_with_config(
+            "sws-1",
+            HarnessKind::Codex,
+            "check",
+            Some("gpt-5.2-codex"),
+            Some(ThinkingLevel::High),
+        );
+        let with_thinking_low = canonical_remote_delegate_payload_hash_with_config(
+            "sws-1",
+            HarnessKind::Codex,
+            "check",
+            Some("gpt-5.3-codex"),
+            Some(ThinkingLevel::Low),
+        );
+        assert_ne!(base, with_model_a);
+        assert_ne!(with_model_a, with_model_b);
+        assert_ne!(with_model_a, with_thinking_low);
     }
 }

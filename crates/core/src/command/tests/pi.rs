@@ -2397,3 +2397,102 @@ fn r012_pi_stop_turn_then_immediate_submit_ignores_late_old_agent_end() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_04_pi_runtime_rejects_unknown_model_without_fallback() {
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v304-pi-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+
+    let ws_clone = workspace.clone();
+    let pi_dir_clone = pi_dir.clone();
+    let pi_factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+        let (cfg, _) = create_fake_pi_launch_config(
+            &pi_dir_clone,
+            req.cwd.as_deref().unwrap_or(&ws_clone),
+            req.session_file.as_deref(),
+            false,
+        );
+        PiClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event {
+            break project.id;
+        }
+    };
+
+    // Submit with an unknown bare model name -> MUST fail explicitly instead of guessing provider.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "invalid bare pi model".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("mystery-nonexistent-model".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let err_bare = loop {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "PiSubmitPrompt"
+        {
+            break message;
+        }
+    };
+    assert!(
+        err_bare.contains("mystery-nonexistent-model"),
+        "expected explicit invalid Pi model error, got: {err_bare}"
+    );
+
+    // Submit with an unknown provider/id model name -> MUST also fail against live catalog.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "invalid provider/id pi model".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("openai/nonexistent-v9".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let err_pair = loop {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "PiSubmitPrompt"
+        {
+            break message;
+        }
+    };
+    assert!(
+        err_pair.contains("openai/nonexistent-v9"),
+        "expected explicit invalid Pi provider/id model error, got: {err_pair}"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

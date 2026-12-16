@@ -350,13 +350,14 @@ pub fn can_settle_watch_for_target(ctx: &TargetSettlementContext) -> bool {
 }
 
 /// Formats one or more settled watches for the same parent thread into a single concise
-/// `SubmitOrigin::WatchWake` notification (`M5-02`).
+/// `SubmitOrigin::WatchWake` notification (`M5-02` / `V3-05`).
 ///
 /// Strictly includes only canonical `thread://` URIs, short sanitized titles, terminal outcomes,
-/// and brief reasons — NEVER inlines child transcripts.
+/// settled `result_cursor_seq` cursors (`item_seq`), and brief reasons — NEVER inlines child
+/// transcripts.
 pub fn format_watch_wake_message(items: &[(WatchRecord, Option<String>)]) -> String {
     let mut out = String::from(
-        "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` or `workbench-cli thread read --thread-id <uri> --view result` before continuing:\n",
+        "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `workbench-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:\n",
     );
     for (watch, title_opt) in items {
         let raw_label = title_opt
@@ -371,6 +372,9 @@ pub fn format_watch_wake_message(items: &[(WatchRecord, Option<String>)]) -> Str
             .map(WatchTerminalOutcome::code)
             .unwrap_or("completed");
         out.push_str(&format!("- [{label}]({uri}): {outcome}"));
+        if let Some(cursor_seq) = watch.result_cursor_seq {
+            out.push_str(&format!(" (result_cursor_seq={cursor_seq})"));
+        }
         if let Some(reason) = watch
             .failure_reason
             .as_deref()
@@ -1737,10 +1741,18 @@ mod tests {
         assert_eq!(delivered[0].delivery_acceptance, Some(good_proof));
         assert_eq!(delivered[0].delivered_at_ms, Some(t0 + 400));
 
-        // Wake notice formatting includes canonical thread:// URI and outcome without transcript body.
+        // Wake notice formatting includes canonical thread:// URI, outcome, and settled cursor seq
+        // without inlining transcript body (`M5-02` / `V3-05`).
+        let settled_cursor = delivered[0]
+            .result_cursor_seq
+            .expect("delivered watch must retain settled result_cursor_seq");
         let msg = format_watch_wake_message(&[(delivered[0].clone(), Some(child.title.clone()))]);
         assert!(msg.contains(&format!("thread://{}", child.id)));
         assert!(msg.contains("succeeded"));
+        assert!(
+            msg.contains(&format!("result_cursor_seq={settled_cursor}")),
+            "watch wake notice must include settled result_cursor_seq={settled_cursor}, got: {msg}"
+        );
     }
 
     #[test]

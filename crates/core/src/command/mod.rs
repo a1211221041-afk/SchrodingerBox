@@ -32,8 +32,9 @@ use crate::delegation::{
     RegisterDelegationRequest, VerifiedToolCaller, create_manual_retry_attempt,
     execute_dynamic_tool_call, format_prompt_with_thread_references, get_delegation,
     get_delegation_by_key, list_delegations, mark_accepted, mark_dispatching, mark_terminal,
-    mark_unknown_dispatch, parse_delegate_watch_option, parse_thread_reference_target,
-    reconcile_in_flight_delegations, register_delegation, resolve_thread_target_with_optional_host,
+    mark_unknown_dispatch, parse_delegate_model_and_thinking, parse_delegate_watch_option,
+    parse_thread_read_pin_args, parse_thread_reference_target, reconcile_in_flight_delegations,
+    register_delegation, resolve_thread_target_with_optional_host,
 };
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
@@ -51,16 +52,17 @@ use crate::harness::agy_background::{
 };
 use crate::harness::codex::{
     CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
-    CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexRpcHandle, CodexServerRequest,
-    CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest, ThreadStartRequest,
-    TurnStartRequest, TurnStartResult, default_workbench_dynamic_tools,
+    CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexModelInfo, CodexRpcHandle,
+    CodexServerRequest, CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest,
+    ThreadStartRequest, TurnStartRequest, TurnStartResult, default_workbench_dynamic_tools,
 };
 use crate::harness::pi::{
     PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiLaunchConfig, PiNativeModel,
     build_pi_tool_call_record, inspect_pi_session_file, split_pi_model_ref,
+    validate_pi_thinking_level,
 };
 use crate::harness::{
-    HarnessError, codex_reasoning_effort, pi_thinking_level_str, thinking_level_from_pi,
+    HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_codex_model_and_effort,
     workbench_cli_system_instructions,
 };
 use crate::lifecycle::{
@@ -93,14 +95,19 @@ use crate::peer::{
     RemoteSharedWorkspaceInfo, RemoteThreadCancelParams, RemoteThreadSendParams,
     RemoteThreadSummary, RemoteViewPushOutcome, RemoteViewStreamSignal, RemoteWatchRegisterParams,
     RemoteWatchRegisterResponse, SubscribeThreadViewParams, ThreadTranscriptSnapshotParams,
-    WatchTerminalCallbackParams, audit_remote_json_value, canonical_remote_delegate_payload_hash,
+    WatchTerminalCallbackParams, audit_remote_json_value,
     connect_peer_with_fallback, consume_peer_pairing_code_into_db,
-    discover_local_interface_tailnet_ips, send_watch_terminal_callback,
+    discover_local_interface_tailnet_ips, normalize_sha256_hex, send_watch_terminal_callback,
     spawn_remote_thread_stream_task, validate_opaque_remote_id,
 };
-use crate::peer::rpc::{AuthorizedThreadViewSnapshot, METHOD_AUTHORIZE_THREAD_VIEW};
+use crate::peer::rpc::{
+    AuthorizedThreadViewSnapshot, METHOD_AUTHORIZE_THREAD_VIEW,
+    canonical_remote_delegate_payload_hash_with_config,
+};
 use crate::process::{ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
-use crate::store::{InteractionResolveAction, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms};
+use crate::store::{
+    InteractionResolveAction, StoreError, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms,
+};
 use crate::watch::{
     InitialTerminalSnapshot, RegisterWatchRequest, TargetSettlementContext, WatchListFilter,
     WatchState, WatchTerminalOutcome, can_settle_watch_for_target,
@@ -1215,6 +1222,7 @@ struct CoreWorker {
     codex_dispatch_workers: Vec<JoinHandle<()>>,
     codex_factory: Option<CodexClientFactory>,
     codex_client: Option<CodexClient>,
+    codex_catalog: Vec<CodexModelInfo>,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
@@ -1242,6 +1250,7 @@ struct CoreWorker {
     pi_idle_reclaim_timeout: Option<Duration>,
     pi_clients: HashMap<String, PiClient>,
     pi_catalog: Vec<PiNativeModel>,
+    pi_thinking_levels: Vec<ThinkingLevel>,
     active_pi_turns: HashMap<String, ActivePiTurn>,
     next_pi_turn_token: u64,
     /// FIFO queue of `(turn_token, had_agent_started)` cancelled via `StopTurn` whose late

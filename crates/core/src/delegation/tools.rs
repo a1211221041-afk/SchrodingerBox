@@ -17,8 +17,11 @@ use crate::delegation::{
     register_delegation,
 };
 use crate::harness::codex::CodexDynamicToolCallResponse;
-use crate::model::{HarnessKind, ThreadReference, ThreadRunState, sanitize_reference_short_label};
-use crate::store::WorkbenchDb;
+use crate::model::{
+    HarnessKind, ThinkingLevel, ThreadReference, ThreadRunState, sanitize_reference_short_label,
+};
+use crate::peer::normalize_sha256_hex;
+use crate::store::{StoreError, WorkbenchDb};
 use crate::watch::{
     InitialTerminalSnapshot, RegisterWatchRequest, WatchListFilter, WatchState,
     WatchTerminalOutcome, list_watches, normalize_watch_timeout_ms, register_watch,
@@ -290,19 +293,32 @@ fn handle_delegate_start(
         .or_else(|| non_empty_str_arg(arguments, "host_id"))
         .filter(|h| !h.eq_ignore_ascii_case("local"));
 
+    let (model_id, thinking_level) = match parse_delegate_model_and_thinking(arguments) {
+        Ok(pair) => pair,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+
     // Validate optional watch arguments upfront before registering delegation.
     if let Err(msg) = parse_delegate_watch_option(arguments) {
         return invalid_arg_error(caller, &msg);
     }
 
     let payload_hash = if target_host_id.is_some() {
-        crate::peer::canonical_remote_delegate_payload_hash(&workspace_id, harness, &prompt)
+        crate::peer::rpc::canonical_remote_delegate_payload_hash_with_config(
+            &workspace_id,
+            harness,
+            &prompt,
+            model_id.as_deref(),
+            thinking_level,
+        )
     } else {
         let canonical_payload = json!({
             "workspace_id": workspace_id,
             "harness": harness.code(),
             "target_host_id": target_host_id,
             "prompt": prompt,
+            "model_id": model_id,
+            "thinking_level": thinking_level.map(ThinkingLevel::code),
         })
         .to_string();
         compute_payload_hash(&canonical_payload)
@@ -328,6 +344,8 @@ fn handle_delegate_start(
                 "deduplicated": deduplicated,
                 "caller_thread_id": caller.thread_id,
                 "caller_principal": caller.caller_principal,
+                "model_id": model_id,
+                "thinking_level": thinking_level.map(ThinkingLevel::code),
                 "delegation": record,
             }))
         }
@@ -497,6 +515,153 @@ fn handle_thread_read(
     };
 
     let canonical_uri = format!("thread://{}", meta.id);
+    let (pinned_seq, expected_sha256) = match parse_thread_read_pin_args(arguments) {
+        Ok(pair) => pair,
+        Err(msg) => return invalid_arg_error(caller, &msg),
+    };
+
+    if let Some(target_seq) = pinned_seq {
+        let before_seq = match optional_i64_arg(arguments, "before_seq") {
+            Ok(v) => v,
+            Err(msg) => return invalid_arg_error(caller, &msg),
+        };
+        let after_seq = match optional_i64_arg(arguments, "after_seq") {
+            Ok(v) => v,
+            Err(msg) => return invalid_arg_error(caller, &msg),
+        };
+        if before_seq.is_some() || after_seq.is_some() {
+            return invalid_arg_error(
+                caller,
+                "thread_read 'at_seq'/'cursor_seq' cannot be combined with 'before_seq' or 'after_seq'",
+            );
+        }
+        let (default_budget, hard_cap) = if view == "messages" {
+            (
+                DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES,
+                MAX_THREAD_READ_MESSAGES_MAX_BYTES,
+            )
+        } else {
+            (
+                DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
+                MAX_THREAD_READ_RESULT_MAX_BYTES,
+            )
+        };
+        let max_bytes = match optional_positive_usize_arg(
+            arguments,
+            "max_bytes",
+            default_budget,
+            hard_cap,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return invalid_arg_error(caller, &msg),
+        };
+        let pinned_view = match db.read_thread_item_at_seq(&meta.id, target_seq, max_bytes) {
+            Ok(v) => v,
+            Err(StoreError::InvalidInput(msg)) => {
+                return CodexDynamicToolCallResponse::err_json(&json!({
+                    "ok": false,
+                    "status_code": 409,
+                    "error": "item_not_readable",
+                    "message": msg,
+                    "caller_thread_id": caller.thread_id,
+                    "thread_id": meta.id,
+                    "uri": canonical_uri,
+                    "item_seq": target_seq,
+                }));
+            }
+            Err(err) => {
+                return CodexDynamicToolCallResponse::err_json(&json!({
+                    "ok": false,
+                    "status_code": 500,
+                    "error": err.to_string(),
+                    "caller_thread_id": caller.thread_id,
+                }));
+            }
+        };
+        let Some(item) = pinned_view.item else {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 404,
+                "error": "not_found",
+                "message": format!("item_seq {target_seq} not found in thread '{}'", meta.id),
+                "caller_thread_id": caller.thread_id,
+                "thread_id": meta.id,
+                "uri": canonical_uri,
+                "item_seq": target_seq,
+                "latest_seq": pinned_view.latest_seq,
+            }));
+        };
+        if let Some(ref expected) = expected_sha256
+            && expected != &item.content_sha256
+        {
+            return CodexDynamicToolCallResponse::err_json(&json!({
+                "ok": false,
+                "status_code": 409,
+                "error": "content_drift_detected",
+                "message": format!(
+                    "content drift detected at item_seq {}: expected sha256 {}, actual {}",
+                    item.item_seq, expected, item.content_sha256
+                ),
+                "drifted": true,
+                "checksum_verified": false,
+                "caller_thread_id": caller.thread_id,
+                "thread_id": meta.id,
+                "uri": canonical_uri,
+                "item_seq": item.item_seq,
+                "latest_seq": pinned_view.latest_seq,
+                "expected_sha256": expected,
+                "actual_sha256": item.content_sha256,
+                "content_sha256": item.content_sha256,
+            }));
+        }
+        let checksum_verified = expected_sha256.is_some();
+        if view == "messages" {
+            let item_seq = item.item_seq;
+            let content_sha256 = item.content_sha256.clone();
+            let total_bytes = item.byte_len;
+            let truncated = item.truncated;
+            return CodexDynamicToolCallResponse::ok_json(&json!({
+                "ok": true,
+                "view": "messages",
+                "caller_thread_id": caller.thread_id,
+                "thread_id": meta.id,
+                "uri": canonical_uri,
+                "title": meta.title,
+                "harness": meta.harness.code(),
+                "pinned_seq": target_seq,
+                "item_seq": item_seq,
+                "content_sha256": content_sha256,
+                "checksum_verified": checksum_verified,
+                "drifted": false,
+                "earliest_seq": Some(item_seq),
+                "latest_seq": pinned_view.latest_seq,
+                "next_before_seq": Value::Null,
+                "next_after_seq": Some(item_seq),
+                "has_more": false,
+                "total_bytes": total_bytes,
+                "max_bytes": pinned_view.max_bytes,
+                "truncated": truncated,
+                "messages": [item],
+            }));
+        }
+        return CodexDynamicToolCallResponse::ok_json(&json!({
+            "ok": true,
+            "view": "result",
+            "caller_thread_id": caller.thread_id,
+            "thread_id": meta.id,
+            "uri": canonical_uri,
+            "title": meta.title,
+            "harness": meta.harness.code(),
+            "pinned_seq": target_seq,
+            "item_seq": item.item_seq,
+            "content_sha256": item.content_sha256,
+            "checksum_verified": checksum_verified,
+            "drifted": false,
+            "latest_seq": pinned_view.latest_seq,
+            "max_bytes": pinned_view.max_bytes,
+            "result": item,
+        }));
+    }
 
     if view == "result" {
         let max_bytes = match optional_positive_usize_arg(
@@ -521,6 +686,54 @@ fn handle_thread_read(
             }
         };
 
+        if let Some(ref expected) = expected_sha256 {
+            match result_view.result.as_ref() {
+                None => {
+                    return CodexDynamicToolCallResponse::err_json(&json!({
+                        "ok": false,
+                        "status_code": 409,
+                        "error": "content_drift_detected",
+                        "message": format!(
+                            "no finalized assistant result in thread '{}' to match expected sha256 {expected}",
+                            meta.id
+                        ),
+                        "drifted": true,
+                        "checksum_verified": false,
+                        "caller_thread_id": caller.thread_id,
+                        "thread_id": meta.id,
+                        "uri": canonical_uri,
+                        "latest_seq": result_view.latest_seq,
+                        "expected_sha256": expected,
+                    }));
+                }
+                Some(res) if &res.content_sha256 != expected => {
+                    return CodexDynamicToolCallResponse::err_json(&json!({
+                        "ok": false,
+                        "status_code": 409,
+                        "error": "content_drift_detected",
+                        "message": format!(
+                            "content drift detected at item_seq {}: expected sha256 {}, actual {}",
+                            res.item_seq, expected, res.content_sha256
+                        ),
+                        "drifted": true,
+                        "checksum_verified": false,
+                        "caller_thread_id": caller.thread_id,
+                        "thread_id": meta.id,
+                        "uri": canonical_uri,
+                        "item_seq": res.item_seq,
+                        "latest_seq": result_view.latest_seq,
+                        "expected_sha256": expected,
+                        "actual_sha256": res.content_sha256,
+                        "content_sha256": res.content_sha256,
+                    }));
+                }
+                Some(_) => {}
+            }
+        }
+
+        let item_seq = result_view.result.as_ref().map(|r| r.item_seq);
+        let content_sha256 = result_view.result.as_ref().map(|r| r.content_sha256.clone());
+
         return CodexDynamicToolCallResponse::ok_json(&json!({
             "ok": true,
             "view": "result",
@@ -529,10 +742,21 @@ fn handle_thread_read(
             "uri": canonical_uri,
             "title": meta.title,
             "harness": meta.harness.code(),
+            "item_seq": item_seq,
+            "content_sha256": content_sha256,
+            "checksum_verified": expected_sha256.is_some(),
+            "drifted": false,
             "latest_seq": result_view.latest_seq,
             "max_bytes": result_view.max_bytes,
             "result": result_view.result,
         }));
+    }
+
+    if expected_sha256.is_some() {
+        return invalid_arg_error(
+            caller,
+            "thread_read 'expected_sha256' in 'messages' view requires 'at_seq' or 'cursor_seq'",
+        );
     }
 
     // `messages` view: SQLite `item_seq` cursor pagination with strict UTF-8 byte budget.
@@ -600,6 +824,82 @@ fn handle_thread_read(
         "truncated": page.truncated,
         "messages": page.messages,
     }))
+}
+
+/// Parses and strictly validates optional `(model_id, thinking_level)` arguments on
+/// `delegate_start` (`V3-04`).
+pub fn parse_delegate_model_and_thinking(
+    arguments: &Value,
+) -> Result<(Option<String>, Option<ThinkingLevel>), String> {
+    let raw_model = arguments
+        .get("model_id")
+        .or_else(|| arguments.get("model"));
+    let model_id = match raw_model {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("argument 'model_id' must not be empty".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err("argument 'model_id' must be a string".to_string()),
+    };
+
+    let raw_thinking = arguments
+        .get("thinking_level")
+        .or_else(|| arguments.get("thinking"));
+    let thinking_level = match raw_thinking {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("argument 'thinking_level' must not be empty".to_string());
+            }
+            let parsed = ThinkingLevel::from_code(trimmed).ok_or_else(|| {
+                format!(
+                    "unsupported thinking_level '{trimmed}' (expected off, low, medium, high, or max)"
+                )
+            })?;
+            Some(parsed)
+        }
+        Some(_) => return Err("argument 'thinking_level' must be a string".to_string()),
+    };
+
+    Ok((model_id, thinking_level))
+}
+
+/// Parses optional pinned-read arguments `(at_seq/cursor_seq, expected_sha256)` on `thread_read`
+/// (`V3-05`).
+pub fn parse_thread_read_pin_args(
+    arguments: &Value,
+) -> Result<(Option<i64>, Option<String>), String> {
+    let at_seq = optional_i64_arg(arguments, "at_seq")?;
+    let cursor_seq = optional_i64_arg(arguments, "cursor_seq")?;
+    if let (Some(a), Some(c)) = (at_seq, cursor_seq)
+        && a != c
+    {
+        return Err(format!(
+            "conflicting 'at_seq' ({a}) and 'cursor_seq' ({c})"
+        ));
+    }
+    let pinned_seq = at_seq.or(cursor_seq);
+
+    let expected_sha256 = match arguments.get("expected_sha256") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let normalized = normalize_sha256_hex(s).map_err(|_| {
+                format!(
+                    "invalid 'expected_sha256' '{}' (expected 64-character hex SHA-256 digest)",
+                    s.trim()
+                )
+            })?;
+            Some(normalized)
+        }
+        Some(_) => return Err("argument 'expected_sha256' must be a string".to_string()),
+    };
+
+    Ok((pinned_seq, expected_sha256))
 }
 
 /// Parses optional `(watch, watch_timeout_ms)` flags on `delegate_start`.
