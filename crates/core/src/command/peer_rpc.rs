@@ -1,0 +1,1174 @@
+//! Symmetric Peer RPC server/client routing, transport selection, and cross-host watch callbacks.
+
+use super::*;
+
+impl CoreWorker {
+    // -------------------------------------------------------------------------
+    // M6-04 / M6-05: Symmetric Peer RPC server/client routing, cross-host watch
+    // callbacks, disconnect reconciliation, and on-demand remote view streaming
+    // -------------------------------------------------------------------------
+
+    pub(super) fn start_peer_server(
+        &mut self,
+        addr: SocketAddr,
+        allow_loopback_for_test: bool,
+    ) -> Result<SocketAddr, PeerError> {
+        let acceptor = PeerMtlsAcceptor::new(
+            &self.host_identity,
+            Arc::new(self.peer_trust_store.clone()),
+        )?;
+        let backend = Arc::new(PeerRpcBackend::new(
+            self.host_identity.host_id().to_string(),
+            self.peer_control_client.clone(),
+            self.subscriptions.clone(),
+        ));
+        let (bound_addr, metrics) =
+            self.peer_net
+                .start_server(addr, allow_loopback_for_test, acceptor, backend)?;
+        self.peer_shared
+            .set_server_state(Some(bound_addr), Some(metrics));
+        Ok(bound_addr)
+    }
+
+    pub(super) fn stop_peer_server(&mut self) {
+        self.peer_net.stop_server();
+        self.peer_shared.set_server_state(None, None);
+    }
+
+    pub(super) fn stop_relay_registration(&mut self) {
+        self.peer_net.stop_relay_registration();
+        self.peer_shared.set_relay_state(RelayRegistrationState::Disabled);
+    }
+
+    pub(super) fn start_or_update_relay_registration(&mut self) -> Result<(), PeerError> {
+        let Some(relay_url) = self
+            .peer_relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.stop_relay_registration();
+            self.emit(CoreEvent::PeerRelayStatusUpdated {
+                relay_url: None,
+                connected: false,
+                message: "未启用".into(),
+            });
+            return Ok(());
+        };
+
+        let acceptor = PeerMtlsAcceptor::new(
+            &self.host_identity,
+            Arc::new(self.peer_trust_store.clone()),
+        )?;
+        let backend = Arc::new(PeerRpcBackend::new(
+            self.host_identity.host_id().to_string(),
+            self.peer_control_client.clone(),
+            self.subscriptions.clone(),
+        ));
+        if self.peer_shared.server_metrics().is_none() {
+            self.peer_shared
+                .set_server_state(self.peer_shared.server_addr(), Some(Arc::clone(backend.metrics())));
+        }
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        self.peer_net.start_relay_registration(
+            relay_url,
+            self.peer_relay_tls.clone(),
+            self.host_identity.clone(),
+            acceptor,
+            backend,
+            move |state| {
+                peer_shared.set_relay_state(state.clone());
+                let _ = tx.send(WorkerAsyncResult::PeerRelayStateChanged(state));
+            },
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn peer_mtls_connector(&self) -> PeerMtlsConnector {
+        PeerMtlsConnector::new(
+            self.host_identity.clone(),
+            Arc::new(self.peer_trust_store.clone()),
+        )
+    }
+
+    pub(super) fn peer_dial_target_for_host(&self, host_id: &str) -> Result<PeerDialTarget, PeerRpcError> {
+        let trimmed = host_id.trim();
+        let peer = self
+            .db
+            .get_paired_peer(trimmed)
+            .map_err(|err| PeerRpcError::new(500, "store_error", err.to_string()))?
+            .ok_or_else(|| {
+                PeerRpcError::transport(format!(
+                    "remote host '{trimmed}' is not paired or is offline"
+                ))
+            })?;
+        if peer.revoked {
+            return Err(PeerRpcError::new(
+                403,
+                "peer_revoked",
+                format!("remote host '{trimmed}' has been revoked"),
+            ));
+        }
+        let relay_url = peer
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.peer_relay_url.clone());
+        let has_direct = !self.peer_disable_direct_for_test && !peer.endpoints.is_empty();
+        if !has_direct && relay_url.is_none() {
+            return Err(PeerRpcError::transport(format!(
+                "remote host '{trimmed}' has no reachable endpoints or configured relay_url"
+            )));
+        }
+        Ok(PeerDialTarget {
+            host_id: peer.host_id,
+            endpoints: peer.endpoints,
+            relay_url,
+            relay_tls: self.peer_relay_tls.clone(),
+            disable_direct: self.peer_disable_direct_for_test,
+        })
+    }
+
+    fn authorize_shared_thread(
+        &self,
+        thread_id: &str,
+        expected_shared_workspace_id: Option<&str>,
+        now: i64,
+    ) -> Result<(ThreadSummary, crate::peer::AuthorizedSharedWorkspace), Box<PeerRpcControlReply>> {
+        let tid = validate_opaque_remote_id("thread_id", thread_id).map_err(|rej| {
+            Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
+        })?;
+        let meta = match self.db.get_thread_metadata(&tid, now) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    404,
+                    "not_found",
+                    format!("thread '{tid}' not found"),
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+        let auth_ws = match self
+            .db
+            .resolve_authorized_shared_workspace_for_project(&meta.workspace_id)
+        {
+            Ok(Some(ws)) => ws,
+            Ok(None) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    403,
+                    "workspace_not_shared",
+                    format!("thread '{tid}' does not belong to an enabled shared workspace"),
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+        if let Some(expected) = expected_shared_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let valid_expected =
+                validate_opaque_remote_id("shared_workspace_id", expected).map_err(|rej| {
+                    Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
+                })?;
+            if auth_ws.shared_workspace_id != valid_expected {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    403,
+                    "workspace_not_shared",
+                    format!(
+                        "thread '{tid}' does not belong to shared_workspace_id '{valid_expected}'"
+                    ),
+                )));
+            }
+        }
+        Ok((meta, auth_ws))
+    }
+
+    pub(super) fn handle_peer_rpc_call(
+        &mut self,
+        caller_host_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        now: i64,
+    ) -> PeerRpcControlReply {
+        if let Err(rej) = audit_remote_json_value(&params) {
+            return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
+        }
+        let local_host_id = self.host_identity.host_id().to_string();
+        let caller_principal = format!("peer:{caller_host_id}");
+
+        match method {
+            METHOD_LIST_SHARED_WORKSPACES => match self.db.list_authorized_shared_workspaces() {
+                Ok(rows) => {
+                    let workspaces: Vec<RemoteSharedWorkspaceInfo> = rows
+                        .into_iter()
+                        .map(|ws| RemoteSharedWorkspaceInfo {
+                            shared_workspace_id: ws.shared_workspace_id,
+                            name: ws.project_name,
+                        })
+                        .collect();
+                    PeerRpcControlReply::ok(
+                        serde_json::to_value(ListSharedWorkspacesResponse {
+                            host_id: local_host_id,
+                            workspaces,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    )
+                }
+                Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+            },
+            METHOD_LIST_THREADS => {
+                let req: ListRemoteThreadsParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                if let Some(ref sw_id) = req.shared_workspace_id {
+                    let valid = match validate_opaque_remote_id("shared_workspace_id", sw_id) {
+                        Ok(v) => v,
+                        Err(rej) => {
+                            return PeerRpcControlReply::err(
+                                rej.status_code,
+                                rej.code,
+                                rej.reason,
+                            );
+                        }
+                    };
+                    match self.db.resolve_authorized_shared_workspace(&valid) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return PeerRpcControlReply::err(
+                                403,
+                                "workspace_not_shared",
+                                format!(
+                                    "shared_workspace_id '{valid}' is not enabled in the shared workspace whitelist"
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                        }
+                    }
+                }
+                let limit = req.limit.unwrap_or(20).clamp(1, 100);
+                match self.db.list_shared_workspace_threads(
+                    req.shared_workspace_id.as_deref(),
+                    req.search.as_deref(),
+                    req.cursor.as_deref(),
+                    limit,
+                    now,
+                ) {
+                    Ok(page) => {
+                        let threads = page
+                            .threads
+                            .into_iter()
+                            .map(|(sw_id, summary)| {
+                                RemoteThreadSummary::from_local_summary(
+                                    &local_host_id,
+                                    &sw_id,
+                                    &summary,
+                                )
+                            })
+                            .collect();
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(ListRemoteThreadsResponse {
+                                host_id: local_host_id,
+                                threads,
+                                next_cursor: page.next_cursor,
+                                has_more: page.has_more,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(400, "invalid_payload", err.to_string()),
+                }
+            }
+            METHOD_READ_THREAD => {
+                let req: ReadRemoteThreadParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, _ws) = match self.authorize_shared_thread(
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let view = req.view.trim().to_ascii_lowercase();
+                let canonical_uri = format!("thread://{local_host_id}/{}", meta.id);
+                if view == "result" {
+                    let max_bytes = req
+                        .max_bytes
+                        .unwrap_or(DEFAULT_THREAD_READ_RESULT_MAX_BYTES)
+                        .clamp(1, MAX_THREAD_READ_RESULT_MAX_BYTES);
+                    match self.db.read_thread_result(&meta.id, max_bytes) {
+                        Ok(rv) => PeerRpcControlReply::ok(serde_json::json!({
+                            "ok": true,
+                            "view": "result",
+                            "host_id": local_host_id,
+                            "thread_id": meta.id,
+                            "uri": canonical_uri,
+                            "title": meta.title,
+                            "harness": meta.harness.code(),
+                            "latest_seq": rv.latest_seq,
+                            "max_bytes": rv.max_bytes,
+                            "result": rv.result,
+                        })),
+                        Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                    }
+                } else if view == "messages" {
+                    if req.before_seq.is_some() && req.after_seq.is_some() {
+                        return PeerRpcControlReply::err(
+                            400,
+                            "invalid_payload",
+                            "before_seq and after_seq cannot be specified together",
+                        );
+                    }
+                    let limit = req.limit.unwrap_or(20).clamp(1, 100);
+                    let max_bytes = req
+                        .max_bytes
+                        .unwrap_or(DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES)
+                        .clamp(1, MAX_THREAD_READ_MESSAGES_MAX_BYTES);
+                    match self.db.read_thread_messages(
+                        &meta.id,
+                        req.before_seq,
+                        req.after_seq,
+                        limit,
+                        max_bytes,
+                    ) {
+                        Ok(page) => PeerRpcControlReply::ok(serde_json::json!({
+                            "ok": true,
+                            "view": "messages",
+                            "host_id": local_host_id,
+                            "thread_id": meta.id,
+                            "uri": canonical_uri,
+                            "title": meta.title,
+                            "harness": meta.harness.code(),
+                            "earliest_seq": page.earliest_seq,
+                            "latest_seq": page.latest_seq,
+                            "next_before_seq": page.next_before_seq,
+                            "next_after_seq": page.next_after_seq,
+                            "has_more": page.has_more,
+                            "total_bytes": page.total_bytes,
+                            "max_bytes": page.max_bytes,
+                            "truncated": page.truncated,
+                            "messages": page.messages,
+                        })),
+                        Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                    }
+                } else {
+                    PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        format!("unsupported thread_read view '{}'", req.view),
+                    )
+                }
+            }
+            METHOD_DELEGATE_START => {
+                let req: RemoteDelegateStartParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let request_id = match validate_opaque_remote_id("request_id", &req.request_id) {
+                    Ok(v) => v,
+                    Err(rej) => {
+                        return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
+                    }
+                };
+                let shared_ws_id = match validate_opaque_remote_id(
+                    "shared_workspace_id",
+                    &req.shared_workspace_id,
+                ) {
+                    Ok(v) => v,
+                    Err(rej) => {
+                        return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
+                    }
+                };
+                let parent_tid = match req.parent_thread_id {
+                    Some(ref p) => match validate_opaque_remote_id("parent_thread_id", p) {
+                        Ok(v) => Some(v),
+                        Err(rej) => {
+                            return PeerRpcControlReply::err(
+                                rej.status_code,
+                                rej.code,
+                                rej.reason,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                if req.prompt.trim().is_empty() {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        "delegate_start prompt must not be empty",
+                    );
+                }
+                let workspace = match self.db.resolve_authorized_shared_workspace(&shared_ws_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        return PeerRpcControlReply::err(
+                            403,
+                            "workspace_not_shared",
+                            format!(
+                                "shared_workspace_id '{shared_ws_id}' is not enabled in the shared workspace whitelist"
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                };
+
+                let computed_hash =
+                    canonical_remote_delegate_payload_hash(&shared_ws_id, req.harness, &req.prompt);
+                let payload_hash = req
+                    .payload_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(computed_hash);
+
+                let reg_req = RegisterDelegationRequest {
+                    caller_principal: caller_principal.clone(),
+                    request_id,
+                    payload_hash,
+                    parent_thread_id: None,
+                    target_host_id: None,
+                    workspace_id: workspace.project_id.clone(),
+                    harness: req.harness,
+                };
+                let outcome = match register_delegation(&mut self.db, &reg_req, now) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let code = if err.status_code() == 409 {
+                            "idempotency_conflict"
+                        } else {
+                            "delegation_error"
+                        };
+                        return PeerRpcControlReply::err(err.status_code(), code, err.to_string());
+                    }
+                };
+
+                match outcome {
+                    RegisterDelegationOutcome::Deduplicated(existing) => {
+                        let child_tid = existing.child_thread_id.clone();
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteDelegateStartResponse {
+                                host_id: local_host_id,
+                                deduplicated: true,
+                                delegation: existing,
+                                child_thread_id: child_tid,
+                                watch_id: None,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    RegisterDelegationOutcome::Created(created) => {
+                        let effective_prompt =
+                            format_prompt_with_thread_references(&req.prompt, &req.references);
+                        let origin = SubmitOrigin::Delegation {
+                            request_id: created.id.clone(),
+                            // Remote parent thread lives on the caller host, not in local SQLite `threads`.
+                            parent_thread_id: String::new(),
+                        };
+                        let (mut child_thread, user_item, created_new_thread) = match self
+                            .db
+                            .submit_prompt_with_references(
+                                &workspace.project_id,
+                                None,
+                                &req.prompt,
+                                req.harness,
+                                req.model_id.as_deref(),
+                                req.thinking_level,
+                                &origin,
+                                &req.references,
+                                now,
+                            ) {
+                            Ok(triple) => triple,
+                            Err(err) => {
+                                let _ = mark_terminal(
+                                    &mut self.db,
+                                    &created.id,
+                                    DelegationPhase::Failed,
+                                    None,
+                                    Some(&err.to_string()),
+                                    now,
+                                );
+                                return PeerRpcControlReply::err(
+                                    500,
+                                    "dispatch_failed",
+                                    err.to_string(),
+                                );
+                            }
+                        };
+
+                        if let Ok(dispatched) = mark_dispatching(
+                            &mut self.db,
+                            &created.id,
+                            Some(&child_thread.id),
+                            now,
+                        ) {
+                            child_thread.delegation_request_id = Some(dispatched.id.clone());
+                            child_thread.delegation_phase = Some(dispatched.phase);
+                            self.active_delegations_by_child
+                                .insert(child_thread.id.clone(), created.id.clone());
+                        }
+                        self.emit(CoreEvent::PromptSubmitted {
+                            thread: child_thread.clone(),
+                            user_item,
+                            created_new_thread,
+                            origin,
+                        });
+
+                        let watch_id = if req.watch {
+                            let timeout_ms = normalize_watch_timeout_ms(req.watch_timeout_ms)
+                                .unwrap_or(crate::watch::DEFAULT_WATCH_TIMEOUT_MS);
+                            let wid = self.next_notice_id("rwatch");
+                            let sub = RemoteWatchSubscriber {
+                                caller_host_id: caller_host_id.to_string(),
+                                target_thread_id: child_thread.id.clone(),
+                                notify_thread_id: parent_tid.unwrap_or_default(),
+                                delegation_request_id: Some(created.id.clone()),
+                                expires_at_ms: now.saturating_add(timeout_ms),
+                            };
+                            self.remote_watch_subscribers
+                                .entry(child_thread.id.clone())
+                                .or_default()
+                                .push(sub);
+                            Some(wid)
+                        } else {
+                            None
+                        };
+
+                        self.enqueue_and_dispatch_prompt(
+                            child_thread.clone(),
+                            effective_prompt,
+                            req.model_id,
+                            req.thinking_level,
+                            now,
+                        );
+
+                        let latest_rec = get_delegation(&self.db, &created.id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(created);
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteDelegateStartResponse {
+                                host_id: local_host_id,
+                                deduplicated: false,
+                                delegation: latest_rec,
+                                child_thread_id: Some(child_thread.id),
+                                watch_id,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                }
+            }
+            METHOD_DELEGATE_RECONCILE => {
+                let req: RemoteDelegateReconcileParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let request_id = match validate_opaque_remote_id("request_id", &req.request_id) {
+                    Ok(v) => v,
+                    Err(rej) => {
+                        return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
+                    }
+                };
+                match get_delegation_by_key(&self.db, &caller_principal, &request_id) {
+                    Ok(Some(existing)) => {
+                        if existing.payload_hash != req.payload_hash.trim() {
+                            return PeerRpcControlReply::err(
+                                409,
+                                "idempotency_conflict",
+                                format!(
+                                    "409 Conflict: ({caller_principal}, {request_id}) exists with a different payload_hash"
+                                ),
+                            );
+                        }
+                        let child_tid = existing.child_thread_id.clone();
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteDelegateReconcileResponse {
+                                host_id: local_host_id,
+                                found: true,
+                                delegation: Some(existing),
+                                child_thread_id: child_tid,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Ok(None) => PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteDelegateReconcileResponse {
+                            host_id: local_host_id,
+                            found: false,
+                            delegation: None,
+                            child_thread_id: None,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => {
+                        PeerRpcControlReply::err(err.status_code(), "store_error", err.to_string())
+                    }
+                }
+            }
+            METHOD_DELEGATE_STATUS => {
+                let req: RemoteDelegateStatusParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                if let Some(ref del_id) = req.delegation_id {
+                    match get_delegation(&self.db, del_id) {
+                        Ok(Some(rec)) if rec.caller_principal == caller_principal => {
+                            PeerRpcControlReply::ok(serde_json::json!({
+                                "ok": true,
+                                "host_id": local_host_id,
+                                "delegation": rec,
+                            }))
+                        }
+                        Ok(Some(_)) => PeerRpcControlReply::err(
+                            403,
+                            "forbidden",
+                            "delegation belongs to a different peer caller",
+                        ),
+                        Ok(None) => PeerRpcControlReply::err(
+                            404,
+                            "not_found",
+                            format!("delegation '{del_id}' not found"),
+                        ),
+                        Err(err) => PeerRpcControlReply::err(
+                            err.status_code(),
+                            "store_error",
+                            err.to_string(),
+                        ),
+                    }
+                } else if let Some(ref req_id) = req.request_id {
+                    match get_delegation_by_key(&self.db, &caller_principal, req_id) {
+                        Ok(Some(rec)) => PeerRpcControlReply::ok(serde_json::json!({
+                            "ok": true,
+                            "host_id": local_host_id,
+                            "delegation": rec,
+                        })),
+                        Ok(None) => PeerRpcControlReply::err(
+                            404,
+                            "not_found",
+                            format!("delegation for request_id '{req_id}' not found"),
+                        ),
+                        Err(err) => PeerRpcControlReply::err(
+                            err.status_code(),
+                            "store_error",
+                            err.to_string(),
+                        ),
+                    }
+                } else {
+                    let limit = req.limit.unwrap_or(20).clamp(1, 100);
+                    match list_delegations(
+                        &self.db,
+                        &DelegationListFilter {
+                            parent_thread_id: None,
+                            child_thread_id: None,
+                            phase: None,
+                            limit: Some(limit * 4),
+                        },
+                    ) {
+                        Ok(all) => {
+                            let mine: Vec<DelegationRecord> = all
+                                .into_iter()
+                                .filter(|r| r.caller_principal == caller_principal)
+                                .take(limit)
+                                .collect();
+                            PeerRpcControlReply::ok(serde_json::json!({
+                                "ok": true,
+                                "host_id": local_host_id,
+                                "delegations": mine,
+                            }))
+                        }
+                        Err(err) => PeerRpcControlReply::err(
+                            err.status_code(),
+                            "store_error",
+                            err.to_string(),
+                        ),
+                    }
+                }
+            }
+            METHOD_THREAD_SEND => {
+                let req: RemoteThreadSendParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                if req.message.trim().is_empty() {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        "thread_send message must not be empty",
+                    );
+                }
+                let (meta, _ws) = match self.authorize_shared_thread(
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                self.handle_command(UiCommand::SubmitPrompt {
+                    workspace_id: meta.workspace_id.clone(),
+                    thread_id: Some(meta.id.clone()),
+                    content: req.message.clone(),
+                    harness: meta.harness,
+                    model_id: meta.model_id.clone(),
+                    thinking_level: meta.thinking_level,
+                    origin: SubmitOrigin::Delegation {
+                        request_id: meta
+                            .delegation_request_id
+                            .clone()
+                            .unwrap_or_else(|| format!("peer-send-{caller_host_id}-{now}")),
+                        parent_thread_id: caller_principal,
+                    },
+                    references: Vec::new(),
+                });
+                let latest_seq = self
+                    .db
+                    .load_transcript_tail(&meta.id, 1)
+                    .ok()
+                    .and_then(|p| p.latest_seq);
+                PeerRpcControlReply::ok(serde_json::json!({
+                    "ok": true,
+                    "host_id": local_host_id,
+                    "thread_id": meta.id,
+                    "harness": meta.harness.code(),
+                    "latest_seq": latest_seq,
+                }))
+            }
+            METHOD_THREAD_CANCEL => {
+                let req: RemoteThreadCancelParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                if let Some(ref del_id) = req.delegation_id {
+                    match get_delegation(&self.db, del_id) {
+                        Ok(Some(rec)) if rec.caller_principal == caller_principal => {
+                            if let Some(ref child_tid) = rec.child_thread_id {
+                                self.handle_command(UiCommand::StopTurn {
+                                    thread_id: child_tid.clone(),
+                                });
+                                self.remote_watch_subscribers.remove(child_tid);
+                            }
+                            let updated = mark_terminal(
+                                &mut self.db,
+                                &rec.id,
+                                DelegationPhase::Cancelled,
+                                None,
+                                req.reason.as_deref(),
+                                now,
+                            )
+                            .unwrap_or(rec);
+                            PeerRpcControlReply::ok(serde_json::json!({
+                                "ok": true,
+                                "host_id": local_host_id,
+                                "delegation": updated,
+                            }))
+                        }
+                        Ok(Some(_)) => PeerRpcControlReply::err(
+                            403,
+                            "forbidden",
+                            "delegation belongs to a different peer caller",
+                        ),
+                        Ok(None) => PeerRpcControlReply::err(
+                            404,
+                            "not_found",
+                            format!("delegation '{del_id}' not found"),
+                        ),
+                        Err(err) => PeerRpcControlReply::err(
+                            err.status_code(),
+                            "store_error",
+                            err.to_string(),
+                        ),
+                    }
+                } else if let Some(ref req_id) = req.request_id {
+                    match get_delegation_by_key(&self.db, &caller_principal, req_id) {
+                        Ok(Some(rec)) => {
+                            if let Some(ref child_tid) = rec.child_thread_id {
+                                self.handle_command(UiCommand::StopTurn {
+                                    thread_id: child_tid.clone(),
+                                });
+                                self.remote_watch_subscribers.remove(child_tid);
+                            }
+                            let updated = mark_terminal(
+                                &mut self.db,
+                                &rec.id,
+                                DelegationPhase::Cancelled,
+                                None,
+                                req.reason.as_deref(),
+                                now,
+                            )
+                            .unwrap_or(rec);
+                            PeerRpcControlReply::ok(serde_json::json!({
+                                "ok": true,
+                                "host_id": local_host_id,
+                                "delegation": updated,
+                            }))
+                        }
+                        Ok(None) => PeerRpcControlReply::err(
+                            404,
+                            "not_found",
+                            format!("delegation for request_id '{req_id}' not found"),
+                        ),
+                        Err(err) => PeerRpcControlReply::err(
+                            err.status_code(),
+                            "store_error",
+                            err.to_string(),
+                        ),
+                    }
+                } else if let Some(ref tid) = req.thread_id {
+                    let (meta, _ws) = match self.authorize_shared_thread(
+                        tid,
+                        req.shared_workspace_id.as_deref(),
+                        now,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(reply) => return *reply,
+                    };
+                    self.handle_command(UiCommand::StopTurn {
+                        thread_id: meta.id.clone(),
+                    });
+                    self.remote_watch_subscribers.remove(&meta.id);
+                    PeerRpcControlReply::ok(serde_json::json!({
+                        "ok": true,
+                        "host_id": local_host_id,
+                        "thread_id": meta.id,
+                        "cancelled": true,
+                    }))
+                } else {
+                    PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        "thread_cancel requires delegation_id, request_id, or thread_id",
+                    )
+                }
+            }
+            METHOD_WATCH_REGISTER => {
+                let req: RemoteWatchRegisterParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, _ws) = match self.authorize_shared_thread(
+                    &req.target_thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let wid = self.next_notice_id("rwatch");
+                let ctx = self.build_target_settlement_context(&meta.id, &meta);
+                let already_settled =
+                    !ctx.has_pending_interactions
+                        && !ctx.has_active_foreground_turn
+                        && meta.state == ThreadRunState::Completed
+                        && can_settle_watch_for_target(&ctx);
+                if already_settled {
+                    let cursor = self
+                        .db
+                        .read_thread_result(&meta.id, 64)
+                        .ok()
+                        .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+                    PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteWatchRegisterResponse {
+                            host_id: local_host_id,
+                            watch_id: wid,
+                            target_thread_id: meta.id,
+                            already_terminal: true,
+                            outcome: Some(WatchTerminalOutcome::Succeeded),
+                            result_cursor_seq: cursor,
+                            failure_reason: None,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    )
+                } else {
+                    let timeout_ms = normalize_watch_timeout_ms(req.timeout_ms)
+                        .unwrap_or(crate::watch::DEFAULT_WATCH_TIMEOUT_MS);
+                    let sub = RemoteWatchSubscriber {
+                        caller_host_id: caller_host_id.to_string(),
+                        target_thread_id: meta.id.clone(),
+                        notify_thread_id: req.notify_thread_id,
+                        delegation_request_id: req.delegation_request_id,
+                        expires_at_ms: now.saturating_add(timeout_ms),
+                    };
+                    self.remote_watch_subscribers
+                        .entry(meta.id.clone())
+                        .or_default()
+                        .push(sub);
+                    PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteWatchRegisterResponse {
+                            host_id: local_host_id,
+                            watch_id: wid,
+                            target_thread_id: meta.id,
+                            already_terminal: false,
+                            outcome: None,
+                            result_cursor_seq: None,
+                            failure_reason: None,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    )
+                }
+            }
+            METHOD_WATCH_TERMINAL_CALLBACK => {
+                let cb: WatchTerminalCallbackParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                self.handle_incoming_watch_terminal_callback(caller_host_id, cb, now)
+            }
+            METHOD_THREAD_TRANSCRIPT_SNAPSHOT => {
+                let req: ThreadTranscriptSnapshotParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, _ws) = match self.authorize_shared_thread(
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                if req.after_seq.is_some() && req.before_seq.is_some() {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        "after_seq and before_seq cannot be specified together",
+                    );
+                }
+                let limit = req.limit.unwrap_or(100).clamp(1, 500);
+                let page_res = if let Some(after) = req.after_seq {
+                    self.db.load_transcript_after(&meta.id, after, limit)
+                } else if let Some(before) = req.before_seq {
+                    self.db.load_transcript_before(&meta.id, before, limit)
+                } else {
+                    self.db.load_transcript_tail(&meta.id, limit)
+                };
+                match page_res {
+                    Ok(page) => PeerRpcControlReply::ok(
+                        serde_json::to_value(page).unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            METHOD_AUTHORIZE_THREAD_VIEW => {
+                let req: SubscribeThreadViewParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, ws) = match self.authorize_shared_thread(
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let limit = req.tail_limit.unwrap_or(40).clamp(1, 500);
+                let snapshot_res = if let Some(after) = req.after_seq {
+                    self.db.load_transcript_after(&meta.id, after, limit)
+                } else {
+                    self.db.load_transcript_tail(&meta.id, limit)
+                };
+                match snapshot_res {
+                    Ok(snapshot) => {
+                        let summary = RemoteThreadSummary::from_local_summary(
+                            &local_host_id,
+                            &ws.shared_workspace_id,
+                            &meta,
+                        );
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(AuthorizedThreadViewSnapshot {
+                                host_id: local_host_id,
+                                thread: summary,
+                                snapshot,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
+                }
+            }
+            other => PeerRpcControlReply::err(
+                404,
+                "unknown_method",
+                format!("unsupported Peer RPC method '{other}'"),
+            ),
+        }
+    }
+
+    pub(super) fn has_remote_watch_for_target(&self, target_thread_id: &str) -> bool {
+        self.remote_watch_subscribers
+            .get(target_thread_id)
+            .is_some_and(|subs| !subs.is_empty())
+    }
+
+    pub(super) fn dispatch_remote_watch_terminal_callbacks(
+        &mut self,
+        target_thread_id: &str,
+        outcome: WatchTerminalOutcome,
+        result_cursor_seq: Option<i64>,
+        reason: Option<&str>,
+        now: i64,
+    ) {
+        let Some(subs) = self.remote_watch_subscribers.remove(target_thread_id) else {
+            return;
+        };
+        let rt = self.peer_net.handle();
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        for sub in subs {
+            if sub.expires_at_ms <= now {
+                continue;
+            }
+            let Ok(dial_target) = self.peer_dial_target_for_host(&sub.caller_host_id) else {
+                continue;
+            };
+            let callback = WatchTerminalCallbackParams {
+                target_thread_id: sub.target_thread_id,
+                notify_thread_id: sub.notify_thread_id,
+                delegation_request_id: sub.delegation_request_id,
+                outcome,
+                result_cursor_seq,
+                failure_reason: reason.map(str::to_string),
+            };
+            let conn = connector.clone();
+            let tx_c = tx.clone();
+            let shared_c = Arc::clone(&peer_shared);
+            let host_id = dial_target.host_id.clone();
+            rt.spawn(async move {
+                if let Ok(transport) =
+                    send_watch_terminal_callback(conn, dial_target, callback).await
+                    && shared_c.set_peer_active_transport(&host_id, transport)
+                {
+                    let _ = tx_c.send(WorkerAsyncResult::PeerTransportObserved { host_id, transport });
+                }
+            });
+        }
+    }
+
+    fn handle_incoming_watch_terminal_callback(
+        &mut self,
+        remote_host_id: &str,
+        cb: WatchTerminalCallbackParams,
+        now: i64,
+    ) -> PeerRpcControlReply {
+        // Synchronize matching local Accepted remote delegation to terminal phase if present.
+        let terminal_phase = match cb.outcome {
+            WatchTerminalOutcome::Succeeded => DelegationPhase::Succeeded,
+            WatchTerminalOutcome::Failed | WatchTerminalOutcome::TimedOut => {
+                DelegationPhase::Failed
+            }
+            WatchTerminalOutcome::Cancelled | WatchTerminalOutcome::Interrupted => {
+                DelegationPhase::Cancelled
+            }
+        };
+        if let Ok(accepted_dels) = list_delegations(
+            &self.db,
+            &DelegationListFilter {
+                parent_thread_id: None,
+                child_thread_id: Some(cb.target_thread_id.clone()),
+                phase: Some(DelegationPhase::Accepted),
+                limit: Some(20),
+            },
+        ) {
+            for del in accepted_dels {
+                if del.target_host_id.as_deref() == Some(remote_host_id) {
+                    let _ = mark_terminal(
+                        &mut self.db,
+                        &del.id,
+                        terminal_phase,
+                        cb.result_cursor_seq,
+                        cb.failure_reason.as_deref(),
+                        now,
+                    );
+                }
+            }
+        }
+
+        let settled = match settle_armed_watches_for_remote_target(
+            &mut self.db,
+            remote_host_id,
+            &cb.target_thread_id,
+            cb.outcome,
+            cb.result_cursor_seq,
+            cb.failure_reason.as_deref(),
+            now,
+        ) {
+            Ok(list) => list,
+            Err(err) => {
+                return PeerRpcControlReply::err(err.status_code(), "watch_error", err.to_string());
+            }
+        };
+
+        let mut parents: Vec<String> = Vec::new();
+        for w in &settled {
+            if !parents.contains(&w.notify_thread_id) {
+                parents.push(w.notify_thread_id.clone());
+            }
+        }
+        for parent_tid in parents {
+            self.drain_pending_watches_for_parent(&parent_tid, now);
+        }
+
+        PeerRpcControlReply::ok(serde_json::json!({
+            "ok": true,
+            "settled_watches": settled.len(),
+            "remote_host_id": remote_host_id,
+            "target_thread_id": cb.target_thread_id,
+        }))
+    }
+}
+
+fn parse_strict_rpc_params<T: serde::de::DeserializeOwned>(
+    params: serde_json::Value,
+) -> Result<T, Box<PeerRpcControlReply>> {
+    serde_json::from_value(params).map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("unknown field") {
+            Box::new(PeerRpcControlReply::err(400, "unknown_field", msg))
+        } else {
+            Box::new(PeerRpcControlReply::err(400, "invalid_payload", msg))
+        }
+    })
+}
+
+pub(super) async fn connect_peer_and_report_transport(
+    connector: &PeerMtlsConnector,
+    target: &PeerDialTarget,
+    peer_shared: &Arc<PeerRuntimeShared>,
+    async_result_tx: &Sender<WorkerAsyncResult>,
+) -> Result<PeerRpcClient, PeerRpcError> {
+    let connected = connect_peer_with_fallback(connector, target).await?;
+    if peer_shared.set_peer_active_transport(&target.host_id, connected.transport) {
+        let _ = async_result_tx.send(WorkerAsyncResult::PeerTransportObserved {
+            host_id: target.host_id.clone(),
+            transport: connected.transport,
+        });
+    }
+    Ok(connected.client)
+}
