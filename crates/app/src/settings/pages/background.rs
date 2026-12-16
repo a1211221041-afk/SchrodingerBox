@@ -1,7 +1,9 @@
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    Window, div, prelude::FluentBuilder as _, px, svg,
 };
+use gpui_kit_assets::IconName;
+use workbench_core::theme::SignalPriority;
 
 use crate::settings::SettingsWindow;
 use crate::theme::GpuiTheme;
@@ -15,94 +17,208 @@ pub fn render_page(
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let bg_enabled = window_view.snapshot().background_host_mode;
+    let err_sig = theme.signal(SignalPriority::Error);
 
     div()
         .flex()
         .flex_col()
         .gap(px(14.))
         .child(
-            render_section_card(theme, "关闭主窗口与后台被控模式")
+            render_section_card(theme, "主窗口关闭策略")
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("选择关闭主窗口时的应用生命周期策略，立即同步主窗 ClosePolicy、Windows 系统托盘图标并持久化至 SQLite。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.))
+                        .child(close_policy_card(
+                            "settings-bg-mode-desktop",
+                            false,
+                            !bg_enabled,
+                            "关闭主窗即退出应用",
+                            "DesktopCoupled · 退出时立即结束托盘与全部受管 Harness 子进程，零后台常驻。",
+                            IconName::WindowClose,
+                            theme,
+                            cx,
+                        ))
+                        .child(close_policy_card(
+                            "settings-bg-mode-tray",
+                            true,
+                            bg_enabled,
+                            "后台托管保留托盘与 Core",
+                            "BackgroundHost · 隐藏至系统托盘，保持 CoreRuntime、后台观察与远程服务在线。",
+                            IconName::Layers,
+                            theme,
+                            cx,
+                        )),
+                )
                 .child(render_kv_row(
                     theme,
-                    "当前生命周期模式",
+                    "当前持久化策略",
                     if bg_enabled {
-                        "BackgroundHost（关窗隐藏至系统托盘）"
+                        "BackgroundHost（后台托盘常驻）"
                     } else {
-                        "DesktopCoupled（关窗即退出，零孤儿进程）"
+                        "DesktopCoupled（关窗即完全退出）"
                     },
+                    false,
+                )),
+        )
+        .child(
+            render_section_card(theme, "双窗关闭与托盘交互语义")
+                .child(render_kv_row(
+                    theme,
+                    "仅关闭设置窗口",
+                    "仅销毁当前设置窗口并停止运行监控轮询，不影响主窗口或后台任务",
                     false,
                 ))
                 .child(render_kv_row(
                     theme,
                     "关闭主窗口时设置窗行为",
-                    "自动刷新未保存草稿并一并关闭，不留孤儿设置窗",
+                    "自动刷盘主窗输入草稿并一并关闭设置窗，绝不遗留孤儿设置窗",
                     false,
                 ))
+                .child(render_kv_row(
+                    theme,
+                    "托盘恢复主窗（后台模式）",
+                    "双击托盘图标或点击「打开许愿机」随时重建主窗口并恢复上次活动会话",
+                    false,
+                ))
+                .child(render_kv_row(
+                    theme,
+                    "托盘右键快捷菜单",
+                    "「打开许愿机」 / 「切换后台模式」 / 「彻底退出」",
+                    false,
+                )),
+        )
+        .child(
+            render_section_card(theme, "进程退出控制")
                 .child(
                     div()
-                        .pt(px(4.))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(12.))
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_muted)
-                                .child("切换后立即同步主窗 ClosePolicy 与 Windows 托盘图标"),
-                        )
-                        .child(
-                            div()
-                                .id("settings-toggle-background-host")
-                                .px(px(12.))
-                                .h(px(30.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .bg(if bg_enabled { theme.ink } else { theme.inset })
-                                .border_1()
-                                .border_color(if bg_enabled {
-                                    theme.ink
-                                } else {
-                                    theme.line_strong
-                                })
-                                .hover(|s| {
-                                    if bg_enabled {
-                                        s.opacity(0.9)
-                                    } else {
-                                        s.bg(theme.hover)
-                                    }
-                                })
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_background_host_mode(cx);
-                                }))
+                                .flex_col()
+                                .gap(px(2.))
                                 .child(
                                     div()
                                         .text_size(px(theme.typo.ui_sm_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(if bg_enabled {
-                                            theme.ink_fg
-                                        } else {
-                                            theme.text
-                                        })
-                                        .child(if bg_enabled {
-                                            "关闭后台托盘模式"
-                                        } else {
-                                            "开启后台托盘模式"
-                                        }),
+                                        .text_color(theme.text)
+                                        .child("立即彻底退出许愿机"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_muted)
+                                        .child("刷盘草稿、撤销系统托盘图标、关闭双窗并终止全部受管子进程。"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-explicit-quit-app")
+                                .px(px(12.))
+                                .h(px(30.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .bg(err_sig.bg)
+                                .border_1()
+                                .border_color(err_sig.border)
+                                .hover(move |s| s.bg(err_sig.dot.opacity(0.22)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_explicit_quit(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(err_sig.ink)
+                                        .child("彻底退出"),
                                 ),
                         ),
                 ),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_policy_card(
+    id: &'static str,
+    target_enabled: bool,
+    selected: bool,
+    title: &'static str,
+    desc: &'static str,
+    icon: IconName,
+    theme: &GpuiTheme,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .p(px(12.))
+        .rounded(theme.r_control)
+        .cursor_pointer()
+        .bg(if selected { theme.active } else { theme.inset })
+        .border_1()
+        .border_color(if selected {
+            theme.brand
+        } else {
+            theme.line
+        })
+        .hover(|s| s.bg(theme.hover))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_background_host_mode(target_enabled, cx);
+        }))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
         .child(
-            render_section_card(theme, "阶段 3 扩展边界")
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .child("托盘提示细则、自启/退出策略等扩展项归阶段 3（WO-069）填充。"),
-                ),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(svg().path(icon.path()).size(px(14.)).text_color(theme.text))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(title),
+                        ),
+                )
+                .when(selected, |row| {
+                    row.child(
+                        svg()
+                            .path(IconName::Check.path())
+                            .size(px(14.))
+                            .text_color(theme.brand),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .child(desc),
         )
 }

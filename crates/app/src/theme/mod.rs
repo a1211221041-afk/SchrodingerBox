@@ -1,5 +1,6 @@
 //! GPUI visual tokens derived from `workbench_core::theme` (`shadcn/ui` Zinc Dark & Light).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -7,14 +8,17 @@ use gpui::{
     App, BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global,
     HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, Styled as _, point, px, rems, rgb,
 };
+use gpui_base::{ReduceMotionPreference, set_reduce_motion_preference};
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
+use workbench_core::model::HarnessKind;
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory,
     TypographyScale, UI_FONT_STACK,
 };
 
 pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
+pub const UI_PREFERENCES_FILE: &str = "ui-preferences.conf";
 
 /// DirectWrite OpenType `tnum` (tabular lining figures) feature set preventing horizontal jitter
 /// on live counters, elapsed timers, context percentages, memory metrics, and diff stats (`V4-05`).
@@ -83,6 +87,395 @@ fn resolve_stack(
     let primary = SharedString::from(matched[0].clone());
     let fallbacks = FontFallbacks::from_fonts(matched[1..].to_vec());
     (primary, fallbacks)
+}
+
+/// Preferred prose font size preset (`V4-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProseFontSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl ProseFontSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Standard, Self::Large, Self::ExtraLarge];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Standard => "standard",
+            Self::Large => "large",
+            Self::ExtraLarge => "xlarge",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "small" | "13.5" => Some(Self::Small),
+            "standard" | "14.5" => Some(Self::Standard),
+            "large" | "16" | "16.0" => Some(Self::Large),
+            "xlarge" | "17.5" => Some(Self::ExtraLarge),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "紧凑 13.5",
+            Self::Standard => "标准 14.5",
+            Self::Large => "舒适 16.0",
+            Self::ExtraLarge => "大号 17.5",
+        }
+    }
+
+    pub const fn px_size(self) -> f32 {
+        match self {
+            Self::Small => 13.5,
+            Self::Standard => 14.5,
+            Self::Large => 16.0,
+            Self::ExtraLarge => 17.5,
+        }
+    }
+}
+
+/// Preferred monospace code font size preset (`V4-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodeFontSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl CodeFontSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Standard, Self::Large, Self::ExtraLarge];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Standard => "standard",
+            Self::Large => "large",
+            Self::ExtraLarge => "xlarge",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "small" | "11.5" => Some(Self::Small),
+            "standard" | "12.5" => Some(Self::Standard),
+            "large" | "13.5" => Some(Self::Large),
+            "xlarge" | "15" | "15.0" => Some(Self::ExtraLarge),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "11.5 px",
+            Self::Standard => "12.5 px",
+            Self::Large => "13.5 px",
+            Self::ExtraLarge => "15.0 px",
+        }
+    }
+
+    pub const fn px_size(self) -> f32 {
+        match self {
+            Self::Small => 11.5,
+            Self::Standard => 12.5,
+            Self::Large => 13.5,
+            Self::ExtraLarge => 15.0,
+        }
+    }
+
+    pub const fn line_height(self) -> f32 {
+        match self {
+            Self::Small => 17.5,
+            Self::Standard => 19.0,
+            Self::Large => 20.5,
+            Self::ExtraLarge => 22.5,
+        }
+    }
+}
+
+/// Interface spacing & chrome typography density preset (`V4-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl UiDensity {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Standard, Self::Comfortable];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Standard => "standard",
+            Self::Comfortable => "comfortable",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Some(Self::Compact),
+            "standard" => Some(Self::Standard),
+            "comfortable" => Some(Self::Comfortable),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "紧凑",
+            Self::Standard => "标准",
+            Self::Comfortable => "舒适",
+        }
+    }
+
+    pub const fn desc(self) -> &'static str {
+        match self {
+            Self::Compact => "更密信息密度与较紧凑留白",
+            Self::Standard => "默认均衡视觉节奏",
+            Self::Comfortable => "更宽松行距与控件间距",
+        }
+    }
+
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Compact => 0.85,
+            Self::Standard => 1.0,
+            Self::Comfortable => 1.15,
+        }
+    }
+
+    pub const fn card_pad(self) -> f32 {
+        match self {
+            Self::Compact => 11.0,
+            Self::Standard => 14.0,
+            Self::Comfortable => 18.0,
+        }
+    }
+
+    pub const fn row_gap(self) -> f32 {
+        match self {
+            Self::Compact => 8.0,
+            Self::Standard => 10.0,
+            Self::Comfortable => 13.0,
+        }
+    }
+
+    pub const fn control_height(self) -> f32 {
+        match self {
+            Self::Compact => 26.0,
+            Self::Standard => 30.0,
+            Self::Comfortable => 34.0,
+        }
+    }
+
+    pub const fn typography_scale(
+        self,
+        prose: ProseFontSize,
+        code: CodeFontSize,
+    ) -> TypographyScale {
+        let (caption_size, caption_line_height, ui_sm_size, ui_sm_line_height, ui_size, ui_line_height) =
+            match self {
+                Self::Compact => (10.5, 15.0, 11.5, 17.0, 12.5, 19.0),
+                Self::Standard => (11.0, 16.0, 12.0, 18.0, 13.0, 20.0),
+                Self::Comfortable => (12.0, 17.5, 13.0, 19.5, 14.0, 21.5),
+            };
+        TypographyScale {
+            caption_size,
+            caption_line_height,
+            ui_sm_size,
+            ui_sm_line_height,
+            ui_size,
+            ui_line_height,
+            prose_size: prose.px_size(),
+            prose_line_height_ratio: TypographyScale::DEFAULT.prose_line_height_ratio,
+            code_size: code.px_size(),
+            code_line_height: code.line_height(),
+        }
+    }
+}
+
+/// Reduced-motion policy synchronized with `gpui_base::ReduceMotionPreference` (`V4-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotionPreference {
+    #[default]
+    System,
+    Reduce,
+    Allow,
+}
+
+impl MotionPreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Reduce, Self::Allow];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Reduce => "reduce",
+            Self::Allow => "allow",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "reduce" | "reduced" => Some(Self::Reduce),
+            "allow" | "full" => Some(Self::Allow),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Reduce => "减弱动态",
+            Self::Allow => "完整动态",
+        }
+    }
+
+    pub const fn to_gpui_base(self) -> ReduceMotionPreference {
+        match self {
+            Self::System => ReduceMotionPreference::System,
+            Self::Reduce => ReduceMotionPreference::Reduce,
+            Self::Allow => ReduceMotionPreference::Allow,
+        }
+    }
+}
+
+/// Shared UI & engine preferences persisted alongside `theme-preference.txt` (`V4-27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiPreferences {
+    pub prose_size: ProseFontSize,
+    pub code_size: CodeFontSize,
+    pub density: UiDensity,
+    pub motion: MotionPreference,
+    pub default_harness: HarnessKind,
+    pub codex_path: Option<String>,
+    pub pi_path: Option<String>,
+    pub agy_path: Option<String>,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            prose_size: ProseFontSize::Standard,
+            code_size: CodeFontSize::Standard,
+            density: UiDensity::Standard,
+            motion: MotionPreference::System,
+            default_harness: HarnessKind::Codex,
+            codex_path: None,
+            pi_path: None,
+            agy_path: None,
+        }
+    }
+}
+
+impl UiPreferences {
+    pub fn custom_binary_path(&self, harness: HarnessKind) -> Option<&str> {
+        match harness {
+            HarnessKind::Codex => self.codex_path.as_deref(),
+            HarnessKind::Pi => self.pi_path.as_deref(),
+            HarnessKind::Agy => self.agy_path.as_deref(),
+        }
+    }
+
+    pub fn set_custom_binary_path(&mut self, harness: HarnessKind, path: Option<String>) {
+        let cleaned = path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        match harness {
+            HarnessKind::Codex => self.codex_path = cleaned,
+            HarnessKind::Pi => self.pi_path = cleaned,
+            HarnessKind::Agy => self.agy_path = cleaned,
+        }
+    }
+
+    pub fn to_conf_string(&self) -> String {
+        format!(
+            concat!(
+                "prose_size={}\n",
+                "code_size={}\n",
+                "density={}\n",
+                "reduce_motion={}\n",
+                "default_harness={}\n",
+                "codex_path={}\n",
+                "pi_path={}\n",
+                "agy_path={}\n"
+            ),
+            self.prose_size.key(),
+            self.code_size.key(),
+            self.density.key(),
+            self.motion.key(),
+            self.default_harness.code(),
+            sanitize_single_line(self.codex_path.as_deref().unwrap_or("")),
+            sanitize_single_line(self.pi_path.as_deref().unwrap_or("")),
+            sanitize_single_line(self.agy_path.as_deref().unwrap_or("")),
+        )
+    }
+
+    pub fn from_conf_str(raw: &str) -> Self {
+        let mut prefs = Self::default();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "prose_size" => {
+                    if let Some(v) = ProseFontSize::from_key(val) {
+                        prefs.prose_size = v;
+                    }
+                }
+                "code_size" => {
+                    if let Some(v) = CodeFontSize::from_key(val) {
+                        prefs.code_size = v;
+                    }
+                }
+                "density" => {
+                    if let Some(v) = UiDensity::from_key(val) {
+                        prefs.density = v;
+                    }
+                }
+                "reduce_motion" => {
+                    if let Some(v) = MotionPreference::from_key(val) {
+                        prefs.motion = v;
+                    }
+                }
+                "default_harness" => {
+                    if let Some(h) = HarnessKind::from_code(val) {
+                        prefs.default_harness = h;
+                    }
+                }
+                "codex_path" => {
+                    prefs.codex_path = (!val.is_empty()).then(|| val.to_string());
+                }
+                "pi_path" => {
+                    prefs.pi_path = (!val.is_empty()).then(|| val.to_string());
+                }
+                "agy_path" => {
+                    prefs.agy_path = (!val.is_empty()).then(|| val.to_string());
+                }
+                _ => {}
+            }
+        }
+        prefs
+    }
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.replace(['\r', '\n'], "").trim().to_string()
 }
 
 /// Ready-to-use GPUI color, shadow, radius, and typography tokens for the active theme mode.
@@ -169,12 +562,29 @@ pub struct GpuiTheme {
 
     pub typo: TypographyScale,
     pub fonts: FontConfig,
+    #[allow(dead_code)]
+    pub density: UiDensity,
+    #[allow(dead_code)]
+    pub density_scale: f32,
+    pub space_card_pad: Pixels,
+    pub space_row_gap: Pixels,
+    pub space_control_h: Pixels,
+    pub reduce_motion: bool,
 }
 
 impl Global for GpuiTheme {}
 
 impl GpuiTheme {
     pub fn new(mode: ThemeMode, fonts: FontConfig) -> Self {
+        Self::with_preferences(mode, fonts, &UiPreferences::default(), false)
+    }
+
+    pub fn with_preferences(
+        mode: ThemeMode,
+        fonts: FontConfig,
+        prefs: &UiPreferences,
+        reduce_motion: bool,
+    ) -> Self {
         let p = ColorPalette::for_mode(mode);
         let r = ArchitecturalRadii::DEFAULT;
         let floating = Hsla::from(rgb(p.floating_surface(mode)));
@@ -269,8 +679,14 @@ impl GpuiTheme {
             sh_md,
             sh_floating,
             sh_dock,
-            typo: TypographyScale::DEFAULT,
+            typo: prefs.density.typography_scale(prefs.prose_size, prefs.code_size),
             fonts,
+            density: prefs.density,
+            density_scale: prefs.density.scale(),
+            space_card_pad: px(prefs.density.card_pad()),
+            space_row_gap: px(prefs.density.row_gap()),
+            space_control_h: px(prefs.density.control_height()),
+            reduce_motion,
         }
     }
 
@@ -480,11 +896,42 @@ pub struct ThemePreferenceState {
 
 impl Global for ThemePreferenceState {}
 
+/// Shared global UI & engine preferences (`App` global) synchronized across main/settings windows
+/// and persisted next to `theme-preference.txt` (`V4-27`).
+#[derive(Debug, Clone)]
+pub struct UiPreferencesState {
+    pub prefs: UiPreferences,
+    pub persistence_path: Option<PathBuf>,
+    startup_codex_env: Option<OsString>,
+    startup_pi_env: Option<OsString>,
+    startup_agy_env: Option<OsString>,
+}
+
+impl Global for UiPreferencesState {}
+
+impl UiPreferencesState {
+    fn startup_env_for(&self, harness: HarnessKind) -> Option<&OsString> {
+        match harness {
+            HarnessKind::Codex => self.startup_codex_env.as_ref(),
+            HarnessKind::Pi => self.startup_pi_env.as_ref(),
+            HarnessKind::Agy => self.startup_agy_env.as_ref(),
+        }
+    }
+}
+
 /// Resolves the theme preference file path adjacent to the active SQLite database path.
 pub fn theme_preference_path_for_db(db_path: &Path) -> PathBuf {
     match db_path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.join(THEME_PREFERENCE_FILE),
         _ => PathBuf::from(THEME_PREFERENCE_FILE),
+    }
+}
+
+/// Resolves the UI preferences file path adjacent to `theme-preference.txt`.
+pub fn ui_preferences_path_for_theme_path(theme_path: &Path) -> PathBuf {
+    match theme_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(UI_PREFERENCES_FILE),
+        _ => PathBuf::from(UI_PREFERENCES_FILE),
     }
 }
 
@@ -495,17 +942,19 @@ pub fn load_persisted_theme_mode(path: Option<&Path>) -> Option<ThemeMode> {
     ThemeMode::from_cli_str(&raw)
 }
 
-/// Persists `mode` synchronously to `path` via write-and-rename (creating parent dirs if needed).
-pub fn persist_theme_mode_to_path(path: &Path, mode: ThemeMode) -> std::io::Result<()> {
+/// Reads persisted [`UiPreferences`] from disk, returning `None` when missing or unreadable.
+pub fn load_persisted_ui_preferences(path: Option<&Path>) -> Option<UiPreferences> {
+    let path = path?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    Some(UiPreferences::from_conf_str(&raw))
+}
+
+fn write_atomic_text_file(path: &Path, payload: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let payload = match mode {
-        ThemeMode::Dark => "dark\n",
-        ThemeMode::Light => "light\n",
-    };
     let tmp_path = path.with_extension("tmp");
     if std::fs::write(&tmp_path, payload).is_ok()
         && std::fs::rename(&tmp_path, path).is_ok()
@@ -516,18 +965,188 @@ pub fn persist_theme_mode_to_path(path: &Path, mode: ThemeMode) -> std::io::Resu
     std::fs::write(path, payload)
 }
 
-/// Initializes the global [`ThemePreferenceState`] at startup without rewriting an unchanged file.
+/// Persists `mode` synchronously to `path` via write-and-rename (creating parent dirs if needed).
+pub fn persist_theme_mode_to_path(path: &Path, mode: ThemeMode) -> std::io::Result<()> {
+    let payload = match mode {
+        ThemeMode::Dark => "dark\n",
+        ThemeMode::Light => "light\n",
+    };
+    write_atomic_text_file(path, payload)
+}
+
+/// Persists `prefs` synchronously to `path` via write-and-rename.
+pub fn persist_ui_preferences_to_path(path: &Path, prefs: &UiPreferences) -> std::io::Result<()> {
+    let payload = prefs.to_conf_string();
+    write_atomic_text_file(path, &payload)
+}
+
+const fn harness_env_var_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "WORKBENCH_CODEX_PATH",
+        HarnessKind::Pi => "WORKBENCH_PI_PATH",
+        HarnessKind::Agy => "WORKBENCH_AGY_PATH",
+    }
+}
+
+fn sync_harness_env_override(
+    harness: HarnessKind,
+    custom_path: Option<&str>,
+    startup_env: Option<&OsString>,
+) {
+    let key = harness_env_var_name(harness);
+    match custom_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => {
+            // SAFETY: called only on startup before spawning CoreRuntime or on the UI thread when
+            // the user explicitly saves/resets a custom harness path for subsequent task spawns.
+            unsafe {
+                std::env::set_var(key, path);
+            }
+        }
+        None => {
+            // SAFETY: restores the original process startup env var (or clears our prior override).
+            unsafe {
+                match startup_env {
+                    Some(orig) if !orig.is_empty() => std::env::set_var(key, orig),
+                    _ => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+/// Initializes the global [`ThemePreferenceState`] and [`UiPreferencesState`] at startup
+/// without rewriting unchanged files.
 pub fn init_theme_preference(
     initial_mode: ThemeMode,
     persistence_path: Option<PathBuf>,
     cx: &mut App,
 ) {
     let loaded = load_persisted_theme_mode(persistence_path.as_deref());
+    let ui_pref_path = persistence_path
+        .as_deref()
+        .map(ui_preferences_path_for_theme_path);
+    let ui_prefs = load_persisted_ui_preferences(ui_pref_path.as_deref()).unwrap_or_default();
+
+    let startup_codex_env = std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty());
+    let startup_pi_env = std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty());
+    let startup_agy_env = std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty());
+
+    // Apply persisted custom binary overrides only when the parent environment did not already pin one.
+    if startup_codex_env.is_none() && let Some(ref p) = ui_prefs.codex_path {
+        sync_harness_env_override(HarnessKind::Codex, Some(p), None);
+    }
+    if startup_pi_env.is_none() && let Some(ref p) = ui_prefs.pi_path {
+        sync_harness_env_override(HarnessKind::Pi, Some(p), None);
+    }
+    if startup_agy_env.is_none() && let Some(ref p) = ui_prefs.agy_path {
+        sync_harness_env_override(HarnessKind::Agy, Some(p), None);
+    }
+
+    set_reduce_motion_preference(ui_prefs.motion.to_gpui_base(), cx);
+
     cx.set_global(ThemePreferenceState {
         mode: initial_mode,
         persistence_path,
         last_persisted: loaded.or(Some(initial_mode)),
     });
+    cx.set_global(UiPreferencesState {
+        prefs: ui_prefs,
+        persistence_path: ui_pref_path,
+        startup_codex_env,
+        startup_pi_env,
+        startup_agy_env,
+    });
+}
+
+/// Returns a snapshot of the authoritative shared [`UiPreferences`].
+pub fn current_ui_preferences(cx: &App) -> UiPreferences {
+    cx.try_global::<UiPreferencesState>()
+        .map(|s| s.prefs.clone())
+        .unwrap_or_default()
+}
+
+fn update_ui_preferences(cx: &mut App, mutate: impl FnOnce(&mut UiPreferences, &mut App)) {
+    let mut prefs = current_ui_preferences(cx);
+    mutate(&mut prefs, cx);
+    let persist_path = if cx.has_global::<UiPreferencesState>() {
+        let state = cx.global_mut::<UiPreferencesState>();
+        state.prefs = prefs.clone();
+        state.persistence_path.clone()
+    } else {
+        cx.set_global(UiPreferencesState {
+            prefs: prefs.clone(),
+            persistence_path: None,
+            startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
+            startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
+            startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+        });
+        None
+    };
+    if let Some(path) = persist_path {
+        let _ = persist_ui_preferences_to_path(&path, &prefs);
+    }
+    rebuild_theme_and_refresh_windows(cx);
+}
+
+pub fn set_prose_font_size(size: ProseFontSize, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.prose_size = size);
+}
+
+pub fn set_code_font_size(size: CodeFontSize, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.code_size = size);
+}
+
+pub fn set_ui_density(density: UiDensity, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.density = density);
+}
+
+pub fn set_motion_preference(motion: MotionPreference, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, cx| {
+        prefs.motion = motion;
+        set_reduce_motion_preference(motion.to_gpui_base(), cx);
+    });
+}
+
+pub fn set_default_harness_preference(harness: HarnessKind, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.default_harness = harness;
+    });
+}
+
+/// Validates, applies, and persists an optional custom binary path for `harness`.
+///
+/// Passing `None` or whitespace clears the override and restores automatic discovery.
+pub fn set_harness_binary_override(
+    harness: HarnessKind,
+    raw_path: Option<String>,
+    cx: &mut App,
+) -> Result<Option<String>, String> {
+    let cleaned = raw_path
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref p) = cleaned {
+        let candidate = Path::new(p);
+        if !candidate.is_file() {
+            return Err(format!(
+                "{} 自定义路径不存在或不是可执行文件：{p}",
+                harness.label()
+            ));
+        }
+    }
+    let startup_env = cx
+        .try_global::<UiPreferencesState>()
+        .and_then(|s| s.startup_env_for(harness).cloned());
+    sync_harness_env_override(harness, cleaned.as_deref(), startup_env.as_ref());
+    let result = cleaned.clone();
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.set_custom_binary_path(harness, cleaned);
+    });
+    Ok(result)
+}
+
+fn rebuild_theme_and_refresh_windows(cx: &mut App) {
+    let mode = current_theme_mode(cx);
+    apply_theme_mode_with_persist(mode, false, cx);
 }
 
 /// Returns the authoritative global [`ThemeMode`] shared across all open and reopened windows.
@@ -591,13 +1210,19 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
 }
 
 fn apply_theme_mode_inner(mode: ThemeMode, persist: bool, cx: &mut App) {
+    apply_theme_mode_with_persist(mode, persist, cx);
+}
+
+fn apply_theme_mode_with_persist(mode: ThemeMode, persist: bool, cx: &mut App) {
     sync_shared_theme_preference(mode, persist, cx);
 
     let fonts = cx
         .try_global::<GpuiTheme>()
         .map(|t| t.fonts.clone())
         .unwrap_or_else(|| FontConfig::detect(cx));
-    let gpui_theme = GpuiTheme::new(mode, fonts);
+    let prefs = current_ui_preferences(cx);
+    let reduce_motion = cx.reduce_motion();
+    let gpui_theme = GpuiTheme::with_preferences(mode, fonts, &prefs, reduce_motion);
     let selection = match mode {
         ThemeMode::Light => gpui_theme.brand.opacity(0.22),
         ThemeMode::Dark => gpui_theme.brand.opacity(0.32),
@@ -702,6 +1327,7 @@ fn apply_theme_mode_inner(mode: ThemeMode, persist: bool, cx: &mut App) {
             .on_signal_fg(synced_theme.palette.signal_running)));
 
         comp.font_family = synced_theme.fonts.ui_font.family.clone();
+        comp.font_size = px(synced_theme.typo.ui_size);
         comp.mono_font_family = synced_theme.fonts.mono_font.family.clone();
         comp.mono_font_size = px(synced_theme.typo.code_size);
         comp.radius = synced_theme.r_control;
@@ -918,5 +1544,124 @@ mod tests {
             assert!(contrast_ratio(p.on_signal_fg(p.caution), p.caution) >= 4.5);
             assert!(contrast_ratio(p.on_signal_fg(p.signal_running), p.signal_running) >= 4.5);
         }
+    }
+
+    #[test]
+    fn v4_27_ui_preferences_persist_roundtrip_and_scale_gpui_theme() {
+        let unique = format!(
+            "wishing-machine-ui-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let pref_path = ui_preferences_path_for_theme_path(&theme_path);
+        assert!(pref_path.ends_with(UI_PREFERENCES_FILE));
+        assert_eq!(load_persisted_ui_preferences(Some(&pref_path)), None);
+
+        let custom = UiPreferences {
+            prose_size: ProseFontSize::ExtraLarge,
+            code_size: CodeFontSize::Large,
+            density: UiDensity::Compact,
+            motion: MotionPreference::Reduce,
+            default_harness: HarnessKind::Agy,
+            codex_path: Some(r"D:\Tools\codex.exe".to_string()),
+            pi_path: Some(r"D:\Tools\pi.cmd".to_string()),
+            agy_path: None,
+        };
+        persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
+        let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
+        assert_eq!(reloaded, custom);
+
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+        let themed = GpuiTheme::with_preferences(ThemeMode::Dark, fonts, &reloaded, true);
+        assert_eq!(themed.typo.prose_size, 17.5);
+        assert_eq!(themed.typo.code_size, 13.5);
+        assert_eq!(themed.typo.ui_size, 12.5);
+        assert_eq!(themed.density, UiDensity::Compact);
+        assert_eq!(themed.space_card_pad, px(11.0));
+        assert_eq!(themed.space_control_h, px(26.0));
+        assert!(themed.reduce_motion);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn v4_27_theme_preferences_sync_gpui_component_and_reduce_motion() {
+        use std::sync::{Arc, Mutex};
+
+        let unique = format!(
+            "wishing-machine-gpui-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let theme_path_clone = theme_path.clone();
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_clone), cx);
+            apply_theme_mode(ThemeMode::Dark, cx);
+
+            set_prose_font_size(ProseFontSize::Large, cx);
+            set_code_font_size(CodeFontSize::ExtraLarge, cx);
+            set_ui_density(UiDensity::Comfortable, cx);
+            set_motion_preference(MotionPreference::Reduce, cx);
+
+            assert!(cx.reduce_motion());
+            let theme = cx.global::<GpuiTheme>();
+            assert!(theme.reduce_motion);
+            assert_eq!(theme.typo.prose_size, 16.0);
+            assert_eq!(theme.typo.code_size, 15.0);
+            assert_eq!(theme.typo.ui_size, 14.0);
+            assert_eq!(gpui_component::Theme::global(cx).mono_font_size, px(15.0));
+            assert_eq!(gpui_component::Theme::global(cx).font_size, px(14.0));
+
+            set_motion_preference(MotionPreference::Allow, cx);
+            assert!(!cx.reduce_motion());
+            assert!(!cx.global::<GpuiTheme>().reduce_motion);
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(*verified.lock().unwrap(), "headless theme verification must run");
+
+        let reloaded = load_persisted_ui_preferences(Some(&ui_preferences_path_for_theme_path(
+            &theme_path,
+        )))
+        .expect("persisted ui prefs");
+        assert_eq!(reloaded.prose_size, ProseFontSize::Large);
+        assert_eq!(reloaded.code_size, CodeFontSize::ExtraLarge);
+        assert_eq!(reloaded.density, UiDensity::Comfortable);
+        assert_eq!(reloaded.motion, MotionPreference::Allow);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

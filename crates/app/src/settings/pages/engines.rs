@@ -1,73 +1,657 @@
-use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, px};
-use workbench_core::model::HarnessKind;
+use gpui::{
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
+};
+use gpui_component::Sizable as _;
+use gpui_component::input::{Input, Textarea};
+use gpui_kit_assets::IconName;
+use workbench_core::model::{HarnessKind, ThinkingLevel};
+use workbench_core::theme::SignalPriority;
 
 use crate::settings::SettingsWindow;
-use crate::theme::GpuiTheme;
+use crate::theme::{GpuiTheme, current_ui_preferences};
 
-use super::{render_kv_row, render_section_card};
+use super::{render_choice_pill, render_field_label, render_kv_row, render_section_card};
 
 pub fn render_page(
     theme: &GpuiTheme,
     window_view: &SettingsWindow,
     _window: &mut Window,
-    _cx: &mut Context<SettingsWindow>,
+    cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let snap = window_view.snapshot();
+    let prefs = current_ui_preferences(cx);
+    let default_harness = prefs.default_harness;
+    let info_sig = theme.signal(SignalPriority::Pending);
+
+    let mut engine_cards = render_section_card(theme, "引擎发现状态与自定义可执行路径")
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("基于真实环境探测 Codex / Pi / agy 可执行文件；留空则按优先级自动探测。"),
+                )
+                .child(
+                    div()
+                        .id("settings-engines-reprobe")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_engine_probes(cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::RotateCcw.path())
+                                .size(px(11.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text)
+                                .child("重新探测"),
+                        ),
+                ),
+        );
+
+    for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        engine_cards = engine_cards.child(render_engine_probe_row(
+            harness,
+            theme,
+            window_view,
+            cx,
+        ));
+    }
 
     div()
         .flex()
         .flex_col()
         .gap(px(14.))
         .child(
-            render_section_card(theme, "新会话默认引擎与运行时状态")
+            render_section_card(theme, "新会话默认引擎")
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(
+                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, harness)| {
+                                    let selected = default_harness == harness;
+                                    render_choice_pill(
+                                        ("settings-default-harness", idx),
+                                        harness.label(),
+                                        selected,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.select_default_harness(harness, cx);
+                                        },
+                                    ))
+                                }),
+                        ),
+                )
                 .child(render_kv_row(
                     theme,
-                    "当前激活引擎",
+                    "当前主窗选中/会话引擎",
                     snap.active_harness.label(),
                     false,
                 ))
-                .child(render_kv_row(
-                    theme,
-                    "Codex CLI",
-                    harness_status_label(snap.process_reclaim.get(&HarnessKind::Codex)),
-                    false,
-                ))
-                .child(render_kv_row(
-                    theme,
-                    "Pi Agent",
-                    harness_status_label(snap.process_reclaim.get(&HarnessKind::Pi)),
-                    false,
-                ))
-                .child(render_kv_row(
-                    theme,
-                    "agy ACP",
-                    harness_status_label(snap.process_reclaim.get(&HarnessKind::Agy)),
-                    false,
-                )),
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(theme.r_control)
+                        .bg(info_sig.bg)
+                        .border_1()
+                        .border_color(info_sig.border)
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(info_sig.ink)
+                        .child("生效时机说明：默认引擎与自定义可执行路径仅对后续新建任务生效，不影响当前运行中任务。"),
+                ),
         )
+        .child(engine_cards)
+        .child(render_slash_template_manager_card(theme, window_view, cx))
+}
+
+fn render_engine_probe_row(
+    harness: HarnessKind,
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let snap = window_view.snapshot();
+    let probe = window_view.engine_probe(harness);
+    let reclaim = snap.process_reclaim.get(&harness);
+    let path_input = window_view.harness_path_input(harness);
+
+    let (found, resolved_path, source_label, has_custom) = match probe {
+        Some(p) => (
+            p.found_path.is_some(),
+            p.found_path
+                .clone()
+                .unwrap_or_else(|| "未在本机探测到可执行文件".to_string()),
+            p.source_label
+                .clone()
+                .unwrap_or_else(|| "未发现".to_string()),
+            p.custom_override.is_some(),
+        ),
+        None => (false, "未探测".to_string(), "未探测".to_string(), false),
+    };
+
+    let status_sig = theme.signal(if found {
+        SignalPriority::Success
+    } else {
+        SignalPriority::Error
+    });
+
+    let runtime_status = match reclaim {
+        Some(r) if r.process_running => {
+            format!("运行中 · {} 子进程", r.alive_child_processes)
+        }
+        Some(r) => format!("待命 · {}", r.message),
+        None => "待机（按需懒启动）".to_string(),
+    };
+
+    let key = harness.code();
+    div()
+        .p(px(10.))
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(8.))
         .child(
-            render_section_card(theme, "本地 `/` 提示词模板")
-                .child(render_kv_row(
-                    theme,
-                    "已保存模板数量",
-                    format!("{} 个", snap.slash_templates.len()),
-                    true,
-                ))
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(harness.label()),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .h(px(18.))
+                                .rounded(theme.r_chip)
+                                .bg(status_sig.bg)
+                                .border_1()
+                                .border_color(status_sig.border)
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(status_sig.ink)
+                                        .child(if found {
+                                            format!("已发现 ({source_label})")
+                                        } else {
+                                            "未发现".to_string()
+                                        }),
+                                ),
+                        ),
+                )
                 .child(
                     div()
                         .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .child("完整 `/` 模板表单编辑器与引擎路径配置将在阶段 3（WO-069）接入本页。"),
+                        .text_color(theme.text_muted)
+                        .font_features(theme.tabular_nums())
+                        .child(runtime_status),
                 ),
+        )
+        .child(render_kv_row(theme, "解析路径", resolved_path, true))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().min_w(px(0.)).child(Input::new(path_input).small()))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("settings-save-path-{key}")))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .bg(theme.ink)
+                        .hover(|s| s.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.save_harness_binary_path(harness, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_fg)
+                                .child("保存路径"),
+                        ),
+                )
+                .when(has_custom, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("settings-reset-path-{key}")))
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reset_harness_binary_path(harness, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child("恢复自动"),
+                            ),
+                    )
+                }),
         )
 }
 
-fn harness_status_label(
-    report: Option<&workbench_core::lifecycle::ProcessReclaimReport>,
-) -> String {
-    match report {
-        Some(r) if r.process_running => format!("运行中（{} 子进程）", r.alive_child_processes),
-        Some(r) => format!("空闲（{}）", r.message),
-        None => "待机（按需懒启动）".to_string(),
-    }
+fn render_slash_template_manager_card(
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let snap = window_view.snapshot();
+    let templates = &snap.slash_templates;
+    let editing_name = window_view.tpl_editing_original_name().map(str::to_string);
+    let is_editing = editing_name.is_some();
+    let selected_harness = window_view.tpl_harness();
+    let selected_thinking = window_view.tpl_thinking();
+
+    render_section_card(theme, "本地 `/` 提示词模板管理（V3-10）")
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("严格支持可选 3 字段头（harness / model / thinking），保存或删除后立即同步主窗 `/` 补全菜单。"),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_faint)
+                        .flex_shrink_0()
+                        .child(format!("{} 个模板", templates.len())),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                // Left list column
+                .child(
+                    div()
+                        .w(px(196.))
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(theme.line)
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("settings-btn-new-slash-template")
+                                .h(px(28.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.begin_new_slash_template(window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::Plus.path())
+                                        .size(px(12.))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("新建模板"),
+                                ),
+                        )
+                        .when(templates.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(10.))
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_ghost)
+                                    .child("暂无本地模板"),
+                            )
+                        })
+                        .children(templates.iter().enumerate().map(|(idx, tpl)| {
+                            let active = editing_name.as_deref() == Some(tpl.name.as_str());
+                            let edit_tpl = tpl.clone();
+                            let cfg = tpl.config_summary();
+                            div()
+                                .id(("settings-tpl-item", idx))
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .when(active, |r| r.bg(theme.active))
+                                .when(!active, |r| r.hover(|s| s.bg(theme.hover)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.edit_slash_template(edit_tpl.clone(), window, cx);
+                                }))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(tpl.display_command()),
+                                )
+                                .when(!tpl.description.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .truncate()
+                                            .child(tpl.description.clone()),
+                                    )
+                                })
+                                .when_some(cfg, |row, summary| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(theme.text_faint)
+                                            .truncate()
+                                            .child(summary),
+                                    )
+                                })
+                        })),
+                )
+                // Right form editor
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w(px(150.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(render_field_label(theme, "命令名（不含 /）"))
+                                        .child(Input::new(window_view.tpl_name_input()).small()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(render_field_label(theme, "简介（可选）"))
+                                        .child(Input::new(window_view.tpl_desc_input()).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(render_field_label(theme, "1/3 · harness（可选）"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(5.))
+                                        .children(
+                                            [
+                                                (None, "不指定"),
+                                                (Some(HarnessKind::Codex), "Codex"),
+                                                (Some(HarnessKind::Pi), "Pi"),
+                                                (Some(HarnessKind::Agy), "agy"),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (val, label))| {
+                                                render_choice_pill(
+                                                    ("settings-tpl-harness", i),
+                                                    label,
+                                                    selected_harness == val,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_slash_template_harness(val, cx);
+                                                }))
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(render_field_label(theme, "2/3 · model（可选模型 ID）"))
+                                .child(Input::new(window_view.tpl_model_input()).small()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(render_field_label(theme, "3/3 · thinking（可选思考档位）"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(5.))
+                                        .children(
+                                            [
+                                                (None, "不指定"),
+                                                (Some(ThinkingLevel::Off), "关闭"),
+                                                (Some(ThinkingLevel::Low), "低"),
+                                                (Some(ThinkingLevel::Medium), "中"),
+                                                (Some(ThinkingLevel::High), "高"),
+                                                (Some(ThinkingLevel::Max), "极高"),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (val, label))| {
+                                                render_choice_pill(
+                                                    ("settings-tpl-thinking", i),
+                                                    label,
+                                                    selected_thinking == val,
+                                                    theme,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_slash_template_thinking(val, cx);
+                                                }))
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(render_field_label(
+                                    theme,
+                                    "提示词正文（可粘贴含 --- 3 字段头的 Markdown）",
+                                ))
+                                .child(
+                                    div()
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .p(px(6.))
+                                        .child(
+                                            Textarea::new(window_view.tpl_body_textarea())
+                                                .appearance(false)
+                                                .bordered(false),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div().when(is_editing, |wrap| {
+                                        let del_name = editing_name.clone().unwrap_or_default();
+                                        let del_sig = theme.signal(SignalPriority::Error);
+                                        wrap.child(
+                                            div()
+                                                .id("settings-btn-delete-slash-template")
+                                                .px(px(10.))
+                                                .h(px(28.))
+                                                .rounded(theme.r_control)
+                                                .bg(del_sig.bg)
+                                                .border_1()
+                                                .border_color(del_sig.border)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(del_sig.dot.opacity(0.22)))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_slash_template(
+                                                            del_name.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(del_sig.ink)
+                                                        .child("删除模板"),
+                                                ),
+                                        )
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-btn-save-slash-template")
+                                        .px(px(12.))
+                                        .h(px(28.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.ink)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_slash_template_form(window, cx);
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink_fg)
+                                                .child(if is_editing {
+                                                    "保存修改"
+                                                } else {
+                                                    "创建模板"
+                                                }),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
 }

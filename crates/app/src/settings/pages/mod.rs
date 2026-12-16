@@ -5,7 +5,9 @@ pub mod monitor;
 pub mod peers;
 pub mod workspaces;
 
-use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui::{
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+};
 
 use crate::settings::{SettingsSection, SettingsWindow};
 use crate::theme::GpuiTheme;
@@ -78,10 +80,10 @@ pub(super) fn render_section_card(theme: &GpuiTheme, title: &'static str) -> gpu
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line)
-        .p(px(14.))
+        .p(theme.space_card_pad)
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(theme.space_row_gap)
         .child(
             div()
                 .text_size(px(theme.typo.ui_sm_size))
@@ -93,8 +95,8 @@ pub(super) fn render_section_card(theme: &GpuiTheme, title: &'static str) -> gpu
 
 pub(super) fn render_kv_row(
     theme: &GpuiTheme,
-    label: impl Into<gpui::SharedString>,
-    value: impl Into<gpui::SharedString>,
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
     mono: bool,
 ) -> impl IntoElement {
     let val_el = div()
@@ -123,4 +125,52 @@ pub(super) fn render_kv_row(
         } else {
             val_el
         })
+}
+
+pub(super) fn render_field_label(theme: &GpuiTheme, text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(theme.typo.caption_size))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_muted)
+        .child(text)
+}
+
+pub(super) fn render_choice_pill(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    theme: &GpuiTheme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(theme.space_control_h)
+        .px(px(10.))
+        .rounded(theme.r_control)
+        .cursor_pointer()
+        .bg(if selected { theme.active } else { theme.inset })
+        .border_1()
+        .border_color(if selected {
+            theme.brand
+        } else {
+            theme.line
+        })
+        .hover(|s| s.bg(theme.hover))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .font_weight(if selected {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if selected {
+                    theme.text
+                } else {
+                    theme.text_muted
+                })
+                .child(label.into()),
+        )
 }

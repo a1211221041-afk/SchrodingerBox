@@ -17,12 +17,13 @@ mod view;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use compose::SubmitGuardState;
 #[cfg(test)]
 use compose::{PendingSubmitKind, SUBMIT_GUARD_TIMEOUT};
-use gpui::{AppContext as _, Context, Entity, ScrollHandle, Subscription, Task, Window};
+use gpui::{AppContext as _, Context, Entity, Global, ScrollHandle, Subscription, Task, WeakEntity, Window};
 use gpui_base::TextSelectionScopeId;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::tree::TreeEvent;
@@ -40,8 +41,8 @@ use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::SubmitOrigin;
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    DraftPayload, HarnessKind, InteractionPayload, ThinkingLevel, TranscriptItem, WorkbenchStore,
-    attachments_dir_for_db_path, decide_composer_enter_action,
+    DraftPayload, HarnessKind, InteractionPayload, SlashPromptTemplate, ThinkingLevel,
+    TranscriptItem, WorkbenchStore, attachments_dir_for_db_path, decide_composer_enter_action,
 };
 use workbench_core::peer::IssuedPairingCode;
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
@@ -80,6 +81,91 @@ pub(crate) fn install_idle_cursor_blink_policy(cx: &mut gpui::App) {
         base_theme.cursor_blink = policy;
         cx.set_global(base_theme);
     }
+}
+
+/// Cross-window global bridge connecting secondary `SettingsWindow` actions to the active
+/// `WorkbenchShell` via deferred updates (`V4-27` / `V4-28`, never synchronous cross-entity lease).
+#[derive(Clone)]
+pub(crate) struct MainShellBridge {
+    pub shell: WeakEntity<WorkbenchShell>,
+    pub monitor_live_gate: Arc<AtomicBool>,
+}
+
+impl Global for MainShellBridge {}
+
+pub(crate) fn set_monitor_live_gate(enabled: bool, cx: &gpui::App) {
+    if let Some(bridge) = cx.try_global::<MainShellBridge>() {
+        bridge.monitor_live_gate.store(enabled, Ordering::Release);
+    }
+}
+
+pub(crate) fn monitor_live_gate_arc(cx: &gpui::App) -> Option<Arc<AtomicBool>> {
+    cx.try_global::<MainShellBridge>()
+        .map(|b| Arc::clone(&b.monitor_live_gate))
+}
+
+pub(crate) fn apply_main_shell_monitor_live(enabled: bool, cx: &mut gpui::App) {
+    let Some(bridge) = cx.try_global::<MainShellBridge>().cloned() else {
+        return;
+    };
+    bridge.monitor_live_gate.store(enabled, Ordering::Release);
+    if let Some(shell) = bridge.shell.upgrade() {
+        shell.update(cx, |this, cx| {
+            this.set_memory_telemetry_live_enabled(enabled, cx);
+        });
+    }
+}
+
+pub(crate) fn apply_main_shell_default_harness(harness: HarnessKind, cx: &mut gpui::App) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.select_new_thread_harness(harness, cx);
+    });
+}
+
+pub(crate) fn sync_main_shell_slash_templates(
+    templates: Vec<SlashPromptTemplate>,
+    cx: &mut gpui::App,
+) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.store.set_slash_templates(templates);
+        cx.notify();
+    });
+}
+
+pub(crate) fn request_main_shell_memory_sample(cx: &mut gpui::App) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.refresh_memory_sample(cx);
+    });
+}
+
+pub(crate) fn request_main_shell_reclaim_idle(harness: HarnessKind, cx: &mut gpui::App) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.reclaim_idle_process(harness, cx);
+    });
 }
 
 /// Pure gate deciding whether periodic background memory telemetry polling should run (`V4-01`).
@@ -279,6 +365,15 @@ impl WorkbenchShell {
                 .memory_readings
                 .update_app_private_ws_kib(sample.private_working_set_kib());
         }
+        if cx.has_global::<crate::theme::UiPreferencesState>() {
+            let default_harness = crate::theme::current_ui_preferences(cx).default_harness;
+            store.set_new_thread_harness(default_harness);
+        }
+        let weak_shell = cx.weak_entity();
+        cx.set_global(MainShellBridge {
+            shell: weak_shell,
+            monitor_live_gate: Arc::new(AtomicBool::new(false)),
+        });
 
         let initial_thread_id = store.active_thread_id.clone();
         let initial_count = store.active_thread().map_or(0, |t| t.transcript.len());
@@ -966,6 +1061,7 @@ impl WorkbenchShell {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        set_monitor_live_gate(enabled, cx);
         if self.memory_telemetry_live_enabled == enabled {
             return;
         }
@@ -999,15 +1095,26 @@ impl WorkbenchShell {
                 self.store.memory_readings.update_app_private_ws_kib(kib);
                 cx.notify();
             }
+            crate::push_settings_event(
+                crate::settings::SettingsEvent::MemoryTelemetryUpdated(
+                    self.store.memory_readings.clone(),
+                ),
+                cx,
+            );
         }
     }
 
     #[allow(dead_code)]
     fn refresh_memory_sample_if_changed(&mut self, cx: &mut Context<Self>) {
-        if !should_poll_live_memory_telemetry(
-            self.memory_telemetry_live_enabled,
-            self.is_one_shot_automation,
-        ) {
+        let gate_open = cx
+            .try_global::<MainShellBridge>()
+            .is_none_or(|b| b.monitor_live_gate.load(Ordering::Acquire));
+        if !gate_open
+            || !should_poll_live_memory_telemetry(
+                self.memory_telemetry_live_enabled,
+                self.is_one_shot_automation,
+            )
+        {
             return;
         }
         if self.core_handle.is_some() {
@@ -1020,6 +1127,12 @@ impl WorkbenchShell {
                 self.store.memory_readings.update_app_private_ws_kib(kib);
                 cx.notify();
             }
+            crate::push_settings_event(
+                crate::settings::SettingsEvent::MemoryTelemetryUpdated(
+                    self.store.memory_readings.clone(),
+                ),
+                cx,
+            );
         }
     }
 
@@ -1043,20 +1156,24 @@ impl WorkbenchShell {
             return;
         }
         let prev = self.store.process_reclaim_for(harness);
-        self.store
-            .apply_process_reclaim_updated(ProcessReclaimReport {
-                harness,
-                thread_id: None,
-                phase: ReclaimPhase::Idle,
-                process_running: false,
-                alive_child_processes: 0,
-                blockers: Vec::new(),
-                message: format!("当前回放模式未托管真实 {} 进程", harness.label()),
-                last_resume_latency_ms: prev.last_resume_latency_ms,
-                last_resumed_session_id: prev.last_resumed_session_id,
-                queued_prompts: 0,
-                auto_triggered: false,
-            });
+        let report = ProcessReclaimReport {
+            harness,
+            thread_id: None,
+            phase: ReclaimPhase::Idle,
+            process_running: false,
+            alive_child_processes: 0,
+            blockers: Vec::new(),
+            message: format!("当前回放模式未托管真实 {} 进程", harness.label()),
+            last_resume_latency_ms: prev.last_resume_latency_ms,
+            last_resumed_session_id: prev.last_resumed_session_id,
+            queued_prompts: 0,
+            auto_triggered: false,
+        };
+        self.store.apply_process_reclaim_updated(report.clone());
+        crate::push_settings_event(
+            crate::settings::SettingsEvent::ProcessReclaimUpdated(report),
+            cx,
+        );
         cx.notify();
     }
 
