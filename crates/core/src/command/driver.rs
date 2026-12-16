@@ -1,0 +1,1040 @@
+//! Core worker main event loop, timer ticks, telemetry sampling, and async result dispatch.
+
+use super::*;
+
+impl CoreWorker {
+    pub(super) fn sample_and_emit_memory(&mut self) {
+        let mut root_pid: Option<u32> = None;
+        let mut pids: Vec<u32> = Vec::new();
+        if let Some(client) = self.codex_client.as_ref() {
+            match client.alive_pids() {
+                Ok(alive) => {
+                    root_pid = client.root_pid();
+                    pids.extend(alive);
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: "SampleMemoryTelemetry".into(),
+                        message: format!("查询 Job Object 存活子进程失败：{}", err.message),
+                    });
+                    return;
+                }
+            }
+        }
+        for pi_client in self.pi_clients.values() {
+            if root_pid.is_none() {
+                root_pid = pi_client.root_pid();
+            }
+            match pi_client.alive_pids_result() {
+                Ok(alive) => {
+                    for pid in alive {
+                        if !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: "SampleMemoryTelemetry".into(),
+                        message: format!("查询 Pi Job Object 存活子进程失败：{}", err.message),
+                    });
+                    return;
+                }
+            }
+        }
+        for agy_client in self.agy_clients.values() {
+            if root_pid.is_none() {
+                root_pid = agy_client.root_pid();
+            }
+            match agy_client.alive_pids() {
+                Ok(alive) => {
+                    for pid in alive {
+                        if !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: "SampleMemoryTelemetry".into(),
+                        message: format!("查询 agy Job Object 存活子进程失败：{}", err.message),
+                    });
+                    return;
+                }
+            }
+        }
+        if let Ok(telemetry) = self.memory_sampler.sample(root_pid, &pids) {
+            self.last_memory_sample_at = Instant::now();
+            self.emit(CoreEvent::MemoryTelemetryUpdated(telemetry));
+        }
+    }
+
+    pub(super) fn current_codex_alive_child_count(&self) -> Result<usize, crate::process::JobError> {
+        match self.codex_client.as_ref() {
+            Some(client) => client.alive_pids().map(|pids| pids.len()),
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn current_pi_alive_child_count(&self) -> Result<usize, crate::process::JobError> {
+        let mut pids = HashSet::new();
+        for client in self.pi_clients.values() {
+            for pid in client.alive_pids_result()? {
+                pids.insert(pid);
+            }
+        }
+        Ok(pids.len())
+    }
+
+    pub(super) fn current_agy_alive_child_count(&self) -> Result<usize, crate::process::JobError> {
+        let mut pids = HashSet::new();
+        for client in self.agy_clients.values() {
+            for pid in client.alive_pids()? {
+                pids.insert(pid);
+            }
+        }
+        Ok(pids.len())
+    }
+
+    pub(super) fn total_pi_queued_prompts(&self) -> usize {
+        self.pi_lifecycles
+            .values()
+            .map(ProcessLifecycleQueue::queued_prompt_count)
+            .sum()
+    }
+
+    pub(super) fn total_agy_queued_prompts(&self) -> usize {
+        self.agy_lifecycles
+            .values()
+            .map(ProcessLifecycleQueue::queued_prompt_count)
+            .sum()
+    }
+
+    pub(super) fn tick_timers(&mut self) {
+        let now = unix_epoch_ms();
+        let mut metrics_updates = Vec::new();
+        for (local_tid, turn) in &mut self.active_turns {
+            let elapsed = turn.started_at.elapsed().as_secs();
+            if elapsed > turn.last_elapsed_secs {
+                turn.last_elapsed_secs = elapsed;
+                turn.turn_metrics.elapsed_secs = Some(elapsed);
+                metrics_updates.push((local_tid.clone(), turn.turn_metrics.clone()));
+            }
+        }
+        for (local_tid, turn) in &mut self.active_pi_turns {
+            let elapsed = turn.started_at.elapsed().as_secs();
+            if elapsed > turn.last_elapsed_secs {
+                turn.last_elapsed_secs = elapsed;
+                turn.turn_metrics.elapsed_secs = Some(elapsed);
+                metrics_updates.push((local_tid.clone(), turn.turn_metrics.clone()));
+            }
+        }
+        for (local_tid, turn) in &mut self.active_agy_turns {
+            let elapsed = turn.started_at.elapsed().as_secs();
+            if elapsed > turn.last_elapsed_secs {
+                turn.last_elapsed_secs = elapsed;
+                turn.turn_metrics.elapsed_secs = Some(elapsed);
+                metrics_updates.push((local_tid.clone(), turn.turn_metrics.clone()));
+            }
+        }
+        for (tid, metrics) in metrics_updates {
+            let _ = self.db.update_thread_turn_metrics(&tid, &metrics, now);
+            self.emit(CoreEvent::TurnMetricsUpdated {
+                thread_id: tid,
+                turn_metrics: metrics,
+            });
+        }
+
+        self.tick_agy_background_and_wake_observers(now);
+        let _ = expire_timed_out_watches(&mut self.db, now);
+        self.drain_all_pending_watches(now);
+        self.check_pi_auto_idle_reclaim(now);
+        self.check_agy_auto_idle_reclaim(now);
+
+        if (self.codex_client.is_some()
+            || !self.pi_clients.is_empty()
+            || !self.agy_clients.is_empty())
+            && self.last_memory_sample_at.elapsed() >= ACTIVE_MEMORY_POLL_INTERVAL
+        {
+            self.sample_and_emit_memory();
+        }
+    }
+
+    pub(super) fn handle_worker_async_result(&mut self, result: WorkerAsyncResult, now: i64) {
+        self.prune_finished_dispatch_workers();
+        let live_generation = self
+            .codex_client
+            .as_ref()
+            .map(CodexClient::connection_generation)
+            .unwrap_or(0);
+
+        match result {
+            WorkerAsyncResult::CodexThreadPrepared {
+                thread,
+                content,
+                effective_model,
+                effective_thinking,
+                effort,
+                cwd,
+                launch,
+                result,
+            } => {
+                if !self
+                    .pending_turn_launches
+                    .is_current(&thread.id, launch, live_generation)
+                {
+                    // Stale callback from a cancelled launch or superseded Codex process generation.
+                    return;
+                }
+                match result {
+                    Ok(prepared) => {
+                        if prepared.newly_started {
+                            let _ = self.db.update_thread_native_session(
+                                &thread.id,
+                                Some(&prepared.native_tid),
+                                now,
+                            );
+                            let _ = self.db.append_journal_event(
+                                Some(&thread.id),
+                                "codex.thread.started",
+                                &serde_json::json!({ "native_session_id": prepared.native_tid })
+                                    .to_string(),
+                                now,
+                            );
+                            self.emit(CoreEvent::NativeSessionUpdated {
+                                thread_id: thread.id.clone(),
+                                native_session_id: Some(prepared.native_tid.clone()),
+                            });
+                        }
+                        self.attached_native_threads
+                            .insert(prepared.native_tid.clone());
+                        if let Some((resumed_id, latency_ms)) = prepared.cold_resume_info {
+                            self.last_resume_latency_ms = Some(latency_ms);
+                            self.last_resumed_session_id = Some(resumed_id.clone());
+                            let _ = self.db.append_journal_event(
+                                Some(&thread.id),
+                                "codex.thread.resumed",
+                                &serde_json::json!({
+                                    "native_session_id": resumed_id,
+                                    "resume_latency_ms": latency_ms,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.emit_reclaim_report(
+                                ReclaimPhase::Idle,
+                                Vec::new(),
+                                format!("已恢复原会话（冷续耗时 {latency_ms} ms）"),
+                            );
+                        }
+                        let Some(rpc) = self
+                            .codex_client
+                            .as_ref()
+                            .and_then(|c| c.rpc_handle().ok())
+                        else {
+                            self.pending_turn_launches
+                                .complete(&thread.id, launch, live_generation);
+                            self.handle_codex_dispatch_error(
+                                &thread,
+                                &content,
+                                effective_model,
+                                effective_thinking,
+                                Some(prepared.native_tid),
+                                false,
+                                HarnessError::new("codex stdio client is shut down"),
+                                now,
+                            );
+                            return;
+                        };
+                        self.spawn_codex_turn_start(
+                            rpc,
+                            thread,
+                            prepared.native_tid,
+                            content,
+                            effective_model,
+                            effective_thinking,
+                            effort,
+                            cwd,
+                            launch,
+                        );
+                    }
+                    Err(err) => {
+                        self.pending_turn_launches
+                            .complete(&thread.id, launch, live_generation);
+                        self.handle_codex_dispatch_error(
+                            &thread,
+                            &content,
+                            effective_model,
+                            effective_thinking,
+                            thread.native_session_id.clone(),
+                            false,
+                            err,
+                            now,
+                        );
+                    }
+                }
+            }
+            WorkerAsyncResult::CodexTurnStarted {
+                thread,
+                native_tid,
+                content,
+                effective_model,
+                effective_thinking,
+                launch,
+                result,
+            } => {
+                if !self
+                    .pending_turn_launches
+                    .complete(&thread.id, launch, live_generation)
+                {
+                    if let Some(count) = self
+                        .codex_cancelled_unconfirmed_launches
+                        .get_mut(&thread.id)
+                    {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.codex_cancelled_unconfirmed_launches.remove(&thread.id);
+                        }
+                    }
+                    // Cancelled before `turn/start` replied (e.g. `StopTurn` or reconnect):
+                    // record the cancelled turn_id and interrupt any orphan remote turn on the
+                    // same generation without mutating any newer active turn.
+                    if let Ok(turn) = result
+                        && launch.connection_generation == live_generation
+                    {
+                        let already_completed = !turn.turn_id.trim().is_empty()
+                            && self
+                                .last_completed_turn_ids
+                                .get(&thread.id)
+                                .is_some_and(|done_id| done_id == &turn.turn_id);
+                        if already_completed {
+                            return;
+                        }
+                        if !turn.turn_id.trim().is_empty() {
+                            self.cancelled_codex_turns
+                                .entry(thread.id.clone())
+                                .or_default()
+                                .insert(turn.turn_id.clone());
+                            if let Some(active) = self.active_turns.get_mut(&thread.id)
+                                && active.launch_id != launch.launch_id
+                                && active.turn_id == turn.turn_id
+                            {
+                                active.turn_id.clear();
+                            }
+                        }
+                        if let Some(rpc) = self
+                            .codex_client
+                            .as_ref()
+                            .and_then(|c| c.rpc_handle().ok())
+                        {
+                            let tid_bg = native_tid;
+                            let turn_id_bg = turn.turn_id;
+                            let handle = thread::Builder::new()
+                                .name("codex-orphan-interrupt".to_string())
+                                .spawn(move || {
+                                    let _ = rpc.turn_interrupt(&tid_bg, &turn_id_bg);
+                                })
+                                .expect("failed to spawn codex-orphan-interrupt worker");
+                            self.codex_dispatch_workers.push(handle);
+                        }
+                    }
+                    return;
+                }
+
+                match result {
+                    Ok(turn) => {
+                        let accepted_turn_id = turn.turn_id.clone();
+                        let emit_running = if let Some(active) = self.active_turns.get_mut(&thread.id)
+                            && active.launch_id == launch.launch_id
+                            && active.connection_generation == launch.connection_generation
+                            && active.turn_id.is_empty()
+                        {
+                            active.turn_id = turn.turn_id;
+                            Some((
+                                ThreadRunState::Running {
+                                    action_summary: active.last_action_summary.clone(),
+                                },
+                                active.turn_metrics.clone(),
+                            ))
+                        } else {
+                            None
+                        };
+                        if !accepted_turn_id.trim().is_empty() {
+                            let acceptance = NativeAcceptanceEvidence::Codex {
+                                native_thread_id: native_tid.clone(),
+                                turn_id: accepted_turn_id,
+                                connection_generation: Some(launch.connection_generation),
+                            };
+                            self.complete_in_flight_watch_wake_delivered(
+                                &thread.id,
+                                &acceptance,
+                                now,
+                            );
+                            self.record_delegation_accepted_for_child(
+                                &thread.id,
+                                acceptance,
+                                now,
+                            );
+                        }
+                        if let Some((running, metrics)) = emit_running {
+                            let _ = self.db.update_thread_state_and_metrics(
+                                &thread.id,
+                                &running,
+                                &metrics,
+                                now,
+                            );
+                            self.emit(CoreEvent::ThreadStateUpdated {
+                                thread_id: thread.id.clone(),
+                                state: running,
+                                turn_metrics: metrics,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_turns.get(&thread.id).is_some_and(|active| {
+                            active.launch_id == launch.launch_id
+                                && active.connection_generation == launch.connection_generation
+                        }) {
+                            self.active_turns.remove(&thread.id);
+                        }
+                        self.handle_codex_dispatch_error(
+                            &thread,
+                            &content,
+                            effective_model,
+                            effective_thinking,
+                            Some(native_tid),
+                            true,
+                            err,
+                            now,
+                        );
+                    }
+                }
+            }
+            WorkerAsyncResult::RemoteHostThreadsLoaded {
+                host_id,
+                shared_workspace_id,
+                search,
+                is_append,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    let page = RemoteHostThreadsPage {
+                        host_id: resp.host_id,
+                        shared_workspace_id,
+                        search,
+                        threads: resp.threads,
+                        next_cursor: resp.next_cursor,
+                        has_more: resp.has_more,
+                        is_append,
+                    };
+                    self.remote_views.record_host_threads_page(page.clone());
+                    self.emit(CoreEvent::RemoteHostThreadsLoaded(page));
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("LoadRemoteHostThreads({host_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteReferenceExcerptLoaded {
+                target_draft_key,
+                reference,
+                max_bytes,
+                result,
+            } => {
+                let excerpt = self.finish_remote_thread_reference_excerpt(
+                    target_draft_key,
+                    &reference,
+                    max_bytes,
+                    result,
+                );
+                self.emit(CoreEvent::ThreadReferenceExcerptReady(excerpt));
+            }
+            WorkerAsyncResult::RemotePromptSent {
+                host_id,
+                thread_id,
+                draft_key,
+                draft_version,
+                result,
+            } => match result {
+                Ok(_) => {
+                    let _ = self.db.save_draft_versioned(
+                        (!draft_key.is_empty()).then_some(draft_key.as_str()),
+                        "",
+                        draft_version as i64,
+                        "[]",
+                        now,
+                    );
+                    self.emit(CoreEvent::RemotePromptSubmitted {
+                        host_id,
+                        thread_id,
+                        draft_key,
+                        draft_version,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteViewStream(signal) => {
+                self.handle_remote_view_stream_signal(signal);
+            }
+            WorkerAsyncResult::RemoteDelegateStartFinished {
+                local_delegation_id,
+                target_host_id,
+                caller_thread_id,
+                caller_principal,
+                watch_timeout_ms,
+                result,
+                reply_target,
+            } => {
+                self.finish_remote_delegate_start(
+                    &local_delegation_id,
+                    &target_host_id,
+                    &caller_thread_id,
+                    &caller_principal,
+                    watch_timeout_ms,
+                    result,
+                    reply_target,
+                    now,
+                );
+            }
+            WorkerAsyncResult::RemoteSimpleToolFinished {
+                caller_thread_id,
+                caller_principal,
+                host_id,
+                thread_id,
+                watch_registration,
+                result,
+                reply_target,
+            } => {
+                self.finish_remote_simple_tool(
+                    &caller_thread_id,
+                    &caller_principal,
+                    &host_id,
+                    thread_id.as_deref(),
+                    watch_registration,
+                    result,
+                    reply_target,
+                    now,
+                );
+            }
+            WorkerAsyncResult::RemoteDelegationReconciled { host_id, entries } => {
+                self.finish_remote_delegation_reconcile(&host_id, entries, now);
+            }
+            WorkerAsyncResult::PeerTransportObserved { host_id, transport } => {
+                if self
+                    .peer_shared
+                    .set_peer_active_transport(&host_id, transport)
+                {
+                    self.emit(CoreEvent::PeerTransportUpdated { host_id, transport });
+                }
+            }
+            WorkerAsyncResult::PeerRelayStateChanged(state) => {
+                self.peer_shared.set_relay_state(state.clone());
+                let (relay_url, connected, message) = match state {
+                    RelayRegistrationState::Disabled => (None, false, "未启用".to_string()),
+                    RelayRegistrationState::Connecting { relay_url } => {
+                        (Some(relay_url), false, "Relay 连接中…".to_string())
+                    }
+                    RelayRegistrationState::Registered { relay_url } => {
+                        (Some(relay_url), true, "Relay 已注册".to_string())
+                    }
+                    RelayRegistrationState::Error { relay_url, message } => {
+                        (Some(relay_url), false, message)
+                    }
+                };
+                self.emit(CoreEvent::PeerRelayStatusUpdated {
+                    relay_url,
+                    connected,
+                    message,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_worker_loop(
+    source: DbSource,
+    cmd_rx: Receiver<UiCommand>,
+    control_rx: Receiver<ControlCall>,
+    peer_control_client: ControlClient,
+    subscriptions: EventSubscriptionRegistry<SequencedEvent>,
+    shared: Arc<SharedChannelState>,
+    codex_factory: Option<CodexClientFactory>,
+    pi_factory: Option<PiClientFactory>,
+    agy_factory: Option<AgyClientFactory>,
+    pi_idle_reclaim_timeout: Option<Duration>,
+    agy_idle_reclaim_timeout: Option<Duration>,
+    agy_native_reader: Arc<dyn AgyNativeStateReader>,
+    agy_wake_poll_interval: Duration,
+    agy_wake_expect_timeout: Duration,
+    control_pipe_name: Option<String>,
+    session_credentials: SessionCredentialRegistry,
+    peer_identity_dir: Option<PathBuf>,
+    peer_listen_addr: Option<SocketAddr>,
+    allow_loopback_peer_for_test: bool,
+    peer_relay_url_override: Option<String>,
+    peer_relay_tls: RelayTlsConfig,
+    peer_disable_direct_for_test: bool,
+    peer_shared: Arc<PeerRuntimeShared>,
+) {
+    let seq_gen = SeqGenerator::new();
+    let effective_identity_dir = peer_identity_dir.or_else(|| match source {
+        DbSource::File(ref path) => path.parent().map(|p| p.join("peer_identity")),
+        DbSource::InMemory => None,
+    });
+    let host_identity = match effective_identity_dir {
+        Some(ref dir) => HostIdentity::load_or_generate(dir).or_else(|_| HostIdentity::generate_ephemeral()),
+        None => HostIdentity::generate_ephemeral(),
+    }
+    .expect("failed to initialize local Ed25519 host identity");
+    peer_shared.set_host_identity(host_identity.clone());
+
+    let db_res = match source {
+        DbSource::File(ref path) => WorkbenchDb::open(path),
+        DbSource::InMemory => WorkbenchDb::open_in_memory(),
+    };
+    let mut db = match db_res {
+        Ok(db) => db,
+        Err(err) => {
+            emit_event(
+                &seq_gen,
+                &subscriptions,
+                &shared,
+                CoreEvent::Error {
+                    operation: "OpenDatabase".into(),
+                    message: err.to_string(),
+                },
+            );
+            return;
+        }
+    };
+
+    // M4-02 crash/restart reconciliation: any delegation stuck in `Dispatching` without
+    // persisted native acceptance evidence is atomically marked `UnknownDispatch` and NEVER auto-retried.
+    let boot_now = unix_epoch_ms();
+    let _ = reconcile_in_flight_delegations(
+        &mut db,
+        "核心运行时重启，派发中委派缺少原生受理证据，已标为 UnknownDispatch（未自动重跑）",
+        boot_now,
+    );
+    // M5-03 crash/restart watch reconciliation: Delivering -> Undeliverable, already-terminal Armed -> PendingDelivery,
+    // interrupted running Armed -> Cancelled(Interrupted), expired Armed -> TimedOut.
+    let startup_watch_reconcile = reconcile_watches_on_startup(&mut db, boot_now).ok();
+
+    let peer_trust_store = peer_shared.trust_store().clone();
+    let _ = peer_trust_store.sync_from_db(&db);
+    let peer_net = Arc::new(PeerNetworkRuntime::new());
+    let initial_peer_relay_url = if let Some(override_url) = peer_relay_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db.set_peer_relay_url(Some(override_url), boot_now)
+            .ok()
+            .flatten()
+    } else {
+        db.get_peer_relay_url().ok().flatten()
+    };
+
+    let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(128);
+
+    let mut worker = CoreWorker {
+        db,
+        seq_gen,
+        subscriptions,
+        shared,
+        async_result_tx,
+        async_result_rx,
+        pending_turn_launches: PendingTurnLaunchGuard::new(),
+        codex_dispatch_workers: Vec::new(),
+        codex_factory,
+        codex_client: None,
+        pi_factory,
+        agy_factory,
+        agy_native_reader,
+        agy_idle_reclaim_timeout,
+        agy_wake_poll_interval,
+        agy_wake_expect_timeout,
+        agy_clients: HashMap::new(),
+        agy_session_ids: HashMap::new(),
+        agy_config_options: HashMap::new(),
+        agy_available_models: HashMap::new(),
+        agy_current_modes: HashMap::new(),
+        active_agy_turns: HashMap::new(),
+        agy_aborted_prompt_ids: HashMap::new(),
+        pending_agy_interactions: HashMap::new(),
+        agy_lifecycles: HashMap::new(),
+        agy_last_activity_at: HashMap::new(),
+        agy_auto_reclaim_blocked_kinds: HashMap::new(),
+        agy_reclaim_done_rxs: HashMap::new(),
+        agy_reclaim_workers: HashMap::new(),
+        last_agy_resume_latency_ms: None,
+        last_agy_resumed_session_id: None,
+        agy_background_trackers: HashMap::new(),
+        agy_wake_observers: HashMap::new(),
+        agy_last_emitted_bg_status: HashMap::new(),
+        pi_idle_reclaim_timeout,
+        pi_clients: HashMap::new(),
+        pi_catalog: Vec::new(),
+        active_pi_turns: HashMap::new(),
+        next_pi_turn_token: 0,
+        pi_aborted_turn_tokens: HashMap::new(),
+        pi_compacting_threads: HashSet::new(),
+        pi_lifecycles: HashMap::new(),
+        pi_last_activity_at: HashMap::new(),
+        pi_auto_reclaim_blocked_kinds: HashMap::new(),
+        pi_reclaim_done_rxs: HashMap::new(),
+        pi_reclaim_workers: HashMap::new(),
+        last_pi_resume_latency_ms: None,
+        last_pi_resumed_session_id: None,
+        pending_pi_interactions: HashMap::new(),
+        codex_lifecycle: ProcessLifecycleQueue::new(),
+        codex_hosted_threads: HashSet::new(),
+        compacting_threads: HashSet::new(),
+        interrupting_turns: HashMap::new(),
+        active_background_tasks: HashMap::new(),
+        reclaim_done_rx: None,
+        reclaim_worker: None,
+        last_resume_latency_ms: None,
+        last_resumed_session_id: None,
+        native_to_local_thread: HashMap::new(),
+        attached_native_threads: HashSet::new(),
+        active_turns: HashMap::new(),
+        cancelled_codex_turns: HashMap::new(),
+        codex_cancelled_unconfirmed_launches: HashMap::new(),
+        pending_server_requests: HashMap::new(),
+        pending_disconnect_checks: HashMap::new(),
+        pending_disconnect_retries: HashMap::new(),
+        last_completed_turn_ids: HashMap::new(),
+        memory_sampler: ProcessTreeSampler::new(),
+        last_memory_sample_at: Instant::now(),
+        notice_seq: 0,
+        control_pipe_name,
+        session_credentials,
+        active_delegations_by_child: HashMap::new(),
+        in_flight_watch_wakes: HashMap::new(),
+        host_identity,
+        pairing_nonces: PairingNonceRegistry::new(),
+        peer_trust_store,
+        peer_shared,
+        peer_net,
+        peer_control_client,
+        remote_views: RemoteHostViewManager::new(),
+        active_remote_stream: None,
+        remote_stream_gen: 0,
+        remote_watch_subscribers: HashMap::new(),
+        peer_relay_url: initial_peer_relay_url,
+        peer_relay_tls,
+        peer_disable_direct_for_test,
+    };
+
+    if let Some(listen_addr) = peer_listen_addr {
+        match worker.start_peer_server(listen_addr, allow_loopback_peer_for_test) {
+            Ok(bound) => {
+                worker.emit(CoreEvent::PeerServerStarted {
+                    host_id: worker.host_identity.host_id().to_string(),
+                    listen_addr: bound.to_string(),
+                });
+            }
+            Err(err) => {
+                worker.emit(CoreEvent::Error {
+                    operation: "StartPeerServer".into(),
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    if worker.peer_relay_url.is_some()
+        && let Err(err) = worker.start_or_update_relay_registration()
+    {
+        worker.emit(CoreEvent::Error {
+            operation: "StartPeerRelay".into(),
+            message: err.to_string(),
+        });
+    }
+
+    if let Some(reconcile) = startup_watch_reconcile {
+        let drain_now = unix_epoch_ms();
+        for parent_tid in reconcile.pending_notify_thread_ids {
+            worker.drain_pending_watches_for_parent(&parent_tid, drain_now);
+        }
+    }
+
+    loop {
+        let has_watches = has_active_or_pending_watches(&worker.db);
+        let input = if worker.reclaim_done_rx.is_none()
+            && worker.codex_client.is_none()
+            && worker.pi_clients.is_empty()
+            && worker.agy_clients.is_empty()
+            && worker.pi_reclaim_done_rxs.is_empty()
+            && worker.agy_reclaim_done_rxs.is_empty()
+            && worker.pending_turn_launches.is_empty()
+            && !has_watches
+        {
+            // Zero-polling idle wait when no Harness process has been lazily started.
+            Some(
+                Selector::new()
+                    .recv(&cmd_rx, WorkerInput::Command)
+                    .recv(&control_rx, WorkerInput::Control)
+                    .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)))
+                    .wait(),
+            )
+        } else {
+            let codex_rx = worker
+                .codex_client
+                .as_ref()
+                .map(CodexClient::clone_event_receiver);
+            let pi_rxs: Vec<(String, Receiver<PiEvent>)> = worker
+                .pi_clients
+                .iter()
+                .map(|(tid, client)| (tid.clone(), client.event_receiver().clone()))
+                .collect();
+            let agy_rxs: Vec<(String, Receiver<AgyEvent>)> = worker
+                .agy_clients
+                .iter()
+                .map(|(tid, client)| (tid.clone(), client.event_receiver().clone()))
+                .collect();
+            let pi_reclaim_rxs: Vec<(String, Receiver<PiReclaimTeardownOutcome>)> = worker
+                .pi_reclaim_done_rxs
+                .iter()
+                .map(|(tid, rx)| (tid.clone(), rx.clone()))
+                .collect();
+            let agy_reclaim_rxs: Vec<(String, Receiver<AgyReclaimTeardownOutcome>)> = worker
+                .agy_reclaim_done_rxs
+                .iter()
+                .map(|(tid, rx)| (tid.clone(), rx.clone()))
+                .collect();
+            let mut timeout = if worker.reclaim_done_rx.is_some()
+                || !worker.pi_reclaim_done_rxs.is_empty()
+                || !worker.agy_reclaim_done_rxs.is_empty()
+            {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(200)
+            };
+            if !worker.pi_clients.is_empty()
+                && let Some(idle_limit) = worker.pi_idle_reclaim_timeout
+            {
+                let half = idle_limit / 2;
+                let adaptive = half.clamp(Duration::from_millis(20), Duration::from_millis(200));
+                timeout = timeout.min(adaptive);
+            }
+            if !worker.agy_clients.is_empty() {
+                if let Some(idle_limit) = worker.agy_idle_reclaim_timeout {
+                    let half = idle_limit / 2;
+                    let adaptive =
+                        half.clamp(Duration::from_millis(20), Duration::from_millis(200));
+                    timeout = timeout.min(adaptive);
+                }
+                let has_agy_watch = worker
+                    .agy_background_trackers
+                    .values()
+                    .any(AgyBackgroundTracker::has_active_work)
+                    || worker
+                        .agy_wake_observers
+                        .values()
+                        .any(|obs| obs.is_observing() || obs.last_native_status() == AgyNativeStatus::Running)
+                    || has_watches;
+                if has_agy_watch {
+                    let adaptive = worker
+                        .agy_wake_poll_interval
+                        .clamp(Duration::from_millis(20), Duration::from_millis(200));
+                    timeout = timeout.min(adaptive);
+                }
+            }
+            if has_watches {
+                timeout = timeout.min(Duration::from_millis(100));
+            }
+
+            let mut selector = Selector::new()
+                .recv(&cmd_rx, WorkerInput::Command)
+                .recv(&control_rx, WorkerInput::Control)
+                .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)));
+            if let Some(ref reclaim_rx) = worker.reclaim_done_rx {
+                selector = selector.recv(reclaim_rx, WorkerInput::ReclaimDone);
+            }
+            if let Some(ref rx) = codex_rx {
+                selector = selector.recv(rx, WorkerInput::Codex);
+            }
+            for (tid, rx) in &pi_rxs {
+                let tid_owned = tid.clone();
+                selector = selector.recv(rx, move |res| WorkerInput::Pi {
+                    thread_id: tid_owned.clone(),
+                    event: res,
+                });
+            }
+            for (tid, rx) in &agy_rxs {
+                let tid_owned = tid.clone();
+                selector = selector.recv(rx, move |res| WorkerInput::Agy {
+                    thread_id: tid_owned.clone(),
+                    event: res,
+                });
+            }
+            for (tid, rx) in &pi_reclaim_rxs {
+                let tid_owned = tid.clone();
+                selector = selector.recv(rx, move |res| WorkerInput::PiReclaimDone {
+                    thread_id: tid_owned.clone(),
+                    outcome: res,
+                });
+            }
+            for (tid, rx) in &agy_reclaim_rxs {
+                let tid_owned = tid.clone();
+                selector = selector.recv(rx, move |res| WorkerInput::AgyReclaimDone {
+                    thread_id: tid_owned.clone(),
+                    outcome: res,
+                });
+            }
+            selector.wait_timeout(timeout).ok()
+        };
+
+        match input {
+            Some(WorkerInput::Command(Ok(UiCommand::Shutdown)))
+            | Some(WorkerInput::Command(Err(_))) => {
+                worker.flush_drafts();
+                worker.close_active_remote_thread_view();
+                worker.stop_relay_registration();
+                worker.stop_peer_server();
+                worker.shutdown_codex();
+                worker.shutdown_all_pi();
+                worker.shutdown_all_agy();
+                worker.emit(CoreEvent::ShutdownComplete);
+                break;
+            }
+            Some(WorkerInput::Command(Ok(cmd))) => {
+                worker.handle_command(cmd);
+                worker.flush_drafts();
+            }
+            Some(WorkerInput::Control(Ok(call))) => {
+                worker.handle_control_call(call);
+            }
+            Some(WorkerInput::Control(Err(_))) => {}
+            Some(WorkerInput::Async(res)) => {
+                if let Ok(async_res) = *res {
+                    worker.handle_worker_async_result(async_res, unix_epoch_ms());
+                }
+            }
+            Some(WorkerInput::Codex(Ok(ev))) => {
+                worker.handle_codex_event(ev);
+            }
+            Some(WorkerInput::Codex(Err(_))) => {
+                worker.handle_codex_disconnect(
+                    "Codex 事件通道意外断开".to_string(),
+                    Vec::new(),
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::Pi {
+                thread_id,
+                event: Ok(ev),
+            }) => {
+                worker.handle_pi_event(thread_id, ev);
+            }
+            Some(WorkerInput::Pi {
+                thread_id,
+                event: Err(_),
+            }) => {
+                worker.handle_pi_disconnect(
+                    thread_id,
+                    "Pi 事件通道意外断开".to_string(),
+                    Vec::new(),
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::Agy {
+                thread_id,
+                event: Ok(ev),
+            }) => {
+                worker.handle_agy_event(thread_id, ev);
+            }
+            Some(WorkerInput::Agy {
+                thread_id,
+                event: Err(_),
+            }) => {
+                worker.handle_agy_disconnect(
+                    thread_id,
+                    "agy 事件通道意外断开".to_string(),
+                    Vec::new(),
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::ReclaimDone(Ok(outcome))) => {
+                worker.handle_reclaim_completed(outcome, unix_epoch_ms());
+            }
+            Some(WorkerInput::ReclaimDone(Err(_))) => {
+                worker.handle_reclaim_completed(
+                    ReclaimTeardownOutcome {
+                        ok: false,
+                        remaining_pids: Vec::new(),
+                        error: Some("回收后台线程异常退出".to_string()),
+                        elapsed_ms: 0,
+                    },
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::PiReclaimDone {
+                outcome: Ok(outcome),
+                ..
+            }) => {
+                worker.handle_pi_reclaim_completed(outcome, unix_epoch_ms());
+            }
+            Some(WorkerInput::PiReclaimDone {
+                thread_id,
+                outcome: Err(_),
+            }) => {
+                worker.handle_pi_reclaim_completed(
+                    PiReclaimTeardownOutcome {
+                        thread_id,
+                        ok: false,
+                        remaining_pids: Vec::new(),
+                        error: Some("Pi 回收后台线程异常退出".to_string()),
+                        elapsed_ms: 0,
+                        auto_triggered: false,
+                    },
+                    unix_epoch_ms(),
+                );
+            }
+            Some(WorkerInput::AgyReclaimDone {
+                outcome: Ok(outcome),
+                ..
+            }) => {
+                worker.handle_agy_reclaim_completed(outcome, unix_epoch_ms());
+            }
+            Some(WorkerInput::AgyReclaimDone {
+                thread_id,
+                outcome: Err(_),
+            }) => {
+                worker.handle_agy_reclaim_completed(
+                    AgyReclaimTeardownOutcome {
+                        thread_id,
+                        ok: false,
+                        remaining_pids: Vec::new(),
+                        error: Some("agy 回收后台线程异常退出".to_string()),
+                        elapsed_ms: 0,
+                        auto_triggered: false,
+                    },
+                    unix_epoch_ms(),
+                );
+            }
+            None => {}
+        }
+
+        worker.tick_timers();
+
+        if worker.shared.shutdown_requested.load(Ordering::Acquire) && cmd_rx.is_empty() {
+            worker.flush_drafts();
+            worker.shutdown_codex();
+            worker.shutdown_all_pi();
+            worker.shutdown_all_agy();
+            worker.emit(CoreEvent::ShutdownComplete);
+            break;
+        }
+    }
+}

@@ -1,0 +1,1306 @@
+//! UI command dispatch, prompt enqueueing, interaction resolution, and notice persistence.
+
+use super::*;
+
+impl CoreWorker {
+    pub(super) fn enqueue_and_dispatch_prompt(
+        &mut self,
+        submitted_thread: ThreadSummary,
+        harness_prompt: String,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        now: i64,
+    ) {
+        let effective_harness = submitted_thread.harness;
+        if effective_harness == HarnessKind::Codex && self.codex_factory.is_some() {
+            let queued_prompt = QueuedCodexPrompt {
+                thread: submitted_thread.clone(),
+                content: harness_prompt,
+                model_id,
+                thinking_level,
+                submitted_at: Instant::now(),
+            };
+            match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
+                PromptEnqueueAction::DispatchNow(prompt) => {
+                    self.dispatch_codex_prompt(
+                        &prompt.thread,
+                        &prompt.content,
+                        prompt.model_id,
+                        prompt.thinking_level,
+                        prompt.submitted_at,
+                    );
+                }
+                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                    let waiting_state = ThreadRunState::Running {
+                        action_summary: "等待空闲进程回收完成，即将恢复会话…".to_string(),
+                    };
+                    let metrics = submitted_thread.turn_metrics.clone();
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &submitted_thread.id,
+                        &waiting_state,
+                        &metrics,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: submitted_thread.id,
+                        state: waiting_state,
+                        turn_metrics: metrics,
+                    });
+                    self.emit_reclaim_report(
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        format!(
+                            "回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复并发送…"
+                        ),
+                    );
+                }
+            }
+        } else if effective_harness == HarnessKind::Pi && self.pi_factory.is_some() {
+            let queued_prompt = QueuedPiPrompt {
+                thread: submitted_thread.clone(),
+                content: harness_prompt,
+                model_id,
+                thinking_level,
+                submitted_at: Instant::now(),
+            };
+            let enqueue_action = self
+                .pi_lifecycles
+                .entry(submitted_thread.id.clone())
+                .or_default()
+                .enqueue_prompt(queued_prompt);
+            match enqueue_action {
+                PromptEnqueueAction::DispatchNow(prompt) => {
+                    self.dispatch_pi_prompt(
+                        &prompt.thread,
+                        &prompt.content,
+                        prompt.model_id,
+                        prompt.thinking_level,
+                        prompt.submitted_at,
+                    );
+                }
+                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                    let waiting_state = ThreadRunState::Running {
+                        action_summary: "等待 Pi 空闲进程回收完成，即将恢复原会话…".to_string(),
+                    };
+                    let metrics = submitted_thread.turn_metrics.clone();
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &submitted_thread.id,
+                        &waiting_state,
+                        &metrics,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: submitted_thread.id.clone(),
+                        state: waiting_state,
+                        turn_metrics: metrics,
+                    });
+                    self.emit_pi_reclaim_report(
+                        Some(&submitted_thread.id),
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        format!(
+                            "Pi 回收中已暂存 {queue_len} 条消息，待旧进程归零后恢复原会话并发送…"
+                        ),
+                        false,
+                    );
+                }
+            }
+        } else if effective_harness == HarnessKind::Agy && self.agy_factory.is_some() {
+            let queued_prompt = QueuedAgyPrompt {
+                thread: submitted_thread.clone(),
+                content: harness_prompt,
+                model_id,
+                thinking_level,
+                submitted_at: Instant::now(),
+            };
+            let enqueue_action = self
+                .agy_lifecycles
+                .entry(submitted_thread.id.clone())
+                .or_default()
+                .enqueue_prompt(queued_prompt);
+            match enqueue_action {
+                PromptEnqueueAction::DispatchNow(prompt) => {
+                    self.dispatch_agy_prompt(
+                        &prompt.thread,
+                        &prompt.content,
+                        prompt.model_id,
+                        prompt.thinking_level,
+                        prompt.submitted_at,
+                    );
+                }
+                PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
+                    let waiting_state = ThreadRunState::Running {
+                        action_summary:
+                            "等待 agy 空闲进程回收完成，即将经 session/load 恢复原会话…"
+                                .to_string(),
+                    };
+                    let metrics = submitted_thread.turn_metrics.clone();
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &submitted_thread.id,
+                        &waiting_state,
+                        &metrics,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: submitted_thread.id.clone(),
+                        state: waiting_state,
+                        turn_metrics: metrics,
+                    });
+                    self.emit_agy_reclaim_report(
+                        Some(&submitted_thread.id),
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        format!(
+                            "agy 回收中已暂存 {queue_len} 条消息，待旧进程归零后经 session/load 恢复并发送…"
+                        ),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn settle_thread_pending_interactions(
+        &mut self,
+        local_tid: &str,
+        reason: &str,
+        now: i64,
+    ) -> Vec<String> {
+        let mut settled_ids = Vec::new();
+        if let Ok(settled) = self
+            .db
+            .settle_all_pending_interactions(local_tid, reason, now)
+        {
+            for (updated_thread, interaction_id, resolution) in settled {
+                settled_ids.push(interaction_id.clone());
+                self.emit(CoreEvent::InteractionResolved {
+                    updated_thread,
+                    interaction_id,
+                    resolution,
+                });
+            }
+        }
+        settled_ids
+    }
+
+    pub(super) fn settle_running_tools_for_thread(&mut self, local_tid: &str, now: i64) {
+        if let Ok(updated_tools) = self.db.fail_running_tool_calls(local_tid, now) {
+            for seq_item in updated_tools {
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_string(),
+                    item: seq_item,
+                });
+            }
+        }
+    }
+
+    pub(super) fn handle_resolve_interaction_command(
+        &mut self,
+        op: &str,
+        thread_id: String,
+        interaction_id: String,
+        action: InteractionResolveAction,
+        now: i64,
+    ) {
+        match self
+            .db
+            .resolve_interaction(&thread_id, &interaction_id, action, now)
+        {
+            Ok(Some((updated_thread, resolution))) => {
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
+                    && let Some(ref client) = self.codex_client
+                {
+                    let reply = pending.request.build_response(&resolution);
+                    if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: format!("写回 Codex 双向请求响应失败：{}", err.message),
+                        });
+                    }
+                }
+                if let Some(pending) = self.pending_pi_interactions.remove(&interaction_id) {
+                    if let Some(client) = self.pi_clients.get(&pending.local_thread_id) {
+                        let reply = pending.request.build_response(&resolution);
+                        if let Err(err) = client.respond_extension_ui(reply) {
+                            self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: format!("写回 Pi extension_ui_response 失败：{}", err.message),
+                            });
+                        }
+                    }
+                    self.touch_pi_activity(&pending.local_thread_id);
+                }
+                if let Some(pending) = self.pending_agy_interactions.remove(&interaction_id) {
+                    if let Some(client) = self.agy_clients.get(&pending.local_thread_id) {
+                        let reply = match &pending.kind {
+                            PendingAgyInteractionKind::Permission(req) => {
+                                req.build_response(&resolution)
+                            }
+                            PendingAgyInteractionKind::Elicitation(req) => {
+                                req.build_response(&resolution)
+                            }
+                        };
+                        if let Err(err) = client.reply_server_request(&pending.request_key, reply) {
+                            self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: format!("写回 agy ACP 双向请求响应失败：{}", err.message),
+                            });
+                        }
+                    }
+                    self.touch_agy_activity(&pending.local_thread_id);
+                }
+                self.emit(CoreEvent::InteractionResolved {
+                    updated_thread,
+                    interaction_id,
+                    resolution,
+                });
+                self.drain_pending_watches_for_parent(&thread_id, now);
+            }
+            Ok(None) => {
+                // Already resolved or settled; ensure no stale pending slot remains and never send twice.
+                if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
+                    && let Some(ref client) = self.codex_client
+                {
+                    client.cancel_pending_server_request(&pending.request_key);
+                }
+                let _ = self.pending_pi_interactions.remove(&interaction_id);
+                let _ = self.pending_agy_interactions.remove(&interaction_id);
+            }
+            Err(err) => self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    pub(super) fn persist_and_emit_notice(&mut self, local_tid: &str, prefix: &str, text: String, now: i64) {
+        let notice = TranscriptItem::system_notice(self.next_notice_id(prefix), text, "刚刚");
+        if let Ok(item_seq) = self.db.append_transcript_item(local_tid, &notice, now) {
+            self.emit(CoreEvent::TranscriptItemAppended {
+                thread_id: local_tid.to_string(),
+                item: SequencedTranscriptItem {
+                    item_seq,
+                    item: notice,
+                },
+            });
+        }
+    }
+
+    pub(super) fn handle_command(&mut self, cmd: UiCommand) {
+        let op = cmd.kind_name();
+        let now = unix_epoch_ms();
+
+        match cmd {
+            UiCommand::SubmitPrompt {
+                workspace_id,
+                thread_id,
+                content,
+                harness,
+                model_id,
+                thinking_level,
+                origin,
+                references,
+            } => {
+                // M4-09 / WO-032: User-visible transcript retains raw user text alongside
+                // structured `references` chips; Harness receives lightweight short-label +
+                // canonical URI on-demand reference hints only.
+                let harness_prompt = format_prompt_with_thread_references(&content, &references);
+                match self.db.submit_prompt_with_references(
+                    &workspace_id,
+                    thread_id.as_deref(),
+                    &content,
+                    harness,
+                    model_id.as_deref(),
+                    thinking_level,
+                    &origin,
+                    &references,
+                    now,
+                ) {
+                    Ok((thread, user_item, created_new_thread)) => {
+                        let submitted_thread = thread.clone();
+                        let had_stale_recovery = self
+                            .pending_disconnect_checks
+                            .remove(&submitted_thread.id)
+                            .is_some()
+                            | self
+                                .pending_disconnect_retries
+                                .remove(&submitted_thread.id)
+                                .is_some();
+                        if had_stale_recovery {
+                            self.emit(CoreEvent::DisconnectRecoveryResolved {
+                                thread_id: submitted_thread.id.clone(),
+                                accepted_by_native: false,
+                                message: "已发起新回合，旧断连核对已清除".to_string(),
+                            });
+                        }
+                        self.emit(CoreEvent::PromptSubmitted {
+                            thread,
+                            user_item,
+                            created_new_thread,
+                            origin,
+                        });
+                        self.enqueue_and_dispatch_prompt(
+                            submitted_thread,
+                            harness_prompt,
+                            model_id,
+                            thinking_level,
+                            now,
+                        );
+                    }
+                    Err(err) => self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: err.to_string(),
+                    }),
+                }
+                return;
+            }
+            UiCommand::StopTurn { thread_id } => {
+                self.record_delegation_terminal_for_child(
+                    &thread_id,
+                    DelegationPhase::Cancelled,
+                    Some("会话回合已主动中止"),
+                    now,
+                );
+                let _ = cancel_undelivered_watches_for_target(
+                    &mut self.db,
+                    &thread_id,
+                    "目标会话已主动取消",
+                    now,
+                );
+                let active_turn = self.active_turns.remove(&thread_id);
+                let _cancelled_launch = self.pending_turn_launches.cancel(&thread_id);
+                if let Some(ref turn) = active_turn {
+                    if !turn.turn_id.trim().is_empty() {
+                        self.cancelled_codex_turns
+                            .entry(thread_id.clone())
+                            .or_default()
+                            .insert(turn.turn_id.clone());
+                    } else {
+                        *self
+                            .codex_cancelled_unconfirmed_launches
+                            .entry(thread_id.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
+                let active_pi_turn = self.active_pi_turns.remove(&thread_id);
+                // R-014 Note 1: flush in-flight agy streamed thought/text to SQLite BEFORE
+                // removing `active_agy_turns` so partial output before StopTurn is never lost.
+                self.flush_agy_thought_block(&thread_id, now);
+                self.flush_agy_text_block(&thread_id, now);
+                let active_agy_turn = self.active_agy_turns.remove(&thread_id);
+                // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
+                let removed_codex_queued = self
+                    .codex_lifecycle
+                    .remove_queued_prompts(|p| p.thread.id == thread_id);
+                if removed_codex_queued > 0 {
+                    let remaining = self.codex_lifecycle.queued_prompt_count();
+                    self.emit_reclaim_report(
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        if remaining == 0 {
+                            "已取消回收暂存消息，继续等待旧进程归零…".to_string()
+                        } else {
+                            format!(
+                                "已取消当前会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                            )
+                        },
+                    );
+                }
+                let removed_pi_queued = self
+                    .pi_lifecycles
+                    .get_mut(&thread_id)
+                    .map_or(0, |q| q.remove_queued_prompts(|p| p.thread.id == thread_id));
+                if removed_pi_queued > 0 {
+                    let remaining = self.total_pi_queued_prompts();
+                    self.emit_pi_reclaim_report(
+                        Some(&thread_id),
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        if remaining == 0 {
+                            "已取消 Pi 回收暂存消息，继续等待旧进程归零…".to_string()
+                        } else {
+                            format!(
+                                "已取消当前 Pi 会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                            )
+                        },
+                        false,
+                    );
+                }
+                let removed_agy_queued = self
+                    .agy_lifecycles
+                    .get_mut(&thread_id)
+                    .map_or(0, |q| q.remove_queued_prompts(|p| p.thread.id == thread_id));
+                if removed_agy_queued > 0 {
+                    let remaining = self.total_agy_queued_prompts();
+                    self.emit_agy_reclaim_report(
+                        Some(&thread_id),
+                        ReclaimPhase::Reclaiming,
+                        Vec::new(),
+                        if remaining == 0 {
+                            "已取消 agy 回收暂存消息，继续等待旧进程归零…".to_string()
+                        } else {
+                            format!(
+                                "已取消当前 agy 会话暂存消息，回收队列仍余 {remaining} 条待发消息…"
+                            )
+                        },
+                        false,
+                    );
+                }
+                let removed_queued = removed_codex_queued + removed_pi_queued + removed_agy_queued;
+                let pending_ids: Vec<String> = self
+                    .pending_server_requests
+                    .iter()
+                    .filter(|(_, p)| p.local_thread_id == thread_id)
+                    .map(|(iid, _)| iid.clone())
+                    .collect();
+                for interaction_id in &pending_ids {
+                    if let Some(pending) = self.pending_server_requests.remove(interaction_id)
+                        && let Some(ref client) = self.codex_client
+                    {
+                        let _ = client.reply_server_request(
+                            &pending.request_key,
+                            pending.request.build_cancel_response("已随回合取消结清"),
+                        );
+                    }
+                }
+                let pending_pi_ids: Vec<String> = self
+                    .pending_pi_interactions
+                    .iter()
+                    .filter(|(_, p)| p.local_thread_id == thread_id)
+                    .map(|(iid, _)| iid.clone())
+                    .collect();
+                for interaction_id in &pending_pi_ids {
+                    if let Some(pending) = self.pending_pi_interactions.remove(interaction_id)
+                        && let Some(client) = self.pi_clients.get(&thread_id)
+                    {
+                        let _ = client
+                            .respond_extension_ui(pending.request.build_cancel_response());
+                    }
+                }
+                let pending_agy_ids: Vec<String> = self
+                    .pending_agy_interactions
+                    .iter()
+                    .filter(|(_, p)| p.local_thread_id == thread_id)
+                    .map(|(iid, _)| iid.clone())
+                    .collect();
+                for interaction_id in &pending_agy_ids {
+                    if let Some(pending) = self.pending_agy_interactions.remove(interaction_id)
+                        && let Some(client) = self.agy_clients.get(&thread_id)
+                    {
+                        let cancel = match &pending.kind {
+                            PendingAgyInteractionKind::Permission(_) => {
+                                AgyPermissionRequest::cancel_response()
+                            }
+                            PendingAgyInteractionKind::Elicitation(_) => {
+                                AgyElicitationRequest::cancel_response()
+                            }
+                        };
+                        let _ = client.reply_server_request(&pending.request_key, cancel);
+                    }
+                }
+                if let Some(ref turn) = active_turn
+                    && !turn.turn_id.trim().is_empty()
+                    && let Some(ref client) = self.codex_client
+                    && client
+                        .turn_interrupt(&turn.native_thread_id, &turn.turn_id)
+                        .is_ok()
+                {
+                    self.interrupting_turns
+                        .insert(thread_id.clone(), turn.turn_id.clone());
+                }
+                if let Some(client) = self.pi_clients.get(&thread_id) {
+                    let _ = client.cancel_all_pending_extension_ui();
+                    if active_pi_turn.is_some() || !pending_pi_ids.is_empty() {
+                        // R-012: record the aborted turn token so a late `AgentEnd` from the
+                        // aborted turn cannot delete or clobber a newly started `ActivePiTurn`.
+                        if let Some(ref stopped_pi) = active_pi_turn {
+                            self.pi_aborted_turn_tokens
+                                .entry(thread_id.clone())
+                                .or_default()
+                                .push_back((stopped_pi.turn_token, stopped_pi.agent_started));
+                        }
+                        let _ = client.abort();
+                    }
+                    self.touch_pi_activity(&thread_id);
+                }
+                if let Some(client) = self.agy_clients.get(&thread_id) {
+                    let _ = client.cancel_all_pending_server_requests();
+                    if active_agy_turn.is_some() || !pending_agy_ids.is_empty() {
+                        if let Some(ref stopped_agy) = active_agy_turn {
+                            let aborted = self
+                                .agy_aborted_prompt_ids
+                                .entry(thread_id.clone())
+                                .or_default();
+                            aborted.extend(stopped_agy.in_flight_prompt_ids.iter().copied());
+                        }
+                        if let Some(sid) = self.agy_session_ids.get(&thread_id) {
+                            let _ = client.session_cancel(sid);
+                        }
+                    }
+                    self.touch_agy_activity(&thread_id);
+                }
+                if active_agy_turn.is_some() {
+                    self.settle_running_tools_for_thread(&thread_id, now);
+                }
+                let settled =
+                    self.settle_thread_pending_interactions(&thread_id, "已随回合取消结清", now);
+                let force_stop = active_turn.is_some()
+                    || active_pi_turn.is_some()
+                    || active_agy_turn.is_some()
+                    || !settled.is_empty()
+                    || removed_queued > 0;
+                match self.db.stop_turn_with_force(&thread_id, force_stop, now) {
+                    Ok(Some((updated_thread, outcome, notice_item))) => {
+                        self.emit(CoreEvent::TurnStopped {
+                            updated_thread,
+                            outcome,
+                            notice_item,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: err.to_string(),
+                    }),
+                }
+                self.drain_pending_watches_for_parent(&thread_id, now);
+                return;
+            }
+            UiCommand::ResolveApproval {
+                thread_id,
+                interaction_id,
+                approved,
+                note,
+            } => {
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::Approval { approved, note },
+                    now,
+                );
+                return;
+            }
+            UiCommand::ResolveQuestion {
+                thread_id,
+                interaction_id,
+                selected_options,
+                free_text,
+            } => {
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::Question {
+                        selected_options,
+                        free_text,
+                    },
+                    now,
+                );
+                return;
+            }
+            UiCommand::CancelQuestion {
+                thread_id,
+                interaction_id,
+            } => {
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::CancelQuestion,
+                    now,
+                );
+                return;
+            }
+            UiCommand::MarkChangesRead { thread_id } => {
+                if let Err(err) = self.db.mark_thread_changes_read(&thread_id) {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: err.to_string(),
+                    });
+                }
+                return;
+            }
+            UiCommand::RefreshModels { harness } => {
+                if harness == HarnessKind::Codex {
+                    // R-010: never bypass the serial lifecycle queue during an in-flight reclaim.
+                    if self.codex_lifecycle.is_reclaiming() {
+                        let msg =
+                            "Codex 空闲回收正在进行中，暂不可刷新模型列表，请待旧进程退出后再试"
+                                .to_string();
+                        self.emit_reclaim_report(ReclaimPhase::Reclaiming, Vec::new(), msg.clone());
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: msg,
+                        });
+                        return;
+                    }
+                    match self
+                        .ensure_codex_client()
+                        .and_then(CodexClient::list_all_models)
+                    {
+                        Ok(raw_models) => {
+                            let models: Vec<ModelOption> = raw_models
+                                .into_iter()
+                                .filter(|m| !m.hidden)
+                                .map(|m| m.to_model_option())
+                                .collect();
+                            self.emit(CoreEvent::ModelsLoaded { harness, models });
+                        }
+                        Err(err) => self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: err.message,
+                        }),
+                    }
+                } else if harness == HarnessKind::Pi {
+                    if let Some(live_tid) = self.pi_clients.keys().next().cloned() {
+                        if let Some(client) = self.pi_clients.remove(&live_tid) {
+                            self.refresh_pi_catalog_from(&client);
+                            self.pi_clients.insert(live_tid, client);
+                        }
+                    } else if let Some(ref factory) = self.pi_factory {
+                        let req = PiSessionLaunchRequest {
+                            local_thread_id: "__pi-catalog-probe__".to_string(),
+                            cwd: None,
+                            session_file: None,
+                            append_system_prompt: None,
+                            env: Vec::new(),
+                        };
+                        match factory(&req) {
+                            Ok(mut probe) => {
+                                self.refresh_pi_catalog_from(&probe);
+                                let _ = probe.shutdown(Duration::from_secs(2));
+                            }
+                            Err(err) => self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: err.message,
+                            }),
+                        }
+                    }
+                } else if harness == HarnessKind::Agy {
+                    if self
+                        .agy_lifecycles
+                        .values()
+                        .any(ProcessLifecycleQueue::is_reclaiming)
+                    {
+                        let msg =
+                            "agy 空闲回收正在进行中，暂不可刷新模型列表，请待旧进程退出后再试"
+                                .to_string();
+                        self.emit_agy_reclaim_report(
+                            None,
+                            ReclaimPhase::Reclaiming,
+                            Vec::new(),
+                            msg.clone(),
+                            false,
+                        );
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: msg,
+                        });
+                        return;
+                    }
+                    if let Some(live_tid) = self.agy_config_options.keys().next().cloned() {
+                        let opts = self
+                            .agy_config_options
+                            .get(&live_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        let avail = self
+                            .agy_available_models
+                            .get(&live_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        let _ = self.emit_agy_catalog(&opts, &avail, None);
+                    } else if let Some(ref factory) = self.agy_factory {
+                        let cwd = std::env::current_dir().ok();
+                        let cwd_str = cwd
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| ".".to_string());
+                        let req = AgySessionLaunchRequest {
+                            local_thread_id: "__agy-catalog-probe__".to_string(),
+                            cwd,
+                            env: Vec::new(),
+                        };
+                        match factory(&req) {
+                            Ok(mut probe) => {
+                                let res = probe
+                                    .initialize()
+                                    .and_then(|_| probe.session_new(&cwd_str, &[]));
+                                let _ = probe.shutdown(Duration::from_secs(2));
+                                match res {
+                                    Ok(open_res) => {
+                                        let _ = self.emit_agy_catalog(
+                                            &open_res.config_options,
+                                            &open_res.available_models,
+                                            open_res.current_model_id.as_deref(),
+                                        );
+                                    }
+                                    Err(err) => self.emit(CoreEvent::Error {
+                                        operation: op.to_string(),
+                                        message: err.message,
+                                    }),
+                                }
+                            }
+                            Err(err) => self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: err.message,
+                            }),
+                        }
+                    }
+                }
+                return;
+            }
+            UiCommand::SetAgySessionMode { thread_id, mode_id } => {
+                let Some(thread) = self
+                    .db
+                    .get_thread_metadata(&thread_id, now)
+                    .ok()
+                    .flatten()
+                else {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!("thread '{thread_id}' not found"),
+                    });
+                    return;
+                };
+                if thread.harness != HarnessKind::Agy || self.agy_factory.is_none() {
+                    return;
+                }
+                let res = self
+                    .ensure_agy_client_for_thread(&thread.id, &thread.workspace_id, None, now)
+                    .and_then(|ensure| {
+                        let client = self
+                            .agy_clients
+                            .get(&thread.id)
+                            .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
+                        client.session_set_mode(&ensure.session_id, &mode_id)
+                    });
+                match res {
+                    Ok(()) => {
+                        self.agy_current_modes
+                            .insert(thread.id.clone(), mode_id.clone());
+                        let _ = self.db.append_journal_event(
+                            Some(&thread.id),
+                            "agy.mode.set",
+                            &serde_json::json!({ "mode_id": mode_id }).to_string(),
+                            now,
+                        );
+                        self.emit(CoreEvent::SessionModeUpdated {
+                            thread_id: thread.id,
+                            mode_id,
+                        });
+                    }
+                    Err(err) => self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: err.message,
+                    }),
+                }
+                return;
+            }
+            UiCommand::SampleMemoryTelemetry => {
+                self.sample_and_emit_memory();
+                return;
+            }
+            UiCommand::ReclaimIdleProcess { harness } => {
+                self.handle_reclaim_idle_process(harness, now);
+                return;
+            }
+            UiCommand::PreparePiSession { thread_id } => {
+                self.handle_prepare_pi_session(thread_id, now);
+                return;
+            }
+            UiCommand::CheckDisconnectRecovery { thread_id } => {
+                self.handle_check_disconnect_recovery(thread_id, now);
+                return;
+            }
+            UiCommand::ConfirmDisconnectRetry { thread_id } => {
+                self.handle_confirm_disconnect_retry(thread_id, now);
+                return;
+            }
+            UiCommand::DismissDisconnectRetry { thread_id } => {
+                self.handle_dismiss_disconnect_retry(thread_id, now);
+                return;
+            }
+            _ => {}
+        }
+
+        let result: Result<Option<CoreEvent>, String> = match cmd {
+            UiCommand::LoadInitialState { thread_page_size } => self
+                .db
+                .load_initial_snapshot(thread_page_size, now)
+                .map(|mut snap| {
+                    snap.local_host_identity = Some(self.host_identity.summary());
+                    if snap.peer_relay_url.is_none() {
+                        snap.peer_relay_url = self.peer_relay_url.clone();
+                    }
+                    Some(CoreEvent::InitialStateLoaded(snap))
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::OpenWorkspace { path } => self
+                .db
+                .open_or_create_project(&path, now)
+                .and_then(|project| {
+                    let projects = self.db.list_projects(now)?;
+                    Ok(Some(CoreEvent::WorkspaceOpened { project, projects }))
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::CreateThread {
+                workspace_id,
+                title,
+                harness,
+                model_id,
+                thinking_level,
+                native_session_id,
+            } => self
+                .db
+                .create_thread(
+                    &workspace_id,
+                    &title,
+                    harness,
+                    model_id.as_deref(),
+                    thinking_level,
+                    native_session_id.as_deref(),
+                    now,
+                )
+                .and_then(|thread| {
+                    let tail_page = self.db.load_transcript_tail(&thread.id, 40)?;
+                    Ok(Some(CoreEvent::ThreadCreated { thread, tail_page }))
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::SelectThread {
+                thread_id,
+                tail_limit,
+            } => {
+                self.close_active_remote_thread_view();
+                match self.db.get_thread_metadata(&thread_id, now) {
+                    Ok(Some(mut thread)) => {
+                        if let Ok(Some(session_file)) =
+                            self.db.get_thread_native_session_file(&thread_id)
+                        {
+                            self.emit(CoreEvent::NativeSessionFileUpdated {
+                                thread_id: thread_id.clone(),
+                                native_session_file: Some(session_file),
+                            });
+                        }
+                        self.db
+                            .load_transcript_tail(&thread_id, tail_limit)
+                            .and_then(|tail_page| {
+                                let draft = self.db.load_draft(Some(&thread_id))?;
+                                thread.turn_changes =
+                                    self.db.load_thread_turn_changes(&thread_id)?;
+                                Ok(Some(CoreEvent::ThreadSelected {
+                                    thread,
+                                    tail_page,
+                                    draft,
+                                }))
+                            })
+                            .map_err(|e| e.to_string())
+                    }
+                    Ok(None) => Err(format!("thread '{thread_id}' not found")),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            UiCommand::SearchThreads {
+                query,
+                inbox_only,
+                page,
+                page_size,
+            } => self
+                .db
+                .search_threads(&query, inbox_only, page, page_size, now)
+                .map(|res| Some(CoreEvent::SearchResults(res)))
+                .map_err(|e| e.to_string()),
+            UiCommand::LoadOlderTranscriptPage {
+                thread_id,
+                before_seq,
+                limit,
+            } => self
+                .db
+                .load_transcript_before(&thread_id, before_seq, limit)
+                .map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
+                .map_err(|e| e.to_string()),
+            UiCommand::LoadPayloadChunk { item_id, range } => {
+                match self.db.read_payload_slice(&item_id, range) {
+                    Ok(Some(slice)) => Ok(Some(CoreEvent::PayloadChunkLoaded(slice))),
+                    Ok(None) => Err(format!("payload blob '{item_id}' not found")),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            UiCommand::SaveDraft { payload } => {
+                let draft_key = payload.draft_key.clone();
+                let version = payload.version;
+                let saved_len = payload.text.len();
+                self.db
+                    .save_draft(&payload, now)
+                    .map(|applied| {
+                        Some(CoreEvent::DraftSaved {
+                            draft_key,
+                            version,
+                            saved_len,
+                            applied,
+                        })
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id,
+                thinking_level,
+            } => self
+                .db
+                .update_thread_config(&thread_id, model_id.as_deref(), thinking_level, now)
+                .map(|updated| {
+                    if updated {
+                        let mut applied_live_pi = false;
+                        if !self.active_pi_turns.contains_key(&thread_id)
+                            && let Some(client) = self.pi_clients.get(&thread_id)
+                        {
+                            if let Some(ref mid) = model_id
+                                && let Some((provider, id)) =
+                                    split_pi_model_ref(mid, &self.pi_catalog)
+                            {
+                                let _ = client.set_model(&provider, &id);
+                                applied_live_pi = true;
+                            }
+                            if let Some(level) = thinking_level {
+                                let _ =
+                                    client.set_thinking_level(pi_thinking_level_str(level));
+                                applied_live_pi = true;
+                            }
+                        }
+                        if applied_live_pi {
+                            self.touch_pi_activity(&thread_id);
+                        }
+                        if !self.active_agy_turns.contains_key(&thread_id)
+                            && let Some(sid) = self.agy_session_ids.get(&thread_id).cloned()
+                        {
+                            let _ = self.apply_agy_config_overrides(
+                                &thread_id,
+                                &sid,
+                                model_id.as_deref(),
+                                thinking_level,
+                            );
+                            self.touch_agy_activity(&thread_id);
+                        }
+                        Some(CoreEvent::ThreadConfigUpdated {
+                            thread_id,
+                            model_id,
+                            thinking_level,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::UpdateNativeSessionId {
+                thread_id,
+                native_session_id,
+            } => self
+                .db
+                .update_thread_native_session(&thread_id, native_session_id.as_deref(), now)
+                .map(|updated| {
+                    if updated {
+                        Some(CoreEvent::NativeSessionUpdated {
+                            thread_id,
+                            native_session_id,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::AppendTranscriptItem { thread_id, item } => self
+                .db
+                .append_transcript_item(&thread_id, &item, now)
+                .map(|item_seq| {
+                    Some(CoreEvent::TranscriptItemAppended {
+                        thread_id,
+                        item: SequencedTranscriptItem {
+                            item_seq,
+                            item: *item,
+                        },
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::PutPayloadBlob {
+                thread_id,
+                item_id,
+                kind,
+                content,
+            } => self
+                .db
+                .put_payload_blob(&item_id, &thread_id, kind, &content, now)
+                .map(|meta| Some(CoreEvent::PayloadBlobStored { meta }))
+                .map_err(|e| e.to_string()),
+            UiCommand::ExtractThreadReferenceExcerpt {
+                target_draft_key,
+                reference,
+                max_bytes,
+            } => {
+                if reference.is_remote() {
+                    self.dispatch_extract_remote_thread_reference_excerpt(
+                        target_draft_key,
+                        reference,
+                        max_bytes,
+                    );
+                    Ok(None)
+                } else {
+                    let excerpt = self.extract_thread_reference_excerpt(
+                        target_draft_key,
+                        &reference,
+                        max_bytes,
+                        now,
+                    );
+                    Ok(Some(CoreEvent::ThreadReferenceExcerptReady(excerpt)))
+                }
+            }
+            UiCommand::SetBackgroundHostMode { enabled } => self
+                .db
+                .set_background_host_mode(enabled, now)
+                .map(|saved| Some(CoreEvent::BackgroundHostModeChanged { enabled: saved }))
+                .map_err(|e| e.to_string()),
+            UiCommand::GetLocalHostIdentity => Ok(Some(CoreEvent::LocalHostIdentityLoaded(
+                self.host_identity.summary(),
+            ))),
+            UiCommand::GeneratePairingCode {
+                display_name,
+                endpoints,
+                relay_url,
+                ttl_ms,
+            } => {
+                let effective_endpoints = if !endpoints.is_empty() {
+                    endpoints
+                } else if self.peer_disable_direct_for_test {
+                    Vec::new()
+                } else if let Some(addr) = self.peer_shared.server_addr() {
+                    vec![addr.to_string()]
+                } else {
+                    discover_local_interface_tailnet_ips()
+                        .into_iter()
+                        .take(2)
+                        .map(|ip| match ip {
+                            std::net::IpAddr::V4(v4) => format!("{v4}:41234"),
+                            std::net::IpAddr::V6(v6) => format!("[{v6}]:41234"),
+                        })
+                        .collect()
+                };
+                let effective_relay = relay_url
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| self.peer_relay_url.clone());
+                self.pairing_nonces
+                    .issue_pairing_code(
+                        &self.host_identity,
+                        display_name,
+                        effective_endpoints,
+                        effective_relay,
+                        ttl_ms,
+                        now,
+                    )
+                    .map(|issued| Some(CoreEvent::PairingCodeGenerated(issued)))
+                    .map_err(|e| e.to_string())
+            }
+            UiCommand::ConsumePairingCode { code } => consume_peer_pairing_code_into_db(
+                &mut self.db,
+                self.host_identity.host_id(),
+                &code,
+                &self.pairing_nonces,
+                now,
+            )
+            .and_then(|peer| {
+                let _ = self.peer_trust_store.sync_from_db(&self.db)?;
+                let peers = self.db.list_paired_peers(true)?;
+                Ok(Some(CoreEvent::PeerPaired { peer, peers }))
+            })
+            .map_err(|e| e.to_string()),
+            UiCommand::ListPairedPeers { include_revoked } => self
+                .db
+                .list_paired_peers(include_revoked)
+                .map(|peers| Some(CoreEvent::PairedPeersLoaded(peers)))
+                .map_err(|e| e.to_string()),
+            UiCommand::SetPairedPeerRevoked { host_id, revoked } => self
+                .db
+                .set_paired_peer_revoked(&host_id, revoked, now)
+                .map_err(|e| e.to_string())
+                .and_then(|updated| {
+                    if !updated {
+                        return Err(format!("paired peer '{host_id}' not found"));
+                    }
+                    self.peer_trust_store
+                        .sync_from_db(&self.db)
+                        .map_err(|e| e.to_string())?;
+                    let peers = self
+                        .db
+                        .list_paired_peers(true)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(CoreEvent::PairedPeerRevocationUpdated {
+                        host_id,
+                        revoked,
+                        peers,
+                    }))
+                }),
+            UiCommand::RemovePairedPeer { host_id } => self
+                .db
+                .remove_paired_peer(&host_id)
+                .map_err(|e| e.to_string())
+                .and_then(|removed| {
+                    if !removed {
+                        return Err(format!("paired peer '{host_id}' not found"));
+                    }
+                    self.peer_trust_store
+                        .sync_from_db(&self.db)
+                        .map_err(|e| e.to_string())?;
+                    self.peer_shared.clear_peer_active_transport(&host_id);
+                    self.remote_views.clear_host_threads_page(&host_id);
+                    if self
+                        .remote_views
+                        .active_view()
+                        .is_some_and(|v| v.host_id == host_id)
+                    {
+                        self.close_active_remote_thread_view();
+                    }
+                    let peers = self
+                        .db
+                        .list_paired_peers(true)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(CoreEvent::PairedPeerRemoved { host_id, peers }))
+                }),
+            UiCommand::SetSharedWorkspaceEnabled {
+                project_id,
+                shared_workspace_id,
+                enabled,
+            } => self
+                .db
+                .upsert_shared_workspace(
+                    &project_id,
+                    shared_workspace_id.as_deref(),
+                    enabled,
+                    now,
+                )
+                .and_then(|workspace| {
+                    let workspaces = self.db.list_shared_workspaces(false)?;
+                    Ok(Some(CoreEvent::SharedWorkspaceUpdated {
+                        workspace,
+                        workspaces,
+                    }))
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::ListSharedWorkspaces { only_enabled } => self
+                .db
+                .list_shared_workspaces(only_enabled)
+                .map(|workspaces| Some(CoreEvent::SharedWorkspacesLoaded(workspaces)))
+                .map_err(|e| e.to_string()),
+            UiCommand::StartPeerServer {
+                addr,
+                allow_loopback_for_test,
+            } => self
+                .start_peer_server(addr, allow_loopback_for_test)
+                .map(|bound| {
+                    Some(CoreEvent::PeerServerStarted {
+                        host_id: self.host_identity.host_id().to_string(),
+                        listen_addr: bound.to_string(),
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::StopPeerServer => {
+                self.stop_peer_server();
+                Ok(None)
+            }
+            UiCommand::SetPeerRelayUrl { relay_url } => self
+                .db
+                .set_peer_relay_url(relay_url.as_deref(), now)
+                .map_err(|e| e.to_string())
+                .and_then(|saved| {
+                    self.peer_relay_url = saved.clone();
+                    self.start_or_update_relay_registration()
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(CoreEvent::PeerRelayConfigUpdated { relay_url: saved }))
+                }),
+            UiCommand::LoadRemoteHostThreads {
+                host_id,
+                shared_workspace_id,
+                search,
+                cursor,
+                limit,
+            } => {
+                self.dispatch_load_remote_host_threads(
+                    &host_id,
+                    shared_workspace_id,
+                    search,
+                    cursor,
+                    limit,
+                );
+                Ok(None)
+            }
+            UiCommand::OpenRemoteThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                tail_limit,
+                stream_queue_capacity,
+            } => {
+                self.dispatch_open_remote_thread(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    tail_limit,
+                    stream_queue_capacity,
+                );
+                Ok(None)
+            }
+            UiCommand::CloseRemoteThread => {
+                self.close_active_remote_thread_view();
+                Ok(None)
+            }
+            UiCommand::SendRemoteThreadPrompt {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                content,
+                references,
+                draft_key,
+                draft_version,
+            } => {
+                self.dispatch_send_remote_thread_prompt(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    content,
+                    references,
+                    draft_key,
+                    draft_version,
+                );
+                Ok(None)
+            }
+            UiCommand::ReconcileRemoteDelegations { host_id } => {
+                self.dispatch_reconcile_remote_delegations(&host_id, now);
+                Ok(None)
+            }
+            UiCommand::SubmitPrompt { .. }
+            | UiCommand::StopTurn { .. }
+            | UiCommand::ResolveApproval { .. }
+            | UiCommand::ResolveQuestion { .. }
+            | UiCommand::CancelQuestion { .. }
+            | UiCommand::MarkChangesRead { .. }
+            | UiCommand::RefreshModels { .. }
+            | UiCommand::SampleMemoryTelemetry
+            | UiCommand::ReclaimIdleProcess { .. }
+            | UiCommand::PreparePiSession { .. }
+            | UiCommand::SetAgySessionMode { .. }
+            | UiCommand::CheckDisconnectRecovery { .. }
+            | UiCommand::ConfirmDisconnectRetry { .. }
+            | UiCommand::DismissDisconnectRetry { .. }
+            | UiCommand::Shutdown => Ok(None),
+        };
+
+        match result {
+            Ok(Some(event)) => self.emit(event),
+            Ok(None) => {}
+            Err(message) => self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message,
+            }),
+        }
+    }
+}

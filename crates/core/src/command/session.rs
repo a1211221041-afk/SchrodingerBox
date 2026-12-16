@@ -1,0 +1,1140 @@
+//! Session control-plane calls, delegation lifecycle tracking, and thread lineage helpers.
+
+use super::*;
+
+impl CoreWorker {
+    pub(super) fn handle_control_call(&mut self, call: ControlCall) {
+        let now = unix_epoch_ms();
+        let ControlCall { request, reply_tx } = call;
+        let response: Result<ControlResponse, ControlError> = match request {
+            ControlRequest::RegisterDelegation(req) => register_delegation(&mut self.db, &req, now)
+                .map(ControlResponse::DelegationRegistered)
+                .map_err(ControlError::from),
+            ControlRequest::GetDelegation { delegation_id } => {
+                get_delegation(&self.db, &delegation_id)
+                    .map(ControlResponse::Delegation)
+                    .map_err(ControlError::from)
+            }
+            ControlRequest::GetDelegationByKey {
+                caller_principal,
+                request_id,
+            } => get_delegation_by_key(&self.db, &caller_principal, &request_id)
+                .map(ControlResponse::Delegation)
+                .map_err(ControlError::from),
+            ControlRequest::ListDelegations { filter } => list_delegations(&self.db, &filter)
+                .map(ControlResponse::Delegations)
+                .map_err(ControlError::from),
+            ControlRequest::MarkDelegationDispatching {
+                delegation_id,
+                child_thread_id,
+            } => mark_dispatching(&mut self.db, &delegation_id, child_thread_id.as_deref(), now)
+                .map(ControlResponse::DelegationUpdated)
+                .map_err(ControlError::from),
+            ControlRequest::MarkDelegationAccepted {
+                delegation_id,
+                child_thread_id,
+                evidence,
+            } => mark_accepted(
+                &mut self.db,
+                &delegation_id,
+                child_thread_id.as_deref(),
+                &evidence,
+                now,
+            )
+            .map(ControlResponse::DelegationUpdated)
+            .map_err(ControlError::from),
+            ControlRequest::MarkDelegationTerminal {
+                delegation_id,
+                phase,
+                result_cursor_seq,
+                error_message,
+            } => mark_terminal(
+                &mut self.db,
+                &delegation_id,
+                phase,
+                result_cursor_seq,
+                error_message.as_deref(),
+                now,
+            )
+            .map(ControlResponse::DelegationUpdated)
+            .map_err(ControlError::from),
+            ControlRequest::CancelDelegation {
+                delegation_id,
+                reason,
+            } => {
+                let res = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Cancelled,
+                    None,
+                    reason.as_deref(),
+                    now,
+                )
+                .map_err(ControlError::from);
+                if let Ok(ref rec) = res
+                    && let Some(ref child_tid) = rec.child_thread_id
+                {
+                    let cancel_reason = reason
+                        .as_deref()
+                        .unwrap_or("委派已主动取消，未投递 Watch 已清理");
+                    let _ = cancel_undelivered_watches_for_target(
+                        &mut self.db,
+                        child_tid,
+                        cancel_reason,
+                        now,
+                    );
+                }
+                res.map(ControlResponse::DelegationUpdated)
+            }
+            ControlRequest::ReconcileInFlightDelegations { reason } => {
+                reconcile_in_flight_delegations(&mut self.db, &reason, now)
+                    .map(ControlResponse::ReconciledDelegations)
+                    .map_err(ControlError::from)
+            }
+            ControlRequest::CreateManualRetryAttempt(req) => {
+                create_manual_retry_attempt(&mut self.db, &req, now)
+                    .map(ControlResponse::DelegationRegistered)
+                    .map_err(ControlError::from)
+            }
+            ControlRequest::RegisterWatch(req) => self
+                .register_watch_and_maybe_drain(&req, now)
+                .map(ControlResponse::WatchRegistered)
+                .map_err(ControlError::from),
+            ControlRequest::GetWatch { watch_id } => get_watch(&self.db, &watch_id)
+                .map(ControlResponse::Watch)
+                .map_err(ControlError::from),
+            ControlRequest::ListWatches { filter } => list_watches(&self.db, &filter)
+                .map(ControlResponse::Watches)
+                .map_err(ControlError::from),
+            ControlRequest::CancelWatchesForTarget {
+                target_thread_id,
+                reason,
+            } => cancel_undelivered_watches_for_target(
+                &mut self.db,
+                &target_thread_id,
+                reason.as_deref().unwrap_or("目标会话已主动取消"),
+                now,
+            )
+            .map(ControlResponse::WatchesUpdated)
+            .map_err(ControlError::from),
+            ControlRequest::ExecuteSessionTool {
+                caller_thread_id,
+                harness,
+                caller_principal,
+                command,
+                arguments,
+            } => {
+                if let Some(reply_tx) = self.try_dispatch_remote_session_tool(
+                    &caller_thread_id,
+                    &caller_principal,
+                    command,
+                    &arguments,
+                    reply_tx,
+                    now,
+                ) {
+                    let reply = self.handle_session_control_tool(
+                        &caller_thread_id,
+                        harness,
+                        &caller_principal,
+                        command,
+                        &arguments,
+                        now,
+                    );
+                    let _ = reply_tx.send(Ok(ControlResponse::SessionToolResult(reply)));
+                }
+                return;
+            }
+            ControlRequest::PeerRpcCall {
+                caller_host_id,
+                method,
+                params,
+            } => Ok(ControlResponse::PeerRpcResult(self.handle_peer_rpc_call(
+                &caller_host_id,
+                &method,
+                params,
+                now,
+            ))),
+        };
+        let _ = reply_tx.send(response);
+    }
+
+    pub(super) fn build_session_control_env(
+        &self,
+        local_tid: &str,
+        harness: HarnessKind,
+    ) -> Vec<(String, String)> {
+        let mut env = vec![(
+            ENV_WORKBENCH_PARENT_PID.to_string(),
+            std::process::id().to_string(),
+        )];
+        if let Some(ref pipe_name) = self.control_pipe_name
+            && let Ok(cred) = self.session_credentials.issue(local_tid, harness, None)
+        {
+            env.push((ENV_WORKBENCH_CONTROL_PIPE.to_string(), pipe_name.clone()));
+            env.push((ENV_WORKBENCH_SESSION_TOKEN.to_string(), cred.token));
+            if let Some(cli_path) = discover_workbench_cli_binary() {
+                env.push((
+                    ENV_WORKBENCH_CLI_PATH.to_string(),
+                    cli_path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        env
+    }
+
+    pub(super) fn extract_thread_reference_excerpt(
+        &self,
+        target_draft_key: String,
+        reference: &ThreadReference,
+        max_bytes: usize,
+        now: i64,
+    ) -> ThreadReferenceExcerpt {
+        let budget = if max_bytes == 0 {
+            DEFAULT_MANUAL_EXCERPT_MAX_BYTES
+        } else {
+            max_bytes.min(MAX_MANUAL_EXCERPT_BYTES)
+        };
+        let canonical_uri = reference.canonical_uri();
+
+        if reference.is_remote() {
+            return ThreadReferenceExcerpt {
+                target_draft_key,
+                thread_id: reference.thread_id.clone(),
+                uri: canonical_uri,
+                title: reference.title.clone(),
+                harness: reference.harness,
+                excerpt: String::new(),
+                item_seq: None,
+                byte_len: 0,
+                truncated: false,
+                available: false,
+                unavailable_reason: Some(format!(
+                    "远端主机 '{}' 离线或未连通，暂无法拉取会话摘录",
+                    reference.host_id.as_deref().unwrap_or("remote")
+                )),
+            };
+        }
+
+        let target_tid = if !reference.thread_id.trim().is_empty() {
+            reference.thread_id.trim().to_string()
+        } else {
+            match parse_thread_reference_target(&reference.uri) {
+                Ok(parsed) if parsed.host_id.is_none() => parsed.thread_id,
+                _ => {
+                    return ThreadReferenceExcerpt {
+                        target_draft_key,
+                        thread_id: reference.thread_id.clone(),
+                        uri: canonical_uri,
+                        title: reference.title.clone(),
+                        harness: reference.harness,
+                        excerpt: String::new(),
+                        item_seq: None,
+                        byte_len: 0,
+                        truncated: false,
+                        available: false,
+                        unavailable_reason: Some("无效的引用会话标识".to_string()),
+                    };
+                }
+            }
+        };
+
+        let meta = self.db.get_thread_metadata(&target_tid, now).ok().flatten();
+        let title = meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| reference.title.clone());
+        let harness = meta.as_ref().map(|m| m.harness).unwrap_or(reference.harness);
+
+        if let Ok(result_view) = self.db.read_thread_result(&target_tid, budget)
+            && let Some(item) = result_view.result
+        {
+            return ThreadReferenceExcerpt {
+                target_draft_key,
+                thread_id: target_tid,
+                uri: canonical_uri,
+                title,
+                harness,
+                excerpt: item.content,
+                item_seq: Some(item.item_seq),
+                byte_len: item.byte_len,
+                truncated: item.truncated,
+                available: true,
+                unavailable_reason: None,
+            };
+        }
+
+        if let Ok(msg_view) = self
+            .db
+            .read_thread_messages(&target_tid, None, None, 1, budget)
+            && let Some(last_msg) = msg_view.messages.into_iter().last()
+        {
+            return ThreadReferenceExcerpt {
+                target_draft_key,
+                thread_id: target_tid,
+                uri: canonical_uri,
+                title,
+                harness,
+                excerpt: last_msg.content,
+                item_seq: Some(last_msg.item_seq),
+                byte_len: last_msg.byte_len,
+                truncated: last_msg.truncated,
+                available: true,
+                unavailable_reason: None,
+            };
+        }
+
+        ThreadReferenceExcerpt {
+            target_draft_key,
+            thread_id: target_tid,
+            uri: canonical_uri,
+            title,
+            harness,
+            excerpt: String::new(),
+            item_seq: None,
+            byte_len: 0,
+            truncated: false,
+            available: false,
+            unavailable_reason: Some("该引用会话尚无可摘录的已提交消息".to_string()),
+        }
+    }
+
+    pub(super) fn has_harness_factory(&self, harness: HarnessKind) -> bool {
+        match harness {
+            HarnessKind::Codex => self.codex_factory.is_some(),
+            HarnessKind::Pi => self.pi_factory.is_some(),
+            HarnessKind::Agy => self.agy_factory.is_some(),
+        }
+    }
+
+    /// After a brand-new local `delegate_start` is registered, automatically creates the child
+    /// thread with `SubmitOrigin::Delegation` (zero focus steal, zero draft clear), transitions
+    /// `delegation_requests` to `Dispatching`, dispatches to the target Harness, and returns the
+    /// refreshed tool response containing `child_thread_id` and latest phase (`M4-10`).
+    pub(super) fn maybe_dispatch_registered_delegation(
+        &mut self,
+        caller: &VerifiedToolCaller,
+        arguments: &serde_json::Value,
+        resp: CodexDynamicToolCallResponse,
+        now: i64,
+    ) -> CodexDynamicToolCallResponse {
+        if !resp.success {
+            return resp;
+        }
+        let Some(mut body) = resp
+            .content_items
+            .first()
+            .and_then(|item| match item {
+                CodexDynamicToolOutputItem::InputText { text } => {
+                    serde_json::from_str::<serde_json::Value>(text).ok()
+                }
+            })
+        else {
+            return resp;
+        };
+        let watch_timeout_opt = parse_delegate_watch_option(arguments).ok().flatten();
+        if body
+            .get("deduplicated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(timeout_ms) = watch_timeout_opt
+                && let Some(delegation_val) = body.get("delegation")
+                && let Some(child_tid) = delegation_val
+                    .get("child_thread_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                let del_id = delegation_val
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let req = RegisterWatchRequest {
+                    delegation_request_id: del_id,
+                    target_thread_id: child_tid.to_string(),
+                    target_host_id: delegation_val
+                        .get("target_host_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    notify_thread_id: caller.thread_id.clone(),
+                    timeout_ms: Some(timeout_ms),
+                };
+                match self.register_watch_and_maybe_drain(&req, now) {
+                    Ok(outcome) => {
+                        if let Ok(wval) = serde_json::to_value(outcome.record()) {
+                            body["watch"] = wval;
+                            return CodexDynamicToolCallResponse::ok_json(&body);
+                        }
+                    }
+                    Err(err) => {
+                        body["watch"] = serde_json::json!({
+                            "not_registered": true,
+                            "reason": err.to_string(),
+                        });
+                        return CodexDynamicToolCallResponse::ok_json(&body);
+                    }
+                }
+            }
+            return resp;
+        }
+        let Some(delegation_val) = body.get("delegation") else {
+            return resp;
+        };
+        if delegation_val
+            .get("phase")
+            .and_then(serde_json::Value::as_str)
+            != Some("registered")
+        {
+            return resp;
+        }
+        if delegation_val
+            .get("target_host_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|h| !h.trim().is_empty())
+        {
+            return resp;
+        }
+        let Some(delegation_id) = delegation_val
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            return resp;
+        };
+        let Some(workspace_id) = delegation_val
+            .get("workspace_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            return resp;
+        };
+        let Some(target_harness) = delegation_val
+            .get("harness")
+            .and_then(serde_json::Value::as_str)
+            .and_then(HarnessKind::from_code)
+        else {
+            return resp;
+        };
+        if !self.has_harness_factory(target_harness) {
+            return resp;
+        }
+        let Some(prompt) = arguments
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return resp;
+        };
+        let model_id = arguments
+            .get("model_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let thinking_level = arguments
+            .get("thinking_level")
+            .and_then(serde_json::Value::as_str)
+            .and_then(ThinkingLevel::from_code);
+
+        let origin = SubmitOrigin::Delegation {
+            request_id: delegation_id.clone(),
+            parent_thread_id: caller.thread_id.clone(),
+        };
+        let Ok((mut child_thread, user_item, created_new_thread)) = self.db.submit_prompt(
+            &workspace_id,
+            None,
+            &prompt,
+            target_harness,
+            model_id.as_deref(),
+            thinking_level,
+            &origin,
+            now,
+        ) else {
+            return resp;
+        };
+
+        if let Ok(dispatched) = mark_dispatching(
+            &mut self.db,
+            &delegation_id,
+            Some(&child_thread.id),
+            now,
+        ) {
+            child_thread.parent_thread_id = dispatched.parent_thread_id.clone();
+            child_thread.delegation_request_id = Some(dispatched.id.clone());
+            child_thread.delegation_phase = Some(dispatched.phase);
+            self.active_delegations_by_child
+                .insert(child_thread.id.clone(), delegation_id.clone());
+        }
+
+        self.emit(CoreEvent::PromptSubmitted {
+            thread: child_thread.clone(),
+            user_item,
+            created_new_thread,
+            origin,
+        });
+
+        // M5-02: Register durable watch BEFORE dispatching child prompt so instant completions
+        // never race ahead of watch arming; watch failure never invalidates the delegation.
+        let mut attached_watch_json: Option<serde_json::Value> = None;
+        if let Some(timeout_ms) = watch_timeout_opt {
+            let watch_req = RegisterWatchRequest {
+                delegation_request_id: Some(delegation_id.clone()),
+                target_thread_id: child_thread.id.clone(),
+                target_host_id: None,
+                notify_thread_id: caller.thread_id.clone(),
+                timeout_ms: Some(timeout_ms),
+            };
+            match register_watch(&mut self.db, &watch_req, None, now) {
+                Ok(outcome) => {
+                    attached_watch_json = serde_json::to_value(outcome.record()).ok();
+                }
+                Err(err) => {
+                    attached_watch_json = Some(serde_json::json!({
+                        "not_registered": true,
+                        "reason": err.to_string(),
+                    }));
+                }
+            }
+        }
+
+        self.enqueue_and_dispatch_prompt(child_thread, prompt, model_id, thinking_level, now);
+
+        if let Some(wjson) = attached_watch_json {
+            body["watch"] = wjson;
+        }
+        if let Ok(Some(latest_record)) = get_delegation(&self.db, &delegation_id)
+            && let Ok(val) = serde_json::to_value(&latest_record)
+        {
+            body["delegation"] = val;
+            return CodexDynamicToolCallResponse::ok_json(&body);
+        }
+        if body.get("watch").is_some() {
+            return CodexDynamicToolCallResponse::ok_json(&body);
+        }
+        resp
+    }
+
+    pub(super) fn resolve_active_delegation_id(&self, child_thread_id: &str) -> Option<String> {
+        if let Some(id) = self.active_delegations_by_child.get(child_thread_id) {
+            return Some(id.clone());
+        }
+        let (_, del_id) = self.thread_lineage(child_thread_id);
+        del_id.filter(|id| {
+            get_delegation(&self.db, id)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| {
+                    matches!(
+                        rec.phase,
+                        DelegationPhase::Registered
+                            | DelegationPhase::Dispatching
+                            | DelegationPhase::Accepted
+                    )
+                })
+        })
+    }
+
+    pub(super) fn record_delegation_accepted_for_child(
+        &mut self,
+        child_thread_id: &str,
+        evidence: NativeAcceptanceEvidence,
+        now: i64,
+    ) {
+        let Some(delegation_id) = self.resolve_active_delegation_id(child_thread_id) else {
+            return;
+        };
+        if let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id)
+            && existing.phase == DelegationPhase::Dispatching
+        {
+            let _ = mark_accepted(
+                &mut self.db,
+                &delegation_id,
+                Some(child_thread_id),
+                &evidence,
+                now,
+            );
+        }
+    }
+
+    pub(super) fn record_delegation_unknown_dispatch_for_child(
+        &mut self,
+        child_thread_id: &str,
+        reason: &str,
+        now: i64,
+    ) {
+        let Some(delegation_id) = self.resolve_active_delegation_id(child_thread_id) else {
+            return;
+        };
+        if let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id)
+            && existing.phase == DelegationPhase::Dispatching
+            && existing.native_acceptance.is_none()
+        {
+            let _ = mark_unknown_dispatch(&mut self.db, &delegation_id, reason, now);
+            self.active_delegations_by_child.remove(child_thread_id);
+        }
+    }
+
+    pub(super) fn record_delegation_terminal_for_child(
+        &mut self,
+        child_thread_id: &str,
+        phase: DelegationPhase,
+        error_message: Option<&str>,
+        now: i64,
+    ) {
+        let Some(delegation_id) = self.resolve_active_delegation_id(child_thread_id) else {
+            return;
+        };
+        let result_cursor_seq = self
+            .db
+            .read_thread_result(child_thread_id, 64)
+            .ok()
+            .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
+        if mark_terminal(
+            &mut self.db,
+            &delegation_id,
+            phase,
+            result_cursor_seq,
+            error_message,
+            now,
+        )
+        .is_ok()
+        {
+            self.active_delegations_by_child.remove(child_thread_id);
+        }
+    }
+
+    pub(super) fn thread_lineage(&self, thread_id: &str) -> (Option<String>, Option<String>) {
+        self.db
+            .conn()
+            .query_row(
+                "SELECT parent_thread_id, delegation_request_id FROM threads WHERE id = ?1",
+                rusqlite::params![thread_id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .unwrap_or((None, None))
+    }
+
+    pub(super) fn is_caller_authorized_for_thread(
+        &self,
+        caller_thread_id: &str,
+        caller_principal: &str,
+        target_thread_id: &str,
+    ) -> bool {
+        if caller_thread_id == target_thread_id {
+            return true;
+        }
+        let (parent_thread_id, _) = self.thread_lineage(target_thread_id);
+        if parent_thread_id.as_deref() == Some(caller_thread_id) {
+            return true;
+        }
+        if let Ok(delegations) = list_delegations(
+            &self.db,
+            &DelegationListFilter {
+                parent_thread_id: None,
+                child_thread_id: Some(target_thread_id.to_string()),
+                phase: None,
+                limit: Some(50),
+            },
+        ) {
+            return delegations.iter().any(|rec| {
+                rec.caller_principal == caller_principal
+                    || rec.parent_thread_id.as_deref() == Some(caller_thread_id)
+            });
+        }
+        false
+    }
+
+    pub(super) fn handle_session_control_tool(
+        &mut self,
+        caller_thread_id: &str,
+        harness: HarnessKind,
+        caller_principal: &str,
+        command: SessionControlCommand,
+        arguments: &serde_json::Value,
+        now: i64,
+    ) -> SessionToolReply {
+        let Some(caller_meta) = self
+            .db
+            .get_thread_metadata(caller_thread_id, now)
+            .ok()
+            .flatten()
+        else {
+            return SessionToolReply::err(
+                404,
+                serde_json::json!({
+                    "ok": false,
+                    "status_code": 404,
+                    "error": "caller_thread_missing",
+                    "message": format!("caller thread '{caller_thread_id}' not found"),
+                    "caller_thread_id": caller_thread_id,
+                    "caller_principal": caller_principal,
+                }),
+            );
+        };
+
+        let caller = VerifiedToolCaller::for_session(
+            caller_thread_id.to_string(),
+            caller_meta.workspace_id.clone(),
+            caller_principal.to_string(),
+        );
+
+        let reply = match command {
+            SessionControlCommand::DelegateStart => {
+                let resp = execute_dynamic_tool_call(
+                    &mut self.db,
+                    &caller,
+                    "delegate_start",
+                    arguments,
+                    now,
+                );
+                let resp = self.maybe_dispatch_registered_delegation(&caller, arguments, resp, now);
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::ThreadRead => {
+                let resp = execute_dynamic_tool_call(
+                    &mut self.db,
+                    &caller,
+                    "thread_read",
+                    arguments,
+                    now,
+                );
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::ThreadWatch => {
+                let resp = self.handle_thread_watch_tool(&caller, arguments, now);
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::ThreadWatches => {
+                let resp = execute_dynamic_tool_call(
+                    &mut self.db,
+                    &caller,
+                    "thread_watches",
+                    arguments,
+                    now,
+                );
+                session_reply_from_dynamic_tool_response(resp)
+            }
+            SessionControlCommand::ThreadStatus => {
+                if let Some(target_tid) = arguments
+                    .get("thread_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Some(meta) = self.db.get_thread_metadata(target_tid, now).ok().flatten()
+                    else {
+                        return SessionToolReply::err(
+                            404,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 404,
+                                "error": "not_found",
+                                "message": format!("thread '{target_tid}' not found"),
+                                "caller_thread_id": caller_thread_id,
+                                "caller_principal": caller_principal,
+                            }),
+                        );
+                    };
+                    if !self.is_caller_authorized_for_thread(
+                        caller_thread_id,
+                        caller_principal,
+                        target_tid,
+                    ) {
+                        return SessionToolReply::err(
+                            403,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 403,
+                                "error": "forbidden",
+                                "message": format!(
+                                    "caller '{caller_thread_id}' is not authorized to inspect thread '{target_tid}'"
+                                ),
+                                "caller_thread_id": caller_thread_id,
+                                "caller_principal": caller_principal,
+                            }),
+                        );
+                    }
+                    let (parent_thread_id, delegation_request_id) = self.thread_lineage(&meta.id);
+                    let delegations = list_delegations(
+                        &self.db,
+                        &DelegationListFilter {
+                            parent_thread_id: None,
+                            child_thread_id: Some(target_tid.to_string()),
+                            phase: None,
+                            limit: Some(20),
+                        },
+                    )
+                    .unwrap_or_default();
+                    SessionToolReply::ok(serde_json::json!({
+                        "ok": true,
+                        "caller_thread_id": caller_thread_id,
+                        "caller_principal": caller_principal,
+                        "thread": {
+                            "id": meta.id,
+                            "title": meta.title,
+                            "workspace_id": meta.workspace_id,
+                            "harness": meta.harness.code(),
+                            "parent_thread_id": parent_thread_id,
+                            "delegation_request_id": delegation_request_id,
+                            "state": meta.state,
+                            "updated_at_ms": meta.updated_at_ms,
+                        },
+                        "delegations": delegations,
+                    }))
+                } else {
+                    let resp = execute_dynamic_tool_call(
+                        &mut self.db,
+                        &caller,
+                        "delegate_status",
+                        arguments,
+                        now,
+                    );
+                    session_reply_from_dynamic_tool_response(resp)
+                }
+            }
+            SessionControlCommand::ThreadSend => {
+                let target_tid = arguments
+                    .get("thread_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let message = arguments
+                    .get("message")
+                    .or_else(|| arguments.get("prompt"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let (Some(target_tid), Some(message)) = (target_tid, message) else {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 400,
+                            "error": "invalid_arguments",
+                            "message": "thread_send requires non-empty 'thread_id' and 'message'",
+                            "caller_thread_id": caller_thread_id,
+                        }),
+                    );
+                };
+
+                let Some(target_meta) =
+                    self.db.get_thread_metadata(target_tid, now).ok().flatten()
+                else {
+                    return SessionToolReply::err(
+                        404,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 404,
+                            "error": "not_found",
+                            "message": format!("thread '{target_tid}' not found"),
+                            "caller_thread_id": caller_thread_id,
+                        }),
+                    );
+                };
+
+                if !self.is_caller_authorized_for_thread(
+                    caller_thread_id,
+                    caller_principal,
+                    target_tid,
+                ) {
+                    return SessionToolReply::err(
+                        403,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 403,
+                            "error": "forbidden",
+                            "message": format!(
+                                "caller '{caller_thread_id}' is not authorized to send to thread '{target_tid}'"
+                            ),
+                            "caller_thread_id": caller_thread_id,
+                            "caller_principal": caller_principal,
+                        }),
+                    );
+                }
+
+                self.handle_command(UiCommand::SubmitPrompt {
+                    workspace_id: target_meta.workspace_id.clone(),
+                    thread_id: Some(target_meta.id.clone()),
+                    content: message.to_string(),
+                    harness: target_meta.harness,
+                    model_id: target_meta.model_id.clone(),
+                    thinking_level: target_meta.thinking_level,
+                    origin: SubmitOrigin::Delegation {
+                        request_id: target_meta
+                            .delegation_request_id
+                            .clone()
+                            .unwrap_or_else(|| format!("thread-send-{caller_thread_id}-{now}")),
+                        parent_thread_id: caller_thread_id.to_string(),
+                    },
+                    references: Vec::new(),
+                });
+                let latest_seq = self
+                    .db
+                    .load_transcript_tail(&target_meta.id, 1)
+                    .ok()
+                    .and_then(|p| p.latest_seq);
+                SessionToolReply::ok(serde_json::json!({
+                    "ok": true,
+                    "caller_thread_id": caller_thread_id,
+                    "caller_principal": caller_principal,
+                    "thread_id": target_meta.id,
+                    "harness": target_meta.harness.code(),
+                    "latest_seq": latest_seq,
+                }))
+            }
+            SessionControlCommand::ThreadCancel => {
+                let reason = arguments
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let delegation_id = arguments
+                    .get("delegation_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let request_id = arguments
+                    .get("request_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let thread_id = arguments
+                    .get("thread_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                if delegation_id.is_none() && request_id.is_none() && thread_id.is_none() {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false,
+                            "status_code": 400,
+                            "error": "invalid_arguments",
+                            "message": "thread_cancel requires 'delegation_id', 'request_id', or 'thread_id'",
+                            "caller_thread_id": caller_thread_id,
+                        }),
+                    );
+                }
+
+                if let Some(del_id) = delegation_id {
+                    match get_delegation(&self.db, del_id) {
+                        Ok(Some(rec)) => {
+                            let authorized = rec.caller_principal == caller_principal
+                                || rec.parent_thread_id.as_deref() == Some(caller_thread_id);
+                            if !authorized {
+                                return SessionToolReply::err(
+                                    403,
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "status_code": 403,
+                                        "error": "forbidden",
+                                        "message": "delegation belongs to a different caller thread",
+                                        "caller_thread_id": caller_thread_id,
+                                    }),
+                                );
+                            }
+                            if let Some(ref child_tid) = rec.child_thread_id {
+                                self.handle_command(UiCommand::StopTurn {
+                                    thread_id: child_tid.clone(),
+                                });
+                            }
+                            match mark_terminal(
+                                &mut self.db,
+                                &rec.id,
+                                DelegationPhase::Cancelled,
+                                None,
+                                reason.as_deref(),
+                                now,
+                            ) {
+                                Ok(updated) => SessionToolReply::ok(serde_json::json!({
+                                    "ok": true,
+                                    "caller_thread_id": caller_thread_id,
+                                    "caller_principal": caller_principal,
+                                    "delegation": updated,
+                                })),
+                                Err(err) => SessionToolReply::err(
+                                    err.status_code(),
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "status_code": err.status_code(),
+                                        "error": err.to_string(),
+                                        "caller_thread_id": caller_thread_id,
+                                    }),
+                                ),
+                            }
+                        }
+                        Ok(None) => SessionToolReply::err(
+                            404,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 404,
+                                "error": "not_found",
+                                "message": format!("delegation '{del_id}' not found"),
+                                "caller_thread_id": caller_thread_id,
+                            }),
+                        ),
+                        Err(err) => SessionToolReply::err(
+                            err.status_code(),
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": err.status_code(),
+                                "error": err.to_string(),
+                                "caller_thread_id": caller_thread_id,
+                            }),
+                        ),
+                    }
+                } else if let Some(req_id) = request_id {
+                    match get_delegation_by_key(&self.db, caller_principal, req_id) {
+                        Ok(Some(rec)) => {
+                            if let Some(ref child_tid) = rec.child_thread_id {
+                                self.handle_command(UiCommand::StopTurn {
+                                    thread_id: child_tid.clone(),
+                                });
+                            }
+                            match mark_terminal(
+                                &mut self.db,
+                                &rec.id,
+                                DelegationPhase::Cancelled,
+                                None,
+                                reason.as_deref(),
+                                now,
+                            ) {
+                                Ok(updated) => SessionToolReply::ok(serde_json::json!({
+                                    "ok": true,
+                                    "caller_thread_id": caller_thread_id,
+                                    "caller_principal": caller_principal,
+                                    "delegation": updated,
+                                })),
+                                Err(err) => SessionToolReply::err(
+                                    err.status_code(),
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "status_code": err.status_code(),
+                                        "error": err.to_string(),
+                                        "caller_thread_id": caller_thread_id,
+                                    }),
+                                ),
+                            }
+                        }
+                        Ok(None) => SessionToolReply::err(
+                            404,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 404,
+                                "error": "not_found",
+                                "message": format!("delegation for request_id '{req_id}' not found"),
+                                "caller_thread_id": caller_thread_id,
+                            }),
+                        ),
+                        Err(err) => SessionToolReply::err(
+                            err.status_code(),
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": err.status_code(),
+                                "error": err.to_string(),
+                                "caller_thread_id": caller_thread_id,
+                            }),
+                        ),
+                    }
+                } else {
+                    let target_tid = thread_id.unwrap_or_default();
+                    if self
+                        .db
+                        .get_thread_metadata(target_tid, now)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        return SessionToolReply::err(
+                            404,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 404,
+                                "error": "not_found",
+                                "message": format!("thread '{target_tid}' not found"),
+                                "caller_thread_id": caller_thread_id,
+                            }),
+                        );
+                    }
+                    if !self.is_caller_authorized_for_thread(
+                        caller_thread_id,
+                        caller_principal,
+                        target_tid,
+                    ) {
+                        return SessionToolReply::err(
+                            403,
+                            serde_json::json!({
+                                "ok": false,
+                                "status_code": 403,
+                                "error": "forbidden",
+                                "message": format!(
+                                    "caller '{caller_thread_id}' is not authorized to cancel thread '{target_tid}'"
+                                ),
+                                "caller_thread_id": caller_thread_id,
+                            }),
+                        );
+                    }
+                    self.handle_command(UiCommand::StopTurn {
+                        thread_id: target_tid.to_string(),
+                    });
+                    let mut cancelled_delegations = Vec::new();
+                    if let Ok(records) = list_delegations(
+                        &self.db,
+                        &DelegationListFilter {
+                            parent_thread_id: None,
+                            child_thread_id: Some(target_tid.to_string()),
+                            phase: None,
+                            limit: Some(50),
+                        },
+                    ) {
+                        for rec in records {
+                            if (rec.caller_principal == caller_principal
+                                || rec.parent_thread_id.as_deref() == Some(caller_thread_id))
+                                && !rec.phase.is_terminal()
+                                && rec.phase != DelegationPhase::UnknownDispatch
+                                && let Ok(updated) = mark_terminal(
+                                    &mut self.db,
+                                    &rec.id,
+                                    DelegationPhase::Cancelled,
+                                    None,
+                                    reason.as_deref(),
+                                    now,
+                                )
+                            {
+                                cancelled_delegations.push(updated);
+                            }
+                        }
+                    }
+                    SessionToolReply::ok(serde_json::json!({
+                        "ok": true,
+                        "caller_thread_id": caller_thread_id,
+                        "caller_principal": caller_principal,
+                        "thread_id": target_tid,
+                        "cancelled_delegations": cancelled_delegations,
+                    }))
+                }
+            }
+        };
+
+        let _ = self.db.append_journal_event(
+            Some(caller_thread_id),
+            "pipe.control.handled",
+            &serde_json::json!({
+                "harness": harness.code(),
+                "caller_principal": caller_principal,
+                "command": command,
+                "ok": reply.ok,
+                "status_code": reply.status_code,
+            })
+            .to_string(),
+            now,
+        );
+
+        reply
+    }
+}
