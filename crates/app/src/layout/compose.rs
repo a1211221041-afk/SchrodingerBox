@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     ClipboardEntry, ClipboardItem, Context, Focusable as _, ImageFormat, KeyDownEvent, Window,
 };
+use gpui_component::input::{Backspace, Enter, Escape, IndentInline, MoveDown, MoveUp};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftPayload, HarnessKind,
@@ -13,18 +14,30 @@ use workbench_core::model::{
     decide_slash_key_action, detect_mention_trigger, detect_slash_trigger,
     format_file_mention_token, format_manual_thread_excerpt_block, ingest_image_bytes,
     is_supported_image_file_extension, parse_slash_template_markdown, remove_mention_trigger,
-    replace_mention_trigger, replace_slash_trigger, scan_workspace_files,
+    replace_mention_trigger, scan_workspace_files,
 };
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
 use crate::composer::ComposerPopupMenu;
 use crate::composer::mention::MentionMenuOverlayState;
-use crate::composer::slash::SlashMenuOverlayState;
+use crate::composer::slash::{
+    ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState,
+    strip_slash_trigger_for_chip,
+};
 
 use super::WorkbenchShell;
 
 pub(super) const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone)]
+pub(super) struct OptimisticRollbackPayload {
+    pub temp_thread_id: String,
+    pub saved_draft_text: String,
+    pub saved_draft_references: Vec<ThreadReference>,
+    pub saved_draft_images: Vec<ImageAttachment>,
+    pub saved_confirmed_slash: Option<ConfirmedSlashCommand>,
+}
 
 /// Active submission kind protected by [`SubmitGuardState`] (`WO-033`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +47,7 @@ pub(super) enum PendingSubmitKind {
         saved_draft_text: String,
         saved_draft_references: Vec<ThreadReference>,
         saved_draft_images: Vec<ImageAttachment>,
+        saved_confirmed_slash: Option<ConfirmedSlashCommand>,
     },
     ExistingLocal {
         thread_id: String,
@@ -108,7 +122,9 @@ impl SubmitGuardState {
         }
         let guard = self.active.as_ref()?;
         match &guard.kind {
-            PendingSubmitKind::OptimisticNewLocal { .. } if created_new_thread => {
+            PendingSubmitKind::OptimisticNewLocal {
+                temp_thread_id, ..
+            } if created_new_thread => {
                 let Some(PendingSubmitGuard {
                     kind: PendingSubmitKind::OptimisticNewLocal { temp_thread_id, .. },
                     ..
@@ -153,12 +169,9 @@ impl SubmitGuardState {
 
     /// Handles a `CoreEvent::Error` receipt.
     ///
-    /// Returns `Some((temp_thread_id, saved_text, saved_references, saved_images))` when an
-    /// optimistic new-thread submission failed and must be rolled back.
-    pub(super) fn on_core_error(
-        &mut self,
-        operation: &str,
-    ) -> Option<(String, String, Vec<ThreadReference>, Vec<ImageAttachment>)> {
+    /// Returns `Some(OptimisticRollbackPayload)` when an optimistic new-thread submission failed
+    /// and must be rolled back.
+    pub(super) fn on_core_error(&mut self, operation: &str) -> Option<OptimisticRollbackPayload> {
         let guard = self.active.as_ref()?;
         match (&guard.kind, operation) {
             (PendingSubmitKind::OptimisticNewLocal { .. }, "SubmitPrompt") => {
@@ -169,18 +182,20 @@ impl SubmitGuardState {
                             saved_draft_text,
                             saved_draft_references,
                             saved_draft_images,
+                            saved_confirmed_slash,
                         },
                     ..
                 }) = self.active.take()
                 else {
                     return None;
                 };
-                Some((
+                Some(OptimisticRollbackPayload {
                     temp_thread_id,
                     saved_draft_text,
                     saved_draft_references,
                     saved_draft_images,
-                ))
+                    saved_confirmed_slash,
+                })
             }
             (PendingSubmitKind::ExistingLocal { .. }, "SubmitPrompt") => {
                 self.active = None;
@@ -232,13 +247,17 @@ impl WorkbenchShell {
                     saved_draft_text,
                     saved_draft_references,
                     saved_draft_images,
+                    saved_confirmed_slash,
                 } = expired.kind
                 {
                     this.rollback_optimistic_new_thread_ui(
-                        &temp_thread_id,
-                        saved_draft_text,
-                        saved_draft_references,
-                        saved_draft_images,
+                        OptimisticRollbackPayload {
+                            temp_thread_id,
+                            saved_draft_text,
+                            saved_draft_references,
+                            saved_draft_images,
+                            saved_confirmed_slash,
+                        },
                         window,
                         cx,
                     );
@@ -257,23 +276,41 @@ impl WorkbenchShell {
 
     pub(super) fn rollback_optimistic_new_thread_ui(
         &mut self,
-        temp_thread_id: &str,
-        saved_draft_text: String,
-        saved_draft_references: Vec<ThreadReference>,
-        saved_draft_images: Vec<ImageAttachment>,
+        payload: OptimisticRollbackPayload,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let switched_back = self.store.rollback_optimistic_new_thread_with_images(
-            temp_thread_id,
-            saved_draft_text,
-            saved_draft_references,
-            saved_draft_images,
+            &payload.temp_thread_id,
+            payload.saved_draft_text,
+            payload.saved_draft_references,
+            payload.saved_draft_images,
         );
+        if let Some(chip) = payload.saved_confirmed_slash {
+            self.confirmed_slash_commands.insert(None, chip);
+        }
         if switched_back {
             self.reset_transcript_for_thread_switch(None, window, cx);
             self.sync_composer_from_store_draft(window, cx);
             crate::remember_active_thread_id(cx, None);
+        }
+    }
+
+    pub(super) fn active_confirmed_slash_command(&self) -> Option<&ConfirmedSlashCommand> {
+        let active_key = self.store.active_composer_draft_key();
+        self.confirmed_slash_commands.get(&active_key)
+    }
+
+    pub fn clear_active_confirmed_slash_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_key = self.store.active_composer_draft_key();
+        if self.confirmed_slash_commands.remove(&active_key).is_some() {
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.focus(window, cx));
+            cx.notify();
         }
     }
 
@@ -683,13 +720,17 @@ impl WorkbenchShell {
                 saved_draft_text,
                 saved_draft_references,
                 saved_draft_images,
+                saved_confirmed_slash,
             } = expired.kind
             {
                 self.rollback_optimistic_new_thread_ui(
-                    &temp_thread_id,
-                    saved_draft_text,
-                    saved_draft_references,
-                    saved_draft_images,
+                    OptimisticRollbackPayload {
+                        temp_thread_id,
+                        saved_draft_text,
+                        saved_draft_references,
+                        saved_draft_images,
+                        saved_confirmed_slash,
+                    },
                     window,
                     cx,
                 );
@@ -705,8 +746,13 @@ impl WorkbenchShell {
         if snapshot.is_composing() {
             return;
         }
-        let raw = snapshot.value().to_string();
+        let textarea_text = snapshot.value().to_string();
         let active_draft_key = self.store.active_composer_draft_key();
+        let confirmed_slash = self.confirmed_slash_commands.get(&active_draft_key).cloned();
+        let raw = match confirmed_slash {
+            Some(ref chip) => chip.compose_submit_text(&textarea_text),
+            None => textarea_text.clone(),
+        };
         let has_annotations = !self
             .store
             .draft_annotations_for(active_draft_key.as_deref())
@@ -816,18 +862,23 @@ impl WorkbenchShell {
                 ) else {
                     return;
                 };
+                let saved_confirmed_slash = self.confirmed_slash_commands.remove(&None);
                 let Some(guard_id) = self.submit_guard.try_begin(
                     PendingSubmitKind::OptimisticNewLocal {
                         temp_thread_id: temp_thread_id.clone(),
-                        saved_draft_text: raw.clone(),
+                        saved_draft_text: textarea_text.clone(),
                         saved_draft_references: references.clone(),
                         saved_draft_images: images.clone(),
+                        saved_confirmed_slash: saved_confirmed_slash.clone(),
                     },
                     Instant::now(),
                 ) else {
+                    if let Some(chip) = saved_confirmed_slash {
+                        self.confirmed_slash_commands.insert(None, chip);
+                    }
                     self.store.rollback_optimistic_new_thread_with_images(
                         &temp_thread_id,
-                        raw,
+                        textarea_text,
                         references,
                         images,
                     );
@@ -872,15 +923,19 @@ impl WorkbenchShell {
                             saved_draft_text,
                             saved_draft_references,
                             saved_draft_images,
+                            saved_confirmed_slash,
                         },
                     ..
                 }) = self.submit_guard.cancel_active()
                 {
                     self.rollback_optimistic_new_thread_ui(
-                        &temp_thread_id,
-                        saved_draft_text,
-                        saved_draft_references,
-                        saved_draft_images,
+                        OptimisticRollbackPayload {
+                            temp_thread_id,
+                            saved_draft_text,
+                            saved_draft_references,
+                            saved_draft_images,
+                            saved_confirmed_slash,
+                        },
                         window,
                         cx,
                     );
@@ -946,6 +1001,7 @@ impl WorkbenchShell {
 
         let prev_thread_id = self.store.active_thread_id.clone();
         if self.store.submit_message(&raw).is_some() {
+            self.confirmed_slash_commands.remove(&active_draft_key);
             let created_or_switched = prev_thread_id != self.store.active_thread_id;
             if created_or_switched {
                 self.reset_transcript_for_thread_switch(None, window, cx);
@@ -1020,6 +1076,8 @@ impl WorkbenchShell {
             open: true,
             projection,
             selected_index: self.slash_menu_selected_index,
+            scroll_handle: self.slash_menu_scroll.clone(),
+            scroll_to_selected: self.slash_menu_scroll_to_selected,
         }
     }
 
@@ -1179,6 +1237,8 @@ impl WorkbenchShell {
             open: true,
             projection,
             selected_index: self.mention_menu_selected_index,
+            scroll_handle: self.mention_menu_scroll.clone(),
+            scroll_to_selected: self.mention_menu_scroll_to_selected,
         }
     }
 
@@ -1300,6 +1360,179 @@ impl WorkbenchShell {
                 .update(cx, |textarea, cx| textarea.focus(window, cx));
         }
         cx.notify();
+    }
+
+    pub(super) fn can_intercept_composer_autocomplete(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> bool {
+        if self.slash_template_modal_open || self.peer_manager_open {
+            return false;
+        }
+        let textarea_read = self.composer_textarea.read(cx);
+        textarea_read.focus_handle(cx).is_focused(window) && !textarea_read.is_composing()
+    }
+
+    fn apply_autocomplete_key_action(
+        &mut self,
+        key: &str,
+        shift_held: bool,
+        ctrl_or_alt_held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_intercept_composer_autocomplete(window, cx) {
+            return false;
+        }
+        let mention_overlay = self.compute_mention_overlay_state(cx);
+        if mention_overlay.open {
+            let selectable_len = mention_overlay.projection.selectable_items().len();
+            match decide_mention_key_action(
+                true,
+                false,
+                selectable_len > 0,
+                key,
+                shift_held,
+                ctrl_or_alt_held,
+            ) {
+                MentionKeyAction::PassThrough => return false,
+                MentionKeyAction::MovePrev => {
+                    self.mention_menu_selected_index =
+                        step_wrapped_index(self.mention_menu_selected_index, selectable_len, -1);
+                    self.mention_menu_scroll_to_selected = true;
+                    cx.notify();
+                    return true;
+                }
+                MentionKeyAction::MoveNext => {
+                    self.mention_menu_selected_index =
+                        step_wrapped_index(self.mention_menu_selected_index, selectable_len, 1);
+                    self.mention_menu_scroll_to_selected = true;
+                    cx.notify();
+                    return true;
+                }
+                MentionKeyAction::AcceptSelected => {
+                    self.select_mention_menu_index(mention_overlay.selected_index, window, cx);
+                    return true;
+                }
+                MentionKeyAction::Dismiss => {
+                    self.dismiss_mention_menu(cx);
+                    return true;
+                }
+            }
+        }
+        let slash_overlay = self.compute_slash_overlay_state(cx);
+        if slash_overlay.open {
+            let selectable_len = slash_overlay.projection.selectable_items().len();
+            match decide_slash_key_action(
+                true,
+                false,
+                selectable_len > 0,
+                key,
+                shift_held,
+                ctrl_or_alt_held,
+            ) {
+                SlashKeyAction::PassThrough => return false,
+                SlashKeyAction::MovePrev => {
+                    self.slash_menu_selected_index =
+                        step_wrapped_index(self.slash_menu_selected_index, selectable_len, -1);
+                    self.slash_menu_scroll_to_selected = true;
+                    cx.notify();
+                    return true;
+                }
+                SlashKeyAction::MoveNext => {
+                    self.slash_menu_selected_index =
+                        step_wrapped_index(self.slash_menu_selected_index, selectable_len, 1);
+                    self.slash_menu_scroll_to_selected = true;
+                    cx.notify();
+                    return true;
+                }
+                SlashKeyAction::AcceptSelected => {
+                    self.select_slash_menu_index(slash_overlay.selected_index, window, cx);
+                    return true;
+                }
+                SlashKeyAction::Dismiss => {
+                    self.dismiss_slash_menu(cx);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn on_shell_capture_move_up(
+        &mut self,
+        _: &MoveUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_autocomplete_key_action("up", false, false, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_shell_capture_move_down(
+        &mut self,
+        _: &MoveDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_autocomplete_key_action("down", false, false, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_shell_capture_indent_inline(
+        &mut self,
+        _: &IndentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_autocomplete_key_action("tab", false, false, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_shell_capture_enter(
+        &mut self,
+        action: &Enter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_autocomplete_key_action("enter", action.shift, action.secondary, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_shell_capture_escape(
+        &mut self,
+        _: &Escape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_autocomplete_key_action("escape", false, false, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_shell_capture_backspace(
+        &mut self,
+        _: &Backspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_intercept_composer_autocomplete(window, cx) {
+            return;
+        }
+        let snapshot = self.composer_textarea.read(cx);
+        if should_clear_confirmed_slash_on_backspace(
+            snapshot.cursor(),
+            snapshot.selected_range().is_empty(),
+            self.active_confirmed_slash_command().is_some(),
+        ) {
+            self.clear_active_confirmed_slash_command(window, cx);
+            cx.stop_propagation();
+        }
     }
 
     pub(super) fn on_shell_capture_key_down(
@@ -1446,9 +1679,9 @@ impl WorkbenchShell {
         let cursor = snapshot.cursor();
         let trigger = detect_slash_trigger(&current_text, cursor);
 
-        let new_text = match item {
+        let new_text = strip_slash_trigger_for_chip(&current_text, trigger.as_ref());
+        let confirmed_chip = match item {
             SlashMenuItem::AgyCommand { command, .. } => {
-                let inserted = format!("/{} ", command.name);
                 // Blank session selecting an agy native command aligns target harness to Agy
                 // without spawning `agy.EXE` until the user actually submits.
                 if self.store.active_thread_id.is_none()
@@ -1457,15 +1690,13 @@ impl WorkbenchShell {
                 {
                     self.store.set_new_thread_harness(HarnessKind::Agy);
                 }
-                if let Some(ref tr) = trigger {
-                    replace_slash_trigger(&current_text, tr, &inserted).0
-                } else if current_text.trim().is_empty() {
-                    inserted
-                } else {
-                    format!("{inserted}{current_text}")
+                ConfirmedSlashCommand {
+                    name: command.name,
+                    kind: ConfirmedSlashKind::AgyCommand,
                 }
             }
             SlashMenuItem::LocalTemplate(template) => {
+                let summary = template.config_summary();
                 let outcome = self.store.apply_slash_template(&template);
                 if let Some(tid) = self.store.active_thread_id.clone()
                     && (outcome.applied_model.is_some() || outcome.applied_thinking.is_some())
@@ -1479,12 +1710,12 @@ impl WorkbenchShell {
                 if let Some(notice) = outcome.notice {
                     self.last_core_error = Some(notice);
                 }
-                if let Some(ref tr) = trigger {
-                    replace_slash_trigger(&current_text, tr, &outcome.body).0
-                } else if current_text.trim().is_empty() {
-                    outcome.body
-                } else {
-                    format!("{current_text}\n{}", outcome.body)
+                ConfirmedSlashCommand {
+                    name: template.name,
+                    kind: ConfirmedSlashKind::LocalTemplate {
+                        body: outcome.body,
+                        config_summary: summary,
+                    },
                 }
             }
         };
@@ -1494,16 +1725,23 @@ impl WorkbenchShell {
         self.slash_menu_selected_index = 0;
 
         let active_key = self.store.active_composer_draft_key();
+        self.confirmed_slash_commands
+            .insert(active_key.clone(), confirmed_chip);
         let payload = self
             .store
             .set_draft_text(active_key.as_deref(), new_text.clone());
         if self.core_handle.is_some() {
             self.schedule_draft_save(payload, cx);
         }
-        self.composer_textarea.update(cx, |textarea, cx| {
-            textarea.set_value(new_text, window, cx);
-            textarea.focus(window, cx);
-        });
+        if new_text != current_text {
+            self.composer_textarea.update(cx, |textarea, cx| {
+                textarea.set_value(new_text, window, cx);
+                textarea.focus(window, cx);
+            });
+        } else {
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -1666,6 +1904,31 @@ impl WorkbenchShell {
         self.slash_template_feedback = Some((false, format!("已删除模板 /{name}")));
         cx.notify();
     }
+}
+
+pub(super) fn step_wrapped_index(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if delta < 0 {
+        if current == 0 || current >= len {
+            len - 1
+        } else {
+            current - 1
+        }
+    } else if delta > 0 {
+        (current + 1) % len
+    } else {
+        current.min(len - 1)
+    }
+}
+
+pub(super) fn should_clear_confirmed_slash_on_backspace(
+    cursor: usize,
+    selection_empty: bool,
+    has_confirmed_slash: bool,
+) -> bool {
+    has_confirmed_slash && cursor == 0 && selection_empty
 }
 
 pub(super) struct ClipboardPasteOutcome {

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use compose::SubmitGuardState;
 #[cfg(test)]
 use compose::{PendingSubmitKind, SUBMIT_GUARD_TIMEOUT};
-use gpui::{AppContext as _, Context, Entity, Subscription, Task, Window};
+use gpui::{AppContext as _, Context, Entity, ScrollHandle, Subscription, Task, Window};
 use gpui_base::TextSelectionScopeId;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::tree::TreeEvent;
@@ -93,6 +93,13 @@ impl ActiveReplayBench {
     }
 }
 
+pub fn question_input_key(interaction_id: &str, prompt_index: Option<usize>) -> String {
+    match prompt_index {
+        Some(pi) => format!("{interaction_id}::p{pi}"),
+        None => interaction_id.to_string(),
+    }
+}
+
 pub struct WorkbenchShell {
     theme_mode: ThemeMode,
     layout: LayoutState,
@@ -126,7 +133,10 @@ pub struct WorkbenchShell {
     slash_menu_manual_open: bool,
     slash_menu_dismissed_text: Option<String>,
     slash_menu_selected_index: usize,
+    slash_menu_scroll: ScrollHandle,
+    slash_menu_scroll_to_selected: bool,
     slash_folded_expanded: bool,
+    confirmed_slash_commands: BTreeMap<Option<String>, crate::composer::slash::ConfirmedSlashCommand>,
     slash_template_modal_open: bool,
     slash_template_editing_original_name: Option<String>,
     slash_template_name_input: Entity<InputState>,
@@ -139,6 +149,8 @@ pub struct WorkbenchShell {
     mention_menu_manual_open: bool,
     mention_menu_dismissed_text: Option<String>,
     mention_menu_selected_index: usize,
+    mention_menu_scroll: ScrollHandle,
+    mention_menu_scroll_to_selected: bool,
     mention_scanned_workspace_root: Option<String>,
     mention_scanned_files: Vec<String>,
     mention_files_truncated: bool,
@@ -388,10 +400,14 @@ impl WorkbenchShell {
                             .store
                             .draft_images_for(active_draft_key.as_deref())
                             .is_empty();
+                        let has_confirmed_slash = this.active_confirmed_slash_command().is_some();
                         let action = decide_composer_enter_action(
                             is_composing,
                             *shift,
-                            !snapshot.value().trim().is_empty() || has_annotations || has_images,
+                            !snapshot.value().trim().is_empty()
+                                || has_annotations
+                                || has_images
+                                || has_confirmed_slash,
                         );
                         if action == ComposerEnterAction::Submit {
                             this.submit_composer(window, cx);
@@ -421,76 +437,159 @@ impl WorkbenchShell {
                 if let TranscriptItem::Interaction { card, .. } = item
                     && card.is_pending()
                     && let InteractionPayload::Question(detail) = &card.payload
-                    && detail.allow_free_text
                 {
-                    let placeholder = detail
-                        .free_text_placeholder
-                        .clone()
-                        .unwrap_or_else(|| "输入补充说明（可选）…".into());
-                    let initial_text = detail.draft_free_text.clone();
-                    let thread_id = thread.id.clone();
-                    let interaction_id = card.id.clone();
-                    if detail.multiline {
-                        let textarea_entity = cx.new(|cx| {
-                            let mut state = TextareaState::new(window, cx)
-                                .placeholder(placeholder)
-                                .auto_grow(3, 8)
-                                .submit_on_enter(false);
-                            if !initial_text.is_empty() {
-                                state.set_value(initial_text, window, cx);
+                    if detail.has_structured_prompts() {
+                        for (pi, prompt) in detail.prompts.iter().enumerate() {
+                            if !prompt.allow_free_text {
+                                continue;
                             }
-                            state
-                        });
-                        subscriptions.push(cx.subscribe_in(
-                            &textarea_entity,
-                            window,
-                            move |this, state, event: &InputEvent, _, cx| {
-                                if matches!(event, InputEvent::Change) {
-                                    let text = state.read(cx).value().to_string();
-                                    this.store.set_question_free_text(
-                                        &thread_id,
-                                        &interaction_id,
-                                        text,
-                                    );
-                                    cx.notify();
-                                }
-                            },
-                        ));
-                        question_textareas.insert(card.id.clone(), textarea_entity);
-                    } else {
-                        let input_entity = cx.new(|cx| {
-                            let mut state = InputState::new(window, cx)
-                                .placeholder(placeholder)
-                                .clean_on_escape();
-                            if !initial_text.is_empty() {
-                                state.set_value(initial_text, window, cx);
+                            let key = question_input_key(&card.id, Some(pi));
+                            let placeholder = prompt
+                                .free_text_placeholder
+                                .clone()
+                                .unwrap_or_else(|| "输入补充说明（可选）…".into());
+                            let initial_text = prompt.draft_free_text.clone();
+                            let thread_id = thread.id.clone();
+                            let interaction_id = card.id.clone();
+                            if prompt.multiline {
+                                let textarea_entity = cx.new(|cx| {
+                                    let mut state = TextareaState::new(window, cx)
+                                        .placeholder(placeholder)
+                                        .auto_grow(3, 8)
+                                        .submit_on_enter(false);
+                                    if !initial_text.is_empty() {
+                                        state.set_value(initial_text, window, cx);
+                                    }
+                                    state
+                                });
+                                subscriptions.push(cx.subscribe_in(
+                                    &textarea_entity,
+                                    window,
+                                    move |this, state, event: &InputEvent, _, cx| {
+                                        if matches!(event, InputEvent::Change) {
+                                            let text = state.read(cx).value().to_string();
+                                            this.store.set_question_prompt_free_text(
+                                                &thread_id,
+                                                &interaction_id,
+                                                pi,
+                                                text,
+                                            );
+                                            cx.notify();
+                                        }
+                                    },
+                                ));
+                                question_textareas.insert(key, textarea_entity);
+                            } else {
+                                let input_entity = cx.new(|cx| {
+                                    let mut state = InputState::new(window, cx)
+                                        .placeholder(placeholder)
+                                        .clean_on_escape();
+                                    if !initial_text.is_empty() {
+                                        state.set_value(initial_text, window, cx);
+                                    }
+                                    state
+                                });
+                                subscriptions.push(cx.subscribe_in(
+                                    &input_entity,
+                                    window,
+                                    move |this, state, event: &InputEvent, _, cx| match event {
+                                        InputEvent::Change => {
+                                            let text = state.read(cx).value().to_string();
+                                            this.store.set_question_prompt_free_text(
+                                                &thread_id,
+                                                &interaction_id,
+                                                pi,
+                                                text,
+                                            );
+                                            cx.notify();
+                                        }
+                                        InputEvent::PressEnter { .. }
+                                            if !state.read(cx).is_composing() =>
+                                        {
+                                            this.submit_question(
+                                                thread_id.clone(),
+                                                interaction_id.clone(),
+                                                cx,
+                                            );
+                                        }
+                                        _ => {}
+                                    },
+                                ));
+                                question_inputs.insert(key, input_entity);
                             }
-                            state
-                        });
-                        subscriptions.push(cx.subscribe_in(
-                            &input_entity,
-                            window,
-                            move |this, state, event: &InputEvent, _, cx| match event {
-                                InputEvent::Change => {
-                                    let text = state.read(cx).value().to_string();
-                                    this.store.set_question_free_text(
-                                        &thread_id,
-                                        &interaction_id,
-                                        text,
-                                    );
-                                    cx.notify();
+                        }
+                    } else if detail.allow_free_text {
+                        let placeholder = detail
+                            .free_text_placeholder
+                            .clone()
+                            .unwrap_or_else(|| "输入补充说明（可选）…".into());
+                        let initial_text = detail.draft_free_text.clone();
+                        let thread_id = thread.id.clone();
+                        let interaction_id = card.id.clone();
+                        if detail.multiline {
+                            let textarea_entity = cx.new(|cx| {
+                                let mut state = TextareaState::new(window, cx)
+                                    .placeholder(placeholder)
+                                    .auto_grow(3, 8)
+                                    .submit_on_enter(false);
+                                if !initial_text.is_empty() {
+                                    state.set_value(initial_text, window, cx);
                                 }
-                                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
-                                    this.submit_question(
-                                        thread_id.clone(),
-                                        interaction_id.clone(),
-                                        cx,
-                                    );
+                                state
+                            });
+                            subscriptions.push(cx.subscribe_in(
+                                &textarea_entity,
+                                window,
+                                move |this, state, event: &InputEvent, _, cx| {
+                                    if matches!(event, InputEvent::Change) {
+                                        let text = state.read(cx).value().to_string();
+                                        this.store.set_question_free_text(
+                                            &thread_id,
+                                            &interaction_id,
+                                            text,
+                                        );
+                                        cx.notify();
+                                    }
+                                },
+                            ));
+                            question_textareas.insert(card.id.clone(), textarea_entity);
+                        } else {
+                            let input_entity = cx.new(|cx| {
+                                let mut state = InputState::new(window, cx)
+                                    .placeholder(placeholder)
+                                    .clean_on_escape();
+                                if !initial_text.is_empty() {
+                                    state.set_value(initial_text, window, cx);
                                 }
-                                _ => {}
-                            },
-                        ));
-                        question_inputs.insert(card.id.clone(), input_entity);
+                                state
+                            });
+                            subscriptions.push(cx.subscribe_in(
+                                &input_entity,
+                                window,
+                                move |this, state, event: &InputEvent, _, cx| match event {
+                                    InputEvent::Change => {
+                                        let text = state.read(cx).value().to_string();
+                                        this.store.set_question_free_text(
+                                            &thread_id,
+                                            &interaction_id,
+                                            text,
+                                        );
+                                        cx.notify();
+                                    }
+                                    InputEvent::PressEnter { .. }
+                                        if !state.read(cx).is_composing() =>
+                                    {
+                                        this.submit_question(
+                                            thread_id.clone(),
+                                            interaction_id.clone(),
+                                            cx,
+                                        );
+                                    }
+                                    _ => {}
+                                },
+                            ));
+                            question_inputs.insert(card.id.clone(), input_entity);
+                        }
                     }
                 }
             }
@@ -617,7 +716,10 @@ impl WorkbenchShell {
             slash_menu_manual_open: false,
             slash_menu_dismissed_text: None,
             slash_menu_selected_index: 0,
+            slash_menu_scroll: ScrollHandle::new(),
+            slash_menu_scroll_to_selected: false,
             slash_folded_expanded: false,
+            confirmed_slash_commands: BTreeMap::new(),
             slash_template_modal_open: false,
             slash_template_editing_original_name: None,
             slash_template_name_input,
@@ -630,6 +732,8 @@ impl WorkbenchShell {
             mention_menu_manual_open: false,
             mention_menu_dismissed_text: None,
             mention_menu_selected_index: 0,
+            mention_menu_scroll: ScrollHandle::new(),
+            mention_menu_scroll_to_selected: false,
             mention_scanned_workspace_root: None,
             mention_scanned_files: Vec::new(),
             mention_files_truncated: false,
@@ -718,6 +822,14 @@ impl WorkbenchShell {
 
     pub fn question_textarea_for(&self, interaction_id: &str) -> Option<Entity<TextareaState>> {
         self.question_textareas.get(interaction_id).cloned()
+    }
+
+    pub(super) fn remove_question_inputs_for_card(&mut self, interaction_id: &str) {
+        let prefix = format!("{interaction_id}::p");
+        self.question_inputs
+            .retain(|k, _| k != interaction_id && !k.starts_with(&prefix));
+        self.question_textareas
+            .retain(|k, _| k != interaction_id && !k.starts_with(&prefix));
     }
 
     fn dispatch_core_command(&mut self, cmd: UiCommand) {

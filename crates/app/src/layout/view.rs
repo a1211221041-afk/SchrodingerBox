@@ -431,9 +431,14 @@ impl Render for WorkbenchShell {
         TextSelection::activate_scope(active_scope, window, cx);
         // Sync per-render unified `/` and `@` autocomplete overlay states for `render_composer_card`.
         let mention_overlay_state = self.compute_mention_overlay_state(cx);
+        self.mention_menu_scroll_to_selected = false;
         cx.set_global(mention_overlay_state);
         let slash_overlay_state = self.compute_slash_overlay_state(cx);
+        self.slash_menu_scroll_to_selected = false;
         cx.set_global(slash_overlay_state);
+        cx.set_global(crate::composer::slash::ConfirmedSlashCommandState {
+            active: self.active_confirmed_slash_command().cloned(),
+        });
         let active_draft_key = self.store.active_composer_draft_key();
         let has_draft_annotations = !self
             .store
@@ -535,9 +540,11 @@ impl Render for WorkbenchShell {
             .draft_images_for(active_draft_key_for_send.as_deref())
             .is_empty();
         let composer_snapshot = self.composer_textarea.read(cx);
+        let has_confirmed_slash = self.active_confirmed_slash_command().is_some();
         let can_send = !composer_snapshot.value().trim().is_empty()
             || has_draft_annotations
-            || has_draft_images;
+            || has_draft_images
+            || has_confirmed_slash;
         let draft_image_thumbnails = self.draft_thumb_cache.clone();
         let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
@@ -602,6 +609,12 @@ impl Render for WorkbenchShell {
             .flex_row()
             .overflow_hidden()
             .when(resizing, |el| el.cursor(CursorStyle::ResizeLeftRight))
+            .capture_action(cx.listener(Self::on_shell_capture_move_up))
+            .capture_action(cx.listener(Self::on_shell_capture_move_down))
+            .capture_action(cx.listener(Self::on_shell_capture_indent_inline))
+            .capture_action(cx.listener(Self::on_shell_capture_enter))
+            .capture_action(cx.listener(Self::on_shell_capture_escape))
+            .capture_action(cx.listener(Self::on_shell_capture_backspace))
             .capture_key_down(cx.listener(Self::on_shell_capture_key_down))
             .on_key_down(cx.listener(Self::on_shell_key_down))
             .on_mouse_move(cx.listener(Self::on_shell_mouse_move))

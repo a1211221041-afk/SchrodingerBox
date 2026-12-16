@@ -39,7 +39,7 @@ use crate::model::{
     AgyModeOption, AgyPlanEntry, AgyPlanStepStatus, AgySlashCommand, ApprovalDetail,
     ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload, InteractionResolution,
     ModelOption, PendingInteractionKind, PendingInteractionRef, QuestionDetail, QuestionOption,
-    ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    QuestionPromptItem, ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
     normalize_agy_slash_commands,
 };
 use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_agy_binary};
@@ -955,7 +955,8 @@ impl AgyPermissionRequest {
             }
             InteractionResolution::Cancelled
             | InteractionResolution::Settled { .. }
-            | InteractionResolution::Submitted { .. } => Self::cancel_response(),
+            | InteractionResolution::Submitted { .. }
+            | InteractionResolution::SubmittedMulti { .. } => Self::cancel_response(),
         }
     }
 
@@ -1046,7 +1047,7 @@ impl AgyElicitationRequest {
             return (card, pending);
         }
 
-        let (title, prompt, multi_select, options, allow_free_text, is_secret) =
+        let (title, prompt, multi_select, options, allow_free_text, is_secret, prompts) =
             if let [single] = self.fields.as_slice() {
                 let options: Vec<QuestionOption> = single
                     .options
@@ -1066,6 +1067,7 @@ impl AgyElicitationRequest {
                     options,
                     allow_free_text,
                     single.is_secret,
+                    Vec::new(),
                 )
             } else if !self.fields.is_empty() {
                 let prompt = self
@@ -1075,29 +1077,49 @@ impl AgyElicitationRequest {
                     .map(|(fi, f)| format!("{}. {}", fi + 1, f.prompt))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let mut options = Vec::new();
-                for (fi, f) in self.fields.iter().enumerate() {
-                    for (oi, opt) in f.options.iter().enumerate() {
-                        options.push(QuestionOption {
-                            id: format!("q{fi}-opt-{oi}"),
-                            label: format!("[{}] {}", f.key, opt.label),
-                            description: opt.description.clone(),
-                        });
-                    }
-                }
-                let allow_free_text = self
+                let prompts: Vec<QuestionPromptItem> = self
                     .fields
                     .iter()
-                    .any(|f| f.other_key.is_some() || f.options.is_empty())
-                    || options.is_empty();
+                    .enumerate()
+                    .map(|(fi, f)| {
+                        let opts: Vec<QuestionOption> = f
+                            .options
+                            .iter()
+                            .enumerate()
+                            .map(|(oi, opt)| QuestionOption {
+                                id: format!("q{fi}-opt-{oi}"),
+                                label: opt.label.clone(),
+                                description: opt.description.clone(),
+                            })
+                            .collect();
+                        let allow_free_text = f.other_key.is_some() || opts.is_empty();
+                        QuestionPromptItem {
+                            id: f.key.clone(),
+                            header: f.key.clone(),
+                            question: f.prompt.clone(),
+                            is_multi_select: f.multi_select,
+                            options: opts,
+                            allow_free_text,
+                            multiline: false,
+                            free_text_placeholder: Some(if f.is_secret {
+                                "输入敏感回答…".to_string()
+                            } else {
+                                "输入文本回答或补充说明…".to_string()
+                            }),
+                            selected_option_ids: Vec::new(),
+                            draft_free_text: String::new(),
+                        }
+                    })
+                    .collect();
                 let is_secret = self.fields.iter().any(|f| f.is_secret);
                 (
                     self.title.clone(),
                     prompt,
-                    true,
-                    options,
-                    allow_free_text,
+                    false,
+                    Vec::new(),
+                    false,
                     is_secret,
+                    prompts,
                 )
             } else {
                 let prompt = if !self.message.trim().is_empty() {
@@ -1105,7 +1127,15 @@ impl AgyElicitationRequest {
                 } else {
                     self.title.clone()
                 };
-                (self.title.clone(), prompt, false, Vec::new(), true, false)
+                (
+                    self.title.clone(),
+                    prompt,
+                    false,
+                    Vec::new(),
+                    true,
+                    false,
+                    Vec::new(),
+                )
             };
 
         let summary = prompt
@@ -1133,6 +1163,7 @@ impl AgyElicitationRequest {
                 }),
                 draft_selected: Vec::new(),
                 draft_free_text: String::new(),
+                prompts,
             }),
             resolution: None,
         };
@@ -1253,6 +1284,73 @@ impl AgyElicitationRequest {
                     content.insert("value".to_string(), Value::String(text.to_string()));
                 }
 
+                ServerRequestResponse::Result(json!({
+                    "action": "accept",
+                    "content": Value::Object(content),
+                }))
+            }
+            InteractionResolution::SubmittedMulti { answers } => {
+                let mut content = serde_json::Map::new();
+                for (fi, field) in self.fields.iter().enumerate() {
+                    let ans = answers
+                        .iter()
+                        .find(|a| a.prompt_id == field.key)
+                        .or_else(|| answers.get(fi));
+                    let trimmed_free = ans
+                        .and_then(|a| a.free_text.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if field.options.is_empty() {
+                        content.insert(
+                            field.key.clone(),
+                            Value::String(trimmed_free.unwrap_or("").to_string()),
+                        );
+                    } else {
+                        let resolved: Vec<String> = ans
+                            .map(|a| {
+                                a.selected_options
+                                    .iter()
+                                    .filter_map(|opt_id| {
+                                        opt_id
+                                            .split_once("-opt-")
+                                            .and_then(|(_, o_part)| o_part.parse::<usize>().ok())
+                                            .or_else(|| {
+                                                opt_id
+                                                    .strip_prefix("opt-")
+                                                    .and_then(|n| n.parse::<usize>().ok())
+                                            })
+                                            .and_then(|oi| field.options.get(oi))
+                                            .map(|o| o.const_value.clone())
+                                            .or_else(|| {
+                                                field
+                                                    .options
+                                                    .iter()
+                                                    .find(|o| {
+                                                        o.const_value == *opt_id
+                                                            || o.label == *opt_id
+                                                    })
+                                                    .map(|o| o.const_value.clone())
+                                            })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if field.multi_select {
+                            content.insert(
+                                field.key.clone(),
+                                Value::Array(resolved.into_iter().map(Value::String).collect()),
+                            );
+                        } else if let Some(first) = resolved.into_iter().next() {
+                            content.insert(field.key.clone(), Value::String(first));
+                        }
+                        if let Some(ref other_key) = field.other_key {
+                            content.insert(
+                                other_key.clone(),
+                                Value::String(trimmed_free.unwrap_or("").to_string()),
+                            );
+                        }
+                    }
+                }
                 ServerRequestResponse::Result(json!({
                     "action": "accept",
                     "content": Value::Object(content),

@@ -329,6 +329,9 @@ pub fn render_composer_card(
         .try_global::<mention::MentionMenuOverlayState>()
         .cloned()
         .unwrap_or_default();
+    let confirmed_slash = cx
+        .try_global::<slash::ConfirmedSlashCommandState>()
+        .and_then(|st| st.active.clone());
     let mention_open = mention_overlay.open && props.open_menu.is_none();
     let slash_open = slash_overlay.open && !mention_open && props.open_menu.is_none();
     let model_label = props
@@ -439,6 +442,11 @@ pub fn render_composer_card(
                             theme,
                             props.images,
                             props.image_thumbnails,
+                            cx,
+                        ))
+                        .child(render_confirmed_slash_chip_slot(
+                            theme,
+                            confirmed_slash.as_ref(),
                             cx,
                         ))
                         .child({
@@ -1131,6 +1139,112 @@ fn render_image_chips_slot(
                                 ),
                         )
                 }))
+        })
+}
+
+fn render_confirmed_slash_chip_slot(
+    theme: &GpuiTheme,
+    confirmed: Option<&slash::ConfirmedSlashCommand>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("composer-confirmed-slash-slot")
+        .w_full()
+        .when_some(confirmed, |slot, cmd| {
+            let summary = cmd.config_summary().map(str::to_string);
+            let kind_badge = cmd.kind_badge().to_string();
+            slot.flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("composer-confirmed-slash-chip")
+                        .h(px(26.))
+                        .pl(px(8.))
+                        .pr(px(5.))
+                        .max_w(px(460.))
+                        .rounded(theme.r_sm)
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.brand.opacity(0.65))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .h(px(16.))
+                                .rounded(theme.r_xs)
+                                .bg(theme.brand.opacity(0.18))
+                                .border_1()
+                                .border_color(theme.brand.opacity(0.42))
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_ink)
+                                        .child(kind_badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_ink)
+                                .flex_shrink_0()
+                                .child(cmd.display_command()),
+                        )
+                        .when_some(summary, |chip, cfg| {
+                            chip.child(
+                                div()
+                                    .px(px(5.))
+                                    .h(px(16.))
+                                    .rounded(theme.r_xs)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(theme.text_muted)
+                                            .truncate()
+                                            .child(cfg),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("btn-remove-confirmed-slash-chip")
+                                .w(px(17.))
+                                .h(px(17.))
+                                .rounded(theme.r_xs)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_active_confirmed_slash_command(window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(10.5))
+                                        .text_color(theme.accent_ink),
+                                ),
+                        ),
+                )
         })
 }
 

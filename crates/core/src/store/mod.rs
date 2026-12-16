@@ -213,6 +213,9 @@ pub enum InteractionResolveAction {
         selected_options: Vec<String>,
         free_text: Option<String>,
     },
+    MultiQuestion {
+        answers: Vec<crate::model::QuestionPromptAnswer>,
+    },
     CancelQuestion,
     /// Automatically settles any pending interaction (approval or question) with an audit reason.
     Settle {
@@ -4410,6 +4413,20 @@ impl WorkbenchDb {
                         let res = InteractionResolution::Submitted {
                             selected_options: valid_selected,
                             free_text: final_text,
+                        };
+                        card.resolution = Some(res.clone());
+                        res
+                    }
+                    (
+                        InteractionPayload::Question(detail),
+                        InteractionResolveAction::MultiQuestion { answers },
+                    ) => {
+                        let Some(normalized) = detail.validate_and_apply_multi_answers(&answers)
+                        else {
+                            return Ok(None);
+                        };
+                        let res = InteractionResolution::SubmittedMulti {
+                            answers: normalized,
                         };
                         card.resolution = Some(res.clone());
                         res

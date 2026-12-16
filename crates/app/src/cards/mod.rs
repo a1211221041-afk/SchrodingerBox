@@ -9,19 +9,20 @@
 //!   options + optional text input + Submit / Cancel) with immutable post-resolution audit trail (M0-09)
 
 use gpui::{
-    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder as _, px, svg,
+    AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     ApprovalDetail, ApprovalTargetKind, DiffLineKind, InteractionCard, InteractionPayload,
-    QuestionDetail, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
-    extract_markdown_artifact_path,
+    QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
+    UnifiedDiffFile, extract_markdown_artifact_path,
 };
 use workbench_core::theme::{ThemeMode, ToolCategory};
 
-use crate::layout::WorkbenchShell;
+use crate::layout::{WorkbenchShell, question_input_key};
 use crate::theme::GpuiTheme;
 
 /// Shared read-only inline unified Diff file block reused by M0-08 expanded edit tool cards,
@@ -688,40 +689,43 @@ pub fn render_interaction_card(
         (theme.raised, theme.line_strong)
     };
 
-    let (header_icon, icon_color, icon_bg, badge_label) = match (&card.payload, &card.resolution) {
-        (InteractionPayload::Approval(detail), None) => (
-            IconName::ShieldAlert,
-            theme.accent_ink,
-            theme.brand.opacity(0.16),
-            detail.target.label(),
-        ),
-        (InteractionPayload::Question(detail), None) => (
-            IconName::CircleAlert,
-            theme.accent_ink,
-            theme.brand.opacity(0.16),
-            if detail.multiline {
-                "待提问 · 编辑"
-            } else if detail.options.is_empty() {
-                "待提问 · 输入"
-            } else if detail.multi_select {
-                "待提问 · 多选"
-            } else {
-                "待提问 · 单选"
-            },
-        ),
-        (_, Some(res)) if res.is_positive() => (
-            IconName::ShieldCheck,
-            theme.good_ink,
-            theme.good.opacity(0.14),
-            res.badge(),
-        ),
-        (_, Some(res)) => (
-            IconName::ShieldX,
-            theme.text_muted,
-            theme.inset,
-            res.badge(),
-        ),
-    };
+    let (header_icon, icon_color, icon_bg, badge_label): (_, _, _, String) =
+        match (&card.payload, &card.resolution) {
+            (InteractionPayload::Approval(detail), None) => (
+                IconName::ShieldAlert,
+                theme.accent_ink,
+                theme.brand.opacity(0.16),
+                detail.target.label().to_string(),
+            ),
+            (InteractionPayload::Question(detail), None) => (
+                IconName::CircleAlert,
+                theme.accent_ink,
+                theme.brand.opacity(0.16),
+                if detail.has_structured_prompts() {
+                    format!("待提问 · {} 题", detail.prompts.len())
+                } else if detail.multiline {
+                    "待提问 · 编辑".to_string()
+                } else if detail.options.is_empty() {
+                    "待提问 · 输入".to_string()
+                } else if detail.multi_select {
+                    "待提问 · 多选".to_string()
+                } else {
+                    "待提问 · 单选".to_string()
+                },
+            ),
+            (_, Some(res)) if res.is_positive() => (
+                IconName::ShieldCheck,
+                theme.good_ink,
+                theme.good.opacity(0.14),
+                res.badge().to_string(),
+            ),
+            (_, Some(res)) => (
+                IconName::ShieldX,
+                theme.text_muted,
+                theme.inset,
+                res.badge().to_string(),
+            ),
+        };
 
     div()
         .id(SharedString::from(format!("interaction-card-{}", card.id)))
@@ -1046,167 +1050,58 @@ fn render_question_body(
     let cancel_thread = thread_id.to_string();
     let cancel_id = card.id.clone();
 
+    let is_multi_prompt = detail.has_structured_prompts();
+
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(9.))
-        // Prompt statement
-        .child(
-            div()
-                .text_size(px(theme.typo.ui_sm_size))
-                .text_color(theme.text_muted)
-                .child(detail.prompt.clone()),
-        )
-        // Selectable single-select / multi-select option rows
-        .when(!detail.options.is_empty(), |col| {
+        // Multi-question independent sections (`WO-063`) OR legacy single-question layout
+        .when(is_multi_prompt, |col| {
+            col.children(detail.prompts.iter().enumerate().map(|(pi, item)| {
+                render_prompt_section(
+                    theme,
+                    thread_id,
+                    &card.id,
+                    pi,
+                    item,
+                    pending,
+                    shell.clone(),
+                )
+            }))
+        })
+        .when(!is_multi_prompt, |col| {
             col.child(
                 div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .children(detail.options.iter().map(|opt| {
-                        let is_selected = detail.draft_selected.iter().any(|id| id == &opt.id);
-                        let opt_shell = shell.clone();
-                        let opt_thread = thread_id.to_string();
-                        let opt_card = card.id.clone();
-                        let opt_id = opt.id.clone();
-
-                        let marker_icon = match (detail.multi_select, is_selected) {
-                            (false, true) => IconName::CircleDot,
-                            (false, false) => IconName::Circle,
-                            (true, true) => IconName::SquareCheck,
-                            (true, false) => IconName::Square,
-                        };
-
-                        div()
-                            .id(SharedString::from(format!("q-opt-{}-{}", card.id, opt.id)))
-                            .w_full()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(theme.r_md)
-                            .bg(if is_selected {
-                                theme.accent_soft
-                            } else {
-                                theme.panel
-                            })
-                            .border_1()
-                            .border_color(if is_selected {
-                                theme.brand.opacity(0.6)
-                            } else {
-                                theme.line
-                            })
-                            .when(pending, |row| {
-                                row.cursor_pointer()
-                                    .hover(|s| {
-                                        if is_selected {
-                                            s.bg(theme.accent_soft)
-                                        } else {
-                                            s.bg(theme.hover)
-                                        }
-                                    })
-                                    .on_click(move |_, _window, cx| {
-                                        cx.stop_propagation();
-                                        let _ = opt_shell.update(cx, |this, cx| {
-                                            this.toggle_question_option(
-                                                opt_thread.clone(),
-                                                opt_card.clone(),
-                                                opt_id.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    })
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(8.))
-                            .child(
-                                svg()
-                                    .path(marker_icon.path())
-                                    .size(px(14.))
-                                    .mt(px(2.))
-                                    .flex_shrink_0()
-                                    .text_color(if is_selected {
-                                        theme.accent_ink
-                                    } else {
-                                        theme.text_faint
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.ui_sm_size))
-                                            .font_weight(if is_selected {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            })
-                                            .text_color(theme.text)
-                                            .child(opt.label.clone()),
-                                    )
-                                    .when_some(opt.description.as_deref(), |col, desc| {
-                                        col.child(
-                                            div()
-                                                .text_size(px(theme.typo.caption_size))
-                                                .text_color(theme.text_faint)
-                                                .child(desc.to_string()),
-                                        )
-                                    }),
-                            )
-                    })),
+                    .text_size(px(theme.typo.ui_sm_size))
+                    .text_color(theme.text_muted)
+                    .child(detail.prompt.clone()),
             )
-        })
-        // Optional free-text custom input (single-line Input or multiline Textarea for Pi `editor`)
-        .when(pending && detail.allow_free_text && detail.multiline, |col| {
-            col.when_some(question_textarea, |c, textarea_entity| {
-                c.child(
-                    div()
-                        .w_full()
-                        .min_h(px(84.))
-                        .p(px(10.))
-                        .rounded(theme.r_md)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(px(theme.typo.code_size))
-                        .line_height(px(theme.typo.code_line_height))
-                        .child(
-                            Textarea::new(&textarea_entity)
-                                .appearance(false)
-                                .bordered(false),
-                        ),
-                )
+            // Selectable single-select / multi-select option rows
+            .when(!detail.options.is_empty(), |col| {
+                col.child(render_question_options_list(
+                    theme,
+                    thread_id,
+                    &card.id,
+                    &detail.options,
+                    &detail.draft_selected,
+                    detail.multi_select,
+                    pending,
+                    None,
+                    shell.clone(),
+                ))
             })
-        })
-        .when(pending && detail.allow_free_text && !detail.multiline, |col| {
-            col.when_some(question_input, |c, input_entity| {
-                c.child(
-                    div()
-                        .w_full()
-                        .h(px(32.))
-                        .px(px(10.))
-                        .rounded(theme.r_md)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .items_center()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .child(
-                            Input::new(&input_entity)
-                                .appearance(false)
-                                .bordered(false),
-                        ),
-                )
+            // Optional free-text custom input (single-line Input or multiline Textarea for Pi `editor`)
+            .when(pending && detail.allow_free_text && detail.multiline, |col| {
+                col.when_some(question_textarea.clone(), |c, textarea_entity| {
+                    c.child(render_question_textarea_box(theme, textarea_entity))
+                })
+            })
+            .when(pending && detail.allow_free_text && !detail.multiline, |col| {
+                col.when_some(question_input.clone(), |c, input_entity| {
+                    c.child(render_question_input_box(theme, input_entity))
+                })
             })
         })
         // Pending Submit / Cancel buttons OR immutable audit trail
@@ -1312,6 +1207,321 @@ fn render_question_body(
         .when_some(resolved_summary, |col, summary| {
             col.child(render_resolution_audit_strip(theme, &summary, positive))
         })
+}
+
+fn render_prompt_section(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    card_id: &str,
+    prompt_index: usize,
+    item: &QuestionPromptItem,
+    pending: bool,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let header_text = item.header.trim().to_string();
+    let mode_badge = if item.options.is_empty() {
+        "输入"
+    } else if item.is_multi_select {
+        "多选"
+    } else {
+        "单选"
+    };
+
+    div()
+        .id(SharedString::from(format!(
+            "q-prompt-section-{card_id}-{prompt_index}"
+        )))
+        .w_full()
+        .p(px(10.))
+        .rounded(theme.r_md)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .h(px(17.))
+                                .rounded(theme.r_xs)
+                                .bg(theme.accent_soft)
+                                .border_1()
+                                .border_color(theme.brand.opacity(0.4))
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_ink)
+                                        .child(format!("Q{}", prompt_index + 1)),
+                                ),
+                        )
+                        .when(!header_text.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .truncate()
+                                    .child(header_text),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .px(px(5.))
+                        .h(px(16.))
+                        .rounded(theme.r_xs)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(theme.text_faint)
+                                .child(mode_badge),
+                        ),
+                ),
+        )
+        .when(!item.question.trim().is_empty(), |col| {
+            col.child(
+                div()
+                    .text_size(px(theme.typo.ui_sm_size))
+                    .text_color(theme.text_muted)
+                    .child(item.question.clone()),
+            )
+        })
+        .when(!item.options.is_empty(), |col| {
+            col.child(render_question_options_list(
+                theme,
+                thread_id,
+                card_id,
+                &item.options,
+                &item.selected_option_ids,
+                item.is_multi_select,
+                pending,
+                Some(prompt_index),
+                shell.clone(),
+            ))
+        })
+        .when(pending && item.allow_free_text, |col| {
+            col.child(QuestionPromptFreeTextInput {
+                theme: theme.clone(),
+                interaction_id: card_id.to_string(),
+                prompt_index,
+                multiline: item.multiline,
+                shell,
+            })
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_question_options_list(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    card_id: &str,
+    options: &[QuestionOption],
+    selected: &[String],
+    multi_select: bool,
+    pending: bool,
+    prompt_index: Option<usize>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .children(options.iter().map(|opt| {
+            let is_selected = selected.iter().any(|id| id == &opt.id);
+            let opt_shell = shell.clone();
+            let opt_thread = thread_id.to_string();
+            let opt_card = card_id.to_string();
+            let opt_id = opt.id.clone();
+
+            let marker_icon = match (multi_select, is_selected) {
+                (false, true) => IconName::CircleDot,
+                (false, false) => IconName::Circle,
+                (true, true) => IconName::SquareCheck,
+                (true, false) => IconName::Square,
+            };
+
+            let row_id = match prompt_index {
+                Some(pi) => format!("q-opt-{}-{}-{}", card_id, pi, opt.id),
+                None => format!("q-opt-{}-{}", card_id, opt.id),
+            };
+
+            div()
+                .id(SharedString::from(row_id))
+                .w_full()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_md)
+                .bg(if is_selected {
+                    theme.accent_soft
+                } else {
+                    theme.panel
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme.brand.opacity(0.6)
+                } else {
+                    theme.line
+                })
+                .when(pending, |row| {
+                    row.cursor_pointer()
+                        .hover(|s| {
+                            if is_selected {
+                                s.bg(theme.accent_soft)
+                            } else {
+                                s.bg(theme.hover)
+                            }
+                        })
+                        .on_click(move |_, _window, cx| {
+                            cx.stop_propagation();
+                            let _ = opt_shell.update(cx, |this, cx| {
+                                this.toggle_question_option(
+                                    opt_thread.clone(),
+                                    opt_card.clone(),
+                                    opt_id.clone(),
+                                    cx,
+                                );
+                            });
+                        })
+                })
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    svg()
+                        .path(marker_icon.path())
+                        .size(px(14.))
+                        .mt(px(2.))
+                        .flex_shrink_0()
+                        .text_color(if is_selected {
+                            theme.accent_ink
+                        } else {
+                            theme.text_faint
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(if is_selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(theme.text)
+                                .child(opt.label.clone()),
+                        )
+                        .when_some(opt.description.as_deref(), |col, desc| {
+                            col.child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_faint)
+                                    .child(desc.to_string()),
+                            )
+                        }),
+                )
+        }))
+}
+
+fn render_question_input_box(theme: &GpuiTheme, input_entity: Entity<InputState>) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(theme.r_md)
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .text_size(px(theme.typo.ui_sm_size))
+        .child(
+            Input::new(&input_entity)
+                .appearance(false)
+                .bordered(false),
+        )
+}
+
+fn render_question_textarea_box(
+    theme: &GpuiTheme,
+    textarea_entity: Entity<TextareaState>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_h(px(84.))
+        .p(px(10.))
+        .rounded(theme.r_md)
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .font(theme.fonts.mono_font.clone())
+        .text_size(px(theme.typo.code_size))
+        .line_height(px(theme.typo.code_line_height))
+        .child(
+            Textarea::new(&textarea_entity)
+                .appearance(false)
+                .bordered(false),
+        )
+}
+
+#[derive(IntoElement)]
+struct QuestionPromptFreeTextInput {
+    theme: GpuiTheme,
+    interaction_id: String,
+    prompt_index: usize,
+    multiline: bool,
+    shell: WeakEntity<WorkbenchShell>,
+}
+
+impl RenderOnce for QuestionPromptFreeTextInput {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = question_input_key(&self.interaction_id, Some(self.prompt_index));
+        let Some(shell_entity) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        let shell_read = shell_entity.read(cx);
+        if self.multiline {
+            if let Some(ta) = shell_read.question_textarea_for(&key) {
+                return render_question_textarea_box(&self.theme, ta).into_any_element();
+            }
+        } else if let Some(inp) = shell_read.question_input_for(&key) {
+            return render_question_input_box(&self.theme, inp).into_any_element();
+        }
+        div().into_any_element()
+    }
 }
 
 fn render_resolution_audit_strip(
