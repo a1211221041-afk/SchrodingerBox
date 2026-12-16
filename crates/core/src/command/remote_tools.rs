@@ -218,6 +218,8 @@ impl CoreWorker {
                     references: Vec::new(),
                     watch: watch_timeout_ms.is_some(),
                     watch_timeout_ms,
+                    worktree_branch: local_rec.worktree_branch.clone(),
+                    worktree_base_ref: local_rec.worktree_base_ref.clone(),
                 };
 
                 let connector = self.peer_mtls_connector();

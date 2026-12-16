@@ -24,8 +24,9 @@ use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
     ActiveRemoteThreadState, AgyBackgroundStatus, AgyPlanSnapshot, AgyPlanStepStatus,
     DraftAnnotation, HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult,
-    StreamDeltaBatcher, ThreadReference, ThreadRunState, ThreadSummary, TranscriptItem,
-    WorkbenchStore, parse_workbench_anchor_url, resolve_assistant_annotation_context,
+    StreamDeltaBatcher, ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo,
+    TranscriptItem, WorkbenchStore, parse_workbench_anchor_url,
+    resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
 
@@ -349,6 +350,13 @@ pub fn render_thread_sheet(
     } else {
         None
     };
+    let active_worktree = if active_remote.is_none() {
+        store
+            .active_thread()
+            .and_then(|t| store.thread_worktree_for(&t.id))
+    } else {
+        None
+    };
     let is_agy_bg_listening_only = active_remote.is_none()
         && active_thread.is_some_and(|t| {
             t.harness == HarnessKind::Agy
@@ -419,11 +427,16 @@ pub fn render_thread_sheet(
             workspace_name,
             active_remote,
             active_thread,
+            active_worktree,
             active_harness,
             active_agy_bg,
             window,
             cx,
         ))
+        // V3-07: Lightweight single-line Worktree branch + path strip (zero footprint when absent)
+        .when_some(active_worktree, |sheet, wt| {
+            sheet.child(render_thread_worktree_strip(theme, wt))
+        })
         // V3-12: Lightweight collapsible single-line agy plan bar (zero footprint when absent/non-agy)
         .when_some(active_agy_plan, |sheet, (tid, plan)| {
             sheet.child(render_agy_plan_strip(
@@ -954,6 +967,59 @@ fn render_disconnect_recovery_banner(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_thread_worktree_strip(
+    theme: &GpuiTheme,
+    wt: &ThreadWorktreeInfo,
+) -> impl IntoElement {
+    let branch_label = match wt.base_ref.as_deref() {
+        Some(base) if !base.trim().is_empty() => format!("Worktree · {} (base: {base})", wt.branch),
+        _ => format!("Worktree · {}", wt.branch),
+    };
+    div()
+        .id("thread-worktree-info-strip")
+        .px(px(14.))
+        .py(px(4.))
+        .bg(theme.inset)
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .flex_shrink_0()
+        .child(
+            div()
+                .px(px(6.))
+                .h(px(17.))
+                .rounded(theme.r_xs)
+                .bg(theme.accent_soft)
+                .border_1()
+                .border_color(theme.brand.opacity(0.35))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.accent_ink)
+                        .child(branch_label),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .font(theme.fonts.mono_font.clone())
+                .text_size(px(10.5))
+                .text_color(theme.text_faint)
+                .truncate()
+                .child(wt.path.clone()),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_thread_header(
     theme: &GpuiTheme,
     metrics: &LayoutMetrics,
@@ -961,6 +1027,7 @@ fn render_thread_header(
     workspace_name: &str,
     active_remote: Option<&ActiveRemoteThreadState>,
     active_thread: Option<&ThreadSummary>,
+    active_worktree: Option<&ThreadWorktreeInfo>,
     active_harness: HarnessKind,
     active_agy_bg: Option<&AgyBackgroundStatus>,
     window: &Window,
@@ -1115,6 +1182,31 @@ fn render_thread_header(
                                 .child(harness_label.to_string()),
                         ),
                 )
+                .when_some(active_worktree, |row, wt| {
+                    row.child(
+                        div()
+                            .id("thread-header-worktree-badge")
+                            .px(px(7.))
+                            .h(px(20.))
+                            .max_w(px(180.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.accent_soft)
+                            .border_1()
+                            .border_color(theme.brand.opacity(0.4))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.accent_ink)
+                                    .truncate()
+                                    .child(format!("wt:{}", wt.branch)),
+                            ),
+                    )
+                })
                 .when_some(
                     active_agy_bg.filter(|bg| bg.keepalive_active || bg.is_listening()),
                     |row, bg| {

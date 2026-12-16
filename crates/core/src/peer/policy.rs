@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::AuthorizedSharedWorkspace;
+use crate::delegation::{
+    WORKTREE_FORBIDDEN_ERROR_CODE, ensure_worktree_allowed, validate_worktree_spec_parts,
+};
 use crate::model::{HarnessKind, ThinkingLevel, ThreadReference};
 use crate::store::WorkbenchDb;
 
@@ -36,6 +39,7 @@ pub const FORBIDDEN_REMOTE_FIELDS: &[&str] = &[
     "directory",
     "rootpath",
     "rootdir",
+    "worktreepath",
     "sessionfile",
     "nativesessionfile",
     // Custom executable / command / shell overrides
@@ -129,6 +133,26 @@ impl PeerPolicyRejection {
         }
     }
 
+    pub fn worktree_forbidden_by_project_policy(shared_workspace_id: &str) -> Self {
+        Self {
+            status_code: 403,
+            code: WORKTREE_FORBIDDEN_ERROR_CODE.into(),
+            reason: format!(
+                "shared_workspace_id '{shared_workspace_id}' forbids --worktree via project worktree_policy=forbid"
+            ),
+            rejected_field: Some("worktree_branch".into()),
+        }
+    }
+
+    pub fn invalid_worktree_ref(field_name: String, reason: String) -> Self {
+        Self {
+            status_code: 400,
+            code: "invalid_worktree_ref".into(),
+            reason,
+            rejected_field: Some(field_name),
+        }
+    }
+
     pub fn unknown_field(reason: String) -> Self {
         Self {
             status_code: 400,
@@ -183,6 +207,10 @@ pub struct RemoteDelegateRequest {
     pub watch: bool,
     #[serde(default)]
     pub watch_timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_base_ref: Option<String>,
 }
 
 /// Strictly whitelisted remote thread read request (`#[serde(deny_unknown_fields)]`).
@@ -366,7 +394,33 @@ pub fn authorize_remote_request_json(
                     Some("prompt".into()),
                 ));
             }
+            let worktree_spec = validate_worktree_spec_parts(
+                req.worktree_branch.as_deref(),
+                req.worktree_base_ref.as_deref(),
+            )
+            .map_err(|err| match err {
+                crate::delegation::WorktreeError::InvalidRef { field, reason } => {
+                    PeerPolicyRejection::invalid_worktree_ref(field, reason)
+                }
+                other => PeerPolicyRejection::invalid_payload(
+                    other.to_string(),
+                    Some("worktree_branch".into()),
+                ),
+            })?;
+            if let Some(ref spec) = worktree_spec {
+                req.worktree_branch = Some(spec.branch.clone());
+                req.worktree_base_ref = spec.base_ref.clone();
+            } else {
+                req.worktree_branch = None;
+                req.worktree_base_ref = None;
+            }
             let workspace = resolve_whitelisted_workspace(db, &req.shared_workspace_id)?;
+            if worktree_spec.is_some() && ensure_worktree_allowed(db, &workspace.project_id).is_err()
+            {
+                return Err(PeerPolicyRejection::worktree_forbidden_by_project_policy(
+                    &req.shared_workspace_id,
+                ));
+            }
             AuthorizedRemoteAction::DelegateStart {
                 workspace,
                 request: req,

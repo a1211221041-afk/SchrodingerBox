@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -214,6 +214,16 @@ CREATE INDEX IF NOT EXISTS idx_payload_blobs_thread
     ON payload_blobs (thread_id);
 "#;
 
+const MIGRATION_009_SQL: &str = r#"
+ALTER TABLE projects ADD COLUMN worktree_policy TEXT NOT NULL DEFAULT 'allow';
+ALTER TABLE threads ADD COLUMN worktree_path TEXT;
+ALTER TABLE threads ADD COLUMN worktree_branch TEXT;
+ALTER TABLE threads ADD COLUMN worktree_base_ref TEXT;
+ALTER TABLE delegation_requests ADD COLUMN worktree_branch TEXT;
+ALTER TABLE delegation_requests ADD COLUMN worktree_base_ref TEXT;
+ALTER TABLE delegation_requests ADD COLUMN worktree_path TEXT;
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -330,6 +340,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 8;
+    }
+
+    if current < 9 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_009_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                9_i64,
+                "009_worktree_policy_and_thread_worktree_metadata",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 9;
     }
 
     Ok(current)

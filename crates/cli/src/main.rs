@@ -397,12 +397,25 @@ fn parse_args(raw_args: &[String]) -> Result<ParsedInvocation, CliError> {
                         })?;
                         args_map.insert("watch_timeout_ms".into(), Value::Number(n.into()));
                     }
+                    "--worktree" | "--worktree-branch" => {
+                        let valid = validate_cli_git_ref_flag(&val, &k)?;
+                        args_map.insert("worktree".into(), Value::String(valid));
+                    }
+                    "--base" | "--base-ref" | "--worktree-base" | "--worktree-base-ref" => {
+                        let valid = validate_cli_git_ref_flag(&val, &k)?;
+                        args_map.insert("worktree_base_ref".into(), Value::String(valid));
+                    }
                     other => {
                         return Err(CliError::usage(format!(
                             "unknown flag '{other}' for 'delegate start'"
                         )));
                     }
                 }
+            }
+            if args_map.contains_key("worktree_base_ref") && !args_map.contains_key("worktree") {
+                return Err(CliError::usage(
+                    "'--base' / '--base-ref' requires '--worktree <branch>'",
+                ));
             }
             if !args_map.contains_key("prompt") {
                 return Err(CliError::usage(
@@ -771,6 +784,50 @@ fn normalize_thinking_level_flag(raw: &str, flag: &str) -> Result<&'static str, 
     }
 }
 
+fn validate_cli_git_ref_flag(raw: &str, flag: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CliError::usage(format!(
+            "invalid value for '{flag}': must be between 1 and 128 characters"
+        )));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('~')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed == "@"
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("//")
+        || trimmed.contains("/.")
+        || trimmed.contains("@{")
+        || trimmed.contains('\0')
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'~' | b'^' | b'?' | b'*' | b'[' | b']')
+        })
+        || trimmed.split('/').any(|seg| {
+            seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.starts_with('.')
+                || seg.starts_with('-')
+                || seg.ends_with(".lock")
+        })
+    {
+        return Err(CliError::usage(format!(
+            "unsafe or invalid git ref '{trimmed}' for '{flag}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<String, CliError> {
     let Some(val) = raw_args.get(*idx + 1) else {
         return Err(CliError::usage(format!("flag '{flag}' requires a value")));
@@ -794,7 +851,7 @@ fn print_usage() {
             "  -h, --help               Show this help\n",
             "  -V, --version            Show version\n\n",
             "SUBCOMMANDS:\n",
-            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|max] [--workspace <id>] [--host <id>] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
+            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|max] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
             "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
             "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
             "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
@@ -1575,5 +1632,79 @@ mod tests {
         ]))
         .expect_err("conflicting --at-seq and --cursor-seq must fail");
         assert_eq!(conflicting_seq.exit_code, EXIT_USAGE);
+    }
+
+    #[test]
+    fn v3_07_cli_parses_worktree_and_base_flags_and_rejects_unsafe_refs() {
+        let ok = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--prompt",
+            "work in isolated branch",
+            "--worktree",
+            "feat/branch-a",
+            "--base",
+            "main",
+            "--request-id",
+            "req-wt-cli-1",
+        ]))
+        .expect("delegate start with --worktree and --base");
+        match ok.action {
+            CliAction::Command {
+                command_name, args, ..
+            } => {
+                assert_eq!(command_name, "delegate_start");
+                assert_eq!(args["worktree"], "feat/branch-a");
+                assert_eq!(args["worktree_base_ref"], "main");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // `--base` without `--worktree` must fail.
+        let base_without_wt = parse_args(&to_args(&[
+            "delegate",
+            "start",
+            "--prompt",
+            "orphan base",
+            "--base",
+            "main",
+        ]))
+        .expect_err("--base without --worktree must fail");
+        assert_eq!(base_without_wt.exit_code, EXIT_USAGE);
+
+        // Git option injection (`-*`), path traversal (`..`), and absolute paths must be hard-rejected.
+        for bad_ref in [
+            "--upload-pack=evil",
+            "-b",
+            "../escape",
+            r"C:\Windows\System32",
+            "/etc/passwd",
+            "feat/a..b",
+            "feat/bad\\name",
+            "branch with spaces",
+            "   ",
+        ] {
+            let err = parse_args(&to_args(&[
+                "delegate",
+                "start",
+                "--prompt",
+                "inject",
+                &format!("--worktree={bad_ref}"),
+            ]))
+            .expect_err(&format!("unsafe --worktree={bad_ref} must fail"));
+            assert_eq!(err.exit_code, EXIT_USAGE);
+
+            let base_err = parse_args(&to_args(&[
+                "delegate",
+                "start",
+                "--prompt",
+                "inject",
+                "--worktree",
+                "safe-branch",
+                &format!("--base={bad_ref}"),
+            ]))
+            .expect_err(&format!("unsafe --base={bad_ref} must fail"));
+            assert_eq!(base_err.exit_code, EXIT_USAGE);
+        }
     }
 }

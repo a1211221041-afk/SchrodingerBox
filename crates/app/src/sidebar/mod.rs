@@ -21,7 +21,7 @@ use gpui_kit_assets::IconName;
 use workbench_core::layout::{THREAD_HEADER_HEIGHT, WindowChromeMode};
 use workbench_core::model::{
     DelegationBadge, HarnessKind, PeerConnectionStatus, SidebarNavTab, ThreadReference,
-    ThreadRunState, ThreadSummary, WorkbenchStore,
+    ThreadRunState, ThreadSummary, ThreadWorktreeInfo, WorkbenchStore, WorktreePolicy,
 };
 use workbench_core::peer::{RemotePendingInteraction, RemoteThreadSummary};
 use workbench_core::theme::ThemeMode;
@@ -1141,9 +1141,11 @@ fn render_threads_body(
                                             let is_selected = store.active_remote_thread.is_none()
                                                 && store.active_thread_id.as_deref()
                                                     == Some(node.thread.id.as_str());
+                                            let worktree = store.thread_worktree_for(&node.thread.id);
                                             render_thread_row(
                                                 theme,
                                                 &node,
+                                                worktree,
                                                 is_selected,
                                                 store.filter.inbox_only,
                                                 cx,
@@ -1930,6 +1932,7 @@ fn render_remote_inbox_row(
 fn render_thread_row(
     theme: &GpuiTheme,
     node: &SidebarTreeNode<'_>,
+    worktree: Option<&ThreadWorktreeInfo>,
     is_selected: bool,
     inbox_only: bool,
     cx: &mut Context<WorkbenchShell>,
@@ -2144,6 +2147,30 @@ fn render_thread_row(
                 .when_some(delegation_badge, |row, badge| {
                     row.child(render_delegation_badge(theme, badge))
                 })
+                .when_some(worktree, |row, wt| {
+                    row.child(
+                        div()
+                            .px(px(4.))
+                            .h(px(15.))
+                            .max_w(px(108.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.accent_soft)
+                            .border_1()
+                            .border_color(theme.brand.opacity(0.35))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.accent_ink)
+                                    .truncate()
+                                    .child(format!("wt:{}", wt.branch)),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -2159,7 +2186,18 @@ fn render_thread_row(
                         .truncate()
                         .child(subtitle),
                 ),
-        );
+        )
+        .when_some(worktree, |card, wt| {
+            card.child(
+                div()
+                    .pl(px(if has_children { 21. } else { 13. }))
+                    .font(theme.fonts.mono_font.clone())
+                    .text_size(px(9.5))
+                    .text_color(theme.text_faint)
+                    .truncate()
+                    .child(wt.path.clone()),
+            )
+        });
 
     if depth == 0 {
         return row_card.into_any_element();
@@ -2846,6 +2884,168 @@ fn render_projects_body(
                                 .when(pending_count > 0, |row| {
                                     row.child(inbox_count_pill(theme, pending_count, false))
                                 }),
+                        ),
+                )
+                // V3-07: Project-level Worktree policy toggle (`allow` / `prefer` / `forbid`)
+                // and Unity project safety warning.
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .border_t_1()
+                        .border_color(theme.line.opacity(0.6))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .when(ws.is_unity_project, |col| {
+                            let ws_id_forbid = ws.id.clone();
+                            let already_forbid = ws.worktree_policy == WorktreePolicy::Forbid;
+                            col.child(
+                                div()
+                                    .id(SharedString::from(format!("unity-hint-{}", ws.id)))
+                                    .px(px(7.))
+                                    .py(px(4.))
+                                    .rounded(theme.r_xs)
+                                    .bg(theme.caution.opacity(0.14))
+                                    .border_1()
+                                    .border_color(theme.caution.opacity(0.45))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.caution_ink)
+                                            .child("检测到 Unity 工程，建议禁用 Worktree"),
+                                    )
+                                    .when(!already_forbid, |banner| {
+                                        banner.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-unity-forbid-{}",
+                                                    ws.id
+                                                )))
+                                                .px(px(5.))
+                                                .h(px(17.))
+                                                .rounded(theme.r_xs)
+                                                .bg(theme.caution.opacity(0.24))
+                                                .border_1()
+                                                .border_color(theme.caution.opacity(0.6))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .hover(|s| s.opacity(0.88))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_project_worktree_policy(
+                                                        ws_id_forbid.clone(),
+                                                        WorktreePolicy::Forbid,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.caution_ink)
+                                                        .child("一键禁用"),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme.text_faint)
+                                        .flex_shrink_0()
+                                        .child("Worktree"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .children(WorktreePolicy::all().into_iter().map(|policy| {
+                                            let selected = ws.worktree_policy == policy;
+                                            let ws_id_policy = ws.id.clone();
+                                            let (bg, border, fg) = if selected {
+                                                match policy {
+                                                    WorktreePolicy::Forbid => (
+                                                        theme.bad.opacity(0.16),
+                                                        theme.bad.opacity(0.45),
+                                                        theme.bad,
+                                                    ),
+                                                    WorktreePolicy::Prefer => (
+                                                        theme.good.opacity(0.16),
+                                                        theme.good.opacity(0.42),
+                                                        theme.good_ink,
+                                                    ),
+                                                    WorktreePolicy::Allow => (
+                                                        theme.accent_soft,
+                                                        theme.brand.opacity(0.42),
+                                                        theme.accent_ink,
+                                                    ),
+                                                }
+                                            } else {
+                                                (theme.inset, theme.line, theme.text_faint)
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-wt-policy-{}-{}",
+                                                    ws.id,
+                                                    policy.code()
+                                                )))
+                                                .px(px(5.))
+                                                .h(px(18.))
+                                                .rounded(theme.r_xs)
+                                                .bg(bg)
+                                                .border_1()
+                                                .border_color(border)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_project_worktree_policy(
+                                                        ws_id_policy.clone(),
+                                                        policy,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(if selected {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(fg)
+                                                        .child(policy.label()),
+                                                )
+                                        })),
+                                ),
                         ),
                 )
         }))

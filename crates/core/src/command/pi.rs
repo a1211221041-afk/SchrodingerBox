@@ -155,7 +155,12 @@ impl CoreWorker {
             .and_then(|m| m.native_session_id.clone())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let cwd_str = self.db.get_project_path(workspace_id).ok().flatten();
+        let cwd_str = self
+            .db
+            .get_thread_working_dir(local_tid)
+            .ok()
+            .flatten()
+            .or_else(|| self.db.get_project_path(workspace_id).ok().flatten());
         let saved_session_file = self
             .db
             .get_thread_native_session_file(local_tid)

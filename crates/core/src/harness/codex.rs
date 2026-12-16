@@ -216,6 +216,22 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                         "type": "integer",
                         "minimum": 100,
                         "description": "Optional Watch timeout in milliseconds (defaults to 29 minutes; implies watch=true unless watch=false)."
+                    },
+                    "worktree": {
+                        "type": "string",
+                        "description": "Optional isolated Git worktree branch name to provision under the managed .worktrees directory (hard-rejected when project worktree_policy is forbid)."
+                    },
+                    "worktree_branch": {
+                        "type": "string",
+                        "description": "Alias for worktree specifying the isolated Git worktree branch name."
+                    },
+                    "worktree_base_ref": {
+                        "type": "string",
+                        "description": "Optional Git base ref/commit-ish to branch the managed worktree from (requires worktree/worktree_branch)."
+                    },
+                    "base_ref": {
+                        "type": "string",
+                        "description": "Alias for worktree_base_ref."
                     }
                 },
                 "required": ["request_id", "prompt"],

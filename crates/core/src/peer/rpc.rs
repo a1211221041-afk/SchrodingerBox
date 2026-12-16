@@ -42,8 +42,37 @@ pub const METHOD_RESOLVE_INTERACTION: &str = "resolve_interaction";
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
-/// including optional `model_id` and `thinking_level` so distinct model/thinking parameters under
-/// the same `request_id` trigger `409 Conflict` rather than false idempotent replays (`V3-04`).
+/// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
+/// so distinct model/thinking/worktree parameters under the same `request_id` trigger
+/// `409 Conflict` rather than false idempotent replays (`V3-04` / `V3-07`).
+pub fn canonical_remote_delegate_payload_hash_with_worktree(
+    shared_workspace_id: &str,
+    harness: HarnessKind,
+    prompt: &str,
+    model_id: Option<&str>,
+    thinking_level: Option<ThinkingLevel>,
+    worktree_branch: Option<&str>,
+    worktree_base_ref: Option<&str>,
+) -> String {
+    let normalized_model = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let normalized_thinking = thinking_level.map(ThinkingLevel::code);
+    let normalized_wt_branch = worktree_branch.map(str::trim).filter(|s| !s.is_empty());
+    let normalized_wt_base = worktree_base_ref.map(str::trim).filter(|s| !s.is_empty());
+    let canonical = json!({
+        "shared_workspace_id": shared_workspace_id.trim(),
+        "harness": harness.code(),
+        "prompt": prompt,
+        "model_id": normalized_model,
+        "thinking_level": normalized_thinking,
+        "worktree_branch": normalized_wt_branch,
+        "worktree_base_ref": normalized_wt_base,
+    })
+    .to_string();
+    compute_payload_hash(&canonical)
+}
+
+/// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
+/// including optional `model_id` and `thinking_level` (`V3-04`).
 pub fn canonical_remote_delegate_payload_hash_with_config(
     shared_workspace_id: &str,
     harness: HarnessKind,
@@ -51,17 +80,15 @@ pub fn canonical_remote_delegate_payload_hash_with_config(
     model_id: Option<&str>,
     thinking_level: Option<ThinkingLevel>,
 ) -> String {
-    let normalized_model = model_id.map(str::trim).filter(|s| !s.is_empty());
-    let normalized_thinking = thinking_level.map(ThinkingLevel::code);
-    let canonical = json!({
-        "shared_workspace_id": shared_workspace_id.trim(),
-        "harness": harness.code(),
-        "prompt": prompt,
-        "model_id": normalized_model,
-        "thinking_level": normalized_thinking,
-    })
-    .to_string();
-    compute_payload_hash(&canonical)
+    canonical_remote_delegate_payload_hash_with_worktree(
+        shared_workspace_id,
+        harness,
+        prompt,
+        model_id,
+        thinking_level,
+        None,
+        None,
+    )
 }
 
 /// Computes the canonical remote delegation `payload_hash` when no explicit `model_id` or
@@ -474,6 +501,10 @@ pub struct RemoteDelegateStartParams {
     pub watch: bool,
     #[serde(default)]
     pub watch_timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_base_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

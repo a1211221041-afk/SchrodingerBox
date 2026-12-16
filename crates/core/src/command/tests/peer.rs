@@ -1012,6 +1012,8 @@ fn v3_04_and_v3_05_peer_rpc_delegate_model_thinking_conflict_and_pinned_thread_r
                 references: Vec::new(),
                 watch: false,
                 watch_timeout_ms: None,
+                worktree_branch: None,
+                worktree_base_ref: None,
             })
             .await
             .expect_err("Peer RPC delegate_start with different thinking_level must return 409");
