@@ -2390,3 +2390,281 @@ fn wo_063_multi_question_store_and_input_keys_isolate_prompts() {
                 && answers[1].free_text.as_deref() == Some("已同步负责人")
     ));
 }
+
+#[test]
+fn v4_01_stream_batching_cursor_blink_and_idle_telemetry_gate_emit_zero_spurious_notifies() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use gpui::AppContext as _;
+    use workbench_core::model::{StreamDeltaBatcher, TranscriptItem, WorkbenchStore};
+    use workbench_core::process::ProcessTreeTelemetry;
+    use workbench_core::theme::ThemeMode;
+    use crate::theme::{FontConfig, GpuiTheme, apply_theme_mode};
+    use crate::thread::annotations::TranscriptTextViewCache;
+
+    struct StreamNotifyProbe {
+        store: WorkbenchStore,
+        batcher: StreamDeltaBatcher,
+        text_views: TranscriptTextViewCache,
+    }
+
+    impl StreamNotifyProbe {
+        fn enqueue(&mut self, thread_id: &str, item_id: &str, delta: &str, now_ms: u64, cx: &mut gpui::Context<Self>) {
+            let emitted = self.batcher.push_delta(thread_id, item_id, delta, now_ms);
+            let mut committed = false;
+            for batch in emitted {
+                if self.store.apply_stream_batch(&batch).is_some()
+                    && self.store.active_thread_id.as_deref() == Some(batch.thread_id.as_str())
+                {
+                    self.text_views
+                        .push_stream_delta(&batch.item_id, &batch.delta, cx);
+                    committed = true;
+                }
+            }
+            if committed {
+                cx.notify();
+            }
+        }
+
+        fn flush(&mut self, cx: &mut gpui::Context<Self>) {
+            if let Some(batch) = self.batcher.flush_now()
+                && self.store.apply_stream_batch(&batch).is_some()
+                && self.store.active_thread_id.as_deref() == Some(batch.thread_id.as_str())
+            {
+                self.text_views
+                    .push_stream_delta(&batch.item_id, &batch.delta, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    // 1. Pure memory telemetry polling gate defaults to disabled (`false`).
+    assert!(!should_poll_live_memory_telemetry(false, false));
+    assert!(!should_poll_live_memory_telemetry(false, true));
+    assert!(should_poll_live_memory_telemetry(true, false));
+    assert!(!should_poll_live_memory_telemetry(true, true));
+
+    // 2. Identical telemetry snapshot produces zero change in `MemoryReadings`.
+    let mut mem_store = WorkbenchStore::with_demo_data();
+    let sample = ProcessTreeTelemetry {
+        app_pid: 4242,
+        app_private_ws_bytes: 64 * 1024 * 1024,
+        codex_pid: None,
+        codex_private_ws_bytes: 0,
+        other_children_private_ws_bytes: 0,
+        total_private_ws_bytes: 64 * 1024 * 1024,
+        peak_total_private_ws_bytes: 64 * 1024 * 1024,
+        alive_child_processes: 0,
+        alive_child_pids: Vec::new(),
+        skipped_pids: 0,
+    };
+    mem_store.apply_memory_telemetry(&sample);
+    let snap_before = mem_store.memory_readings.clone();
+    mem_store.apply_memory_telemetry(&sample);
+    assert_eq!(mem_store.memory_readings, snap_before);
+
+    let verified = Arc::new(Mutex::new(false));
+    let verified_flag = Arc::clone(&verified);
+
+    gpui_platform::headless().run(move |cx| {
+        gpui_component::init(cx);
+        let fonts = FontConfig::detect(cx);
+        cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+        apply_theme_mode(ThemeMode::Dark, cx);
+        install_idle_cursor_blink_policy(cx);
+
+        // 3. CursorBlink 5s idle timeout is installed on both gpui-component and gpui-base themes
+        //    and survives Light/Dark theme polarity switches.
+        assert_eq!(
+            gpui_component::Theme::global(cx).cursor_blink.idle_timeout(),
+            Some(CURSOR_BLINK_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            gpui_base::Theme::global(cx).cursor_blink.idle_timeout(),
+            Some(CURSOR_BLINK_IDLE_TIMEOUT)
+        );
+        apply_theme_mode(ThemeMode::Light, cx);
+        assert_eq!(
+            gpui_base::Theme::global(cx).cursor_blink.idle_timeout(),
+            Some(CURSOR_BLINK_IDLE_TIMEOUT)
+        );
+        apply_theme_mode(ThemeMode::Dark, cx);
+        assert_eq!(
+            gpui_base::Theme::global(cx).cursor_blink.idle_timeout(),
+            Some(CURSOR_BLINK_IDLE_TIMEOUT)
+        );
+
+        // 4. Stream batching must NOT emit `cx.notify()` while deltas are still buffered,
+        //    nor on empty deltas, and emits once per flushed non-empty batch.
+        let store = WorkbenchStore::with_demo_data();
+        let active_tid = store
+            .active_thread_id
+            .clone()
+            .expect("demo store has active thread");
+        let probe = cx.new(|_| StreamNotifyProbe {
+            store,
+            batcher: StreamDeltaBatcher::default(),
+            text_views: TranscriptTextViewCache::default(),
+        });
+
+        let notify_count = Rc::new(Cell::new(0usize));
+        let notify_counter = Rc::clone(&notify_count);
+        let _sub = cx.observe(&probe, move |_, _| {
+            notify_counter.set(notify_counter.get() + 1);
+        });
+
+        probe.update(cx, |this, cx| {
+            this.enqueue(&active_tid, "msg-v4-01", "", 0, cx);
+            this.enqueue(&active_tid, "msg-v4-01", "第一段", 5, cx);
+            this.enqueue(&active_tid, "msg-v4-01", "流式正文", 10, cx);
+        });
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "buffered stream deltas must not emit redundant cx.notify() before batch flush"
+        );
+
+        probe.update(cx, |this, cx| {
+            this.flush(cx);
+        });
+        assert_eq!(
+            notify_count.get(),
+            1,
+            "flushing a non-empty stream batch must trigger exactly one cx.notify()"
+        );
+        probe.read_with(cx, |this, _| {
+            let thread = this.store.active_thread().expect("active thread");
+            assert!(thread.transcript.iter().any(|it| matches!(
+                it,
+                TranscriptItem::AssistantMessage { id, content, .. }
+                    if id == "msg-v4-01" && content == "第一段流式正文"
+            )));
+        });
+
+        // Flushing again while empty must produce zero extra notifications.
+        probe.update(cx, |this, cx| {
+            this.flush(cx);
+        });
+        assert_eq!(notify_count.get(), 1);
+
+        *verified_flag.lock().unwrap() = true;
+        cx.quit();
+    });
+
+    assert!(
+        *verified.lock().unwrap(),
+        "headless V4-01 verification must execute"
+    );
+}
+
+#[test]
+fn v4_01_view_render_path_has_zero_store_clone_and_stream_delta_batches_notify() {
+    let view_src = include_str!("view.rs");
+    assert!(
+        !view_src.contains("self.store.clone()"),
+        "WorkbenchShell::render must borrow self.store rather than cloning WorkbenchStore per frame"
+    );
+    let transcript_src = include_str!("transcript.rs");
+    let enqueue_fn_body = transcript_src
+        .split("pub fn enqueue_stream_delta(")
+        .nth(1)
+        .and_then(|rest| rest.split("fn schedule_stream_flush(").next())
+        .expect("enqueue_stream_delta block");
+    assert!(
+        enqueue_fn_body.contains("if self.enqueue_stream_delta_batched("),
+        "enqueue_stream_delta must gate cx.notify() behind batched commit"
+    );
+}
+
+#[test]
+fn v4_15_responsive_shell_layout_covers_empty_wide_medium_and_640x480_drawers() {
+    use workbench_core::layout::{
+        DrawerSide, LayoutState, MAIN_MIN_WIDTH, RIGHT_PANEL_DRAWER_MIN_WIDTH, WindowChromeMode,
+        WindowControlsSlot,
+    };
+
+    // 1. Empty state (`active_display_thread().is_none()`) defaults to two columns (left + center).
+    let store = WorkbenchStore::empty_state();
+    assert!(store.active_display_thread().is_none());
+
+    let mut layout = LayoutState::new(WindowChromeMode::Custom);
+    layout.set_empty_state(true);
+    layout.sync_viewport_width(1440.0);
+    let m_empty = layout.metrics(1440.0, 860.0);
+    assert!(m_empty.sidebar_visible);
+    assert!(!m_empty.right_panel_visible);
+    assert!(!m_empty.right_panel_auto_collapsed);
+    assert_eq!(m_empty.controls_slot, WindowControlsSlot::ThreadHeader);
+
+    // Explicit click on inspector button opens right panel even in empty state.
+    layout.toggle_right_panel(1440.0);
+    let m_empty_open = layout.metrics(1440.0, 860.0);
+    assert!(m_empty_open.sidebar_visible);
+    assert!(m_empty_open.right_panel_visible);
+
+    // 2. Active thread on wide viewport (`1440x860`) renders 3 columns with zero user override needed.
+    layout.right_panel_user_open = None;
+    layout.set_empty_state(false);
+    let m_wide = layout.metrics(1440.0, 860.0);
+    assert!(m_wide.sidebar_visible);
+    assert!(m_wide.right_panel_visible);
+    assert_eq!(m_wide.main_width, 700.0);
+
+    // 3. Medium width (`960x720`): right panel collapses first; reopening right panel collapses
+    //    sidebar temporarily while preserving `sidebar_user_open = true`, and restores on close.
+    layout.sync_viewport_width(960.0);
+    let m_med = layout.metrics(960.0, 720.0);
+    assert!(m_med.sidebar_visible);
+    assert!(!m_med.right_panel_visible);
+    assert!(m_med.right_panel_auto_collapsed);
+
+    layout.toggle_right_panel(960.0);
+    let m_med_right = layout.metrics(960.0, 720.0);
+    assert!(!m_med_right.sidebar_visible);
+    assert!(m_med_right.sidebar_auto_collapsed);
+    assert!(m_med_right.sidebar_user_open);
+    assert!(m_med_right.right_panel_visible);
+    assert!(m_med_right.main_width >= MAIN_MIN_WIDTH);
+
+    layout.close_right_panel(960.0);
+    let m_med_closed = layout.metrics(960.0, 720.0);
+    assert!(!m_med_closed.right_panel_visible);
+    assert!(m_med_closed.sidebar_visible);
+
+    // 4. Ultra-narrow (`640x480`): mutually exclusive drawers, full center width, and restore on widen.
+    layout.toggle_right_panel(960.0);
+    layout.sync_viewport_width(640.0);
+    let m_640 = layout.metrics(640.0, 480.0);
+    assert!(m_640.is_drawer_mode);
+    assert_eq!(m_640.active_drawer, None);
+    assert!(!m_640.sidebar_visible);
+    assert!(!m_640.right_panel_visible);
+    assert_eq!(m_640.main_width, 624.0);
+
+    layout.ensure_sidebar_visible(640.0);
+    let m_640_left = layout.metrics(640.0, 480.0);
+    assert_eq!(m_640_left.active_drawer, Some(DrawerSide::Left));
+    assert!(m_640_left.sidebar_is_drawer);
+    assert!(!m_640_left.right_panel_is_drawer);
+    assert_eq!(m_640_left.main_width, 624.0);
+
+    layout.ensure_right_panel_visible(640.0);
+    let m_640_right = layout.metrics(640.0, 480.0);
+    assert_eq!(m_640_right.active_drawer, Some(DrawerSide::Right));
+    assert!(!m_640_right.sidebar_is_drawer);
+    assert!(m_640_right.right_panel_is_drawer);
+    assert!(m_640_right.right_panel_width >= RIGHT_PANEL_DRAWER_MIN_WIDTH);
+    assert_eq!(m_640_right.controls_slot, WindowControlsSlot::RightPanelHeader);
+    assert!(m_640_right.show_right_panel_close_x);
+
+    assert!(layout.close_drawer());
+    assert_eq!(layout.metrics(640.0, 480.0).active_drawer, None);
+
+    layout.sync_viewport_width(1440.0);
+    let m_back_wide = layout.metrics(1440.0, 860.0);
+    assert!(!m_back_wide.is_drawer_mode);
+    assert!(m_back_wide.sidebar_visible);
+    assert!(m_back_wide.right_panel_visible);
+}
+

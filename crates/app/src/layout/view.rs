@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
-use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH};
+use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, THREAD_HEADER_HEIGHT};
 use workbench_core::model::SidebarNavTab;
 use workbench_core::store::unix_epoch_ms;
 
@@ -72,8 +72,9 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.layout.toggle_sidebar();
+    pub fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let vw = f32::from(window.viewport_size().width);
+        self.layout.toggle_sidebar(vw);
         cx.notify();
     }
 
@@ -85,10 +86,17 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub fn close_right_panel(&mut self, cx: &mut Context<Self>) {
-        self.layout.close_right_panel();
+    pub fn close_right_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let vw = f32::from(window.viewport_size().width);
+        self.layout.close_right_panel(vw);
         self.last_right_panel_visible = false;
         cx.notify();
+    }
+
+    pub fn close_responsive_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.layout.close_drawer() {
+            cx.notify();
+        }
     }
 
     pub fn reset_right_panel_width(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -211,9 +219,8 @@ impl WorkbenchShell {
         let mods = &event.keystroke.modifiers;
 
         if mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
-            if !self.layout.sidebar_open {
-                self.layout.sidebar_open = true;
-            }
+            let vw = f32::from(window.viewport_size().width);
+            self.layout.ensure_sidebar_visible(vw);
             self.composer_menu = None;
             self.store.set_nav_tab(SidebarNavTab::Threads);
             self.layout.set_sidebar_nav(SidebarNavTab::Threads);
@@ -267,6 +274,10 @@ impl WorkbenchShell {
                 }
             }
             if self.composer_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.layout.close_drawer() {
                 cx.notify();
                 return;
             }
@@ -378,6 +389,8 @@ impl Render for WorkbenchShell {
         let vw = f32::from(viewport.width);
         let vh = f32::from(viewport.height);
 
+        let is_empty_state = self.store.active_display_thread().is_none();
+        self.layout.set_empty_state(is_empty_state);
         self.layout.sync_viewport_width(vw);
         let metrics = self.layout.metrics(vw, vh);
         self.last_right_panel_visible = metrics.right_panel_visible;
@@ -440,22 +453,16 @@ impl Render for WorkbenchShell {
             active: self.active_confirmed_slash_command().cloned(),
         });
         let active_draft_key = self.store.active_composer_draft_key();
-        let has_draft_annotations = !self
-            .store
-            .draft_annotations_for(active_draft_key.as_deref())
-            .is_empty();
         // Sync persistent annotation & search jump range highlights for the active thread and
         // right-panel file/Artifact preview, and inspect whether a finalized selection should
         // surface the floating "添加批注" action (`V3-11`, `V3-16` & `V3-17`).
-        let draft_anns_snapshot = self
-            .store
-            .draft_annotations_for(active_draft_key.as_deref())
-            .to_vec();
+        let draft_anns = self.store.draft_annotations_for(active_draft_key.as_deref());
+        let has_draft_annotations = !draft_anns.is_empty();
         let active_display_thread = self.store.active_display_thread();
         if let Some(preview) = self.right_files.preview.as_mut() {
             preview.sync_range_highlights(
                 active_display_thread,
-                &draft_anns_snapshot,
+                draft_anns,
                 self.transcript.focused_annotation_id.as_deref(),
                 &theme,
                 cx,
@@ -504,7 +511,7 @@ impl Render for WorkbenchShell {
             self.transcript.text_views.retain_thread_items(thread);
             self.transcript.text_views.sync_range_highlights(
                 thread,
-                &draft_anns_snapshot,
+                draft_anns,
                 self.transcript.focused_annotation_id.as_deref(),
                 search_highlight,
                 &theme,
@@ -545,20 +552,9 @@ impl Render for WorkbenchShell {
             || has_draft_annotations
             || has_draft_images
             || has_confirmed_slash;
-        let draft_image_thumbnails = self.draft_thumb_cache.clone();
         let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
-        let annotation_popover = self.annotation_popover.clone();
-        let annotation_input = self.annotation_input.clone();
-        let store_snapshot = self.store.clone();
-        let search_input = self.search_input.clone();
-        let workspace_path_input = self.workspace_path_input.clone();
-        let pairing_code_input = self.pairing_code_input.clone();
-        let relay_url_input = self.relay_url_input.clone();
-        let composer_textarea = self.composer_textarea.clone();
-        let list_state = self.transcript.list_state.clone();
-        let transcript_focus = self.transcript.focus_handle.clone();
         let show_jump_to_bottom = self.transcript.show_jump_to_bottom();
         let (show_load_earlier, archived_pages_remaining) = self
             .store
@@ -571,31 +567,46 @@ impl Render for WorkbenchShell {
             })
             .unwrap_or((false, 0));
         let weak_shell = cx.weak_entity();
-        let right_panel_shell = weak_shell.clone();
-        let collapsed_diff_files = self.collapsed_diff_files.clone();
         let active_agy_plan_expanded = self
             .store
             .active_thread_id
             .as_deref()
             .is_some_and(|tid| self.expanded_agy_plan_threads.contains(tid));
         let agy_background_expanded = self.agy_background_card_expanded;
-        let collapsed_parent_threads = self.collapsed_parent_threads.clone();
-        let peer_host_groups = self.peer_host_groups.clone();
         let peer_manager_open = self.peer_manager_open;
         let slash_template_modal_open = self.slash_template_modal_open;
-        let slash_template_editing_original_name =
-            self.slash_template_editing_original_name.clone();
-        let slash_template_name_input = self.slash_template_name_input.clone();
-        let slash_template_desc_input = self.slash_template_desc_input.clone();
-        let slash_template_model_input = self.slash_template_model_input.clone();
-        let slash_template_body_textarea = self.slash_template_body_textarea.clone();
         let slash_template_harness = self.slash_template_harness;
         let slash_template_thinking = self.slash_template_thinking;
-        let slash_template_feedback = self.slash_template_feedback.clone();
-        let issued_pairing_code = self.issued_pairing_code.clone();
-        let peer_modal_feedback = self.peer_modal_feedback.clone();
-        let copied_key = self.transcript.copied_feedback_key().map(str::to_string);
-        let thread_context_menu = self.thread_context_menu.clone();
+        let copied_key = self.transcript.copied_feedback_key();
+
+        // Borrow store & shell caches directly without per-frame cloning (`V4-01`).
+        let store = &self.store;
+        let draft_image_thumbnails = &self.draft_thumb_cache;
+        let collapsed_diff_files = &self.collapsed_diff_files;
+        let collapsed_parent_threads = &self.collapsed_parent_threads;
+        let peer_host_groups = &self.peer_host_groups;
+        let search_input = &self.search_input;
+        let workspace_path_input = &self.workspace_path_input;
+        let pairing_code_input = &self.pairing_code_input;
+        let relay_url_input = &self.relay_url_input;
+        let composer_textarea = &self.composer_textarea;
+        let annotation_input = &self.annotation_input;
+        let annotation_popover = self.annotation_popover.as_ref();
+        let thread_context_menu = self.thread_context_menu.as_ref();
+        let issued_pairing_code = self.issued_pairing_code.as_ref();
+        let peer_modal_feedback = self.peer_modal_feedback.as_ref();
+        let slash_template_editing_original_name =
+            self.slash_template_editing_original_name.as_deref();
+        let slash_template_name_input = &self.slash_template_name_input;
+        let slash_template_desc_input = &self.slash_template_desc_input;
+        let slash_template_model_input = &self.slash_template_model_input;
+        let slash_template_body_textarea = &self.slash_template_body_textarea;
+        let slash_template_feedback = self.slash_template_feedback.as_ref();
+        let right_files = &self.right_files;
+        let right_panel_tab = self.right_panel_tab;
+        let core_error = self.last_core_error.as_deref();
+        let list_state = self.transcript.list_state.clone();
+        let transcript_focus = self.transcript.focus_handle.clone();
 
         div()
             .id("workbench-shell-root")
@@ -627,18 +638,18 @@ impl Render for WorkbenchShell {
             ))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
-            // Left sidebar sheet + 8 DIP gap
-            .when(metrics.sidebar_visible, |root| {
+            // Docked left sidebar sheet + 8 DIP gap (hidden in ultra-narrow drawer mode)
+            .when(metrics.sidebar_visible && !metrics.sidebar_is_drawer, |root| {
                 root.child(render_sidebar(
                     &theme,
                     SidebarRenderProps {
                         width: metrics.sidebar_width,
                         chrome_mode,
-                        store: &store_snapshot,
-                        collapsed_parent_threads: &collapsed_parent_threads,
-                        peer_host_groups: &peer_host_groups,
-                        search_input: &search_input,
-                        workspace_path_input: &workspace_path_input,
+                        store,
+                        collapsed_parent_threads,
+                        peer_host_groups,
+                        search_input,
+                        workspace_path_input,
                     },
                     window,
                     cx,
@@ -651,10 +662,10 @@ impl Render for WorkbenchShell {
                 ThreadSheetProps {
                     metrics: &metrics,
                     chrome_mode,
-                    store: &store_snapshot,
-                    composer: &composer_textarea,
+                    store,
+                    composer: composer_textarea,
                     can_send,
-                    draft_image_thumbnails: &draft_image_thumbnails,
+                    draft_image_thumbnails,
                     is_submitting,
                     is_composing,
                     open_composer_menu,
@@ -664,68 +675,155 @@ impl Render for WorkbenchShell {
                     show_load_earlier,
                     archived_pages_remaining,
                     agy_plan_expanded: active_agy_plan_expanded,
-                    core_error: self.last_core_error.as_deref(),
-                    shell: weak_shell,
+                    core_error,
+                    shell: weak_shell.clone(),
                 },
                 window,
                 cx,
             ))
-            // Interactive 8 DIP left-edge drag resizer + Right paper sheet
-            .when(metrics.right_panel_visible, |root| {
-                let handle_color = if resizing {
-                    theme.brand
-                } else {
-                    theme.line_strong.opacity(0.0)
-                };
-                let hover_bar = theme.brand.opacity(0.75);
+            // Docked 8 DIP left-edge drag resizer + Right paper sheet
+            .when(
+                metrics.right_panel_visible && !metrics.right_panel_is_drawer,
+                |root| {
+                    let handle_color = if resizing {
+                        theme.brand
+                    } else {
+                        theme.line_strong.opacity(0.0)
+                    };
+                    let hover_bar = theme.brand.opacity(0.75);
+                    root.child(
+                        div()
+                            .id("right-panel-resizer")
+                            .w(px(metrics.outer_gap))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(metrics.right_panel_resizable, |el| {
+                                el.cursor(CursorStyle::ResizeLeftRight)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::on_resizer_mouse_down),
+                                    )
+                                    .group("resizer")
+                            })
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(48.))
+                                    .rounded_full()
+                                    .bg(handle_color)
+                                    .group_hover("resizer", move |s| s.bg(hover_bar)),
+                            ),
+                    )
+                    .child(render_right_panel(
+                        &theme,
+                        RightPanelRenderProps {
+                            metrics: &metrics,
+                            chrome_mode,
+                            active_tab: right_panel_tab,
+                            slider_position: slider_pos,
+                            viewport_width: vw,
+                            viewport_height: vh,
+                            store,
+                            collapsed_diff_files,
+                            agy_background_expanded,
+                            files: right_files,
+                            shell: weak_shell.clone(),
+                        },
+                        window,
+                        cx,
+                    ))
+                },
+            )
+            // Ultra-narrow (`< 760 DIP`, incl. 640x480) dimmed drawer backdrop below the 48 DIP header
+            // so window controls, drag_spacer, and opposite drawer toggle stay unblocked (`V4-15`).
+            .when(
+                metrics.is_drawer_mode
+                    && (metrics.sidebar_is_drawer || metrics.right_panel_is_drawer),
+                |root| {
+                    root.child(
+                        div()
+                            .id("responsive-drawer-backdrop")
+                            .absolute()
+                            .top(px(metrics.outer_gap + THREAD_HEADER_HEIGHT))
+                            .bottom(px(metrics.outer_gap))
+                            .left(px(metrics.outer_gap))
+                            .right(px(metrics.outer_gap))
+                            .rounded_b(theme.r_xl)
+                            .bg(gpui::Hsla::black().opacity(0.35))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_responsive_drawer(cx);
+                                }),
+                            ),
+                    )
+                },
+            )
+            // Ultra-narrow mutually exclusive left sidebar overlay drawer
+            .when(metrics.sidebar_is_drawer, |root| {
                 root.child(
                     div()
-                        .id("right-panel-resizer")
-                        .w(px(metrics.outer_gap))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(metrics.right_panel_resizable, |el| {
-                            el.cursor(CursorStyle::ResizeLeftRight)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(Self::on_resizer_mouse_down),
-                                )
-                                .group("resizer")
-                        })
-                        .child(
-                            div()
-                                .w(px(3.))
-                                .h(px(48.))
-                                .rounded_full()
-                                .bg(handle_color)
-                                .group_hover("resizer", move |s| s.bg(hover_bar)),
-                        ),
+                        .id("responsive-left-drawer-host")
+                        .absolute()
+                        .top(px(metrics.outer_gap))
+                        .bottom(px(metrics.outer_gap))
+                        .left(px(metrics.outer_gap))
+                        .rounded(theme.r_2xl)
+                        .shadow(theme.sh_md.clone())
+                        .child(render_sidebar(
+                            &theme,
+                            SidebarRenderProps {
+                                width: metrics.sidebar_width,
+                                chrome_mode,
+                                store,
+                                collapsed_parent_threads,
+                                peer_host_groups,
+                                search_input,
+                                workspace_path_input,
+                            },
+                            window,
+                            cx,
+                        )),
                 )
-                .child(render_right_panel(
-                    &theme,
-                    RightPanelRenderProps {
-                        metrics: &metrics,
-                        chrome_mode,
-                        active_tab: self.right_panel_tab,
-                        slider_position: slider_pos,
-                        viewport_width: vw,
-                        viewport_height: vh,
-                        store: &store_snapshot,
-                        collapsed_diff_files: &collapsed_diff_files,
-                        agy_background_expanded,
-                        files: &self.right_files,
-                        shell: right_panel_shell,
-                    },
-                    window,
-                    cx,
-                ))
+            })
+            // Ultra-narrow mutually exclusive right inspector overlay drawer
+            .when(metrics.right_panel_is_drawer, |root| {
+                root.child(
+                    div()
+                        .id("responsive-right-drawer-host")
+                        .absolute()
+                        .top(px(metrics.outer_gap))
+                        .bottom(px(metrics.outer_gap))
+                        .right(px(metrics.outer_gap))
+                        .rounded(theme.r_xl)
+                        .shadow(theme.sh_md.clone())
+                        .child(render_right_panel(
+                            &theme,
+                            RightPanelRenderProps {
+                                metrics: &metrics,
+                                chrome_mode,
+                                active_tab: right_panel_tab,
+                                slider_position: slider_pos,
+                                viewport_width: vw,
+                                viewport_height: vh,
+                                store,
+                                collapsed_diff_files,
+                                agy_background_expanded,
+                                files: right_files,
+                                shell: weak_shell.clone(),
+                            },
+                            window,
+                            cx,
+                        )),
+                )
             })
             // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
             .when_some(thread_context_menu, |root, menu| {
-                root.child(render_thread_context_menu(&theme, &menu, vw, vh, cx))
+                root.child(render_thread_context_menu(&theme, menu, vw, vh, cx))
             })
             // Floating "添加批注" capsule near active finalized-message selection (`V3-11`)
             .when_some(floating_annotation_selection, |root, sel| {
@@ -735,8 +833,8 @@ impl Render for WorkbenchShell {
             .when_some(annotation_popover, |root, popover| {
                 root.child(render_annotation_popover(
                     &theme,
-                    &popover,
-                    &annotation_input,
+                    popover,
+                    annotation_input,
                     vw,
                     vh,
                     cx,
@@ -747,13 +845,13 @@ impl Render for WorkbenchShell {
                 root.child(render_peer_manager_modal(
                     &theme,
                     PeerManagerModalProps {
-                        store: &store_snapshot,
-                        pairing_code_input: &pairing_code_input,
-                        relay_url_input: &relay_url_input,
-                        issued_pairing_code: issued_pairing_code.as_ref(),
+                        store,
+                        pairing_code_input,
+                        relay_url_input,
+                        issued_pairing_code,
                         now_ms: unix_epoch_ms(),
-                        feedback: peer_modal_feedback.as_ref(),
-                        copied_key: copied_key.as_deref(),
+                        feedback: peer_modal_feedback,
+                        copied_key,
                     },
                     window,
                     cx,
@@ -764,15 +862,15 @@ impl Render for WorkbenchShell {
                 root.child(render_slash_template_modal(
                     &theme,
                     SlashTemplateModalProps {
-                        templates: &store_snapshot.slash_templates,
-                        editing_original_name: slash_template_editing_original_name.as_deref(),
-                        name_input: &slash_template_name_input,
-                        desc_input: &slash_template_desc_input,
-                        model_input: &slash_template_model_input,
-                        body_textarea: &slash_template_body_textarea,
+                        templates: &store.slash_templates,
+                        editing_original_name: slash_template_editing_original_name,
+                        name_input: slash_template_name_input,
+                        desc_input: slash_template_desc_input,
+                        model_input: slash_template_model_input,
+                        body_textarea: slash_template_body_textarea,
                         selected_harness: slash_template_harness,
                         selected_thinking: slash_template_thinking,
-                        feedback: slash_template_feedback.as_ref(),
+                        feedback: slash_template_feedback,
                     },
                     window,
                     cx,

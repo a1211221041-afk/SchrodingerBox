@@ -415,6 +415,7 @@ pub fn render_thread_sheet(
         None => status_left,
     };
     let active_draft_key = store.active_composer_draft_key();
+    let compact_toolbar = metrics.is_drawer_mode || metrics.main_width < 560.0;
 
     div()
         .id("workbench-thread-sheet")
@@ -477,6 +478,7 @@ pub fn render_thread_sheet(
                 active_harness,
                 &active_models,
                 &active_thinking_levels,
+                compact_toolbar,
                 status_left.clone(),
                 status_right.clone(),
                 window,
@@ -519,7 +521,11 @@ pub fn render_thread_sheet(
                 ))
                 .child(
                     div()
-                        .px(px(18.))
+                        .px(px(if metrics.is_drawer_mode || metrics.main_width < 480.0 {
+                            10.
+                        } else {
+                            18.
+                        }))
                         .pb(px(14.))
                         .pt(px(6.))
                         .flex_shrink_0()
@@ -565,6 +571,7 @@ pub fn render_thread_sheet(
                                         image_thumbnails: props.draft_image_thumbnails,
                                         paired_peers: &store.paired_peers,
                                         turn_metrics: &turn_metrics,
+                                        compact_toolbar,
                                         status_left: status_left.clone(),
                                         status_right: status_right.clone(),
                                     },
@@ -1212,17 +1219,20 @@ fn render_thread_header(
         HarnessKind::Codex => (theme.raised, theme.line, theme.text_muted),
     };
 
-    div()
-        .id("workbench-thread-header")
-        .h(px(THREAD_HEADER_HEIGHT))
-        .px(px(12.))
-        .border_b_1()
-        .border_color(theme.line)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .flex_shrink_0()
+        let is_compact_header = metrics.is_drawer_mode || metrics.main_width < 480.0;
+        let show_right_toggle_label = !metrics.right_panel_visible && !metrics.is_drawer_mode && metrics.main_width >= 480.0;
+        // Breadcrumb row
+        div()
+            .id("workbench-thread-header")
+            .h(px(THREAD_HEADER_HEIGHT))
+            .px(px(if metrics.is_drawer_mode { 10. } else { 12. }))
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(if is_compact_header { 6. } else { 8. }))
+            .flex_shrink_0()
         // Reopen sidebar button when left sidebar is collapsed
         .when(!metrics.sidebar_visible, |header| {
             header.child(
@@ -1236,8 +1246,8 @@ fn render_thread_header(
                     .items_center()
                     .justify_center()
                     .hover(|s| s.bg(theme.hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_sidebar(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar(window, cx);
                     }))
                     .child(
                         svg()
@@ -1289,9 +1299,10 @@ fn render_thread_header(
                 })
                 .child(
                     div()
+                        .when(is_compact_header, |el| el.max_w(px(110.)).truncate())
+                        .when(!is_compact_header, |el| el.flex_shrink_0())
                         .text_size(px(theme.typo.ui_sm_size))
                         .text_color(theme.text_faint)
-                        .flex_shrink_0()
                         .child(workspace_name.to_string()),
                 )
                 .child(
@@ -1495,12 +1506,12 @@ fn render_thread_header(
             div()
                 .id("btn-toggle-right-panel")
                 .h(px(32.))
-                .px(if metrics.right_panel_visible {
-                    px(0.)
-                } else {
+                .px(if show_right_toggle_label {
                     px(10.)
+                } else {
+                    px(0.)
                 })
-                .when(metrics.right_panel_visible, |el| el.w(px(32.)))
+                .when(!show_right_toggle_label, |el| el.w(px(32.)))
                 .rounded(theme.r_md)
                 .cursor_pointer()
                 .flex()
@@ -1530,7 +1541,7 @@ fn render_thread_header(
                             theme.accent_ink
                         }),
                 )
-                .when(!metrics.right_panel_visible, |el| {
+                .when(show_right_toggle_label, |el| {
                     el.child(
                         div()
                             .text_size(px(theme.typo.ui_sm_size))
@@ -1566,6 +1577,7 @@ fn render_empty_state(
     active_harness: HarnessKind,
     active_models: &[workbench_core::model::ModelOption],
     active_thinking_levels: &[workbench_core::model::ThinkingLevel],
+    compact_toolbar: bool,
     status_left: String,
     status_right: String,
     window: &Window,
@@ -1575,17 +1587,20 @@ fn render_empty_state(
         .active_workspace()
         .map(|w| w.path.clone())
         .unwrap_or_default();
+    let viewport = window.viewport_size();
+    let is_short = f32::from(viewport.height) < 560.0;
+    let is_narrow = f32::from(viewport.width) < 760.0;
 
     div()
         .id("workbench-empty-state")
         .flex_1()
         .min_h(px(0.))
-        .px(px(28.))
-        .py(px(24.))
+        .px(px(if is_narrow { 14. } else { 28. }))
+        .py(px(if is_short { 12. } else { 24. }))
         .flex()
         .flex_col()
         .items_center()
-        .justify_center()
+        .when(!is_short, |el| el.justify_center())
         .overflow_y_scroll()
         .child(
             div()
@@ -1594,7 +1609,7 @@ fn render_empty_state(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(18.))
+                .gap(px(if is_short { 10. } else { 18. }))
                 // Centered product emblem + title
                 .child(
                     div()
@@ -1873,6 +1888,7 @@ fn render_empty_state(
                         image_thumbnails: draft_image_thumbnails,
                         paired_peers: &store.paired_peers,
                         turn_metrics,
+                        compact_toolbar,
                         status_left,
                         status_right,
                     },

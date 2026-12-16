@@ -342,9 +342,10 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::MemoryTelemetryUpdated(telemetry) => {
+                let prev = self.store.memory_readings.clone();
                 self.store.apply_memory_telemetry(&telemetry);
                 self.memory_reports_seen = self.memory_reports_seen.saturating_add(1);
-                true
+                self.store.memory_readings != prev
             }
             CoreEvent::ProcessReclaimUpdated(report) => {
                 self.store.apply_process_reclaim_updated(report);
@@ -449,10 +450,7 @@ impl WorkbenchShell {
                 thread_id,
                 item_id,
                 delta,
-            } => {
-                self.enqueue_stream_delta(&thread_id, &item_id, &delta, cx);
-                false
-            }
+            } => self.enqueue_stream_delta_batched(&thread_id, &item_id, &delta, cx),
             CoreEvent::ReasoningDelta {
                 thread_id,
                 item_id,

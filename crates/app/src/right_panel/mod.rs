@@ -200,12 +200,8 @@ pub fn render_right_panel(
                         )),
                 )
                 .child(drag_spacer(props.chrome_mode))
-                // Windows caption controls occupy the right end when right panel is open in Custom chrome mode
-                .when(
-                    metrics.controls_slot == WindowControlsSlot::RightPanelHeader,
-                    |header| header.child(render_window_controls(theme, window)),
-                )
-                // Native titlebar fallback keeps the explicit panel close X
+                // Drawer close X (ultra-narrow drawer mode) or native titlebar panel close X
+                // sits to the left of Windows caption controls so top-right Min/Max/Close stay clear.
                 .when(metrics.show_right_panel_close_x, |header| {
                     header.child(
                         div()
@@ -218,8 +214,8 @@ pub fn render_right_panel(
                             .items_center()
                             .justify_center()
                             .hover(|s| s.bg(theme.hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_right_panel(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_right_panel(window, cx);
                             }))
                             .child(
                                 svg()
@@ -228,7 +224,18 @@ pub fn render_right_panel(
                                     .text_color(theme.text_muted),
                             ),
                     )
-                }),
+                })
+                // Windows caption controls occupy the right end when right panel is open in Custom chrome mode
+                .when(
+                    metrics.controls_slot == WindowControlsSlot::RightPanelHeader,
+                    |header| {
+                        header
+                            .when(metrics.show_right_panel_close_x, |h| {
+                                h.child(div().w(px(1.)).h(px(16.)).bg(theme.line).mx(px(2.)))
+                            })
+                            .child(render_window_controls(theme, window))
+                    },
+                ),
         )
         // Fixed-width tab content (switching tabs never alters panel width)
         .child(if active_tab == RightPanelViewTab::Files {

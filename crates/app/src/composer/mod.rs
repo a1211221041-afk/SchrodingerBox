@@ -225,6 +225,7 @@ pub struct ComposerCardProps<'a> {
     pub image_thumbnails: &'a BTreeMap<String, Arc<Image>>,
     pub paired_peers: &'a [workbench_core::peer::PairedPeerRecord],
     pub turn_metrics: &'a TurnMetrics,
+    pub compact_toolbar: bool,
     pub status_left: String,
     pub status_right: String,
 }
@@ -475,9 +476,19 @@ pub fn render_composer_card(
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .justify_between()
                                 .gap(px(6.))
-                                // Interactive model picker capsule
                                 .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        // Interactive model picker capsule
+                                        .child(
                                     div()
                                         .id(model_btn_id)
                                         .px(px(9.))
@@ -756,22 +767,36 @@ pub fn render_composer_card(
                                                 ),
                                         )
                                     },
+                                ),
                                 )
-                                .child(div().flex_1())
-                                // Keyboard / IME hint
+                                // Right-anchored hint (auto-hidden in narrow mode unless composing/submitting) + Send/Stop button
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(if props.is_composing {
-                                            theme.accent_ink
-                                        } else {
-                                            theme.text_faint
-                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
                                         .flex_shrink_0()
-                                        .child(shortcut_hint),
-                                )
-                                // Primary action button: Stop while running, teal Send when idle
-                                .when(show_stop, |row| {
+                                        .when(
+                                            !props.compact_toolbar
+                                                || props.is_composing
+                                                || props.is_submitting,
+                                            |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .text_color(if props.is_composing {
+                                                            theme.accent_ink
+                                                        } else {
+                                                            theme.text_faint
+                                                        })
+                                                        .flex_shrink_0()
+                                                        .child(shortcut_hint),
+                                                )
+                                            },
+                                        )
+                                        // Primary action button: Stop while running, teal Send when idle
+                                        .when(show_stop, |row| {
                                     row.child(
                                         div()
                                             .id("btn-composer-stop-turn")
@@ -856,6 +881,7 @@ pub fn render_composer_card(
                                             }),
                                     )
                                 }),
+                                ),
                         ),
                 )
                 // Bottom status strip (exact 11 DIP Oryn placement & typography)

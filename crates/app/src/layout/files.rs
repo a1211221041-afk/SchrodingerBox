@@ -201,9 +201,9 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Ensure right panel is visible and switched to "文件".
-        self.layout.right_panel_override = Some(true);
+        // Ensure right panel (or right overlay drawer on ultra-narrow windows) is visible and switched to "文件".
         let vw = f32::from(window.viewport_size().width);
+        self.layout.ensure_right_panel_visible(vw);
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
         self.select_right_tab(RightPanelViewTab::Files, window, cx);
 
@@ -222,7 +222,8 @@ impl WorkbenchShell {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.layout.right_panel_override = Some(true);
+        self.layout.right_panel_narrow_suppressed = false;
+        self.layout.right_panel_user_open = Some(true);
         self.last_right_panel_visible = true;
         self.right_panel_tab = RightPanelViewTab::Files;
         self.tab_anim = None;
