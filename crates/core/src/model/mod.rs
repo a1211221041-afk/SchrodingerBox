@@ -6,6 +6,7 @@ pub mod annotations;
 pub mod attachments;
 pub mod cards;
 pub mod composer;
+pub mod files;
 pub mod mention;
 pub mod slash;
 pub mod transcript;
@@ -59,6 +60,15 @@ pub use composer::{
     ThreadReference, ThreadReferenceExcerpt, TurnMetrics, append_excerpt_to_draft_text,
     decide_composer_enter_action, format_compact_tokens, format_manual_thread_excerpt_block,
     sanitize_reference_short_label,
+};
+pub use files::{
+    DEFAULT_MAX_DIR_CHILDREN, DEFAULT_MAX_FILE_PREVIEW_BYTES,
+    FILE_PREVIEW_ANNOTATION_TARGET_PREFIX, FileBrowseError, FilePreviewContent,
+    FilePreviewDocument, FileTreeEntry, FileTreeNodeKind, REMOTE_FILE_BROWSE_BLOCKED_MESSAGE,
+    WorkspaceDirListing, extract_markdown_artifact_path, format_file_size_label,
+    infer_syntect_language_for_path, is_markdown_path, list_workspace_dir_children,
+    parse_file_preview_annotation_target, read_artifact_markdown_preview,
+    read_workspace_file_preview, resolve_workspace_path, wrap_code_as_markdown_fence,
 };
 pub use mention::{
     DEFAULT_MAX_WORKSPACE_SCAN_DEPTH, DEFAULT_MAX_WORKSPACE_SCAN_FILES,

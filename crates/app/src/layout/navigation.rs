@@ -318,6 +318,7 @@ impl WorkbenchShell {
             .workspace_by_id(&workspace_id)
             .map(|w| w.path.clone());
         if self.store.select_workspace(&workspace_id) {
+            self.sync_right_files_workspace_state(cx);
             if self.core_handle.is_some()
                 && let Some(path) = workspace_path
             {
@@ -374,6 +375,7 @@ impl WorkbenchShell {
             return;
         }
         if self.store.open_local_workspace(&raw).is_some() {
+            self.sync_right_files_workspace_state(cx);
             self.workspace_path_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             cx.notify();

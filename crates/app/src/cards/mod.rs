@@ -17,6 +17,7 @@ use gpui_kit_assets::IconName;
 use workbench_core::model::{
     ApprovalDetail, ApprovalTargetKind, DiffLineKind, InteractionCard, InteractionPayload,
     QuestionDetail, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    extract_markdown_artifact_path,
 };
 use workbench_core::theme::{ThemeMode, ToolCategory};
 
@@ -267,6 +268,8 @@ pub fn render_tool_call_card(
 
     let toggle_thread = thread_id.to_string();
     let toggle_tool = record.id.clone();
+    let toggle_shell = shell.clone();
+    let artifact_preview_path = extract_markdown_artifact_path(record);
 
     div()
         .id(SharedString::from(format!("tool-card-{}", record.id)))
@@ -290,7 +293,7 @@ pub fn render_tool_call_card(
                 .hover(|s| s.bg(theme.hover))
                 .on_click(move |_, _window, cx| {
                     cx.stop_propagation();
-                    let _ = shell.update(cx, |this, cx| {
+                    let _ = toggle_shell.update(cx, |this, cx| {
                         this.toggle_tool_call(toggle_thread.clone(), toggle_tool.clone(), cx);
                     });
                 })
@@ -345,6 +348,47 @@ pub fn render_tool_call_card(
                             .text_color(theme.text_faint)
                             .flex_shrink_0()
                             .child(stat),
+                    )
+                })
+                // Markdown Artifact `[预览]` button for succeeded `.md` write/edit tools (`V3-17`)
+                .when_some(artifact_preview_path, |row, md_path| {
+                    let preview_shell = shell.clone();
+                    let btn_id = SharedString::from(format!("tool-card-preview-{}", record.id));
+                    row.child(
+                        div()
+                            .id(btn_id)
+                            .h(px(22.))
+                            .px(px(8.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.accent_soft)
+                            .border_1()
+                            .border_color(theme.brand.opacity(0.4))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.brand.opacity(0.22)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = preview_shell.update(cx, |this, cx| {
+                                    this.open_artifact_preview(md_path.clone(), window, cx);
+                                });
+                            })
+                            .child(
+                                svg()
+                                    .path(IconName::FileText.path())
+                                    .size(px(11.))
+                                    .text_color(theme.accent_ink),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child("预览"),
+                            ),
                     )
                 })
                 // Status indicator + expand/collapse chevron

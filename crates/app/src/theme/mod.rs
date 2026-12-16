@@ -311,6 +311,33 @@ impl GpuiTheme {
                 background_color: Some(self.inset),
                 ..Default::default()
             });
+        style.highlight_theme = match self.mode {
+            ThemeMode::Dark => gpui_component::highlighter::HighlightTheme::default_dark(),
+            ThemeMode::Light => gpui_component::highlighter::HighlightTheme::default_light(),
+        };
+        style.is_dark = self.mode == ThemeMode::Dark;
+        style
+    }
+
+    /// Builds a compact Oryn-themed [`TextViewStyle`] for read-only right-panel code previews
+    /// highlighted by `gpui-component`'s lightweight `syntect` backend (`V3-17`).
+    pub fn code_preview_text_view_style(&self) -> TextViewStyle {
+        let mut code_block = StyleRefinement::default()
+            .bg(self.inset)
+            .p(px(10.))
+            .text_size(px(12.0));
+        code_block.corner_radii.top_left = Some(self.r_md.into());
+        code_block.corner_radii.top_right = Some(self.r_md.into());
+        code_block.corner_radii.bottom_left = Some(self.r_md.into());
+        code_block.corner_radii.bottom_right = Some(self.r_md.into());
+
+        let mut style = TextViewStyle::default()
+            .paragraph_gap(rems(0.25))
+            .code_block(code_block);
+        style.highlight_theme = match self.mode {
+            ThemeMode::Dark => gpui_component::highlighter::HighlightTheme::default_dark(),
+            ThemeMode::Light => gpui_component::highlighter::HighlightTheme::default_light(),
+        };
         style.is_dark = self.mode == ThemeMode::Dark;
         style
     }

@@ -8,7 +8,7 @@ use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, InteractionResolution,
     PayloadSliceRange, StreamBatchFlush, ThreadRunState, TranscriptItem, WorkbenchStore,
-    resolve_assistant_annotation_context,
+    parse_file_preview_annotation_target, resolve_assistant_annotation_context,
 };
 use workbench_core::peer::RemoteInteractionAction;
 
@@ -220,8 +220,8 @@ impl WorkbenchShell {
     }
 
     /// Resets the transcript controller on thread switch, synchronously releasing all inactive
-    /// thread `Entity<TextViewState>` instances, bounded thumbnail caches, highlight caches,
-    /// selection, and popover state (`V3-11`/`V3-14`).
+    /// thread `Entity<TextViewState>` instances, right-panel file preview `Entity<TextViewState>`,
+    /// bounded thumbnail caches, highlight caches, selection, and popover state (`V3-11`/`V3-14`/`V3-17`).
     pub(super) fn reset_transcript_for_thread_switch(
         &mut self,
         focused_interaction_id: Option<&str>,
@@ -233,6 +233,8 @@ impl WorkbenchShell {
         self.evict_inactive_thumbnail_caches(cx);
         self.transcript
             .reset_for_thread(self.store.active_display_thread(), focused_interaction_id);
+        self.right_files.evict_preview_on_thread_switch();
+        self.sync_right_files_workspace_state(cx);
     }
 
     /// Releases cached GPUI thumbnail assets for inactive threads and unused draft images (`V3-14`).
@@ -516,7 +518,18 @@ impl WorkbenchShell {
 
     /// Scrolls the transcript list to `ann.target_item_id`, ensures its `TextViewState` exists,
     /// highlights the annotation, and calls `TextViewState::reveal_range` on the exact excerpt.
+    /// For `file-preview:<path>` annotations (`V3-17`), switches to the right-panel "文件" tab
+    /// and reveals the range inside the previewed Markdown/code document.
     pub fn jump_to_annotation_target(&mut self, ann: &DraftAnnotation, cx: &mut Context<Self>) {
+        if let Some(file_path) = parse_file_preview_annotation_target(&ann.target_item_id) {
+            self.transcript.focused_annotation_id = Some(ann.id.clone());
+            self.open_file_preview_for_annotation_jump(
+                file_path.to_string(),
+                ann.primary_range(),
+                cx,
+            );
+            return;
+        }
         let target_lookup = self.store.active_display_thread().and_then(|thread| {
             let row_ix = thread
                 .transcript
