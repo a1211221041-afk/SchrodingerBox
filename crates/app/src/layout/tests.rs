@@ -866,3 +866,52 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
         &[chip_local, chip_remote]
     );
 }
+
+#[test]
+fn v3_11_store_draft_annotations_share_draft_version_and_evict_with_inactive_thread_caches() {
+    use workbench_core::model::DraftAnnotation;
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid_a = store.threads[0].id.clone();
+    let tid_b = store.threads[1].id.clone();
+    store.persistence_backed = true;
+    store.select_thread(&tid_a, None);
+
+    let d1 = store.set_draft_text(Some(&tid_a), "总说明".into());
+    assert_eq!(d1.version, 1);
+
+    let ann = DraftAnnotation::new("ann-1", "msg-1", 0..12, "被选原文", "初版批注");
+    let d2 = store.upsert_draft_annotation(Some(&tid_a), ann.clone());
+    assert_eq!(d2.version, 2);
+    assert_eq!(store.draft_annotations_for(Some(&tid_a)).len(), 1);
+
+    let d3 = store
+        .update_draft_annotation_note(Some(&tid_a), "ann-1", "修改后的批注".into())
+        .expect("update annotation note");
+    assert_eq!(d3.version, 3);
+    assert_eq!(
+        store.draft_annotations_for(Some(&tid_a))[0].note,
+        "修改后的批注"
+    );
+
+    // Late receipt for older version 2 MUST NOT wipe version 3 draft text or annotations.
+    assert!(!store.clear_draft_if_version_matches(Some(&tid_a), 2));
+    assert_eq!(store.draft_annotations_for(Some(&tid_a)).len(), 1);
+
+    // Removing annotation bumps version to 4; switching thread evicts inactive thread transcript cache.
+    let d4 = store
+        .remove_draft_annotation(Some(&tid_a), "ann-1")
+        .expect("remove annotation");
+    assert_eq!(d4.version, 4);
+    assert!(store.draft_annotations_for(Some(&tid_a)).is_empty());
+
+    let eviction = store.evict_inactive_thread_caches(Some(&tid_b));
+    assert!(eviction.evicted_threads >= 1);
+    assert!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == tid_a)
+            .is_some_and(|t| t.transcript.is_empty() && !t.transcript_loaded)
+    );
+}

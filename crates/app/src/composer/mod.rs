@@ -17,7 +17,8 @@ use gpui::{
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    HarnessKind, ModelOption, ThinkingLevel, ThreadReference, TurnMetrics, format_compact_tokens,
+    DraftAnnotation, HarnessKind, ModelOption, ThinkingLevel, ThreadReference, TurnMetrics,
+    format_compact_tokens,
 };
 
 use crate::layout::WorkbenchShell;
@@ -167,6 +168,7 @@ pub struct ComposerCardProps<'a> {
     pub available_thinking_levels: &'a [ThinkingLevel],
     pub open_menu: Option<ComposerPopupMenu>,
     pub references: &'a [ThreadReference],
+    pub annotations: &'a [DraftAnnotation],
     pub paired_peers: &'a [workbench_core::peer::PairedPeerRecord],
     pub turn_metrics: &'a TurnMetrics,
     pub status_left: String,
@@ -320,14 +322,16 @@ pub fn render_composer_card(
                         .flex()
                         .flex_col()
                         .gap(px(10.))
-                        // Always keep a stable sibling slot above Textarea so attaching or removing
-                        // Thread Reference Chips NEVER shifts Textarea's child slot or breaks IME.
+                        // Always keep stable sibling slots above Textarea so attaching or removing
+                        // Thread Reference Chips / Draft Annotation Cards NEVER shifts Textarea's
+                        // child slot or breaks IME composition.
                         .child(render_reference_chips_slot(
                             theme,
                             props.references,
                             props.paired_peers,
                             cx,
                         ))
+                        .child(render_annotation_cards_slot(theme, props.annotations, cx))
                         .child(
                             div()
                                 .w_full()
@@ -613,6 +617,156 @@ pub fn render_composer_card(
                                 .child(props.status_right),
                         ),
                 )
+        })
+}
+
+fn render_annotation_cards_slot(
+    theme: &GpuiTheme,
+    annotations: &[DraftAnnotation],
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("composer-annotations-slot")
+        .w_full()
+        .when(!annotations.is_empty(), |slot| {
+            slot.flex()
+                .flex_col()
+                .gap(px(5.))
+                .children(annotations.iter().enumerate().map(|(idx, ann)| {
+                    let num = idx + 1;
+                    let edit_id = ann.id.clone();
+                    let remove_id = ann.id.clone();
+                    let quote_preview = ann.compact_quote(52);
+                    let note_preview = ann.compact_note(88);
+
+                    div()
+                        .id(SharedString::from(format!("composer-ann-card-{idx}")))
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(theme.r_md)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.caution.opacity(0.45))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w(px(0.))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-jump-draft-ann-{idx}"
+                                                )))
+                                                .px(px(5.))
+                                                .h(px(17.))
+                                                .rounded(theme.r_xs)
+                                                .bg(theme.caution.opacity(0.18))
+                                                .border_1()
+                                                .border_color(theme.caution.opacity(0.48))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.caution.opacity(0.28)))
+                                                .flex()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.jump_to_draft_annotation(idx, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.caution_ink)
+                                                        .child(format!("#{num}")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(theme.text_faint)
+                                                .truncate()
+                                                .child(format!("「{quote_preview}」")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(note_preview),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-edit-ann-{idx}")))
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .rounded(theme.r_xs)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_draft_annotation(
+                                                edit_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::Pencil.path())
+                                                .size(px(11.))
+                                                .text_color(theme.text_muted),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-remove-ann-{idx}")))
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .rounded(theme.r_xs)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_draft_annotation(remove_id.clone(), cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::X.path())
+                                                .size(px(11.))
+                                                .text_color(theme.text_faint),
+                                        ),
+                                ),
+                        )
+                }))
         })
 }
 

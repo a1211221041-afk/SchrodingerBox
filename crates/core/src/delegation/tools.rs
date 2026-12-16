@@ -17,7 +17,10 @@ use crate::delegation::{
     register_delegation,
 };
 use crate::harness::codex::CodexDynamicToolCallResponse;
-use crate::model::{HarnessKind, ThreadReference, ThreadRunState, sanitize_reference_short_label};
+use crate::model::{
+    DraftAnnotation, HarnessKind, ThreadReference, ThreadRunState, format_prompt_with_annotations,
+    sanitize_reference_short_label,
+};
 use crate::store::WorkbenchDb;
 use crate::watch::{
     InitialTerminalSnapshot, RegisterWatchRequest, WatchListFilter, WatchState,
@@ -184,6 +187,23 @@ pub fn format_prompt_with_thread_references(
     } else {
         format!("{block}\n\n{user_text}")
     }
+}
+
+/// Formats a Harness prompt combining optional on-demand thread references and escaped numbered
+/// inline annotations (`[#1]`, `[#2]`...) without altering persisted `UserMessage.content` (`V3-11`).
+///
+/// Guarantees:
+/// - Clean passthrough when both `references` and `annotations` are empty.
+/// - Escapes delimiter tags inside annotation quotes/notes so user selections never escape the
+///   annotation envelope.
+/// - Does NOT pollute SQLite `UserMessage.content`, local FTS5, or `thread read` outputs.
+pub fn format_prompt_with_references_and_annotations(
+    user_text: &str,
+    references: &[ThreadReference],
+    annotations: &[DraftAnnotation],
+) -> String {
+    let with_annotations = format_prompt_with_annotations(user_text, annotations);
+    format_prompt_with_thread_references(&with_annotations, references)
 }
 
 /// Verified caller identity resolved solely from protocol wire metadata (`native_thread_id`).

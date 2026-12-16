@@ -3,49 +3,55 @@
 //! transcript with reading anchor / jump-to-bottom / history pagination, segment & code-block
 //! selection, whole-message copy, and bottom floating dock).
 
-pub mod selection;
+pub mod annotations;
 
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FollowMode, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Task, WeakEntity, Window, div, list, prelude::FluentBuilder as _, px, svg,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, list,
+    prelude::FluentBuilder as _, px, svg,
 };
+use gpui_base::{GlobalState, TextSelectionScopeId};
 use gpui_component::input::{InputState, TextareaState};
+use gpui_component::text::{TextView, TextViewState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
     LayoutMetrics, THREAD_HEADER_HEIGHT, WindowChromeMode, WindowControlsSlot,
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    ActiveRemoteThreadState, AgyBackgroundStatus, HarnessKind, MarkdownBlock, ScrollAnchorState,
-    ScrollCommand, SelectionBlockKey, StreamApplyResult, StreamDeltaBatcher, ThreadReference,
-    ThreadRunState, ThreadSummary, TranscriptItem, TranscriptSelection, WorkbenchStore,
-    word_range_at,
+    ActiveRemoteThreadState, AgyBackgroundStatus, DraftAnnotation, HarnessKind, ScrollAnchorState,
+    ScrollCommand, StreamApplyResult, StreamDeltaBatcher, ThreadReference, ThreadRunState,
+    ThreadSummary, TranscriptItem, WorkbenchStore, parse_workbench_anchor_url,
+    resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
 
-use crate::cards::{render_code_block_card, render_interaction_card, render_tool_call_card};
+use crate::cards::{render_interaction_card, render_tool_call_card};
 use crate::composer::{
     ComposerCardProps, ComposerPlacement, ComposerPopupMenu, format_composer_status_strip,
     format_reference_chip_title, format_reference_host_tag, render_composer_card,
 };
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
-use crate::thread::selection::{SelectableText, build_styled_text};
+use crate::thread::annotations::{TranscriptTextViewCache, render_anchor_jump_pills};
 use crate::window::{drag_spacer, render_window_controls};
 
 const LIST_OVERDRAW_PX: f32 = 360.0;
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1800);
 
 /// Stateful GPUI controller bridging `workbench_core`'s pure transcript state machines
-/// (`ScrollAnchorState`, `StreamDeltaBatcher`, `TranscriptSelection`) with `gpui::ListState`.
+/// (`ScrollAnchorState`, `StreamDeltaBatcher`) with `gpui::ListState` and `gpui-component`
+/// `TextViewState` / window-level `TextSelection` (`V3-11`).
 pub struct TranscriptController {
     pub active_thread_id: Option<String>,
     pub list_state: ListState,
     pub scroll_anchor: ScrollAnchorState,
-    pub selection: Option<TranscriptSelection>,
+    pub selection_scope: TextSelectionScopeId,
+    pub text_views: TranscriptTextViewCache,
+    pub focused_annotation_id: Option<String>,
     pub focus_handle: FocusHandle,
     pub stream_batcher: StreamDeltaBatcher,
     pub stream_started_at: Instant,
@@ -80,7 +86,9 @@ impl TranscriptController {
             active_thread_id: initial_thread_id,
             list_state,
             scroll_anchor: ScrollAnchorState::AtBottom,
-            selection: None,
+            selection_scope: TextSelectionScopeId::default(),
+            text_views: TranscriptTextViewCache::default(),
+            focused_annotation_id: None,
             focus_handle: cx.focus_handle(),
             stream_batcher: StreamDeltaBatcher::default(),
             stream_started_at: Instant::now(),
@@ -102,14 +110,17 @@ impl TranscriptController {
         self.stream_flush_task.is_some()
     }
 
-    /// Resets virtual list bookkeeping when switching active thread (or entering empty state).
+    /// Resets virtual list bookkeeping and synchronously evicts all cached `Entity<TextViewState>`
+    /// instances & highlight caches when switching active thread (or entering empty state).
     pub fn reset_for_thread(
         &mut self,
         thread: Option<&ThreadSummary>,
         focused_interaction_id: Option<&str>,
     ) {
-        self.active_thread_id = thread.map(|t| t.id.clone());
-        self.selection = None;
+        let next_tid = thread.map(|t| t.id.clone());
+        self.active_thread_id = next_tid.clone();
+        self.text_views.evict_for_thread_switch(next_tid);
+        self.focused_annotation_id = None;
         self.scroll_anchor = ScrollAnchorState::AtBottom;
 
         let count = thread.map_or(0, |t| t.transcript.len());
@@ -131,6 +142,16 @@ impl TranscriptController {
         if count > 0 {
             self.list_state.scroll_to_end();
         }
+    }
+
+    /// Scrolls the virtualized transcript list to `index` and pauses tail-following so an
+    /// annotation anchor jump (`reveal_range`) can bring the exact source line into view.
+    pub fn scroll_to_item(&mut self, index: usize) {
+        self.list_state.pause_following_tail();
+        self.list_state.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
     }
 
     /// Scrolls the already-active thread's virtual list to reveal `interaction_id`.
@@ -260,71 +281,6 @@ impl TranscriptController {
         top.item_ix <= 1 || self.list_state.max_offset_for_scrollbar().y <= px(0.)
     }
 
-    pub fn begin_selection(
-        &mut self,
-        thread: &ThreadSummary,
-        block_key: SelectionBlockKey,
-        byte_ix: usize,
-        click_count: usize,
-    ) {
-        let Some(text) = resolve_block_text(thread, &block_key) else {
-            return;
-        };
-        let next = if click_count >= 3 {
-            TranscriptSelection::from_range(block_key, text, 0..text.len())
-        } else if click_count == 2 {
-            let range = word_range_at(text, byte_ix);
-            TranscriptSelection::from_range(block_key, text, range)
-        } else {
-            TranscriptSelection::start(block_key, text, byte_ix)
-        };
-        self.selection = Some(next);
-    }
-
-    pub fn is_dragging_block(&self, block_key: &SelectionBlockKey) -> bool {
-        self.selection
-            .as_ref()
-            .is_some_and(|sel| sel.dragging && &sel.block == block_key)
-    }
-
-    pub fn update_selection(
-        &mut self,
-        thread: &ThreadSummary,
-        block_key: &SelectionBlockKey,
-        byte_ix: usize,
-    ) -> bool {
-        let Some(sel) = self.selection.as_mut() else {
-            return false;
-        };
-        if !sel.dragging || &sel.block != block_key {
-            return false;
-        }
-        let Some(text) = resolve_block_text(thread, block_key) else {
-            return false;
-        };
-        let prev = sel.focus_byte;
-        sel.extend(text, byte_ix);
-        sel.focus_byte != prev
-    }
-
-    pub fn end_selection(&mut self) -> bool {
-        if let Some(sel) = self.selection.as_mut()
-            && sel.dragging
-        {
-            sel.finish_drag();
-            return true;
-        }
-        false
-    }
-
-    pub fn clear_selection(&mut self) -> bool {
-        self.selection.take().is_some()
-    }
-
-    pub fn selected_text<'a>(&self, thread: &'a ThreadSummary) -> Option<&'a str> {
-        self.selection.as_ref()?.extract_text(&thread.transcript)
-    }
-
     pub fn copied_feedback_key(&self) -> Option<&str> {
         self.copied_feedback_key.as_deref()
     }
@@ -343,11 +299,6 @@ impl TranscriptController {
         self.copied_feedback_key = None;
         self.copied_clear_task = None;
     }
-}
-
-fn resolve_block_text<'a>(thread: &'a ThreadSummary, key: &SelectionBlockKey) -> Option<&'a str> {
-    let item = thread.transcript.iter().find(|it| it.id() == key.item_id)?;
-    item.selectable_block_text(&key.block_id)
 }
 
 pub struct ThreadSheetProps<'a> {
@@ -559,6 +510,8 @@ pub fn render_thread_sheet(
                                         open_menu: props.open_composer_menu,
                                         references: store
                                             .draft_references_for(active_draft_key.as_deref()),
+                                        annotations: store
+                                            .draft_annotations_for(active_draft_key.as_deref()),
                                         paired_peers: &store.paired_peers,
                                         turn_metrics: &turn_metrics,
                                         status_left: status_left.clone(),
@@ -1366,6 +1319,7 @@ fn render_empty_state(
                         available_thinking_levels: active_thinking_levels,
                         open_menu: open_composer_menu,
                         references: store.draft_references_for(store.active_thread_id.as_deref()),
+                        annotations: store.draft_annotations_for(store.active_thread_id.as_deref()),
                         paired_peers: &store.paired_peers,
                         turn_metrics,
                         status_left,
@@ -1409,35 +1363,100 @@ fn render_thread_transcript_body(
                     return div().into_any_element();
                 };
                 let theme = cx.global::<GpuiTheme>().clone();
-                let shell_ref = shell_entity.read(cx);
-                let Some(active_thread) = shell_ref.store().active_display_thread() else {
-                    return div().into_any_element();
-                };
-                let Some(item) = active_thread.transcript.get(ix) else {
-                    return div().into_any_element();
+
+                // Read lightweight snapshot data first so we never nest `read` + `update` on `shell_entity`.
+                let row_data = {
+                    let shell_ref = shell_entity.read(cx);
+                    let Some(active_thread) = shell_ref.store().active_display_thread() else {
+                        return div().into_any_element();
+                    };
+                    let Some(item) = active_thread.transcript.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    let anchor_annotations: Vec<DraftAnnotation> = match item {
+                        TranscriptItem::AssistantMessage {
+                            id,
+                            is_streaming: false,
+                            ..
+                        } => resolve_assistant_annotation_context(&active_thread.transcript, id)
+                            .to_vec(),
+                        _ => Vec::new(),
+                    };
+                    let question_input = item
+                        .interaction_id()
+                        .and_then(|id| shell_ref.question_input_for(id));
+                    let question_textarea = item
+                        .interaction_id()
+                        .and_then(|id| shell_ref.question_textarea_for(id));
+                    (
+                        active_thread.id.clone(),
+                        item.clone(),
+                        shell_ref.store().paired_peers.clone(),
+                        shell_ref.store().focused_interaction_id.clone(),
+                        shell_ref.copied_feedback_key().map(str::to_string),
+                        anchor_annotations,
+                        question_input,
+                        question_textarea,
+                        ix == 0,
+                        ix + 1 == active_thread.transcript.len(),
+                    )
                 };
 
-                let paired_peers = &shell_ref.store().paired_peers;
-                let focused_interaction_id = shell_ref.store().focused_interaction_id.as_deref();
-                let selection = shell_ref.transcript_selection();
-                let copied_key = shell_ref.copied_feedback_key();
-                let question_input = item
-                    .interaction_id()
-                    .and_then(|id| shell_ref.question_input_for(id));
-                let question_textarea = item
-                    .interaction_id()
-                    .and_then(|id| shell_ref.question_textarea_for(id));
-                let is_first = ix == 0;
-                let is_last = ix + 1 == active_thread.transcript.len();
-
-                render_virtual_transcript_row(
-                    &theme,
-                    &active_thread.id,
+                let (
+                    thread_id,
                     item,
                     paired_peers,
                     focused_interaction_id,
-                    selection,
                     copied_key,
+                    anchor_annotations,
+                    question_input,
+                    question_textarea,
+                    is_first,
+                    is_last,
+                ) = row_data;
+
+                // Lazily obtain / sync `Entity<TextViewState>` for Markdown & User messages.
+                let (text_view_state, referenced_anchor_indices) = match &item {
+                    TranscriptItem::UserMessage { id, content, .. } if !content.is_empty() => {
+                        let tv = shell_entity.update(cx, |this, cx| {
+                            this.ensure_message_text_view(&thread_id, id, content, false, 0, cx)
+                        });
+                        (Some(tv), Vec::new())
+                    }
+                    TranscriptItem::AssistantMessage {
+                        id,
+                        content,
+                        is_streaming,
+                        ..
+                    } => {
+                        let max_idx = anchor_annotations.len();
+                        let (tv, refs) = shell_entity.update(cx, |this, cx| {
+                            let tv = this.ensure_message_text_view(
+                                &thread_id,
+                                id,
+                                content,
+                                *is_streaming,
+                                max_idx,
+                                cx,
+                            );
+                            let refs = this.referenced_anchor_indices_for(id);
+                            (tv, refs)
+                        });
+                        (Some(tv), refs)
+                    }
+                    _ => (None, Vec::new()),
+                };
+
+                render_virtual_transcript_row(
+                    &theme,
+                    &thread_id,
+                    &item,
+                    &paired_peers,
+                    focused_interaction_id.as_deref(),
+                    copied_key.as_deref(),
+                    text_view_state,
+                    &anchor_annotations,
+                    &referenced_anchor_indices,
                     question_input,
                     question_textarea,
                     is_first,
@@ -1573,8 +1592,10 @@ fn render_virtual_transcript_row(
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
-    selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
+    text_view_state: Option<Entity<TextViewState>>,
+    anchor_annotations: &[DraftAnnotation],
+    referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
     is_first: bool,
@@ -1601,8 +1622,10 @@ fn render_virtual_transcript_row(
                     item,
                     paired_peers,
                     focused_interaction_id,
-                    selection,
                     copied_key,
+                    text_view_state,
+                    anchor_annotations,
+                    referenced_anchor_indices,
                     question_input,
                     question_textarea,
                     shell,
@@ -1618,8 +1641,10 @@ fn render_transcript_item(
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
-    selection: Option<&TranscriptSelection>,
     copied_key: Option<&str>,
+    text_view_state: Option<Entity<TextViewState>>,
+    anchor_annotations: &[DraftAnnotation],
+    referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
     shell: WeakEntity<WorkbenchShell>,
@@ -1630,14 +1655,16 @@ fn render_transcript_item(
             content,
             timestamp,
             references,
+            annotations,
         } => render_user_message(
             theme,
             id,
             content,
             timestamp,
             references,
+            annotations,
             paired_peers,
-            selection,
+            text_view_state,
             copied_key,
             shell,
         )
@@ -1646,16 +1673,17 @@ fn render_transcript_item(
             id,
             content,
             timestamp,
-            blocks,
             is_streaming,
+            ..
         } => render_assistant_message(
             theme,
             id,
             content,
             timestamp,
-            blocks,
             *is_streaming,
-            selection,
+            text_view_state,
+            anchor_annotations,
+            referenced_anchor_indices,
             copied_key,
             shell,
         )
@@ -1734,17 +1762,12 @@ fn render_user_message(
     content: &str,
     timestamp: &str,
     references: &[ThreadReference],
+    annotations: &[DraftAnnotation],
     paired_peers: &[PairedPeerRecord],
-    selection: Option<&TranscriptSelection>,
+    text_view_state: Option<Entity<TextViewState>>,
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let block_id = TranscriptItem::user_block_id(item_id);
-    let block_key = SelectionBlockKey::new(item_id, block_id.clone());
-    let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, content));
-    let display = if content.is_empty() { " " } else { content };
-    let styled = build_styled_text(theme, SharedString::from(display.to_string()), &[], sel_range);
-
     let feedback_key = format!("msg:{item_id}");
     let copied = copied_key == Some(feedback_key.as_str());
 
@@ -1773,18 +1796,29 @@ fn render_user_message(
                         paired_peers,
                     ))
                 })
-                .child(
-                    div()
-                        .text_size(px(theme.typo.ui_size))
-                        .line_height(px(theme.typo.ui_line_height))
-                        .text_color(theme.text)
-                        .child(SelectableText::new(
-                            SharedString::from(format!("sel-{block_id}")),
-                            block_key,
-                            styled,
-                            shell.clone(),
-                        )),
-                )
+                .when(!annotations.is_empty(), |bubble| {
+                    bubble.child(render_readonly_user_annotations(
+                        theme,
+                        item_id,
+                        annotations,
+                        shell.clone(),
+                    ))
+                })
+                .when_some(text_view_state, |bubble, tv_state| {
+                    bubble.child(
+                        div()
+                            .w_full()
+                            .text_size(px(theme.typo.ui_size))
+                            .line_height(px(theme.typo.ui_line_height))
+                            .text_color(theme.text)
+                            .child(
+                                TextView::new(&tv_state)
+                                    .selectable(true)
+                                    .scrollable(false)
+                                    .style(theme.markdown_text_view_style()),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -1808,6 +1842,95 @@ fn render_user_message(
                         )),
                 ),
         )
+}
+
+fn render_readonly_user_annotations(
+    theme: &GpuiTheme,
+    item_id: &str,
+    annotations: &[DraftAnnotation],
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("user-msg-anns-{item_id}")))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .children(annotations.iter().enumerate().map(|(idx, ann)| {
+            let num = idx + 1;
+            let quote = ann.compact_quote(42);
+            let note = ann.compact_note(72);
+            let ann_clone = ann.clone();
+            let shell = shell.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "user-msg-ann-card-{item_id}-{idx}"
+                )))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(theme.r_sm)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.brand.opacity(0.32))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = shell.update(cx, |this, cx| {
+                        this.jump_to_annotation_target(&ann_clone, cx);
+                    });
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .h(px(15.))
+                                .rounded(theme.r_xs)
+                                .bg(theme.accent_soft)
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_ink)
+                                        .child(format!("#{num}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child(format!("「{quote}」")),
+                        ),
+                )
+                .when(!note.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_size(px(theme.typo.ui_sm_size))
+                            .text_color(theme.text)
+                            .truncate()
+                            .child(note),
+                    )
+                })
+        }))
 }
 
 fn render_readonly_reference_chips(
@@ -1909,30 +2032,134 @@ fn render_assistant_message(
     item_id: &str,
     raw_content: &str,
     timestamp: &str,
-    blocks: &[MarkdownBlock],
     is_streaming: bool,
-    selection: Option<&TranscriptSelection>,
+    text_view_state: Option<Entity<TextViewState>>,
+    anchor_annotations: &[DraftAnnotation],
+    referenced_anchor_indices: &[usize],
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
     let copied = copied_key == Some(feedback_key.as_str());
+    let link_shell = shell.clone();
+    let code_shell = shell.clone();
+    let code_item_id = item_id.to_string();
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(10.))
-        // Continuous frameless Oryn prose blocks (14.5 DIP / 1.7 line height)
-        .children(blocks.iter().map(|block| {
-            render_markdown_block(theme, item_id, block, selection, copied_key, shell.clone())
-        }))
-        // Subtle action strip under the message: timestamp + streaming indicator + whole-message copy
+        .gap(px(8.))
+        // Continuous frameless Markdown rendered via `gpui-component` `TextView` (`V3-11`):
+        // supports arbitrary cross-paragraph, cross-list, cross-code-block, and cross-message selection.
+        .when_some(text_view_state, |col, tv_state| {
+            col.child(
+                div()
+                    .w_full()
+                    .text_size(px(theme.typo.prose_size))
+                    .line_height(px(theme.typo.prose_line_height_dip()))
+                    .text_color(theme.text)
+                    .child(
+                        TextView::new(&tv_state)
+                            .selectable(true)
+                            .scrollable(false)
+                            .style(theme.markdown_text_view_style())
+                            .code_block_actions(move |block, _window, cx| {
+                                let theme = cx.global::<GpuiTheme>();
+                                let code_text = block.code().to_string();
+                                let fb_key = format!(
+                                    "code:{code_item_id}:{}",
+                                    code_text.len()
+                                );
+                                let is_copied = code_shell
+                                    .upgrade()
+                                    .is_some_and(|sh| sh.read(cx).copied_feedback_key() == Some(fb_key.as_str()));
+                                let click_shell = code_shell.clone();
+                                div()
+                                    .id("btn-tv-copy-code")
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .rounded(theme.r_sm)
+                                    .bg(if is_copied {
+                                        theme.good.opacity(0.14)
+                                    } else {
+                                        theme.panel.opacity(0.92)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_copied {
+                                        theme.good.opacity(0.45)
+                                    } else {
+                                        theme.line
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        GlobalState::suppress_text_selection(cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = click_shell.update(cx, |this, cx| {
+                                            this.copy_text_to_clipboard(
+                                                fb_key.clone(),
+                                                code_text.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        svg()
+                                            .path(if is_copied {
+                                                IconName::Check.path()
+                                            } else {
+                                                IconName::Copy.path()
+                                            })
+                                            .size(px(11.))
+                                            .text_color(if is_copied {
+                                                theme.good_ink
+                                            } else {
+                                                theme.text_muted
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(if is_copied {
+                                                theme.good_ink
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(if is_copied { "已复制" } else { "复制代码" }),
+                                    )
+                            })
+                            .on_link_click(move |url, _event, _window, cx| {
+                                if let Some((assistant_id, anchor_idx)) =
+                                    parse_workbench_anchor_url(url.as_ref())
+                                {
+                                    let aid = assistant_id.to_string();
+                                    let _ = link_shell.update(cx, |this, cx| {
+                                        this.jump_to_message_annotation_anchor(
+                                            &aid, anchor_idx, cx,
+                                        );
+                                    });
+                                } else {
+                                    cx.open_url(url.as_ref());
+                                }
+                            }),
+                    ),
+            )
+        })
+        // Subtle action strip under the message: timestamp + streaming indicator + copy + anchor jump pills
         .child(
             div()
                 .pt(px(2.))
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .child(
@@ -1963,187 +2190,21 @@ fn render_assistant_message(
                     feedback_key,
                     raw_content.to_string(),
                     copied,
-                    shell,
-                )),
+                    shell.clone(),
+                ))
+                .when(
+                    !is_streaming && !referenced_anchor_indices.is_empty() && !anchor_annotations.is_empty(),
+                    |row| {
+                        row.child(render_anchor_jump_pills(
+                            theme,
+                            item_id,
+                            referenced_anchor_indices,
+                            anchor_annotations,
+                            shell,
+                        ))
+                    },
+                ),
         )
-}
-
-fn render_markdown_block(
-    theme: &GpuiTheme,
-    item_id: &str,
-    block: &MarkdownBlock,
-    selection: Option<&TranscriptSelection>,
-    copied_key: Option<&str>,
-    shell: WeakEntity<WorkbenchShell>,
-) -> AnyElement {
-    match block {
-        MarkdownBlock::Heading {
-            id,
-            level,
-            text,
-            ranges,
-        } => {
-            let (font_size, line_height) = match level {
-                1 => (19.0, 28.0),
-                2 => (17.0, 25.5),
-                3 => (15.5, 24.0),
-                _ => (theme.typo.prose_size, theme.typo.prose_line_height_dip()),
-            };
-            let block_key = SelectionBlockKey::new(item_id, id.clone());
-            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, text));
-            let display = if text.is_empty() { " " } else { text.as_str() };
-            let styled = build_styled_text(
-                theme,
-                SharedString::from(display.to_string()),
-                ranges,
-                sel_range,
-            );
-
-            div()
-                .w_full()
-                .pt(px(2.))
-                .text_size(px(font_size))
-                .line_height(px(line_height))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(SelectableText::new(
-                    SharedString::from(format!("sel-{id}")),
-                    block_key,
-                    styled,
-                    shell,
-                ))
-                .into_any_element()
-        }
-        MarkdownBlock::Paragraph { id, text, ranges } => {
-            let block_key = SelectionBlockKey::new(item_id, id.clone());
-            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, text));
-            let display = if text.is_empty() { " " } else { text.as_str() };
-            let styled = build_styled_text(
-                theme,
-                SharedString::from(display.to_string()),
-                ranges,
-                sel_range,
-            );
-
-            div()
-                .w_full()
-                .text_size(px(theme.typo.prose_size))
-                .line_height(px(theme.typo.prose_line_height_dip()))
-                .text_color(theme.text)
-                .child(SelectableText::new(
-                    SharedString::from(format!("sel-{id}")),
-                    block_key,
-                    styled,
-                    shell,
-                ))
-                .into_any_element()
-        }
-        MarkdownBlock::Blockquote { id, text, ranges } => {
-            let block_key = SelectionBlockKey::new(item_id, id.clone());
-            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, text));
-            let display = if text.is_empty() { " " } else { text.as_str() };
-            let styled = build_styled_text(
-                theme,
-                SharedString::from(display.to_string()),
-                ranges,
-                sel_range,
-            );
-
-            div()
-                .w_full()
-                .pl(px(12.))
-                .py(px(3.))
-                .border_l_2()
-                .border_color(theme.brand.opacity(0.6))
-                .text_size(px(theme.typo.prose_size))
-                .line_height(px(theme.typo.prose_line_height_dip()))
-                .text_color(theme.text_muted)
-                .child(SelectableText::new(
-                    SharedString::from(format!("sel-{id}")),
-                    block_key,
-                    styled,
-                    shell,
-                ))
-                .into_any_element()
-        }
-        MarkdownBlock::List { items, .. } => div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .children(items.iter().map(|entry| {
-                let block_key = SelectionBlockKey::new(item_id, entry.id.clone());
-                let sel_range =
-                    selection.and_then(|sel| sel.selected_range_for(&block_key, &entry.text));
-                let display = if entry.text.is_empty() {
-                    " "
-                } else {
-                    entry.text.as_str()
-                };
-                let styled = build_styled_text(
-                    theme,
-                    SharedString::from(display.to_string()),
-                    &entry.ranges,
-                    sel_range,
-                );
-
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.))
-                    .pl(px(4.))
-                    .child(
-                        div()
-                            .min_w(px(16.))
-                            .text_size(px(theme.typo.prose_size))
-                            .line_height(px(theme.typo.prose_line_height_dip()))
-                            .text_color(theme.text_faint)
-                            .flex_shrink_0()
-                            .child(entry.marker.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_size(px(theme.typo.prose_size))
-                            .line_height(px(theme.typo.prose_line_height_dip()))
-                            .text_color(theme.text)
-                            .child(SelectableText::new(
-                                SharedString::from(format!("sel-{}", entry.id)),
-                                block_key,
-                                styled,
-                                shell.clone(),
-                            )),
-                    )
-            }))
-            .into_any_element(),
-        MarkdownBlock::CodeBlock {
-            id,
-            language,
-            code,
-            closed,
-        } => {
-            let block_key = SelectionBlockKey::new(item_id, id.clone());
-            let sel_range = selection.and_then(|sel| sel.selected_range_for(&block_key, code));
-            let code_feedback_key = format!("code:{id}");
-            let copied = copied_key == Some(code_feedback_key.as_str());
-
-            render_code_block_card(
-                theme,
-                item_id,
-                id,
-                language.as_deref(),
-                code,
-                *closed,
-                sel_range,
-                copied,
-                shell,
-            )
-            .into_any_element()
-        }
-    }
 }
 
 fn render_message_copy_button(

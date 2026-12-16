@@ -92,6 +92,7 @@ fn m4_01_explicit_event_subscriptions_isolate_consumers_and_resync_after_lag() {
                 draft_key: String::new(),
                 text: "after-resync".into(),
                 references: Vec::new(),
+                annotations: Vec::new(),
                 version: 1,
             },
         })
@@ -1924,6 +1925,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
         draft_key: parent_tid.clone(),
         text: "用户草稿 v2".into(),
         references: vec![ref_chip.clone()],
+        annotations: Vec::new(),
         version: 2,
     };
     handle
@@ -1951,6 +1953,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
                 draft_key: parent_tid.clone(),
                 text: "旧草稿 v1".into(),
                 references: Vec::new(),
+                annotations: Vec::new(),
                 version: 1,
             },
         })

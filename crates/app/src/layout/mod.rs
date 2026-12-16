@@ -21,6 +21,7 @@ use compose::SubmitGuardState;
 #[cfg(test)]
 use compose::{PendingSubmitKind, SUBMIT_GUARD_TIMEOUT};
 use gpui::{AppContext as _, Context, Entity, Subscription, Task, Window};
+use gpui_base::TextSelectionScopeId;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 #[cfg(test)]
 use peers::REMOTE_SYNC_IN_FLIGHT_TIMEOUT;
@@ -36,8 +37,8 @@ use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::SubmitOrigin;
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    DraftPayload, HarnessKind, InteractionPayload, TranscriptItem, TranscriptSelection,
-    WorkbenchStore, decide_composer_enter_action,
+    DraftPayload, HarnessKind, InteractionPayload, TranscriptItem, WorkbenchStore,
+    decide_composer_enter_action,
 };
 use workbench_core::peer::IssuedPairingCode;
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
@@ -50,6 +51,7 @@ use crate::sidebar::{
     PeerHostGroupState, PeerModalFeedback, ThreadContextMenuState, ThreadDragThresholdTracker,
 };
 use crate::thread::TranscriptController;
+use crate::thread::annotations::PendingAnnotationPopover;
 use crate::window::LaunchConfig;
 
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -108,6 +110,9 @@ pub struct WorkbenchShell {
     pairing_code_input: Entity<InputState>,
     relay_url_input: Entity<InputState>,
     composer_textarea: Entity<TextareaState>,
+    annotation_input: Entity<InputState>,
+    annotation_popover: Option<PendingAnnotationPopover>,
+    next_annotation_seq: u64,
     composer_menu: Option<ComposerPopupMenu>,
     collapsed_parent_threads: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
@@ -116,6 +121,7 @@ pub struct WorkbenchShell {
     submit_guard: SubmitGuardState,
     submit_guard_timeout_task: Option<Task<()>>,
     peer_manager_open: bool,
+    peer_modal_selection_scope: TextSelectionScopeId,
     issued_pairing_code: Option<IssuedPairingCode>,
     peer_modal_feedback: Option<PeerModalFeedback>,
     peer_countdown_task: Option<Task<()>>,
@@ -216,6 +222,11 @@ impl WorkbenchShell {
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
         });
+        let annotation_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入针对所选原文的批注或追问…")
+                .clean_on_escape()
+        });
 
         let mut subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
@@ -270,16 +281,32 @@ impl WorkbenchShell {
                     }
                     InputEvent::PressEnter { shift, .. } => {
                         let snapshot = state.read(cx);
+                        let active_draft_key = this.store.active_composer_draft_key();
+                        let has_annotations = !this
+                            .store
+                            .draft_annotations_for(active_draft_key.as_deref())
+                            .is_empty();
                         let action = decide_composer_enter_action(
                             snapshot.is_composing(),
                             *shift,
-                            !snapshot.value().trim().is_empty(),
+                            !snapshot.value().trim().is_empty() || has_annotations,
                         );
                         if action == ComposerEnterAction::Submit {
                             this.submit_composer(window, cx);
                         }
                     }
                     InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                },
+            ),
+            cx.subscribe_in(
+                &annotation_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.confirm_annotation_popover(window, cx);
+                    }
+                    _ => {}
                 },
             ),
         ];
@@ -477,6 +504,9 @@ impl WorkbenchShell {
             pairing_code_input,
             relay_url_input,
             composer_textarea,
+            annotation_input,
+            annotation_popover: None,
+            next_annotation_seq: 1,
             composer_menu: None,
             collapsed_parent_threads: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
@@ -485,6 +515,7 @@ impl WorkbenchShell {
             submit_guard: SubmitGuardState::default(),
             submit_guard_timeout_task: None,
             peer_manager_open: false,
+            peer_modal_selection_scope: TextSelectionScopeId::new(),
             issued_pairing_code: None,
             peer_modal_feedback: None,
             peer_countdown_task: None,
@@ -542,10 +573,6 @@ impl WorkbenchShell {
 
     pub fn store(&self) -> &WorkbenchStore {
         &self.store
-    }
-
-    pub fn transcript_selection(&self) -> Option<&TranscriptSelection> {
-        self.transcript.selection.as_ref()
     }
 
     pub fn copied_feedback_key(&self) -> Option<&str> {

@@ -2,6 +2,7 @@
 //! inbox pending-interaction focus, workspace switching, empty-state thread creation,
 //! and virtualized conversation transcripts.
 
+pub mod annotations;
 pub mod cards;
 pub mod composer;
 pub mod transcript;
@@ -25,6 +26,13 @@ pub const DEFAULT_TRANSCRIPT_PAGE_SIZE: usize = 40;
 /// Default page size for paginated SQLite thread title searches.
 pub const DEFAULT_THREAD_SEARCH_PAGE_SIZE: usize = 50;
 
+pub use annotations::{
+    AnchorLinkifiedMarkdown, AnnotationSourceSpan, DraftAnnotation, WORKBENCH_ANCHOR_URL_PREFIX,
+    decode_draft_attachments_json, encode_draft_attachments_json, escape_annotation_field,
+    extract_annotation_anchor_indices, format_prompt_with_annotations,
+    is_draft_attachments_json_empty, linkify_annotation_anchors_markdown,
+    parse_workbench_anchor_url, resolve_assistant_annotation_context,
+};
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
     InteractionPayload, InteractionResolution, MemoryReadings, PayloadBlobKind, PayloadBlobMeta,
@@ -3700,6 +3708,13 @@ impl WorkbenchStore {
             .unwrap_or(&[])
     }
 
+    pub fn draft_annotations_for(&self, thread_id: Option<&str>) -> &[DraftAnnotation] {
+        self.drafts
+            .get(&thread_id.map(str::to_string))
+            .map(|d| d.annotations.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub fn draft_version_for(&self, thread_id: Option<&str>) -> u64 {
         self.drafts
             .get(&thread_id.map(str::to_string))
@@ -3778,8 +3793,64 @@ impl WorkbenchStore {
         Some(entry.clone())
     }
 
-    /// Clears text and references for `thread_id` ONLY when the current local `version` is
-    /// `<= expected_version` (guards against late submit receipts wiping newer edits, `M4-06`).
+    /// Inserts or updates a [`DraftAnnotation`] card on `thread_id`'s draft, incrementing the
+    /// shared `draft_version` so text, reference chips, and annotations stay under one lock (`V3-11`).
+    pub fn upsert_draft_annotation(
+        &mut self,
+        thread_id: Option<&str>,
+        annotation: DraftAnnotation,
+    ) -> DraftPayload {
+        let key = thread_id.map(str::to_string);
+        let entry = self
+            .drafts
+            .entry(key)
+            .or_insert_with(|| DraftPayload::empty_for(thread_id, 0));
+        if let Some(existing) = entry.annotations.iter_mut().find(|a| a.id == annotation.id) {
+            *existing = annotation;
+        } else {
+            entry.annotations.push(annotation);
+        }
+        entry.version = entry.version.saturating_add(1);
+        entry.clone()
+    }
+
+    /// Updates the note of an existing [`DraftAnnotation`] by ID, incrementing `draft_version`.
+    pub fn update_draft_annotation_note(
+        &mut self,
+        thread_id: Option<&str>,
+        annotation_id: &str,
+        note: String,
+    ) -> Option<DraftPayload> {
+        let key = thread_id.map(str::to_string);
+        let entry = self.drafts.get_mut(&key)?;
+        let existing = entry.annotations.iter_mut().find(|a| a.id == annotation_id)?;
+        if existing.note == note {
+            return None;
+        }
+        existing.note = note;
+        entry.version = entry.version.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Removes one [`DraftAnnotation`] by ID from `thread_id`'s draft, incrementing `draft_version`.
+    pub fn remove_draft_annotation(
+        &mut self,
+        thread_id: Option<&str>,
+        annotation_id: &str,
+    ) -> Option<DraftPayload> {
+        let key = thread_id.map(str::to_string);
+        let entry = self.drafts.get_mut(&key)?;
+        let before = entry.annotations.len();
+        entry.annotations.retain(|a| a.id != annotation_id);
+        if entry.annotations.len() == before {
+            return None;
+        }
+        entry.version = entry.version.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Clears text, references, and annotations for `thread_id` ONLY when the current local
+    /// `version` is `<= expected_version` (guards against late submit receipts wiping newer edits, `M4-06`).
     pub fn clear_draft_if_version_matches(
         &mut self,
         thread_id: Option<&str>,
@@ -3794,6 +3865,7 @@ impl WorkbenchStore {
         }
         entry.text.clear();
         entry.references.clear();
+        entry.annotations.clear();
         entry.version = expected_version;
         true
     }
@@ -3838,6 +3910,7 @@ impl WorkbenchStore {
                 draft_key: DraftPayload::draft_key_for(key.as_deref()),
                 text: text.clone(),
                 references: Vec::new(),
+                annotations: Vec::new(),
                 version: 0,
             };
             self.hydrate_draft_from_db(key.as_deref(), Some(payload));
@@ -4132,22 +4205,27 @@ impl WorkbenchStore {
     /// - From an existing thread: appends the user message to that thread.
     pub fn submit_message(&mut self, raw_text: &str) -> Option<String> {
         let content = raw_text.trim();
-        if content.is_empty() {
-            return None;
-        }
 
         if let Some(thread_id) = self.active_thread_id.clone()
             && self.threads.iter().any(|t| t.id == thread_id)
         {
             let references = self.draft_references_for(Some(&thread_id)).to_vec();
+            let annotations = self.draft_annotations_for(Some(&thread_id)).to_vec();
+            if content.is_empty() && annotations.is_empty() {
+                return None;
+            }
             let thread = self
                 .threads
                 .iter_mut()
                 .find(|t| t.id == thread_id)
                 .expect("thread verified to exist");
             let msg_id = format!("{}-msg-{}", thread.id, thread.transcript.len() + 1);
-            thread.transcript.push(TranscriptItem::user_with_references(
-                msg_id, content, "刚刚", references,
+            thread.transcript.push(TranscriptItem::user_with_attachments(
+                msg_id,
+                content,
+                "刚刚",
+                references,
+                annotations,
             ));
             thread.updated_label = "刚刚".into();
             if matches!(
@@ -4164,6 +4242,9 @@ impl WorkbenchStore {
             return Some(thread_id);
         }
 
+        if content.is_empty() {
+            return None;
+        }
         let thread_id = format!("thr-new-{}", self.next_thread_seq);
         self.next_thread_seq += 1;
         let title = derive_thread_title(content);

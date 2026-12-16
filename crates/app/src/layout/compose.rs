@@ -250,7 +250,7 @@ impl WorkbenchShell {
             saved_draft_references,
         );
         if switched_back {
-            self.transcript.reset_for_thread(None, None);
+            self.reset_transcript_for_thread_switch(None, window, cx);
             self.sync_composer_from_store_draft(window, cx);
             crate::remember_active_thread_id(cx, None);
         }
@@ -268,7 +268,7 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    fn schedule_draft_save(&mut self, payload: DraftPayload, cx: &mut Context<Self>) {
+    pub(super) fn schedule_draft_save(&mut self, payload: DraftPayload, cx: &mut Context<Self>) {
         let should_stage = self
             .pending_draft_flush
             .as_ref()
@@ -574,11 +574,17 @@ impl WorkbenchShell {
             return;
         }
         let raw = snapshot.value().to_string();
-        if raw.trim().is_empty() {
+        let active_draft_key = self.store.active_composer_draft_key();
+        let has_annotations = !self
+            .store
+            .draft_annotations_for(active_draft_key.as_deref())
+            .is_empty();
+        if raw.trim().is_empty() && !has_annotations {
             return;
         }
         self.composer_menu = None;
         self.thread_context_menu = None;
+        self.annotation_popover = None;
         self.draft_save_task = None;
         self.pending_draft_flush = None;
 
@@ -596,8 +602,8 @@ impl WorkbenchShell {
                 ) else {
                     return;
                 };
-                if self
-                    .try_dispatch_core_command(UiCommand::SendRemoteThreadPrompt {
+                let cmd = if draft_payload.annotations.is_empty() {
+                    UiCommand::SendRemoteThreadPrompt {
                         host_id: remote.host_id,
                         thread_id: remote.summary.thread_id,
                         shared_workspace_id: Some(remote.shared_workspace_id),
@@ -605,9 +611,20 @@ impl WorkbenchShell {
                         references: draft_payload.references,
                         draft_key,
                         draft_version: draft_payload.version,
-                    })
-                    .is_ok()
-                {
+                    }
+                } else {
+                    UiCommand::SendRemoteAnnotatedPrompt {
+                        host_id: remote.host_id,
+                        thread_id: remote.summary.thread_id,
+                        shared_workspace_id: Some(remote.shared_workspace_id),
+                        content: raw,
+                        references: draft_payload.references,
+                        annotations: draft_payload.annotations,
+                        draft_key,
+                        draft_version: draft_payload.version,
+                    }
+                };
+                if self.try_dispatch_core_command(cmd).is_ok() {
                     self.arm_submit_guard_timeout(guard_id, window, cx);
                 } else {
                     self.submit_guard.cancel_active();
@@ -636,6 +653,7 @@ impl WorkbenchShell {
             let thinking_level = Some(self.store.thinking_level);
             let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
             let references = draft_payload.references;
+            let annotations = draft_payload.annotations;
 
             if thread_id.is_none() {
                 // 0ms optimistic new local thread: immediately insert placeholder thread & user
@@ -662,8 +680,7 @@ impl WorkbenchShell {
                     );
                     return;
                 };
-                self.transcript
-                    .reset_for_thread(self.store.active_thread(), None);
+                self.reset_transcript_for_thread_switch(None, window, cx);
                 self.layout.set_sidebar_nav(self.store.nav_tab);
                 self.composer_textarea
                     .update(cx, |textarea, cx| textarea.set_value("", window, cx));
@@ -713,8 +730,8 @@ impl WorkbenchShell {
             ) else {
                 return;
             };
-            if self
-                .try_dispatch_core_command(UiCommand::SubmitPrompt {
+            let cmd = if annotations.is_empty() {
+                UiCommand::SubmitPrompt {
                     workspace_id,
                     thread_id,
                     content: raw,
@@ -723,9 +740,21 @@ impl WorkbenchShell {
                     thinking_level,
                     origin,
                     references,
-                })
-                .is_ok()
-            {
+                }
+            } else {
+                UiCommand::SubmitAnnotatedPrompt {
+                    workspace_id,
+                    thread_id,
+                    content: raw,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references,
+                    annotations,
+                }
+            };
+            if self.try_dispatch_core_command(cmd).is_ok() {
                 self.arm_submit_guard_timeout(guard_id, window, cx);
             } else {
                 self.submit_guard.cancel_active();
@@ -738,8 +767,7 @@ impl WorkbenchShell {
         if self.store.submit_message(&raw).is_some() {
             let created_or_switched = prev_thread_id != self.store.active_thread_id;
             if created_or_switched {
-                self.transcript
-                    .reset_for_thread(self.store.active_thread(), None);
+                self.reset_transcript_for_thread_switch(None, window, cx);
             } else if let Some(thread) = self.store.active_thread()
                 && let Some(last_idx) = thread.transcript.len().checked_sub(1)
             {

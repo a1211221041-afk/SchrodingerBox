@@ -17,6 +17,7 @@ base64 = "0.22"
 flume = "0.12"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-base = { version = "0.13.0", features = ["gpui-pre"] }
 gpui-component = "0.13.0"
 gpui-kit-assets = { version = "0.13.0", features = ["gpui-pre"] }
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16" }

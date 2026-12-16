@@ -275,8 +275,7 @@ impl WorkbenchShell {
             };
             self.store
                 .apply_remote_thread_opened(host_id, summary, empty_page, 1);
-            self.transcript
-                .reset_for_thread(self.store.active_display_thread(), None);
+            self.reset_transcript_for_thread_switch(None, window, cx);
             self.sync_composer_from_store_draft(window, cx);
         }
         cx.notify();
@@ -288,8 +287,7 @@ impl WorkbenchShell {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
         }
         if self.store.close_active_remote_thread() {
-            self.transcript
-                .reset_for_thread(self.store.active_display_thread(), None);
+            self.reset_transcript_for_thread_switch(None, window, cx);
             self.sync_composer_from_store_draft(window, cx);
         }
         cx.notify();

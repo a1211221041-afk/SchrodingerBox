@@ -17,6 +17,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use super::annotations::DraftAnnotation;
 use super::cards::{InteractionCard, ToolCallRecord};
 use super::composer::ThreadReference;
 
@@ -130,6 +131,8 @@ pub enum TranscriptItem {
         timestamp: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         references: Vec<ThreadReference>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        annotations: Vec<DraftAnnotation>,
     },
     AssistantMessage {
         id: String,
@@ -168,11 +171,22 @@ impl TranscriptItem {
         timestamp: impl Into<String>,
         references: Vec<ThreadReference>,
     ) -> Self {
+        Self::user_with_attachments(id, content, timestamp, references, Vec::new())
+    }
+
+    pub fn user_with_attachments(
+        id: impl Into<String>,
+        content: impl Into<String>,
+        timestamp: impl Into<String>,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+    ) -> Self {
         Self::UserMessage {
             id: id.into(),
             content: content.into(),
             timestamp: timestamp.into(),
             references,
+            annotations,
         }
     }
 
@@ -1499,11 +1513,13 @@ fn main() {
                 content,
                 timestamp,
                 references,
+                annotations,
             } => {
                 assert_eq!(id, "u-legacy-1");
                 assert_eq!(content, "历史消息");
                 assert_eq!(timestamp, "10:00");
                 assert!(references.is_empty());
+                assert!(annotations.is_empty());
             }
             other => panic!("expected UserMessage, got {other:?}"),
         }

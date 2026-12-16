@@ -691,6 +691,7 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
                 text: "请结合本机排查记录继续分析".into(),
                 version: 3,
                 references: vec![local_ref.clone()],
+                annotations: Vec::new(),
             },
         })
         .unwrap();
