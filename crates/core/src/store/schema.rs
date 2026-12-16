@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -264,6 +264,23 @@ CREATE INDEX IF NOT EXISTS idx_message_attachments_thread_item
     ON message_attachments (thread_id, item_id, ordinal);
 "#;
 
+const MIGRATION_011_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(
+    thread_id UNINDEXED,
+    item_seq UNINDEXED,
+    item_id UNINDEXED,
+    role UNINDEXED,
+    content,
+    tokenize = 'trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_transcript_items_after_delete
+AFTER DELETE ON transcript_items
+BEGIN
+    DELETE FROM transcript_fts WHERE rowid = OLD.rowid;
+END;
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -410,6 +427,22 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 10;
+    }
+
+    if current < 11 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_011_SQL)?;
+        super::search::backfill_transcript_fts_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                11_i64,
+                "011_transcript_fts5_full_text_search",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 11;
     }
 
     Ok(current)

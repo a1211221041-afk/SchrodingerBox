@@ -1102,44 +1102,12 @@ impl CoreWorker {
             UiCommand::SelectThread {
                 thread_id,
                 tail_limit,
-            } => {
-                self.close_active_remote_thread_view();
-                match self.db.get_thread_metadata(&thread_id, now) {
-                    Ok(Some(mut thread)) => {
-                        if let Ok(Some(session_file)) =
-                            self.db.get_thread_native_session_file(&thread_id)
-                        {
-                            self.emit(CoreEvent::NativeSessionFileUpdated {
-                                thread_id: thread_id.clone(),
-                                native_session_file: Some(session_file),
-                            });
-                        }
-                        if thread.harness == HarnessKind::Agy
-                            && let Some(confirmed_mode) = self.agy_current_modes.get(&thread_id).cloned()
-                        {
-                            self.emit(CoreEvent::SessionModeUpdated {
-                                thread_id: thread_id.clone(),
-                                mode_id: confirmed_mode,
-                            });
-                        }
-                        self.db
-                            .load_transcript_tail(&thread_id, tail_limit)
-                            .and_then(|tail_page| {
-                                let draft = self.db.load_draft(Some(&thread_id))?;
-                                thread.turn_changes =
-                                    self.db.load_thread_turn_changes(&thread_id)?;
-                                Ok(Some(CoreEvent::ThreadSelected {
-                                    thread,
-                                    tail_page,
-                                    draft,
-                                }))
-                            })
-                            .map_err(|e| e.to_string())
-                    }
-                    Ok(None) => Err(format!("thread '{thread_id}' not found")),
-                    Err(e) => Err(e.to_string()),
-                }
-            }
+            } => self.handle_select_thread_command(thread_id, None, tail_limit, now),
+            UiCommand::SelectThreadAtSeq {
+                thread_id,
+                target_seq,
+                tail_limit,
+            } => self.handle_select_thread_command(thread_id, Some(target_seq), tail_limit, now),
             UiCommand::SearchThreads {
                 query,
                 inbox_only,
@@ -1741,6 +1709,53 @@ impl CoreWorker {
                 operation: op.to_string(),
                 message,
             }),
+        }
+    }
+
+    fn handle_select_thread_command(
+        &mut self,
+        thread_id: String,
+        target_seq: Option<i64>,
+        tail_limit: usize,
+        now: i64,
+    ) -> Result<Option<CoreEvent>, String> {
+        self.close_active_remote_thread_view();
+        match self.db.get_thread_metadata(&thread_id, now) {
+            Ok(Some(mut thread)) => {
+                if let Ok(Some(session_file)) = self.db.get_thread_native_session_file(&thread_id) {
+                    self.emit(CoreEvent::NativeSessionFileUpdated {
+                        thread_id: thread_id.clone(),
+                        native_session_file: Some(session_file),
+                    });
+                }
+                if thread.harness == HarnessKind::Agy
+                    && let Some(confirmed_mode) = self.agy_current_modes.get(&thread_id).cloned()
+                {
+                    self.emit(CoreEvent::SessionModeUpdated {
+                        thread_id: thread_id.clone(),
+                        mode_id: confirmed_mode,
+                    });
+                }
+                let page_res = match target_seq {
+                    Some(seq) => self
+                        .db
+                        .load_transcript_window_covering_seq(&thread_id, seq, tail_limit),
+                    None => self.db.load_transcript_tail(&thread_id, tail_limit),
+                };
+                page_res
+                    .and_then(|tail_page| {
+                        let draft = self.db.load_draft(Some(&thread_id))?;
+                        thread.turn_changes = self.db.load_thread_turn_changes(&thread_id)?;
+                        Ok(Some(CoreEvent::ThreadSelected {
+                            thread,
+                            tail_page,
+                            draft,
+                        }))
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            Ok(None) => Err(format!("thread '{thread_id}' not found")),
+            Err(e) => Err(e.to_string()),
         }
     }
 }

@@ -211,12 +211,14 @@ impl TranscriptTextViewCache {
     }
 
     /// Synchronizes persistent `RangeHighlight` overlays across all cached `TextViewState` entries
-    /// for unsent draft annotations and previously submitted thread annotations.
+    /// for unsent draft annotations, submitted thread annotations, and an optional active search
+    /// jump match highlight (`V3-11` / `V3-16`).
     pub fn sync_range_highlights(
         &mut self,
         thread: &ThreadSummary,
         draft_annotations: &[DraftAnnotation],
         focused_annotation_id: Option<&str>,
+        search_highlight: Option<(&str, Range<usize>)>,
         theme: &GpuiTheme,
         cx: &mut App,
     ) {
@@ -225,7 +227,7 @@ impl TranscriptTextViewCache {
         }
 
         // Collect desired source highlights keyed by target_item_id: (source_start, source_end, kind).
-        // kind: 0 = submitted, 1 = draft, 2 = focused jump target.
+        // kind: 0 = submitted, 1 = draft, 2 = focused annotation jump, 3 = full-text search jump.
         type PendingHighlight = (Range<usize>, u8, Hsla);
         let mut by_item: HashMap<&str, Vec<PendingHighlight>> = HashMap::new();
 
@@ -259,6 +261,15 @@ impl TranscriptTextViewCache {
                     by_item.entry(tid).or_default().push((range, kind, color));
                 }
             }
+        }
+
+        if let Some((target_item_id, range)) = search_highlight
+            && range.start < range.end
+        {
+            by_item
+                .entry(target_item_id)
+                .or_default()
+                .push((range, 3, theme.search_match_highlight()));
         }
 
         for (item_id, entry) in &mut self.entries {
@@ -898,6 +909,7 @@ mod tests {
                 &thread_a,
                 std::slice::from_ref(&ann),
                 Some("ann-ui-1"),
+                None,
                 &theme,
                 cx,
             );

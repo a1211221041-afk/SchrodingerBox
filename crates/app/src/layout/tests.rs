@@ -60,6 +60,7 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
             total_matches: 0,
             has_more: false,
             threads: Vec::new(),
+            results: Vec::new(),
         },
         drafts: BTreeMap::new(),
         draft_payloads: BTreeMap::new(),
@@ -1734,4 +1735,109 @@ fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() 
         decide_mention_key_action(true, false, true, "tab", false, false),
         MentionKeyAction::AcceptSelected
     );
+}
+
+#[test]
+fn v3_16_search_result_highlights_and_click_jump_resolve_target_thread_and_item_seq() {
+    use workbench_core::model::{
+        HarnessKind, SearchJumpTarget, SearchMatchRole, ThreadSearchPage, TranscriptItem,
+    };
+    use workbench_core::store::WorkbenchDb;
+
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let t0 = 1_767_300_000_000_i64;
+    let ws = db
+        .open_or_create_project(r"D:\WorkSpace\ui-search-jump", t0)
+        .unwrap();
+    let thr = db
+        .create_thread(
+            &ws.id,
+            "支付网关排障记录",
+            HarnessKind::Codex,
+            None,
+            None,
+            None,
+            t0 + 1,
+        )
+        .unwrap();
+
+    db.append_transcript_item(
+        &thr.id,
+        &TranscriptItem::user("msg-1", "普通问题上下文", "刚刚"),
+        t0 + 2,
+    )
+    .unwrap();
+    db.append_transcript_item(
+        &thr.id,
+        &TranscriptItem::assistant(
+            "msg-2",
+            "排查确认：回调签名校验失败返回 ERR_AUTH_403，请修复 snake_case_fn。",
+            "刚刚",
+            false,
+        ),
+        t0 + 3,
+    )
+    .unwrap();
+    db.append_transcript_item(
+        &thr.id,
+        &TranscriptItem::user("msg-3", "收到，我这就修改", "刚刚"),
+        t0 + 4,
+    )
+    .unwrap();
+
+    let page: ThreadSearchPage = db
+        .search_threads("校验 ERR_AUTH_403", false, 0, 20, t0 + 10)
+        .unwrap();
+    assert_eq!(page.total_matches, 1);
+    assert_eq!(page.results.len(), 1);
+
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.workspaces.push(ws);
+    store.set_search_query("校验 ERR_AUTH_403");
+    store.apply_search_page(page, false);
+
+    let thread_summary = store
+        .threads
+        .iter()
+        .find(|t| t.id == thr.id)
+        .expect("matched thread summary")
+        .clone();
+    let effective = store
+        .effective_search_result_for(&thread_summary)
+        .expect("effective search result");
+    let hit = effective.body_hit.expect("body hit");
+    assert_eq!(hit.item_seq, 2);
+    assert_eq!(hit.item_id, "msg-2");
+    assert_eq!(hit.role, SearchMatchRole::Assistant);
+    assert!(!hit.snippet_highlights.is_empty());
+    for span in &hit.snippet_highlights {
+        assert!(hit.snippet.is_char_boundary(span.start));
+        assert!(hit.snippet.is_char_boundary(span.end));
+    }
+
+    // Simulate clicking the search hit -> select thread + record SearchJumpTarget + load window.
+    assert!(store.select_thread(&thr.id, None));
+    store.set_active_search_jump(Some(SearchJumpTarget {
+        thread_id: thr.id.clone(),
+        item_seq: hit.item_seq,
+        item_id: hit.item_id.clone(),
+        query: store.filter.search_query.clone(),
+        source_highlight: hit.source_highlight.clone(),
+    }));
+    let window_page = db
+        .load_transcript_window_covering_seq(&thr.id, hit.item_seq, 20)
+        .unwrap();
+    let meta = db.get_thread_metadata(&thr.id, t0 + 15).unwrap().unwrap();
+    store.apply_thread_tail_page(meta, window_page, None);
+
+    let row_idx = store
+        .resolve_active_search_jump_index()
+        .expect("must resolve transcript row index for clicked search hit");
+    assert_eq!(row_idx, 1);
+    assert_eq!(store.active_thread().unwrap().transcript[row_idx].id(), "msg-2");
+
+    // Clearing search filters clears search result snippets and active jump target.
+    store.clear_filters();
+    assert!(store.search_results_by_thread.is_empty());
+    assert!(store.active_search_jump.is_none());
 }

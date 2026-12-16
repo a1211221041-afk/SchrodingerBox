@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, SidebarNavTab,
-    ThreadReference, WorkbenchStore,
+    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, SearchJumpTarget,
+    SidebarNavTab, ThreadReference, TranscriptSearchHit, WorkbenchStore,
 };
 
 use crate::sidebar::ThreadContextMenuState;
@@ -266,6 +266,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.store.set_active_search_jump(None);
         self.composer_menu = None;
         self.flush_pending_draft_save();
         let was_remote = self.store.active_remote_thread.is_some();
@@ -305,6 +306,63 @@ impl WorkbenchShell {
                         window.viewport_size().width,
                     )));
                 }
+            }
+            self.sync_composer_from_store_draft(window, cx);
+            crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+            cx.notify();
+        }
+    }
+
+    /// Switches to `thread_id` and scrolls/highlights the matched transcript message (`V3-16`).
+    pub fn select_thread_at_search_hit(
+        &mut self,
+        thread_id: String,
+        hit: TranscriptSearchHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.flush_pending_draft_save();
+        let was_remote = self.store.active_remote_thread.is_some();
+        if was_remote && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        let prev_thread_id = self.store.active_thread_id.clone();
+        let jump_target = SearchJumpTarget {
+            thread_id: thread_id.clone(),
+            item_seq: hit.item_seq,
+            item_id: hit.item_id,
+            query: self.store.filter.search_query.clone(),
+            source_highlight: hit.source_highlight,
+        };
+        if self.store.select_thread(&thread_id, None) {
+            self.store.set_active_search_jump(Some(jump_target));
+            let same_thread = !was_remote && prev_thread_id.as_deref() == Some(thread_id.as_str());
+            if same_thread && self.reveal_active_search_jump_target(cx) {
+                self.sync_composer_from_store_draft(window, cx);
+                crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                cx.notify();
+                return;
+            }
+
+            self.pending_history_anchor = None;
+            self.question_inputs.clear();
+            self.question_textareas.clear();
+            self.reset_transcript_for_thread_switch(None, window, cx);
+            if self.core_handle.is_some() {
+                if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+                    self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                        thread_id,
+                        target_seq: hit.item_seq,
+                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    });
+                }
+            } else {
+                self.ensure_question_inputs_for_active_thread(window, cx);
+                self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                    window.viewport_size().width,
+                )));
+                let _ = self.reveal_active_search_jump_target(cx);
             }
             self.sync_composer_from_store_draft(window, cx);
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
