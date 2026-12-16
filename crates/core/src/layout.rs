@@ -47,36 +47,112 @@ pub const THREAD_HEADER_HEIGHT: f32 = 48.0;
 /// Windows caption control ghost button size (DIP).
 pub const WINDOW_CONTROL_SIZE: f32 = 32.0;
 
-/// Active tab inside the right panel paper sheet.
+/// Active tab inside the right panel paper sheet (`改动` / `文件` / `会话`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPanelTab {
-    #[default]
-    Info,
     Changes,
+    Files,
+    #[default]
+    Session,
 }
 
 impl RightPanelTab {
+    /// Backward-compatible alias for legacy `RightPanelTab::Info` references.
+    #[allow(non_upper_case_globals)]
+    pub const Info: Self = Self::Session;
+
+    pub const ALL: [Self; 3] = [Self::Changes, Self::Files, Self::Session];
+
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Info => "信息",
             Self::Changes => "改动",
+            Self::Files => "文件",
+            Self::Session => "会话",
         }
     }
 
     pub const fn index(self) -> usize {
         match self {
-            Self::Info => 0,
-            Self::Changes => 1,
+            Self::Changes => 0,
+            Self::Files => 1,
+            Self::Session => 2,
         }
+    }
+
+    pub const fn to_core_tab(self) -> Option<Self> {
+        Some(self)
     }
 
     pub fn from_cli_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "info" => Some(Self::Info),
-            "changes" => Some(Self::Changes),
+            "changes" | "diff" => Some(Self::Changes),
+            "files" | "file" => Some(Self::Files),
+            "session" | "info" => Some(Self::Session),
             _ => None,
         }
     }
+}
+
+/// Minimum right-panel width (DIP) for rendering icon + label tabs in one header row.
+pub const RIGHT_PANEL_HEADER_ICON_TEXT_MIN_WIDTH: f32 = 410.0;
+/// Minimum right-panel width (DIP) for rendering compact text-only tabs alongside window controls.
+pub const RIGHT_PANEL_HEADER_COMPACT_TEXT_MIN_WIDTH: f32 = 330.0;
+
+/// Three-tier responsive header layout for the right inspector panel (P0 Red Line 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPanelHeaderMode {
+    /// `>= 410 DIP`: icon + text (`改动` / `文件` / `会话`).
+    IconAndText,
+    /// `330–409 DIP`: compact text-only tabs without icons.
+    CompactText,
+    /// `< 330 DIP`: compact second row for tabs so top row keeps Windows caption controls clear.
+    StackedSecondRow,
+}
+
+/// Computes the right-panel tab strip layout tier from its available width in DIP.
+pub fn right_panel_header_mode(right_panel_width: f32) -> RightPanelHeaderMode {
+    if !right_panel_width.is_finite()
+        || right_panel_width >= RIGHT_PANEL_HEADER_ICON_TEXT_MIN_WIDTH
+    {
+        RightPanelHeaderMode::IconAndText
+    } else if right_panel_width >= RIGHT_PANEL_HEADER_COMPACT_TEXT_MIN_WIDTH {
+        RightPanelHeaderMode::CompactText
+    } else {
+        RightPanelHeaderMode::StackedSecondRow
+    }
+}
+
+/// Computes the smart initial right-panel tab when the user has not manually pinned a tab (`V4-21`).
+pub const fn default_right_panel_tab(
+    has_confirmed_changes: bool,
+    is_remote: bool,
+    has_active_thread: bool,
+) -> RightPanelTab {
+    if has_active_thread && has_confirmed_changes {
+        RightPanelTab::Changes
+    } else if is_remote {
+        RightPanelTab::Session
+    } else if has_active_thread {
+        RightPanelTab::Files
+    } else {
+        RightPanelTab::Session
+    }
+}
+
+/// Pure gate controlling whether `MarkChangesRead` may be dispatched automatically (P0 Red Line 9).
+///
+/// Never clears unread change badges when the main window is inactive/minimized/backgrounded or
+/// while displaying a remote host thread.
+pub const fn should_auto_mark_changes_read(
+    window_active: bool,
+    right_panel_visible: bool,
+    active_tab: RightPanelTab,
+    is_remote_display: bool,
+) -> bool {
+    window_active
+        && right_panel_visible
+        && !is_remote_display
+        && matches!(active_tab, RightPanelTab::Changes)
 }
 
 /// Active bottom capsule navigation item in the left sidebar (unified with `model::SidebarNavTab`).
@@ -372,6 +448,10 @@ pub struct LayoutState {
     pub active_drawer: Option<DrawerSide>,
     pub right_panel_desired_width: f32,
     pub right_panel_tab: RightPanelTab,
+    /// True once the user explicitly clicked a right-panel tab (or CLI `--tab` pinned a non-default tab).
+    pub right_panel_tab_user_selected: bool,
+    /// Tracks whether smart default initialization has checked CLI startup overrides.
+    pub right_panel_smart_default_initialized: bool,
     pub sidebar_nav: SidebarNavSection,
     pub chrome_mode: WindowChromeMode,
     last_viewport_width: Option<f32>,
@@ -386,7 +466,9 @@ impl LayoutState {
             is_empty_state: false,
             active_drawer: None,
             right_panel_desired_width: RIGHT_PANEL_DEFAULT_WIDTH,
-            right_panel_tab: RightPanelTab::Info,
+            right_panel_tab: RightPanelTab::Session,
+            right_panel_tab_user_selected: false,
+            right_panel_smart_default_initialized: false,
             sidebar_nav: SidebarNavSection::Threads,
             chrome_mode,
             last_viewport_width: None,
@@ -539,6 +621,29 @@ impl LayoutState {
 
     pub fn set_right_panel_tab(&mut self, tab: RightPanelTab) {
         self.right_panel_tab = tab;
+        self.right_panel_tab_user_selected = true;
+        self.right_panel_smart_default_initialized = true;
+    }
+
+    /// Applies the smart default tab (`Changes` > local `Files` / remote `Session`) when the user
+    /// has not manually selected a tab yet (`V4-21`).
+    pub fn apply_smart_default_right_panel_tab(
+        &mut self,
+        has_confirmed_changes: bool,
+        is_remote: bool,
+        has_active_thread: bool,
+    ) -> RightPanelTab {
+        if !self.right_panel_smart_default_initialized {
+            self.right_panel_smart_default_initialized = true;
+            if self.right_panel_tab != RightPanelTab::Session {
+                self.right_panel_tab_user_selected = true;
+            }
+        }
+        if !self.right_panel_tab_user_selected {
+            self.right_panel_tab =
+                default_right_panel_tab(has_confirmed_changes, is_remote, has_active_thread);
+        }
+        self.right_panel_tab
     }
 
     pub fn set_sidebar_nav(&mut self, nav: SidebarNavSection) {
@@ -842,5 +947,86 @@ mod tests {
         assert!(!m.right_panel_visible);
         assert!(!m.sidebar_auto_collapsed);
         assert!(!m.right_panel_auto_collapsed);
+    }
+
+    #[test]
+    fn v4_20_right_panel_tab_upgrade_cli_aliases_and_header_three_tier_breakpoints() {
+        assert_eq!(RightPanelTab::Changes.label(), "改动");
+        assert_eq!(RightPanelTab::Files.label(), "文件");
+        assert_eq!(RightPanelTab::Session.label(), "会话");
+        assert_eq!(RightPanelTab::Changes.index(), 0);
+        assert_eq!(RightPanelTab::Files.index(), 1);
+        assert_eq!(RightPanelTab::Session.index(), 2);
+
+        // Legacy `--tab info` maps smoothly to `RightPanelTab::Session`.
+        assert_eq!(RightPanelTab::Info, RightPanelTab::Session);
+        assert_eq!(RightPanelTab::from_cli_str("info"), Some(RightPanelTab::Session));
+        assert_eq!(RightPanelTab::from_cli_str("INFO"), Some(RightPanelTab::Session));
+        assert_eq!(RightPanelTab::from_cli_str("session"), Some(RightPanelTab::Session));
+        assert_eq!(RightPanelTab::from_cli_str("files"), Some(RightPanelTab::Files));
+        assert_eq!(RightPanelTab::from_cli_str("changes"), Some(RightPanelTab::Changes));
+        assert_eq!(RightPanelTab::from_cli_str("unknown"), None);
+
+        // Three-tier responsive header breakpoints (P0 Red Line 10).
+        assert_eq!(right_panel_header_mode(420.0), RightPanelHeaderMode::IconAndText);
+        assert_eq!(right_panel_header_mode(410.0), RightPanelHeaderMode::IconAndText);
+        assert_eq!(right_panel_header_mode(409.0), RightPanelHeaderMode::CompactText);
+        assert_eq!(right_panel_header_mode(360.0), RightPanelHeaderMode::CompactText);
+        assert_eq!(right_panel_header_mode(330.0), RightPanelHeaderMode::CompactText);
+        assert_eq!(right_panel_header_mode(329.0), RightPanelHeaderMode::StackedSecondRow);
+        assert_eq!(right_panel_header_mode(300.0), RightPanelHeaderMode::StackedSecondRow);
+    }
+
+    #[test]
+    fn v4_21_smart_default_tab_respects_user_override_and_foreground_mark_read_gate() {
+        assert_eq!(
+            default_right_panel_tab(true, false, true),
+            RightPanelTab::Changes
+        );
+        assert_eq!(
+            default_right_panel_tab(true, true, true),
+            RightPanelTab::Changes
+        );
+        assert_eq!(
+            default_right_panel_tab(false, false, true),
+            RightPanelTab::Files
+        );
+        assert_eq!(
+            default_right_panel_tab(false, true, true),
+            RightPanelTab::Session
+        );
+        assert_eq!(
+            default_right_panel_tab(false, false, false),
+            RightPanelTab::Session
+        );
+
+        let mut layout = LayoutState::new(WindowChromeMode::Custom);
+        assert_eq!(
+            layout.apply_smart_default_right_panel_tab(false, false, true),
+            RightPanelTab::Files
+        );
+        assert_eq!(
+            layout.apply_smart_default_right_panel_tab(true, false, true),
+            RightPanelTab::Changes
+        );
+        assert_eq!(
+            layout.apply_smart_default_right_panel_tab(false, true, true),
+            RightPanelTab::Session
+        );
+
+        // Manual user selection locks the tab preference against subsequent thread switches.
+        layout.set_right_panel_tab(RightPanelTab::Files);
+        assert_eq!(
+            layout.apply_smart_default_right_panel_tab(true, true, true),
+            RightPanelTab::Files
+        );
+
+        // P0 Red Line 9: MarkChangesRead is strictly blocked when window is inactive or remote.
+        assert!(should_auto_mark_changes_read(true, true, RightPanelTab::Changes, false));
+        assert!(!should_auto_mark_changes_read(false, true, RightPanelTab::Changes, false));
+        assert!(!should_auto_mark_changes_read(true, false, RightPanelTab::Changes, false));
+        assert!(!should_auto_mark_changes_read(true, true, RightPanelTab::Files, false));
+        assert!(!should_auto_mark_changes_read(true, true, RightPanelTab::Session, false));
+        assert!(!should_auto_mark_changes_read(true, true, RightPanelTab::Changes, true));
     }
 }

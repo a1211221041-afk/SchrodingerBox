@@ -1,14 +1,14 @@
-//! Right paper sheet (`default 420 DIP`, `min 360 DIP`, sliding-pill "信息 / 改动 / 文件" tabs, M0-11 & V3-17).
+//! Right paper sheet (`default 420 DIP`, `min 360 DIP`, sliding-pill "改动 / 文件 / 会话" tabs, V4-20 & V4-21).
 //!
-//! - Preserves fixed panel width (zero width jitter across tab switches), sliding active pill
-//!   background, and collapse/window controls.
-//! - "信息" tab: live selected thread run state, workspace & Harness metadata, and Oryn-style
-//!   big-number memory cards (`app.exe` / Harness / process-tree peak, truthfully showing
-//!   "0 进程 / 待采样" when no active Harness is running).
-//! - "改动" tab: file-grouped read-only inline unified Diffs sourced exclusively from confirmed
-//!   succeeded tool changes, with `+N -M` totals, per-file collapse/expand, and clean empty state.
-//! - "文件" tab: local-only single-level lazy workspace file tree, bounded read-only Markdown/code
-//!   preview (`TextView` + `syntect`), right-click `@` path mention, and V3-11 annotation reuse.
+//! - Three-tier narrow header adaptation (`>=410` icon+text / `330..409` compact text / `<330`
+//!   second row) so tabs never collide with Windows caption controls (`─ □ ×`, P0 Red Line 10).
+//! - "改动" tab: confirmed turn file diffs (`tnum` totals + collapsible per-file unified Diffs)
+//!   sourced strictly from `store.active_display_thread()`.
+//! - "文件" tab: single-column `文件树 → 预览 → 返回` read-only workspace explorer (hard-blocked for
+//!   remote sessions, zero local fallback).
+//! - "会话" tab: strictly authentic current-session context (engine, mode, host, project, branch,
+//!   copyable session ID, parent/child hierarchy, background tasks with click-to-jump) plus a
+//!   `查看系统监控 ↗` link opening `SettingsSection::Monitor` via `cx.defer` (P0 Red Line 8).
 
 pub mod files;
 
@@ -21,68 +21,29 @@ use gpui::{
 };
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
-    LayoutMetrics, RightPanelTab, THREAD_HEADER_HEIGHT, WINDOW_CONTROL_SIZE, WindowChromeMode,
-    WindowControlsSlot,
+    LayoutMetrics, RightPanelHeaderMode, RightPanelTab, THREAD_HEADER_HEIGHT, WINDOW_CONTROL_SIZE,
+    WindowChromeMode, WindowControlsSlot, right_panel_header_mode,
 };
-use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::{
-    AgyBackgroundStatus, HarnessKind, MemoryReadings, ThreadRunState, ThreadSummary, WorkbenchStore,
+    AgyBackgroundStatus, DelegationBadge, HarnessKind, ThreadRunState, ThreadSummary,
+    ToolStatus, TranscriptItem, WorkbenchStore, infer_peer_transport_kind,
 };
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
 use crate::layout::WorkbenchShell;
 use crate::right_panel::files::{FilesTabRenderProps, RightPanelFilesState, render_files_tab};
+use crate::settings::SettingsSection;
 use crate::theme::GpuiTheme;
 use crate::window::{drag_spacer, render_window_controls};
 
-const TAB_ITEM_WIDTH: f32 = 66.0;
+const TAB_ICON_TEXT_WIDTH: f32 = 72.0;
+const TAB_COMPACT_TEXT_WIDTH: f32 = 54.0;
 const TAB_TRACK_PAD: f32 = 3.0;
 const TAB_ITEM_GAP: f32 = 2.0;
 
-/// Active tab inside the right panel paper sheet (`信息` / `改动` / `文件`, `V3-17`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RightPanelViewTab {
-    #[default]
-    Info,
-    Changes,
-    Files,
-}
-
-impl RightPanelViewTab {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Info => "信息",
-            Self::Changes => "改动",
-            Self::Files => "文件",
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Info => 0,
-            Self::Changes => 1,
-            Self::Files => 2,
-        }
-    }
-
-    pub const fn to_core_tab(self) -> Option<RightPanelTab> {
-        match self {
-            Self::Info => Some(RightPanelTab::Info),
-            Self::Changes => Some(RightPanelTab::Changes),
-            Self::Files => None,
-        }
-    }
-}
-
-impl From<RightPanelTab> for RightPanelViewTab {
-    fn from(tab: RightPanelTab) -> Self {
-        match tab {
-            RightPanelTab::Info => Self::Info,
-            RightPanelTab::Changes => Self::Changes,
-        }
-    }
-}
+/// Backward-compatible type alias unified directly with `workbench_core::layout::RightPanelTab`.
+pub type RightPanelViewTab = RightPanelTab;
 
 pub struct RightPanelRenderProps<'a> {
     pub metrics: &'a LayoutMetrics,
@@ -98,19 +59,294 @@ pub struct RightPanelRenderProps<'a> {
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
+/// Pure, unified session-context snapshot for the right-panel "会话" tab (`V4-20` & `V4-21`).
+///
+/// Strictly resolves against `store.active_display_thread()` and `store.active_remote_thread()`
+/// so remote threads never display leaked local workspace, agy background, or child-thread state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightPanelSessionContext {
+    pub is_remote: bool,
+    pub harness: HarnessKind,
+    pub model_thinking_label: Option<String>,
+    pub execution_mode_label: String,
+    pub host_label: String,
+    pub project_label: String,
+    pub project_subpath: Option<String>,
+    pub branch_label: String,
+    pub branch_base_ref: Option<String>,
+    pub session_id: Option<String>,
+    pub native_session_id: Option<String>,
+    pub native_session_file: Option<String>,
+    pub fork_summary: Option<String>,
+    pub parent_thread: Option<SessionLinkItem>,
+    pub child_threads: Vec<SessionLinkItem>,
+    pub agy_background: Option<AgyBackgroundStatus>,
+    pub running_tools: Vec<RunningToolItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLinkItem {
+    pub thread_id: String,
+    pub title: String,
+    pub harness: HarnessKind,
+    pub status_label: String,
+    pub clickable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningToolItem {
+    pub tool_item_id: String,
+    pub tool_name: String,
+    pub summary: String,
+}
+
+/// Builds a truthful, zero-leakage session context snapshot from `store`.
+pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext {
+    let active_remote = store.active_remote_thread();
+    let active_thread = store.active_display_thread();
+    let is_remote = active_remote.is_some();
+    let harness = store.active_harness();
+
+    let model_thinking_label = active_thread.and_then(|t| {
+        let model = t.model_id.as_deref().filter(|s| !s.trim().is_empty());
+        let thinking = t.thinking_level.map(|lvl| lvl.label());
+        match (model, thinking) {
+            (Some(m), Some(th)) => Some(format!("{m} · {th}")),
+            (Some(m), None) => Some(m.to_string()),
+            (None, Some(th)) => Some(th.to_string()),
+            (None, None) => None,
+        }
+    });
+
+    let worktree = if !is_remote {
+        active_thread.and_then(|t| store.thread_worktree_for(&t.id))
+    } else {
+        None
+    };
+
+    let execution_mode_label = if is_remote {
+        "远程实时订阅（只读文件）".to_string()
+    } else if harness == HarnessKind::Agy {
+        match store.active_agy_mode_view() {
+            Some(view) => {
+                let label = view
+                    .available_modes
+                    .iter()
+                    .find(|m| m.id == view.mode_id)
+                    .map(|m| m.name.as_str())
+                    .unwrap_or(view.mode_id.as_str());
+                if view.is_confirmed {
+                    format!("{label}（ACP 已确认）")
+                } else {
+                    format!("{label}（草稿预设）")
+                }
+            }
+            None => "默认".to_string(),
+        }
+    } else if worktree.is_some() {
+        "Worktree 隔离".to_string()
+    } else {
+        "标准会话".to_string()
+    };
+
+    let host_label = if let Some(remote) = active_remote {
+        let transport = store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == remote.host_id)
+            .map(|p| infer_peer_transport_kind(p).label());
+        match transport {
+            Some(t) => format!("{} ({}) · {t}", remote.host_display_name, remote.host_id),
+            None => format!("{} ({})", remote.host_display_name, remote.host_id),
+        }
+    } else if let Some(ref local_id) = store.local_host_identity {
+        format!("本机 · {}", local_id.host_id)
+    } else {
+        "本机 (Local)".to_string()
+    };
+
+    let local_workspace = if !is_remote {
+        store.active_thread_workspace()
+    } else {
+        None
+    };
+
+    let (project_label, project_subpath) = if let Some(remote) = active_remote {
+        (remote.shared_workspace_id.clone(), None)
+    } else if let Some(ws) = local_workspace {
+        (ws.name.clone(), Some(ws.path.clone()))
+    } else {
+        ("未选择工作区".to_string(), None)
+    };
+
+    let (branch_label, branch_base_ref) = if is_remote {
+        ("远端工作区".to_string(), None)
+    } else if let Some(wt) = worktree {
+        (wt.branch.clone(), wt.base_ref.clone())
+    } else if local_workspace.is_some() {
+        ("主工作区（未绑定 Worktree）".to_string(), None)
+    } else {
+        ("-".to_string(), None)
+    };
+
+    let session_id = if let Some(remote) = active_remote {
+        Some(remote.summary.thread_id.clone())
+    } else {
+        active_thread.map(|t| t.id.clone())
+    };
+
+    let native_session_id = if let Some(remote) = active_remote {
+        Some(format!("thread://{}/{}", remote.host_id, remote.summary.thread_id))
+    } else {
+        active_thread
+            .and_then(|t| t.native_session_id.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+
+    let native_session_file = if !is_remote {
+        active_thread
+            .and_then(|t| store.native_session_file_for(&t.id))
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    let fork_summary = if !is_remote {
+        active_thread
+            .and_then(|t| store.thread_fork_for(&t.id))
+            .map(workbench_core::model::format_fork_origin_summary)
+    } else {
+        None
+    };
+
+    let parent_thread = active_thread.and_then(|t| {
+        let pid = t.parent_thread_id.as_deref()?.trim();
+        if pid.is_empty() {
+            return None;
+        }
+        if is_remote {
+            Some(SessionLinkItem {
+                thread_id: pid.to_string(),
+                title: format!("远端父会话 {pid}"),
+                harness: t.harness,
+                status_label: "远端".to_string(),
+                clickable: false,
+            })
+        } else if let Some(parent) = store.threads.iter().find(|cand| cand.id == pid) {
+            Some(SessionLinkItem {
+                thread_id: parent.id.clone(),
+                title: parent.title.clone(),
+                harness: parent.harness,
+                status_label: parent.state.label().to_string(),
+                clickable: true,
+            })
+        } else {
+            Some(SessionLinkItem {
+                thread_id: pid.to_string(),
+                title: pid.to_string(),
+                harness: t.harness,
+                status_label: "已归档".to_string(),
+                clickable: false,
+            })
+        }
+    });
+
+    let child_threads = if !is_remote {
+        if let Some(current) = active_thread {
+            store
+                .threads
+                .iter()
+                .filter(|cand| cand.parent_thread_id.as_deref() == Some(current.id.as_str()))
+                .map(|child| {
+                    let badge = child
+                        .delegation_badge()
+                        .map(DelegationBadge::label)
+                        .unwrap_or_else(|| child.state.label());
+                    SessionLinkItem {
+                        thread_id: child.id.clone(),
+                        title: child.title.clone(),
+                        harness: child.harness,
+                        status_label: badge.to_string(),
+                        clickable: true,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let agy_background = if !is_remote {
+        active_thread
+            .filter(|t| t.harness == HarnessKind::Agy)
+            .and_then(|t| store.agy_background_status_for(&t.id))
+            .cloned()
+    } else {
+        None
+    };
+
+    let running_tools = active_thread
+        .map(|t| {
+            t.transcript
+                .iter()
+                .filter_map(|item| match item {
+                    TranscriptItem::ToolCall(rec) if rec.status == ToolStatus::Running => {
+                        Some(RunningToolItem {
+                            tool_item_id: rec.id.clone(),
+                            tool_name: rec.tool_name.clone(),
+                            summary: rec.collapsed_summary(),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    RightPanelSessionContext {
+        is_remote,
+        harness,
+        model_thinking_label,
+        execution_mode_label,
+        host_label,
+        project_label,
+        project_subpath,
+        branch_label,
+        branch_base_ref,
+        session_id,
+        native_session_id,
+        native_session_file,
+        fork_summary,
+        parent_thread,
+        child_threads,
+        agy_background,
+        running_tools,
+    }
+}
+
 pub fn render_right_panel(
     theme: &GpuiTheme,
     props: RightPanelRenderProps<'_>,
     window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let _ = (props.viewport_width, props.viewport_height);
     let metrics = props.metrics;
     let active_tab = props.active_tab;
-    let slider_left = TAB_TRACK_PAD + props.slider_position * (TAB_ITEM_WIDTH + TAB_ITEM_GAP);
-    let dpi_pct = (window.scale_factor() * 100.0).round() as i32;
-    let active_thread = props.store.active_thread();
+    let header_mode = right_panel_header_mode(metrics.right_panel_width);
+
+    // Strictly use active_display_thread() so remote threads never leak local changes/metadata.
+    let active_remote = props.store.active_remote_thread();
+    let active_thread = props.store.active_display_thread();
     let confirmed_file_count = active_thread.map_or(0, |t| t.confirmed_file_changes().len());
     let has_unread_changes = active_thread.is_some_and(|t| t.has_unread_changes);
+
+    let stacked_tab_width = ((metrics.right_panel_width - 20.0 - TAB_TRACK_PAD * 2.0 - TAB_ITEM_GAP * 2.0)
+        / 3.0)
+        .max(64.0);
 
     div()
         .id("workbench-right-panel")
@@ -124,82 +360,50 @@ pub fn render_right_panel(
         .border_1()
         .border_color(theme.line)
         .overflow_hidden()
-        // 48 DIP tab bar + drag area + Windows controls (or panel close X in native titlebar mode)
+        // Top 48 DIP header bar + optional second row at < 330 DIP (never collides with window controls)
         .child(
             div()
                 .h(px(THREAD_HEADER_HEIGHT))
                 .px(px(10.))
-                .border_b_1()
-                .border_color(theme.line)
+                .when(header_mode != RightPanelHeaderMode::StackedSecondRow, |bar| {
+                    bar.border_b_1().border_color(theme.line)
+                })
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
                 .flex_shrink_0()
-                // Sliding-pill segmented tab strip ("信息" | "改动" | "文件")
-                .child(
-                    div()
-                        .relative()
-                        .p(px(TAB_TRACK_PAD))
-                        .rounded(theme.r_control)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(TAB_ITEM_GAP))
-                        .flex_shrink_0()
-                        // Sliding active pill plate underneath tab labels
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(TAB_TRACK_PAD))
-                                .left(px(slider_left))
-                                .w(px(TAB_ITEM_WIDTH))
-                                .h(px(28.))
-                                .rounded(theme.r_control)
-                                .bg(match theme.mode {
-                                    ThemeMode::Dark => theme.active,
-                                    ThemeMode::Light => theme.panel,
-                                })
-                                .border_1()
-                                .border_color(theme.line_strong),
-                        )
-                        .child(tab_button(
-                            "tab-right-info",
-                            IconName::Info,
-                            RightPanelViewTab::Info,
-                            active_tab == RightPanelViewTab::Info,
-                            None,
-                            false,
-                            theme,
-                            cx,
-                        ))
-                        .child(tab_button(
-                            "tab-right-changes",
-                            IconName::GitCompare,
-                            RightPanelViewTab::Changes,
-                            active_tab == RightPanelViewTab::Changes,
-                            (confirmed_file_count > 0).then_some(confirmed_file_count),
-                            has_unread_changes,
-                            theme,
-                            cx,
-                        ))
-                        .child(tab_button(
-                            "tab-right-files",
-                            IconName::Folder,
-                            RightPanelViewTab::Files,
-                            active_tab == RightPanelViewTab::Files,
-                            None,
-                            false,
-                            theme,
-                            cx,
-                        )),
-                )
+                .when(header_mode != RightPanelHeaderMode::StackedSecondRow, |bar| {
+                    let tab_width = match header_mode {
+                        RightPanelHeaderMode::IconAndText => TAB_ICON_TEXT_WIDTH,
+                        RightPanelHeaderMode::CompactText => TAB_COMPACT_TEXT_WIDTH,
+                        RightPanelHeaderMode::StackedSecondRow => TAB_COMPACT_TEXT_WIDTH,
+                    };
+                    let show_icons = header_mode == RightPanelHeaderMode::IconAndText;
+                    bar.child(render_tab_strip(
+                        theme,
+                        active_tab,
+                        props.slider_position,
+                        tab_width,
+                        show_icons,
+                        confirmed_file_count,
+                        has_unread_changes,
+                        cx,
+                    ))
+                })
+                .when(header_mode == RightPanelHeaderMode::StackedSecondRow, |bar| {
+                    bar.child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(theme.typo.ui_sm_size))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .flex_shrink_0()
+                            .child("检查器"),
+                    )
+                })
                 .child(drag_spacer(props.chrome_mode))
                 // Drawer close X (ultra-narrow drawer mode) or native titlebar panel close X
-                // sits to the left of Windows caption controls so top-right Min/Max/Close stay clear.
                 .when(metrics.show_right_panel_close_x, |header| {
                     header.child(
                         div()
@@ -235,10 +439,36 @@ pub fn render_right_panel(
                     },
                 ),
         )
+        // Compact second row for narrow `< 330 DIP` panels (zero collision with `─ □ ×`)
+        .when(header_mode == RightPanelHeaderMode::StackedSecondRow, |panel| {
+            panel.child(
+                div()
+                    .id("right-panel-stacked-tab-row")
+                    .w_full()
+                    .px(px(10.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .flex_shrink_0()
+                    .child(render_tab_strip(
+                        theme,
+                        active_tab,
+                        props.slider_position,
+                        stacked_tab_width,
+                        false,
+                        confirmed_file_count,
+                        has_unread_changes,
+                        cx,
+                    )),
+            )
+        })
         // Fixed-width tab content (switching tabs never alters panel width)
-        .child(if active_tab == RightPanelViewTab::Files {
-            let active_remote = props.store.active_remote_thread();
-            let active_ws = props.store.active_thread_workspace();
+        .child(if active_tab == RightPanelTab::Files {
+            let active_ws = if active_remote.is_none() {
+                props.store.active_thread_workspace()
+            } else {
+                None
+            };
             div()
                 .id("right-panel-files-body")
                 .flex_1()
@@ -270,20 +500,7 @@ pub fn render_right_panel(
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .when(active_tab == RightPanelViewTab::Info, |body| {
-                    body.child(render_info_tab(
-                        theme,
-                        props.store,
-                        metrics,
-                        props.chrome_mode,
-                        props.viewport_width,
-                        props.viewport_height,
-                        dpi_pct,
-                        props.agy_background_expanded,
-                        cx,
-                    ))
-                })
-                .when(active_tab == RightPanelViewTab::Changes, |body| {
+                .when(active_tab == RightPanelTab::Changes, |body| {
                     body.child(render_changes_tab(
                         theme,
                         active_thread,
@@ -291,16 +508,101 @@ pub fn render_right_panel(
                         props.shell.clone(),
                     ))
                 })
+                .when(active_tab == RightPanelTab::Session, |body| {
+                    body.child(render_session_tab(
+                        theme,
+                        props.store,
+                        active_thread,
+                        props.agy_background_expanded,
+                        cx,
+                    ))
+                })
                 .into_any_element()
         })
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_tab_strip(
+    theme: &GpuiTheme,
+    active_tab: RightPanelViewTab,
+    slider_position: f32,
+    tab_width: f32,
+    show_icon: bool,
+    confirmed_file_count: usize,
+    has_unread_changes: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let slider_left = TAB_TRACK_PAD + slider_position * (tab_width + TAB_ITEM_GAP);
+    div()
+        .relative()
+        .p(px(TAB_TRACK_PAD))
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(TAB_ITEM_GAP))
+        .flex_shrink_0()
+        // Sliding active pill plate underneath tab labels
+        .child(
+            div()
+                .absolute()
+                .top(px(TAB_TRACK_PAD))
+                .left(px(slider_left))
+                .w(px(tab_width))
+                .h(px(28.))
+                .rounded(theme.r_control)
+                .bg(match theme.mode {
+                    ThemeMode::Dark => theme.active,
+                    ThemeMode::Light => theme.panel,
+                })
+                .border_1()
+                .border_color(theme.line_strong),
+        )
+        .child(tab_button(
+            "tab-right-changes",
+            show_icon.then_some(IconName::GitCompare),
+            RightPanelTab::Changes,
+            active_tab == RightPanelTab::Changes,
+            tab_width,
+            (confirmed_file_count > 0).then_some(confirmed_file_count),
+            has_unread_changes,
+            theme,
+            cx,
+        ))
+        .child(tab_button(
+            "tab-right-files",
+            show_icon.then_some(IconName::Folder),
+            RightPanelTab::Files,
+            active_tab == RightPanelTab::Files,
+            tab_width,
+            None,
+            false,
+            theme,
+            cx,
+        ))
+        .child(tab_button(
+            "tab-right-session",
+            show_icon.then_some(IconName::Info),
+            RightPanelTab::Session,
+            active_tab == RightPanelTab::Session,
+            tab_width,
+            None,
+            false,
+            theme,
+            cx,
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn tab_button(
     id: &'static str,
-    icon: IconName,
+    icon: Option<IconName>,
     tab: RightPanelViewTab,
     selected: bool,
+    tab_width: f32,
     badge_count: Option<usize>,
     unread_dot: bool,
     theme: &GpuiTheme,
@@ -316,11 +618,18 @@ fn tab_button(
     } else {
         theme.text_faint
     };
+    let badge_text = badge_count.map(|c| {
+        if c > 99 {
+            "99+".to_string()
+        } else {
+            c.to_string()
+        }
+    });
 
     div()
         .id(id)
         .relative()
-        .w(px(TAB_ITEM_WIDTH))
+        .w(px(tab_width))
         .h(px(28.))
         .rounded(theme.r_control)
         .cursor_pointer()
@@ -328,11 +637,13 @@ fn tab_button(
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(4.))
+        .gap(px(3.))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_right_tab(tab, window, cx);
         }))
-        .child(svg().path(icon.path()).size(px(13.)).text_color(icon_color))
+        .when_some(icon, |row, ic| {
+            row.child(svg().path(ic.path()).size(px(12.)).text_color(icon_color))
+        })
         .child(
             div()
                 .text_size(px(theme.typo.ui_sm_size))
@@ -344,7 +655,7 @@ fn tab_button(
                 .text_color(fg)
                 .child(tab.label()),
         )
-        .when_some(badge_count, |row, count| {
+        .when_some(badge_text, |row, text| {
             row.child(
                 div()
                     .px(px(4.))
@@ -357,11 +668,11 @@ fn tab_button(
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text_muted)
                             .font_features(theme.tabular_nums())
-                            .child(count.to_string()),
+                            .child(text),
                     ),
             )
         })
@@ -381,26 +692,18 @@ fn tab_button(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_info_tab(
+fn render_session_tab(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
-    metrics: &LayoutMetrics,
-    chrome_mode: WindowChromeMode,
-    viewport_width: f32,
-    viewport_height: f32,
-    dpi_pct: i32,
+    active_thread: Option<&ThreadSummary>,
     agy_background_expanded: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let active_remote = store.active_remote_thread();
-    let active_thread = store.active_display_thread();
-    let workspace = store.active_thread_workspace();
-    let readings = &store.memory_readings;
-    let active_agy_bg = store
-        .active_thread()
-        .filter(|t| t.harness == HarnessKind::Agy)
-        .and_then(|t| store.agy_background_status_for(&t.id));
+    let ctx = build_session_context(store);
+    let agy_listening = ctx
+        .agy_background
+        .as_ref()
+        .is_some_and(AgyBackgroundStatus::is_listening);
 
     let (hero_color, hero_title, hero_subtitle) = match active_thread {
         Some(thread) => {
@@ -408,15 +711,18 @@ fn render_info_tab(
                 (
                     theme.signal(SignalPriority::Pending).dot,
                     "待审批".to_string(),
-                    format!("{} 项挂起交互等待你处理", thread.pending_interactions.len()),
+                    format!("{} 项挂起交互等待处理", thread.pending_interactions.len()),
                 )
-            } else if let Some(bg) = active_agy_bg
-                && bg.is_listening()
-            {
+            } else if agy_listening {
+                let summary = ctx
+                    .agy_background
+                    .as_ref()
+                    .map(|b| b.summary.clone())
+                    .unwrap_or_else(|| "后台监听中".to_string());
                 (
                     theme.signal(SignalPriority::Pending).dot,
                     "后台监听中".to_string(),
-                    bg.summary.clone(),
+                    summary,
                 )
             } else {
                 match &thread.state {
@@ -446,51 +752,23 @@ fn render_info_tab(
         None => (
             theme.signal(SignalPriority::Idle).dot,
             "新会话草稿".to_string(),
-            "选择本地工作区并输入第一条任务".to_string(),
+            "选择本地工作区并输入任务以建立会话".to_string(),
         ),
     };
 
-    let ws_name = active_remote
-        .map(|r| r.shared_workspace_id.as_str())
-        .or_else(|| workspace.map(|w| w.name.as_str()))
-        .unwrap_or("未选择工作区");
-    let ws_path = if let Some(remote) = active_remote {
-        format!("远程主机 · {} ({})", remote.host_display_name, remote.host_id)
-    } else {
-        workspace
-            .map(|w| w.path.clone())
-            .unwrap_or_else(|| "-".to_string())
-    };
-    let active_harness = store.active_harness();
-    let harness_label = active_harness.label();
-    let reclaim_report = store.process_reclaim_for(active_harness);
-    let native_session_label = active_remote
-        .map(|r| format!("thread://{}/{}", r.host_id, r.summary.thread_id))
-        .or_else(|| {
-            active_thread
-                .and_then(|t| t.native_session_id.as_deref())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "未建立".to_string());
-    let native_session_file = store
-        .active_thread()
-        .and_then(|t| store.native_session_file_for(&t.id));
-    let item_count = active_thread.map_or(0, |t| t.transcript.len());
-    let (changed_files, changed_add, changed_del) = active_thread
-        .map(ThreadSummary::confirmed_diff_totals)
-        .unwrap_or((0, 0, 0));
-
-    let chrome_label = match chrome_mode {
-        WindowChromeMode::Custom => "自绘无边框（WindowControlArea）",
-        WindowChromeMode::Native => "原生系统标题栏回退",
+    let session_id_for_copy = ctx.session_id.clone();
+    let branch_display = match ctx.branch_base_ref.as_deref() {
+        Some(base) if !base.trim().is_empty() => format!("{} (base: {base})", ctx.branch_label),
+        _ => ctx.branch_label.clone(),
     };
 
     div()
+        .id("right-panel-session-tab")
         .w_full()
         .flex()
         .flex_col()
         .gap(px(12.))
-        // Live thread status hero block (Oryn Info panel aesthetic)
+        // 1. Live session run-state hero block
         .child(
             div()
                 .flex()
@@ -499,8 +777,8 @@ fn render_info_tab(
                 .gap(px(12.))
                 .child(
                     div()
-                        .w(px(40.))
-                        .h(px(40.))
+                        .w(px(38.))
+                        .h(px(38.))
                         .rounded_full()
                         .bg(hero_color.opacity(0.16))
                         .border_1()
@@ -509,7 +787,7 @@ fn render_info_tab(
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .child(div().w(px(16.)).h(px(16.)).rounded_full().bg(hero_color)),
+                        .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(hero_color)),
                 )
                 .child(
                     div()
@@ -520,7 +798,7 @@ fn render_info_tab(
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(18.))
+                                .text_size(px(16.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .child(hero_title),
@@ -534,134 +812,10 @@ fn render_info_tab(
                         ),
                 ),
         )
-        // Oryn-style big-number memory reading cards (app.exe + Harness / process tree)
+        // 2. Current session authentic context card (engine, mode, host, project, branch, ID + copy)
         .child(
             div()
-                .flex()
-                .flex_row()
-                .gap(px(8.))
-                .child(metric_card(
-                    theme,
-                    IconName::MemoryStick,
-                    "app.exe 私有工作集",
-                    MemoryReadings::format_mib(readings.app_private_ws_kib),
-                    if let Some(kib) = readings.app_private_ws_kib {
-                        if kib <= 100 * 1024 {
-                            "桌面与核心同进程 · 符合 ≤100 MiB".to_string()
-                        } else {
-                            "桌面与核心同进程 · 超 100 MiB 目标".to_string()
-                        }
-                    } else {
-                        "待采样 · 目标 ≤100 MiB".to_string()
-                    },
-                ))
-                .child(metric_card(
-                    theme,
-                    IconName::Activity,
-                    "Harness 进程树",
-                    readings.harness_headline(),
-                    readings.harness_subtitle(),
-                )),
-        )
-        // Process tree peak breakdown strip (strictly factual, zero fabricated numbers)
-        .child(
-            div()
-                .rounded(theme.r_shell)
-                .bg(theme.inset)
-                .border_1()
-                .border_color(theme.line)
-                .px(px(12.))
-                .py(px(9.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .child("整树峰值"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
-                                .font_features(theme.tabular_nums())
-                                .child(if readings.active_harness_processes > 0 {
-                                    format!(
-                                        "当前 {} · 峰值 {} · {} 进程",
-                                        MemoryReadings::format_mib(readings.tree_current_kib),
-                                        MemoryReadings::format_mib(readings.tree_peak_kib),
-                                        readings.active_harness_processes
-                                    )
-                                } else {
-                                    format!(
-                                        "{} · 活跃子进程 {}",
-                                        MemoryReadings::format_mib(readings.tree_peak_kib),
-                                        readings.active_harness_processes
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("btn-refresh-memory-sample")
-                                .w(px(22.))
-                                .h(px(22.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_memory_sample(cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::RotateCcw.path())
-                                        .size(px(11.))
-                                        .text_color(theme.text_faint),
-                                ),
-                        ),
-                ),
-        )
-        // Idle-process reclaim gate & cold-resume latency card (`M1-08` Codex / `M2-04` Pi / `M3-04` agy)
-        .child(render_idle_reclaim_card(
-            theme,
-            active_harness,
-            &reclaim_report,
-            readings.active_harness_processes,
-            cx,
-        ))
-        // Live agy background task / subagent / wake-observer keepalive card (`M3-03` / `M3-04` / `V3-13`)
-        .when(active_harness == HarnessKind::Agy, |col| {
-            col.child(render_agy_background_card(
-                theme,
-                active_agy_bg,
-                agy_background_expanded,
-                cx,
-            ))
-        })
-        // Optional close-to-tray background host mode policy card (`M5-04` / `M5-05`)
-        .child(render_background_host_mode_card(
-            theme,
-            store.background_host_mode,
-            cx,
-        ))
-        // Multi-host pairing & shared-workspace summary card (`M6-06`)
-        .child(render_multi_host_summary_card(theme, store, cx))
-        // Workspace & Harness context card
-        .child(
-            div()
+                .id("card-session-context")
                 .rounded(theme.r_shell)
                 .bg(theme.raised)
                 .border_1()
@@ -676,12 +830,13 @@ fn render_info_tab(
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .child(
                             div()
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child("会话与工作区"),
+                                .child("会话上下文"),
                         )
                         .child(
                             div()
@@ -698,160 +853,509 @@ fn render_info_tab(
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
-                                        .child(harness_label),
+                                        .child(ctx.harness.label()),
                                 ),
                         ),
                 )
-                .child(info_kv_row(
-                    theme,
-                    if active_remote.is_some() {
-                        "共享工作区"
-                    } else {
-                        "工作区"
-                    },
-                    ws_name.to_string(),
-                    false,
-                ))
-                .child(info_kv_row(
-                    theme,
-                    if active_remote.is_some() {
-                        "所属主机"
-                    } else {
-                        "本地路径"
-                    },
-                    ws_path,
-                    true,
-                ))
-                .child(info_kv_row(
-                    theme,
-                    if active_remote.is_some() {
-                        "规范 URI"
-                    } else {
-                        "原生会话"
-                    },
-                    native_session_label,
-                    true,
-                ))
-                .when_some(native_session_file, |card, path| {
-                    card.child(info_kv_row(theme, "会话文件", path.to_string(), true))
+                .when_some(ctx.model_thinking_label.clone(), |card, label| {
+                    card.child(info_kv_row(theme, "模型 / 思考", label, true))
                 })
+                .child(info_kv_row(theme, "执行模式", ctx.execution_mode_label.clone(), false))
+                .child(info_kv_row(theme, "主机", ctx.host_label.clone(), true))
                 .child(info_kv_row(
                     theme,
-                    "转录条目",
-                    format!("{item_count} 项"),
+                    if ctx.is_remote { "共享项目" } else { "项目" },
+                    ctx.project_label.clone(),
                     false,
                 ))
-                .child(info_kv_row(
-                    theme,
-                    "已确认改动",
-                    if changed_files == 0 {
-                        "无".to_string()
-                    } else {
-                        format!("{changed_files} 文件 (+{changed_add} -{changed_del})")
-                    },
-                    true,
-                )),
+                .when_some(ctx.project_subpath.clone(), |card, path| {
+                    card.child(info_kv_row(theme, "路径", path, true))
+                })
+                .child(info_kv_row(theme, "分支", branch_display, true))
+                // Session ID row with one-click copy button
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0()
+                                .child("会话 ID"),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_muted)
+                                        .font_features(theme.tabular_nums())
+                                        .truncate()
+                                        .child(
+                                            session_id_for_copy
+                                                .clone()
+                                                .unwrap_or_else(|| "未建立".to_string()),
+                                        ),
+                                )
+                                .when_some(session_id_for_copy, |row, sid| {
+                                    row.child(
+                                        div()
+                                            .id("btn-copy-session-id")
+                                            .h(px(20.))
+                                            .px(px(6.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_text_to_clipboard(
+                                                    "right-session-id".to_string(),
+                                                    sid.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::Copy.path())
+                                                    .size(px(10.))
+                                                    .text_color(theme.text_muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(theme.text_muted)
+                                                    .child("复制"),
+                                            ),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(ctx.native_session_id.clone(), |card, native_id| {
+                    card.child(info_kv_row(
+                        theme,
+                        if ctx.is_remote { "规范 URI" } else { "原生会话" },
+                        native_id,
+                        true,
+                    ))
+                })
+                .when_some(ctx.native_session_file.clone(), |card, file| {
+                    card.child(info_kv_row(theme, "会话文件", file, true))
+                })
+                .when_some(ctx.fork_summary.clone(), |card, fork| {
+                    card.child(info_kv_row(theme, "分叉来源", fork, false))
+                }),
         )
-        // Viewport / DPI & quick visual debug actions
+        // 3. Parent / Child session hierarchy (clickable navigation for local threads)
+        .child(render_session_hierarchy_card(theme, &ctx, cx))
+        // 4. Background tasks & subagents list with click-to-jump to transcript tool card
+        .child(render_session_background_section(
+            theme,
+            &ctx,
+            agy_background_expanded,
+            cx,
+        ))
+        // 5. P0 Red Line 8: zero fabricated per-session memory; link via cx.defer to SettingsSection::Monitor
         .child(
             div()
+                .id("btn-session-open-monitor")
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
                 .rounded(theme.r_shell)
                 .bg(theme.inset)
                 .border_1()
                 .border_color(theme.line)
-                .p(px(10.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings(Some(SettingsSection::Monitor), cx);
+                }))
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .gap(px(8.))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
+                        .gap(px(8.))
+                        .min_w(px(0.))
+                        .child(
+                            svg()
+                                .path(IconName::Activity.path())
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("查看系统监控 ↗"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                        .child("全局进程树与内存遥测已移至设置窗口"),
+                                ),
+                        ),
+                )
+                .child(
+                    svg()
+                        .path(IconName::ChevronRight.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_faint),
+                ),
+        )
+}
+
+fn render_session_hierarchy_card(
+    theme: &GpuiTheme,
+    ctx: &RightPanelSessionContext,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let has_links = ctx.parent_thread.is_some() || !ctx.child_threads.is_empty();
+    let mut child_rows = Vec::with_capacity(ctx.child_threads.len());
+    for (idx, child) in ctx.child_threads.iter().enumerate() {
+        child_rows.push(render_hierarchy_row(
+            theme,
+            SharedString::from(format!("session-child-link-{idx}")),
+            "子会话",
+            child.clone(),
+            cx,
+        ));
+    }
+
+    div()
+        .id("card-session-hierarchy")
+        .rounded(theme.r_shell)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("父子会话层级"),
+                )
+                .when(!ctx.child_threads.is_empty(), |hdr| {
+                    hdr.child(
+                        div()
+                            .px(px(6.))
+                            .h(px(18.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme.text_muted)
+                                    .font_features(theme.tabular_nums())
+                                    .child(format!("{} 个子会话", ctx.child_threads.len())),
+                            ),
+                    )
+                }),
+        )
+        .when(!has_links, |card| {
+            card.child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_faint)
+                    .child(if ctx.is_remote {
+                        "远端单会话视图（无本地父子委派关系）"
+                    } else {
+                        "独立会话（无关联父/子委派会话）"
+                    }),
+            )
+        })
+        .when_some(ctx.parent_thread.clone(), |card, parent| {
+            card.child(render_hierarchy_row(
+                theme,
+                SharedString::from("session-parent-link"),
+                "父会话",
+                parent,
+                cx,
+            ))
+        })
+        .children(child_rows)
+}
+
+fn render_hierarchy_row(
+    theme: &GpuiTheme,
+    id: SharedString,
+    role_tag: &'static str,
+    item: SessionLinkItem,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let tid = item.thread_id.clone();
+    let clickable = item.clickable;
+
+    div()
+        .id(id)
+        .w_full()
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .when(clickable, |row| {
+            row.cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_thread(tid.clone(), None, window, cx);
+                }))
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .px(px(5.))
+                        .h(px(16.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
                                 .text_color(theme.text_faint)
-                                .child("窗口与布局"),
+                                .child(role_tag),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(item.title),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(theme.text_muted)
+                        .child(format!("{} · {}", item.harness.label(), item.status_label)),
+                )
+                .when(clickable, |row| {
+                    row.child(
+                        svg()
+                            .path(IconName::ChevronRight.path())
+                            .size(px(11.))
+                            .text_color(theme.text_faint),
+                    )
+                }),
+        )
+}
+
+fn render_session_background_section(
+    theme: &GpuiTheme,
+    ctx: &RightPanelSessionContext,
+    agy_background_expanded: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    if let Some(ref bg) = ctx.agy_background {
+        return render_agy_background_card(theme, Some(bg), agy_background_expanded, cx)
+            .into_any_element();
+    }
+
+    let run_sig = theme.signal(SignalPriority::Running);
+    let running_count = ctx.running_tools.len();
+
+    div()
+        .id("card-session-background-tasks")
+        .rounded(theme.r_shell)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("后台任务"),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .h(px(18.))
+                        .rounded(theme.r_chip)
+                        .bg(if running_count > 0 {
+                            run_sig.bg
+                        } else {
+                            theme.inset
+                        })
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(if running_count > 0 {
+                                    run_sig.ink
+                                } else {
+                                    theme.text_faint
+                                })
+                                .font_features(theme.tabular_nums())
+                                .child(if running_count > 0 {
+                                    format!("{running_count} 项运行中")
+                                } else {
+                                    "空闲".to_string()
+                                }),
+                        ),
+                ),
+        )
+        .when(running_count == 0, |card| {
+            card.child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_faint)
+                    .child("当前会话无运行中的后台任务或子代理"),
+            )
+        })
+        .children(ctx.running_tools.iter().enumerate().map(|(idx, item)| {
+            let jump_id = item.tool_item_id.clone();
+            div()
+                .id(SharedString::from(format!("session-running-tool-{idx}")))
+                .cursor_pointer()
+                .rounded(theme.r_control)
+                .px(px(8.))
+                .py(px(6.))
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.jump_to_transcript_tool_item(jump_id.clone(), cx);
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::Terminal.path())
+                                .size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(run_sig.ink),
                         )
                         .child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
-                                .text_color(theme.text_faint)
-                                .font_features(theme.tabular_nums())
-                                .child(format!(
-                                    "{}×{} · {}% · 右栏 {} DIP",
-                                    viewport_width.round() as i32,
-                                    viewport_height.round() as i32,
-                                    dpi_pct,
-                                    metrics.right_panel_width.round() as i32
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme.text_faint)
-                        .child(format!("窗框策略：{chrome_label}")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .id("btn-info-toggle-theme")
-                                .flex_1()
-                                .h(px(30.))
-                                .rounded(theme.r_control)
-                                .bg(theme.panel)
-                                .border_1()
-                                .border_color(theme.line)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_theme(window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .text_color(theme.text)
-                                        .child(format!("切至{}主题", theme.mode.toggle().label())),
-                                ),
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .flex_shrink_0()
+                                .child(item.tool_name.clone()),
                         )
                         .child(
                             div()
-                                .id("btn-info-reset-width")
                                 .flex_1()
-                                .h(px(30.))
-                                .rounded(theme.r_control)
-                                .bg(theme.panel)
-                                .border_1()
-                                .border_color(theme.line)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.reset_right_panel_width(window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .text_color(theme.text)
-                                        .child("复位 420 DIP"),
-                                ),
+                                .min_w(px(0.))
+                                .text_size(px(11.))
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .child(item.summary.clone()),
                         ),
-                ),
-        )
+                )
+                .child(
+                    svg()
+                        .path(IconName::ChevronRight.path())
+                        .size(px(11.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_faint),
+                )
+        }))
+        .into_any_element()
 }
 
 fn render_changes_tab(
@@ -954,550 +1458,6 @@ fn render_changes_tab(
         }))
 }
 
-fn render_multi_host_summary_card(
-    theme: &GpuiTheme,
-    store: &WorkbenchStore,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let active_peers = store.paired_peers.iter().filter(|p| !p.revoked).count();
-    let total_peers = store.paired_peers.len();
-    let enabled_shared = store.shared_workspaces.iter().filter(|w| w.enabled).count();
-    let local_id = store
-        .local_host_identity
-        .as_ref()
-        .map(|id| id.host_id.clone())
-        .unwrap_or_else(|| "待初始化".to_string());
-
-    div()
-        .id("card-multi-host-summary")
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.line)
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            svg()
-                                .path(IconName::Globe.path())
-                                .size(px(13.))
-                                .text_color(theme.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child("多主机联动（Tailscale / mTLS）"),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .h(px(18.))
-                        .rounded(theme.r_chip)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
-                                .font_features(theme.tabular_nums())
-                                .child(format!("{active_peers}/{total_peers} 主机")),
-                        ),
-                ),
-        )
-        .child(info_kv_row(theme, "本机 ID", local_id, true))
-        .child(info_kv_row(
-            theme,
-            "共享白名单",
-            format!("{enabled_shared} 个本机工作区已开放"),
-            true,
-        ))
-        .child(
-            div()
-                .id("btn-right-panel-open-peer-manager")
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(theme.r_control)
-                .bg(theme.panel)
-                .border_1()
-                .border_color(theme.line)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_peer_manager_modal(window, cx);
-                }))
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child("管理配对码、远程主机与共享工作区"),
-                ),
-        )
-}
-
-fn render_background_host_mode_card(
-    theme: &GpuiTheme,
-    background_host_mode: bool,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let (status_dot, status_text_color, status_label) = if background_host_mode {
-        (theme.text_muted, theme.text, "托盘常驻中")
-    } else {
-        (theme.text_faint, theme.text_faint, "常规桌面")
-    };
-    let policy_summary = if background_host_mode {
-        "关闭主窗仅收进 Windows 系统托盘，保持核心运行时、持久 Watch 与控制面继续存活"
-    } else {
-        "关闭主窗立即执行 CoreHandle::shutdown() 并清空全部子进程树（0 残留）"
-    };
-    let quit_sig = theme.signal(SignalPriority::Error);
-
-    div()
-        .id("card-background-host-mode")
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(if background_host_mode {
-            theme.line_strong
-        } else {
-            theme.line
-        })
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            svg()
-                                .path(IconName::ShieldCheck.path())
-                                .size(px(13.))
-                                .text_color(if background_host_mode {
-                                    theme.text
-                                } else {
-                                    theme.text_faint
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child("关窗后台挂机 / 远程被控"),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(7.))
-                        .h(px(20.))
-                        .rounded(theme.r_chip)
-                        .bg(if background_host_mode {
-                            theme.active
-                        } else {
-                            theme.inset
-                        })
-                        .border_1()
-                        .border_color(if background_host_mode {
-                            theme.line_strong
-                        } else {
-                            theme.line
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .w(px(6.))
-                                .h(px(6.))
-                                .rounded_full()
-                                .bg(status_dot),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(status_text_color)
-                                .child(status_label),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(theme.typo.caption_size))
-                .text_color(theme.text_muted)
-                .child(policy_summary),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("btn-toggle-background-host-mode")
-                        .flex_1()
-                        .h(px(30.))
-                        .px(px(10.))
-                        .rounded(theme.r_control)
-                        .cursor_pointer()
-                        .bg(if background_host_mode {
-                            theme.active
-                        } else {
-                            theme.panel
-                        })
-                        .border_1()
-                        .border_color(if background_host_mode {
-                            theme.line_strong
-                        } else {
-                            theme.line
-                        })
-                        .hover(|s| s.bg(theme.hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_background_host_mode(cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(if background_host_mode {
-                                    "关闭后台被控模式"
-                                } else {
-                                    "开启后台被控模式"
-                                }),
-                        ),
-                )
-                .when(background_host_mode, |row| {
-                    row.child(
-                        div()
-                            .id("btn-explicit-quit-workbench")
-                            .h(px(30.))
-                            .px(px(10.))
-                            .rounded(theme.r_control)
-                            .cursor_pointer()
-                            .bg(theme.panel)
-                            .border_1()
-                            .border_color(quit_sig.border)
-                            .hover(|s| s.bg(theme.close_hover_bg()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.request_explicit_quit(cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.ui_sm_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(quit_sig.ink)
-                                    .child("彻底退出"),
-                            ),
-                    )
-                }),
-        )
-}
-
-fn render_idle_reclaim_card(
-    theme: &GpuiTheme,
-    target_harness: HarnessKind,
-    report: &ProcessReclaimReport,
-    active_harness_processes: usize,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let is_reclaiming = report.phase == ReclaimPhase::Reclaiming;
-    let harness_running = match target_harness {
-        HarnessKind::Pi | HarnessKind::Agy => {
-            report.process_running || report.alive_child_processes > 0
-        }
-        HarnessKind::Codex => report.process_running || active_harness_processes > 0,
-    };
-    let (status_sig, status_label) = match report.phase {
-        ReclaimPhase::Reclaiming => (theme.signal(SignalPriority::Running), "回收中"),
-        ReclaimPhase::Reclaimed => (
-            theme.signal(SignalPriority::Success),
-            if report.auto_triggered {
-                "已自动回收"
-            } else {
-                "已回收"
-            },
-        ),
-        ReclaimPhase::Blocked => (theme.signal(SignalPriority::Pending), "门禁拦截"),
-        ReclaimPhase::Failed => (theme.signal(SignalPriority::Error), "回收异常"),
-        ReclaimPhase::Idle => {
-            if harness_running {
-                (theme.signal(SignalPriority::Running), "运行中")
-            } else {
-                (theme.signal(SignalPriority::Idle), "未启动")
-            }
-        }
-    };
-    let pending_sig = theme.signal(SignalPriority::Pending);
-    let summary_text = if !report.message.trim().is_empty() {
-        report.message.clone()
-    } else if harness_running {
-        match target_harness {
-            HarnessKind::Pi => format!(
-                "Pi 托管 {} 个子进程 · 支持空闲自动回收门禁与手动触发",
-                report.alive_child_processes
-            ),
-            HarnessKind::Agy => format!(
-                "agy ACP 托管 {} 个子进程 · 后台任务与原生状态保活门禁已启用",
-                report.alive_child_processes
-            ),
-            HarnessKind::Codex => {
-                format!("当前托管 {active_harness_processes} 个子进程，可随时检验安全门禁并手动回收")
-            }
-        }
-    } else {
-        match target_harness {
-            HarnessKind::Pi => "零常驻 Pi 进程 · 空闲达阈值自动回收，发消息时冷续原会话".to_string(),
-            HarnessKind::Agy => {
-                "零常驻 agy 进程 · 全部后台结清且原生确认 IDLE 后自动回收，发消息经 session/load 冷续"
-                    .to_string()
-            }
-            HarnessKind::Codex => "零常驻子进程 · 首次发送任务时按需冷启或恢复".to_string(),
-        }
-    };
-    let visible_blockers = report.blockers.iter().take(4).collect::<Vec<_>>();
-    let hidden_blocker_count = report.blockers.len().saturating_sub(visible_blockers.len());
-
-    div()
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(if report.phase == ReclaimPhase::Blocked {
-            pending_sig.border
-        } else {
-            theme.line
-        })
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .w(px(7.))
-                                .h(px(7.))
-                                .rounded_full()
-                                .bg(status_sig.dot)
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(format!("空闲回收 · {}", target_harness.label())),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.))
-                                .h(px(18.))
-                                .rounded(theme.r_chip)
-                                .bg(status_sig.bg)
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(status_sig.ink)
-                                        .child(status_label),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("btn-reclaim-idle-process")
-                        .h(px(26.))
-                        .px(px(9.))
-                        .rounded(theme.r_control)
-                        .bg(if is_reclaiming {
-                            theme.inset
-                        } else {
-                            theme.panel
-                        })
-                        .border_1()
-                        .border_color(if is_reclaiming {
-                            theme.line
-                        } else {
-                            theme.line_strong
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .flex_shrink_0()
-                        .when(!is_reclaiming, |btn| {
-                            btn.cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.reclaim_idle_process(target_harness, cx);
-                                }))
-                        })
-                        .child(
-                            svg()
-                                .path(IconName::RotateCcw.path())
-                                .size(px(11.))
-                                .text_color(if is_reclaiming {
-                                    theme.text_ghost
-                                } else {
-                                    theme.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if is_reclaiming {
-                                    theme.text_ghost
-                                } else {
-                                    theme.text
-                                })
-                                .child(if is_reclaiming {
-                                    "回收中…"
-                                } else {
-                                    match target_harness {
-                                        HarnessKind::Pi => "手动回收 Pi",
-                                        HarnessKind::Agy => "手动回收 agy",
-                                        HarnessKind::Codex => "手动回收空闲进程",
-                                    }
-                                }),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(theme.typo.caption_size))
-                .text_color(theme.text_muted)
-                .font_features(theme.tabular_nums())
-                .child(summary_text),
-        )
-        .when(report.queued_prompts > 0, |card| {
-            card.child(
-                div()
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(theme.r_control)
-                    .bg(pending_sig.bg)
-                    .border_1()
-                    .border_color(pending_sig.border)
-                    .text_size(px(theme.typo.caption_size))
-                    .text_color(pending_sig.ink)
-                    .font_features(theme.tabular_nums())
-                    .child(format!(
-                        "回收期间已暂存 {} 条消息，旧进程归零后自动恢复并发送",
-                        report.queued_prompts
-                    )),
-            )
-        })
-        .when(!visible_blockers.is_empty(), |card| {
-            card.child(
-                div()
-                    .p(px(8.))
-                    .rounded(theme.r_control)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(pending_sig.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .children(visible_blockers.into_iter().map(|blocker| {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(
-                                svg()
-                                    .path(IconName::ShieldAlert.path())
-                                    .size(px(11.))
-                                    .flex_shrink_0()
-                                    .text_color(pending_sig.ink),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted)
-                                    .truncate()
-                                    .child(format!("{} · {}", blocker.thread_title, blocker.detail)),
-                            )
-                    }))
-                    .when(hidden_blocker_count > 0, |list| {
-                        list.child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(theme.text_faint)
-                                .font_features(theme.tabular_nums())
-                                .child(format!("另有 {hidden_blocker_count} 项拦截原因")),
-                        )
-                    }),
-            )
-        })
-        .when_some(report.last_resume_latency_ms, |card, ms| {
-            let label = match report.last_resumed_session_id.as_deref() {
-                Some(sid) if !sid.is_empty() => format!("{ms} ms ({sid})"),
-                _ => format!("{ms} ms"),
-            };
-            card.child(info_kv_row(theme, "最近冷续恢复", label, true))
-        })
-}
-
 fn render_agy_background_card(
     theme: &GpuiTheme,
     status: Option<&AgyBackgroundStatus>,
@@ -1530,7 +1490,8 @@ fn render_agy_background_card(
         "running" => "RUNNING（保活）",
         _ => "UNKNOWN（强制保活）",
     };
-    let toggle_icon = if expanded {
+    let show_items = detail_count > 0 || expanded;
+    let toggle_icon = if show_items {
         IconName::ChevronDown
     } else {
         IconName::ChevronRight
@@ -1586,7 +1547,7 @@ fn render_agy_background_card(
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .truncate()
-                                .child("agy 后台与保活门禁"),
+                                .child("后台任务与子代理"),
                         ),
                 )
                 .child(
@@ -1619,41 +1580,7 @@ fn render_agy_background_card(
             format!("{subagents} 个"),
             true,
         ))
-        .when(detail_count > 0 && !expanded, |card| {
-            card.child(
-                div()
-                    .id("btn-expand-agy-background-items")
-                    .cursor_pointer()
-                    .rounded(theme.r_control)
-                    .px(px(8.))
-                    .py(px(5.))
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_agy_background_card_expanded(cx);
-                    }))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.text)
-                            .font_features(theme.tabular_nums())
-                            .child(format!("查看 {detail_count} 项运行中详情并跳转工具卡")),
-                    )
-                    .child(
-                        svg()
-                            .path(IconName::ChevronRight.path())
-                            .size(px(11.))
-                            .text_color(theme.text_muted),
-                    ),
-            )
-        })
-        .when(expanded, |card| {
+        .when(show_items, |card| {
             card.child(
                 div()
                     .id("right-panel-agy-background-list")
@@ -1670,7 +1597,7 @@ fn render_agy_background_card(
                             div()
                                 .text_size(px(11.))
                                 .text_color(theme.text_faint)
-                                .child("当前无运行中的脱离后台任务或 agy 原生子代理"),
+                                .child("当前无运行中的脱离后台任务或原生子代理"),
                         )
                     })
                     .children(tasks.iter().enumerate().map(|(idx, task)| {
@@ -1892,18 +1819,6 @@ fn render_agy_background_card(
             native_label.to_string(),
             true,
         ))
-        .child(info_kv_row(
-            theme,
-            "保活门禁策略",
-            if keepalive {
-                "强制保活（禁止回收）".to_string()
-            } else if status.is_some() {
-                "已放行（空闲达阈值可回收）".to_string()
-            } else {
-                "按需冷启（零常驻进程）".to_string()
-            },
-            false,
-        ))
 }
 
 fn info_kv_row(
@@ -1940,57 +1855,157 @@ fn info_kv_row(
         )
 }
 
-fn metric_card(
-    theme: &GpuiTheme,
-    icon: IconName,
-    title: &'static str,
-    value: String,
-    subtitle: String,
-) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.line)
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .child(
-                    svg()
-                        .path(icon.path())
-                        .size(px(12.))
-                        .text_color(theme.text_faint),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .truncate()
-                        .child(title),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(19.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .font_features(theme.tabular_nums())
-                .child(value),
-        )
-        .child(
-            div()
-                .text_size(px(theme.typo.caption_size))
-                .text_color(theme.text_muted)
-                .truncate()
-                .child(subtitle),
-        )
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::model::{
+        AgyBackgroundSubagentItem, AgyBackgroundTaskItem, ActiveRemoteThreadState,
+        PendingInteractionRef, ThreadWorktreeInfo,
+    };
+    use workbench_core::peer::RemoteThreadSummary;
+
+    #[test]
+    fn v4_20_session_context_builds_local_hierarchy_worktree_and_background_without_memory_telemetry() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let parent_id = store.active_thread_id.clone().expect("active thread");
+        store.set_thread_worktree(
+            parent_id.clone(),
+            ThreadWorktreeInfo {
+                path: "D:/Projects/demo-wt".into(),
+                branch: "feat/right-panel-v4".into(),
+                base_ref: Some("main".into()),
+            },
+        );
+        let child_id = "thr-child-sub-1".to_string();
+        let mut child = store.active_thread().unwrap().clone();
+        child.id = child_id.clone();
+        child.title = "子代理：校验右栏布局".into();
+        child.parent_thread_id = Some(parent_id.clone());
+        store.threads.push(child);
+
+        store.apply_agy_background_status_updated(
+            parent_id.clone(),
+            AgyBackgroundStatus {
+                detached_task_count: 1,
+                running_subagent_count: 1,
+                wake_observing: true,
+                native_status: "running".into(),
+                keepalive_active: true,
+                summary: "后台监听中".into(),
+                tasks: vec![AgyBackgroundTaskItem {
+                    task_id: "bg-1".into(),
+                    tool_item_id: "tool-bg-1".into(),
+                    tool_name: "run_command".into(),
+                    summary: "cargo test".into(),
+                    status: "运行中".into(),
+                }],
+                subagents: vec![AgyBackgroundSubagentItem {
+                    subagent_id: "sub-1".into(),
+                    tool_item_id: "tool-sub-1".into(),
+                    description: "Audit right panel".into(),
+                    role: Some("Auditor".into()),
+                    status: "运行中".into(),
+                }],
+            },
+        );
+
+        let ctx = build_session_context(&store);
+        assert!(!ctx.is_remote);
+        assert_eq!(ctx.session_id.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(ctx.branch_label, "feat/right-panel-v4");
+        assert_eq!(ctx.branch_base_ref.as_deref(), Some("main"));
+        assert_eq!(ctx.child_threads.len(), 1);
+        assert_eq!(ctx.child_threads[0].thread_id, child_id);
+        assert!(ctx.child_threads[0].clickable);
+
+        // P0 Red Line 8: ensure no global/fake memory strings remain in right_panel/mod.rs UI.
+        let src = include_str!("mod.rs");
+        let ui_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(!ui_src.contains("app.exe 私有工作集"));
+        assert!(!ui_src.contains("Harness 进程树"));
+        assert!(!ui_src.contains("btn-reclaim-idle-process"));
+        assert!(!ui_src.contains("btn-toggle-background-host-mode"));
+        assert!(ui_src.contains("查看系统监控 ↗"));
+        assert!(ui_src.contains("SettingsSection::Monitor"));
+    }
+
+    #[test]
+    fn v4_21_remote_session_context_never_leaks_local_workspace_or_children() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let local_tid = store.active_thread_id.clone().expect("local thread");
+        store.set_thread_worktree(
+            local_tid.clone(),
+            ThreadWorktreeInfo {
+                path: "D:/LocalOnly/wt".into(),
+                branch: "local-secret-branch".into(),
+                base_ref: None,
+            },
+        );
+
+        // Attach a remote thread while local thread remains selected in `active_thread_id`.
+        store.active_remote_thread = Some(ActiveRemoteThreadState {
+            host_id: "host-remote-01".into(),
+            host_display_name: "Office-PC".into(),
+            shared_workspace_id: "sws-remote-repo".into(),
+            subscription_id: 42,
+            summary: RemoteThreadSummary {
+                host_id: "host-remote-01".into(),
+                shared_workspace_id: "sws-remote-repo".into(),
+                thread_id: "rthr-99".into(),
+                title: "远端构建任务".into(),
+                harness: HarnessKind::Pi,
+                state: ThreadRunState::Running {
+                    action_summary: "运行中".into(),
+                },
+                updated_label: "刚刚".into(),
+                updated_at_ms: 1000,
+                total_transcript_items: 0,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+                pending_interaction_count: 0,
+            },
+            items_by_seq: Default::default(),
+            thread: ThreadSummary {
+                id: "rthr-99".into(),
+                workspace_id: "sws-remote-repo".into(),
+                title: "远端构建任务".into(),
+                harness: HarnessKind::Pi,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
+                state: ThreadRunState::Running {
+                    action_summary: "运行中".into(),
+                },
+                updated_label: "刚刚".into(),
+                updated_at_ms: 1000,
+                turn_metrics: Default::default(),
+                pending_interactions: Vec::<PendingInteractionRef>::new(),
+                transcript: Vec::new(),
+                archived_history_pages: Vec::new(),
+                total_transcript_items: 0,
+                earliest_loaded_seq: None,
+                has_older_history: false,
+                transcript_loaded: true,
+                turn_changes: Vec::new(),
+                has_unread_changes: false,
+                parent_thread_id: None,
+                delegation_request_id: None,
+                delegation_phase: None,
+            },
+            resync_notice: None,
+        });
+
+        let ctx = build_session_context(&store);
+        assert!(ctx.is_remote);
+        assert_eq!(ctx.harness, HarnessKind::Pi);
+        assert_eq!(ctx.project_label, "sws-remote-repo");
+        assert_eq!(ctx.project_subpath, None);
+        assert_eq!(ctx.branch_label, "远端工作区");
+        assert_eq!(ctx.session_id.as_deref(), Some("rthr-99"));
+        assert!(ctx.host_label.contains("Office-PC"));
+        assert!(ctx.child_threads.is_empty());
+        assert!(ctx.agy_background.is_none());
+        assert_ne!(ctx.branch_label, "local-secret-branch");
+    }
 }

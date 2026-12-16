@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use gpui::{Context, Window};
 use gpui_base::TextSelection;
+use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{
     DEFAULT_MAX_FILE_PREVIEW_BYTES, FileBrowseError, format_file_mention_token,
     list_workspace_dir_children, read_artifact_markdown_preview, read_workspace_file_preview,
@@ -29,10 +30,30 @@ impl WorkbenchShell {
         RightPanelFilesState::eligible_local_root(is_remote, ws_path)
     }
 
+    /// Applies the smart default right-panel tab (`Changes` > local `Files` / remote `Session`)
+    /// whenever the user has not manually pinned a tab (`V4-21`).
+    pub(super) fn sync_smart_default_right_panel_tab(&mut self) {
+        let active_thread = self.store.active_display_thread();
+        let has_active_thread = active_thread.is_some();
+        let has_confirmed_changes =
+            active_thread.is_some_and(|t| !t.confirmed_file_changes().is_empty());
+        let is_remote = self.store.active_remote_thread().is_some();
+        let next_tab = self.layout.apply_smart_default_right_panel_tab(
+            has_confirmed_changes,
+            is_remote,
+            has_active_thread,
+        );
+        if self.right_panel_tab != next_tab {
+            self.right_panel_tab = next_tab;
+            self.tab_anim = None;
+        }
+    }
+
     /// Synchronizes right-panel file tree & preview caches against the current local workspace /
     /// remote-session state. Releases cached `Entity<TextViewState>` whenever switching workspace
     /// or entering a remote session (`V3-17`).
     pub(super) fn sync_right_files_workspace_state(&mut self, cx: &mut Context<Self>) {
+        self.sync_smart_default_right_panel_tab();
         let next_root = self.eligible_local_files_root();
         let prev_root = self.right_files.workspace_root.clone();
         if prev_root != next_root {
@@ -145,6 +166,7 @@ impl WorkbenchShell {
         self.right_files.dir_tasks.insert(dir_rel, task);
     }
 
+    #[allow(dead_code)]
     pub fn toggle_right_files_tree_collapsed(&mut self, cx: &mut Context<Self>) {
         self.right_files.tree_collapsed_for_preview = !self.right_files.tree_collapsed_for_preview;
         cx.notify();
@@ -226,6 +248,7 @@ impl WorkbenchShell {
         self.layout.ensure_right_panel_visible(vw);
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
         self.right_panel_tab = RightPanelViewTab::Files;
+        self.layout.set_right_panel_tab(RightPanelTab::Files);
         self.tab_anim = None;
         if self.store.active_remote_thread.is_some() {
             self.right_files.reset_for_workspace_or_remote(None, cx);

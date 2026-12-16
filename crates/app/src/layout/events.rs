@@ -8,6 +8,11 @@ use crate::sidebar::PeerModalFeedback;
 
 use super::{WorkbenchShell, extract_remote_error_host_id};
 
+// Preserve zero-warning compilation without modifying `layout/mod.rs` (owned by parallel WO-070)
+// after migrating the tray-quit card out of `right_panel/mod.rs`.
+const _: fn(&mut WorkbenchShell, &mut Context<WorkbenchShell>) =
+    WorkbenchShell::request_explicit_quit;
+
 impl WorkbenchShell {
     pub(super) fn apply_sequenced_event_batch(
         &mut self,
@@ -130,9 +135,11 @@ impl WorkbenchShell {
                 self.mention_pinned_loaded_key = None;
                 self.reset_transcript_for_thread_switch(None, window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
-                self.clear_active_unread_changes_if_viewing(Some(f32::from(
-                    window.viewport_size().width,
-                )));
+                if window.is_window_active() && self.store.active_remote_thread.is_none() {
+                    self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                        window.viewport_size().width,
+                    )));
+                }
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -150,9 +157,11 @@ impl WorkbenchShell {
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 let _ = self.reveal_active_search_jump_target(cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
-                self.clear_active_unread_changes_if_viewing(Some(f32::from(
-                    window.viewport_size().width,
-                )));
+                if window.is_window_active() && self.store.active_remote_thread.is_none() {
+                    self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                        window.viewport_size().width,
+                    )));
+                }
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -363,12 +372,39 @@ impl WorkbenchShell {
             }
             CoreEvent::TurnChangesUpdated { thread_id, changes } => {
                 let vw = f32::from(window.viewport_size().width);
-                let viewing_changes = self.is_viewing_changes_tab(Some(vw));
-                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                let is_remote_display = self.store.active_remote_thread.is_some();
+                let is_active = !is_remote_display
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                let right_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
+                let viewing_changes = is_active
+                    && workbench_core::layout::should_auto_mark_changes_read(
+                        window.is_window_active(),
+                        right_visible,
+                        self.right_panel_tab,
+                        is_remote_display,
+                    );
                 self.store
                     .apply_turn_changes_updated(&thread_id, changes, viewing_changes);
                 if is_active && viewing_changes {
                     self.dispatch_core_command(UiCommand::MarkChangesRead { thread_id });
+                }
+                // Never steal an open right-panel tab when new changes arrive; only update the
+                // initial collapsed default if the panel is hidden and unpinned.
+                if is_active
+                    && !right_visible
+                    && !self.layout.right_panel_tab_user_selected
+                    && self
+                        .store
+                        .active_display_thread()
+                        .is_some_and(|t| !t.confirmed_file_changes().is_empty())
+                {
+                    let next = self
+                        .layout
+                        .apply_smart_default_right_panel_tab(true, false, true);
+                    if self.right_panel_tab != next {
+                        self.right_panel_tab = next;
+                        self.tab_anim = None;
+                    }
                 }
                 true
             }

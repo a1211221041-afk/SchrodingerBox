@@ -5,13 +5,15 @@ use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
 use workbench_core::command::UiCommand;
+use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, InteractionResolution,
-    PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush, ThreadRunState, TranscriptItem,
-    WorkbenchStore, find_highlight_spans, parse_file_preview_annotation_target,
-    resolve_assistant_annotation_context, split_search_terms,
+    PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush, ThreadRunState, ToolPayload,
+    ToolStatus, TranscriptItem, WorkbenchStore, find_highlight_spans,
+    parse_file_preview_annotation_target, resolve_assistant_annotation_context, split_search_terms,
 };
 use workbench_core::peer::RemoteInteractionAction;
+use workbench_core::theme::ToolCategory;
 
 pub(crate) fn resolve_transcript_tool_item_index(
     store: &WorkbenchStore,
@@ -813,33 +815,96 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    /// Expands the right inspector panel and jumps directly to the "改动" tab, optionally ensuring
+    /// the given diff file paths are expanded (`V4-21`).
+    pub fn open_right_panel_changes(
+        &mut self,
+        focus_diff_paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let vw = self.last_viewport_width;
+        self.layout.ensure_right_panel_visible(vw);
+        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
+        if self.right_panel_tab != RightPanelTab::Changes {
+            self.right_panel_tab = RightPanelTab::Changes;
+            self.tab_anim = None;
+        }
+        self.layout.set_right_panel_tab(RightPanelTab::Changes);
+        for path in focus_diff_paths {
+            self.collapsed_diff_files.remove(path);
+        }
+        cx.notify();
+    }
+
+    /// Expands the right inspector panel and jumps directly to the "会话" tab with the background
+    /// task section expanded (`V4-21`).
+    pub fn open_right_panel_session_background(&mut self, cx: &mut Context<Self>) {
+        let vw = self.last_viewport_width;
+        self.layout.ensure_right_panel_visible(vw);
+        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
+        if self.right_panel_tab != RightPanelTab::Session {
+            self.right_panel_tab = RightPanelTab::Session;
+            self.tab_anim = None;
+        }
+        self.layout.set_right_panel_tab(RightPanelTab::Session);
+        self.agy_background_card_expanded = true;
+        cx.notify();
+    }
+
     pub fn toggle_tool_call(&mut self, thread_id: String, tool_id: String, cx: &mut Context<Self>) {
         if let Some(row_idx) = self.store.toggle_tool_call(&thread_id, &tool_id) {
-            let expanded = self
+            let expanded_tool = self
                 .store
                 .threads
                 .iter()
                 .find(|t| t.id == thread_id)
                 .and_then(|t| t.transcript.get(row_idx))
-                .is_some_and(|item| matches!(item, TranscriptItem::ToolCall(rec) if rec.expanded));
-            if expanded
-                && self.core_handle.is_some()
-                && self.store.has_unloaded_payload_blob(&tool_id)
-            {
-                self.dispatch_core_command(UiCommand::LoadPayloadChunk {
-                    thread_id: thread_id.clone(),
-                    item_id: tool_id,
-                    range: PayloadSliceRange::Bytes {
-                        offset: 0,
-                        limit: INITIAL_PAYLOAD_CHUNK_BYTES,
-                    },
+                .and_then(|item| match item {
+                    TranscriptItem::ToolCall(rec) if rec.expanded => Some(rec.clone()),
+                    _ => None,
                 });
+            let is_active_display = self.store.active_remote_thread.is_none()
+                && self
+                    .store
+                    .active_display_thread()
+                    .is_some_and(|t| t.id == thread_id);
+            if let Some(ref rec) = expanded_tool {
+                if self.core_handle.is_some() && self.store.has_unloaded_payload_blob(&tool_id) {
+                    self.dispatch_core_command(UiCommand::LoadPayloadChunk {
+                        thread_id: thread_id.clone(),
+                        item_id: tool_id.clone(),
+                        range: PayloadSliceRange::Bytes {
+                            offset: 0,
+                            limit: INITIAL_PAYLOAD_CHUNK_BYTES,
+                        },
+                    });
+                }
+                if is_active_display {
+                    let is_background_tool = self
+                        .store
+                        .agy_background_status_for(&thread_id)
+                        .is_some_and(|bg| {
+                            bg.tasks.iter().any(|t| t.tool_item_id == tool_id)
+                                || bg.subagents.iter().any(|s| s.tool_item_id == tool_id)
+                        })
+                        || (rec.category == ToolCategory::Agent
+                            && rec.status == ToolStatus::Running);
+                    if is_background_tool {
+                        self.open_right_panel_session_background(cx);
+                    } else if let ToolPayload::Diff { files } = &rec.payload
+                        && rec.status == ToolStatus::Succeeded
+                        && files.iter().any(|f| f.confirmed)
+                    {
+                        let paths: Vec<String> = files
+                            .iter()
+                            .filter(|f| f.confirmed)
+                            .map(|f| f.path.clone())
+                            .collect();
+                        self.open_right_panel_changes(&paths, cx);
+                    }
+                }
             }
-            if self
-                .store
-                .active_display_thread()
-                .is_some_and(|t| t.id == thread_id)
-            {
+            if is_active_display {
                 self.transcript.remeasure_item(row_idx);
             }
             cx.notify();

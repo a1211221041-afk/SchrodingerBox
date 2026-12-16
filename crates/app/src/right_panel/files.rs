@@ -402,7 +402,8 @@ pub struct FilesTabRenderProps<'a> {
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
-/// Renders the right-panel "文件" tab (remote guard, lazy directory tree, and read-only preview).
+/// Renders the right-panel "文件" tab using single-column drill-down (`文件树 → 预览 → 返回`),
+/// strict remote-session blocking, lazy single-level directory loading, and read-only preview.
 pub fn render_files_tab(
     theme: &GpuiTheme,
     props: FilesTabRenderProps<'_>,
@@ -419,7 +420,19 @@ pub fn render_files_tab(
     let has_preview_area = props.files.preview.is_some()
         || props.files.preview_loading_path.is_some()
         || props.files.preview_error.is_some();
-    let tree_collapsed = has_preview_area && props.files.tree_collapsed_for_preview;
+
+    if has_preview_area {
+        return div()
+            .id("right-panel-files-tab")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(render_file_preview_pane(theme, props.files, cx))
+            .into_any_element();
+    }
+
     let is_root_loading = props.files.loading_dirs.contains("");
     let root_entries_empty = props
         .files
@@ -504,294 +517,250 @@ pub fn render_files_tab(
                 )
                 .child(
                     div()
+                        .id("btn-files-refresh-tree")
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .gap(px(4.))
+                        .justify_center()
                         .flex_shrink_0()
-                        .when(has_preview_area, |row| {
-                            row.child(
-                                div()
-                                    .id("btn-files-toggle-tree")
-                                    .h(px(22.))
-                                    .px(px(7.))
-                                    .rounded(theme.r_control)
-                                    .bg(theme.panel)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .flex()
-                                    .items_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_right_files_tree_collapsed(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .text_color(theme.text_muted)
-                                            .child(if tree_collapsed {
-                                                "展开目录树"
-                                            } else {
-                                                "收起目录树"
-                                            }),
-                                    ),
-                            )
-                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_right_panel_files_tree(cx);
+                        }))
                         .child(
-                            div()
-                                .id("btn-files-refresh-tree")
-                                .w(px(22.))
-                                .h(px(22.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_right_panel_files_tree(cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::RotateCcw.path())
-                                        .size(px(11.))
-                                        .text_color(theme.text_faint),
-                                ),
+                            svg()
+                                .path(IconName::RotateCcw.path())
+                                .size(px(11.))
+                                .text_color(theme.text_faint),
                         ),
                 ),
         )
-        // Lazy single-level file tree section (hidden when collapsed to focus long Markdown preview)
-        .when(!tree_collapsed, |col| {
-            col.child(
-                div()
-                    .id("right-files-tree-box")
-                    .w_full()
-                    .when(has_preview_area, |el| el.h(px(220.)).flex_shrink_0())
-                    .when(!has_preview_area, |el| el.flex_1().min_h(px(160.)))
-                    .rounded(theme.r_shell)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(if let Some(ref err) = props.files.root_error {
-                        div()
-                            .p(px(12.))
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.signal(SignalPriority::Error).ink)
-                            .child(err.clone())
-                            .into_any_element()
-                    } else if is_root_loading && !props.files.loaded_dirs.contains_key("") {
-                        div()
-                            .p(px(14.))
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_muted)
-                            .child(format!("正在按需读取目录：{ws_path}"))
-                            .into_any_element()
-                    } else if root_entries_empty {
-                        div()
-                            .p(px(14.))
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_muted)
-                            .child("当前工作区目录为空（或仅含已跳过的构建/版本目录）")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .w_full()
-                            .p(px(4.))
-                            .child(
-                                tree(&props.files.tree_state, move |ix, entry, selected, _, _| {
-                                    let id_str = entry.item().id.to_string();
-                                    let is_placeholder =
-                                        RightPanelFilesState::is_placeholder_id(&id_str);
-                                    let is_folder = entry.is_folder();
-                                    let is_expanded = entry.is_expanded();
-                                    let is_active_file = !is_folder
-                                        && !is_placeholder
-                                        && selected_path.as_deref() == Some(id_str.as_str());
-                                    let indent = px((entry.depth() as f32) * 14.0 + 6.0);
-                                    let row_shell = tree_shell.clone();
-                                    let click_path = id_str.clone();
-                                    let icon = if is_folder {
-                                        IconName::Folder
-                                    } else {
-                                        IconName::FileText
-                                    };
-                                    let icon_color = if is_placeholder {
-                                        tree_theme.text_ghost
-                                    } else {
-                                        tree_theme.text_muted
-                                    };
-                                    let label_color = if is_placeholder {
-                                        tree_theme.text_faint
-                                    } else if is_active_file || selected {
-                                        tree_theme.text
-                                    } else {
-                                        tree_theme.text_muted
-                                    };
+        // Lazy single-level file tree section (full height in single-column tree stage)
+        .child(
+            div()
+                .id("right-files-tree-box")
+                .w_full()
+                .flex_1()
+                .min_h(px(160.))
+                .rounded(theme.r_shell)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(if let Some(ref err) = props.files.root_error {
+                    div()
+                        .p(px(12.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.signal(SignalPriority::Error).ink)
+                        .child(err.clone())
+                        .into_any_element()
+                } else if is_root_loading && !props.files.loaded_dirs.contains_key("") {
+                    div()
+                        .p(px(14.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child(format!("正在按需读取目录：{ws_path}"))
+                        .into_any_element()
+                } else if root_entries_empty {
+                    div()
+                        .p(px(14.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("当前工作区目录为空（或仅含已跳过的构建/版本目录）")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .p(px(4.))
+                        .child(
+                            tree(&props.files.tree_state, move |ix, entry, selected, _, _| {
+                                let id_str = entry.item().id.to_string();
+                                let is_placeholder =
+                                    RightPanelFilesState::is_placeholder_id(&id_str);
+                                let is_folder = entry.is_folder();
+                                let is_expanded = entry.is_expanded();
+                                let is_active_file = !is_folder
+                                    && !is_placeholder
+                                    && selected_path.as_deref() == Some(id_str.as_str());
+                                let indent = px((entry.depth() as f32) * 14.0 + 6.0);
+                                let row_shell = tree_shell.clone();
+                                let click_path = id_str.clone();
+                                let icon = if is_folder {
+                                    IconName::Folder
+                                } else {
+                                    IconName::FileText
+                                };
+                                let icon_color = if is_placeholder {
+                                    tree_theme.text_ghost
+                                } else {
+                                    tree_theme.text_muted
+                                };
+                                let label_color = if is_placeholder {
+                                    tree_theme.text_faint
+                                } else if is_active_file || selected {
+                                    tree_theme.text
+                                } else {
+                                    tree_theme.text_muted
+                                };
 
-                                    ListItem::new(ix)
-                                        .h(px(26.))
-                                        .px(px(6.))
-                                        .pl(indent)
-                                        .rounded(tree_theme.r_control)
-                                        .when(is_active_file, |item| {
-                                            item.bg(tree_theme.active)
+                                ListItem::new(ix)
+                                    .h(px(26.))
+                                    .px(px(6.))
+                                    .pl(indent)
+                                    .rounded(tree_theme.r_control)
+                                    .when(is_active_file, |item| item.bg(tree_theme.active))
+                                    .when(!is_folder && !is_placeholder, |item| {
+                                        item.cursor_pointer().on_click(move |_, _, cx| {
+                                            let _ = row_shell.update(cx, |this, cx| {
+                                                this.open_workspace_file_preview(
+                                                    click_path.clone(),
+                                                    cx,
+                                                );
+                                            });
                                         })
-                                        .when(!is_folder && !is_placeholder, |item| {
-                                            item.cursor_pointer().on_click(move |_, _, cx| {
-                                                let _ = row_shell.update(cx, |this, cx| {
-                                                    this.open_workspace_file_preview(
-                                                        click_path.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            })
-                                        })
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(5.))
-                                                .overflow_hidden()
-                                                .when(is_folder, |row| {
-                                                    row.child(
-                                                        svg()
-                                                            .path(if is_expanded {
-                                                                IconName::ChevronDown.path()
-                                                            } else {
-                                                                IconName::ChevronRight.path()
-                                                            })
-                                                            .size(px(11.))
-                                                            .flex_shrink_0()
-                                                            .text_color(tree_theme.text_faint),
-                                                    )
-                                                })
-                                                .when(!is_folder && !is_placeholder, |row| {
-                                                    row.child(div().w(px(11.)).flex_shrink_0())
-                                                })
-                                                .when(!is_placeholder, |row| {
-                                                    row.child(
-                                                        svg()
-                                                            .path(icon.path())
-                                                            .size(px(12.))
-                                                            .flex_shrink_0()
-                                                            .text_color(icon_color),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .text_size(px(tree_theme.typo.caption_size))
-                                                        .font_weight(if is_active_file {
-                                                            gpui::FontWeight::SEMIBOLD
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .overflow_hidden()
+                                            .when(is_folder, |row| {
+                                                row.child(
+                                                    svg()
+                                                        .path(if is_expanded {
+                                                            IconName::ChevronDown.path()
                                                         } else {
-                                                            gpui::FontWeight::NORMAL
+                                                            IconName::ChevronRight.path()
                                                         })
-                                                        .text_color(label_color)
-                                                        .truncate()
-                                                        .child(entry.item().label.clone()),
-                                                ),
-                                        )
-                                })
-                                .context_menu(move |_ix, entry, menu, _window, _cx| {
-                                    let rel_path = entry.item().id.to_string();
-                                    if RightPanelFilesState::is_placeholder_id(&rel_path) {
-                                        return menu;
-                                    }
-                                    let is_folder = entry.is_folder();
-                                    let mention_shell = menu_shell.clone();
-                                    let mention_path = rel_path.clone();
-                                    let mention_label = if is_folder {
-                                        "@ 引用目录路径到输入坞"
-                                    } else {
-                                        "@ 引用路径到输入坞"
-                                    };
-                                    let menu = menu.item(
-                                        PopupMenuItem::new(mention_label).on_click(
-                                            move |_, window, cx| {
-                                                let _ = mention_shell.update(cx, |this, cx| {
-                                                    this.insert_file_path_mention_to_composer(
-                                                        mention_path.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ),
-                                    );
-                                    if !is_folder {
-                                        let preview_shell = menu_shell.clone();
-                                        let preview_path = rel_path;
-                                        menu.item(PopupMenuItem::new("只读预览").on_click(
-                                            move |_, _, cx| {
-                                                let _ = preview_shell.update(cx, |this, cx| {
-                                                    this.open_workspace_file_preview(
-                                                        preview_path.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ))
-                                    } else {
-                                        menu
-                                    }
-                                }),
-                            )
-                            .into_any_element()
-                    })
-                    // Footer hint: skipped noisy directories & right-click tip
-                    .child(
-                        div()
-                            .px(px(9.))
-                            .py(px(4.))
-                            .border_t_1()
-                            .border_color(theme.line)
-                            .bg(theme.raised.opacity(0.65))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .flex_shrink_0()
-                            .child(
+                                                        .size(px(11.))
+                                                        .flex_shrink_0()
+                                                        .text_color(tree_theme.text_faint),
+                                                )
+                                            })
+                                            .when(!is_folder && !is_placeholder, |row| {
+                                                row.child(div().w(px(11.)).flex_shrink_0())
+                                            })
+                                            .when(!is_placeholder, |row| {
+                                                row.child(
+                                                    svg()
+                                                        .path(icon.path())
+                                                        .size(px(12.))
+                                                        .flex_shrink_0()
+                                                        .text_color(icon_color),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_size(px(tree_theme.typo.caption_size))
+                                                    .font_weight(if is_active_file {
+                                                        gpui::FontWeight::SEMIBOLD
+                                                    } else {
+                                                        gpui::FontWeight::NORMAL
+                                                    })
+                                                    .text_color(label_color)
+                                                    .truncate()
+                                                    .child(entry.item().label.clone()),
+                                            ),
+                                    )
+                            })
+                            .context_menu(move |_ix, entry, menu, _window, _cx| {
+                                let rel_path = entry.item().id.to_string();
+                                if RightPanelFilesState::is_placeholder_id(&rel_path) {
+                                    return menu;
+                                }
+                                let is_folder = entry.is_folder();
+                                let mention_shell = menu_shell.clone();
+                                let mention_path = rel_path.clone();
+                                let mention_label = if is_folder {
+                                    "@ 引用目录路径到输入坞"
+                                } else {
+                                    "@ 引用路径到输入坞"
+                                };
+                                let menu = menu.item(
+                                    PopupMenuItem::new(mention_label).on_click(
+                                        move |_, window, cx| {
+                                            let _ = mention_shell.update(cx, |this, cx| {
+                                                this.insert_file_path_mention_to_composer(
+                                                    mention_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                );
+                                if !is_folder {
+                                    let preview_shell = menu_shell.clone();
+                                    let preview_path = rel_path;
+                                    menu.item(PopupMenuItem::new("只读预览").on_click(
+                                        move |_, _, cx| {
+                                            let _ = preview_shell.update(cx, |this, cx| {
+                                                this.open_workspace_file_preview(
+                                                    preview_path.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                } else {
+                                    menu
+                                }
+                            }),
+                        )
+                        .into_any_element()
+                })
+                // Footer hint: skipped noisy directories & right-click tip
+                .child(
+                    div()
+                        .px(px(9.))
+                        .py(px(4.))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .bg(theme.raised.opacity(0.65))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child("点击预览 · 右键 @ 引用路径"),
+                        )
+                        .when(skipped_ignored > 0 || root_truncated, |row| {
+                            let mut notes = Vec::new();
+                            if skipped_ignored > 0 {
+                                notes.push(format!("已跳过 {skipped_ignored} 个噪音目录"));
+                            }
+                            if root_truncated {
+                                notes.push("已截断超长目录".to_string());
+                            }
+                            row.child(
                                 div()
                                     .text_size(px(10.))
                                     .text_color(theme.text_faint)
-                                    .truncate()
-                                    .child("点击预览 · 右键 @ 引用路径"),
+                                    .font_features(theme.tabular_nums())
+                                    .flex_shrink_0()
+                                    .child(notes.join(" · ")),
                             )
-                            .when(skipped_ignored > 0 || root_truncated, |row| {
-                                let mut notes = Vec::new();
-                                if skipped_ignored > 0 {
-                                    notes.push(format!("已跳过 {skipped_ignored} 个噪音目录"));
-                                }
-                                if root_truncated {
-                                    notes.push("已截断超长目录".to_string());
-                                }
-                                row.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(theme.text_faint)
-                                        .font_features(theme.tabular_nums())
-                                        .flex_shrink_0()
-                                        .child(notes.join(" · ")),
-                                )
-                            }),
-                    ),
-            )
-        })
-        // Read-only single-file / Markdown Artifact preview pane
-        .when(has_preview_area, |col| {
-            col.child(render_file_preview_pane(theme, props.files, cx))
-        })
+                        }),
+                ),
+        )
         .into_any_element()
 }
 
@@ -831,7 +800,7 @@ fn render_file_preview_pane(
         .overflow_hidden()
         .flex()
         .flex_col()
-        // Preview header bar
+        // Preview header bar (`← 返回` single-column navigation + path + @ mention)
         .child(
             div()
                 .px(px(10.))
@@ -845,6 +814,33 @@ fn render_file_preview_pane(
                 .justify_between()
                 .gap(px(6.))
                 .flex_shrink_0()
+                .child(
+                    div()
+                        .id("btn-close-file-preview")
+                        .h(px(24.))
+                        .px(px(7.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_right_file_preview(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child("← 返回"),
+                        ),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -914,11 +910,11 @@ fn render_file_preview_pane(
                         .items_center()
                         .gap(px(4.))
                         .flex_shrink_0()
-                        .when_some(can_mention_rel, |row, rel| {
+                        .when_some(can_mention_rel.clone(), |row, rel| {
                             row.child(
                                 div()
                                     .id("btn-preview-mention-path")
-                                    .h(px(22.))
+                                    .h(px(24.))
                                     .px(px(7.))
                                     .rounded(theme.r_control)
                                     .bg(theme.panel)
@@ -944,27 +940,29 @@ fn render_file_preview_pane(
                                     ),
                             )
                         })
-                        .child(
-                            div()
-                                .id("btn-close-file-preview")
-                                .w(px(22.))
-                                .h(px(22.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_right_file_preview(window, cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::X.path())
-                                        .size(px(12.))
-                                        .text_color(theme.text_faint),
-                                ),
-                        ),
+                        .when_some(can_mention_rel, |row, rel| {
+                            row.child(
+                                div()
+                                    .id("btn-files-refresh-preview")
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_workspace_file_preview(rel.clone(), cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::RotateCcw.path())
+                                            .size(px(11.))
+                                            .text_color(theme.text_faint),
+                                    ),
+                            )
+                        }),
                 ),
         )
         // Truncation banner when file exceeds safe 512 KiB preview limit
@@ -1297,17 +1295,18 @@ mod tests {
         assert!(RightPanelFilesState::is_placeholder_id("__wb_empty__:docs"));
         assert!(!RightPanelFilesState::is_placeholder_id("src/main.rs"));
 
-        // 3. Three right-panel tabs (`Info` / `Changes` / `Files`) map cleanly without changing width.
-        assert_eq!(RightPanelViewTab::Info.index(), 0);
-        assert_eq!(RightPanelViewTab::Changes.index(), 1);
-        assert_eq!(RightPanelViewTab::Files.index(), 2);
+        // 3. Three right-panel tabs (`Changes` / `Files` / `Session`) map cleanly without changing width.
+        assert_eq!(RightPanelViewTab::Changes.index(), 0);
+        assert_eq!(RightPanelViewTab::Files.index(), 1);
+        assert_eq!(RightPanelViewTab::Session.index(), 2);
+        assert_eq!(RightPanelViewTab::Changes.label(), "改动");
         assert_eq!(RightPanelViewTab::Files.label(), "文件");
+        assert_eq!(RightPanelViewTab::Session.label(), "会话");
 
         let mut layout = LayoutState::new(WindowChromeMode::Custom);
         layout.set_right_panel_width(360.0, 1440.0);
-        let m_info = layout.metrics(1440.0, 860.0);
-        assert_eq!(m_info.right_panel_width, 360.0);
-        // 3 tabs * 66 + 2 * 2 + 2 * 3 = 208 DIP fits cleanly alongside 100 DIP window controls inside 360 DIP.
-        assert!(m_info.right_panel_width >= 360.0);
+        let m_session = layout.metrics(1440.0, 860.0);
+        assert_eq!(m_session.right_panel_width, 360.0);
+        assert!(m_session.right_panel_width >= 360.0);
     }
 }
