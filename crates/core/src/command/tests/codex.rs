@@ -4412,3 +4412,201 @@ fn v3_04_codex_runtime_enforces_strict_model_and_effort_and_propagates_delegate_
 
     handle.shutdown();
 }
+
+#[test]
+fn wo061_codex_command_approval_rejects_git_worktree_add_on_forbid_directory() {
+    use crate::model::WorktreePolicy;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo061-codex-wt-block-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let parent_ws = dir.join("Everything");
+    let child_ws = parent_ws.join("codeg-src");
+    std::fs::create_dir_all(&child_ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+    let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+    let saw_declined = Arc::new(AtomicBool::new(false));
+    let saw_declined_srv = Arc::clone(&saw_declined);
+    let child_ws_srv = child_ws.clone();
+
+    let srv = std::thread::spawn(move || {
+        let mut br = BufReader::new(c2s_read);
+        let mut line = String::new();
+        let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+            let s = format!("{val}\n");
+            let _ = w.write_all(s.as_bytes());
+            let _ = w.flush();
+        };
+        while br.read_line(&mut line).unwrap_or(0) > 0 {
+            let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let id = msg.get("id").cloned();
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            match method {
+                "initialize" => send(
+                    &mut s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "serverInfo": { "name": "codex-mock", "version": "0.177.0" } }
+                    }),
+                ),
+                "thread/start" => send(
+                    &mut s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "thread": { "id": "codex-wt-1" } }
+                    }),
+                ),
+                "turn/start" => {
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "turn": { "id": "turn-wt-1" } }
+                        }),
+                    );
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/started",
+                            "params": { "threadId": "codex-wt-1", "turn": { "id": "turn-wt-1" } }
+                        }),
+                    );
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 701,
+                            "method": "item/commandExecution/requestApproval",
+                            "params": {
+                                "threadId": "codex-wt-1",
+                                "turnId": "turn-wt-1",
+                                "itemId": "cmd-wt-1",
+                                "command": format!("git -C \"{}\" worktree add -b test ../test-wt", child_ws_srv.display()),
+                                "cwd": child_ws_srv.to_string_lossy(),
+                            }
+                        }),
+                    );
+                    let mut reply_line = String::new();
+                    if br.read_line(&mut reply_line).unwrap_or(0) > 0 {
+                        let reply: serde_json::Value = serde_json::from_str(reply_line.trim()).unwrap();
+                        if reply.get("id") == Some(&serde_json::json!(701))
+                            && reply["result"]["decision"] == "decline"
+                        {
+                            saw_declined_srv.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": { "threadId": "codex-wt-1", "turn": { "id": "turn-wt-1", "status": "completed" } }
+                        }),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+            line.clear();
+        }
+    });
+
+    let slot = Arc::new(Mutex::new(Some(CodexClient::from_io(
+        s2c_read,
+        c2s_write,
+        None,
+    ))));
+    let factory: CodexClientFactory = Arc::new(move || {
+        slot.lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| HarnessError::new("single-use codex client consumed"))
+    });
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path,
+        CoreRuntimeConfig::default(),
+        factory,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: parent_ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let parent_proj = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: child_ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let child_proj = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+    handle
+        .try_send(UiCommand::SetProjectWorktreePolicy {
+            project_id: child_proj.id,
+            policy: WorktreePolicy::Forbid,
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::ProjectWorktreePolicyUpdated { .. } = wait_event(&handle, &mut guard).event {
+            break;
+        }
+    }
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: parent_proj.id,
+            thread_id: None,
+            content: "在 codeg-src 创建 worktree".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_interaction = false;
+    let mut saw_notice = false;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionRequested { .. } => saw_interaction = true,
+            CoreEvent::TranscriptItemAppended { item, .. } => {
+                if let TranscriptItem::SystemNotice { content, .. } = item.item
+                    && content.contains("worktree_forbidden_by_project_policy")
+                {
+                    saw_notice = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(!saw_interaction);
+    assert!(saw_notice);
+    assert!(saw_declined.load(Ordering::SeqCst));
+
+    handle.shutdown();
+    let _ = srv.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

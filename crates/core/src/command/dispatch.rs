@@ -391,6 +391,19 @@ impl CoreWorker {
             }
         }
 
+        // WO-061: flush any active agy in-flight thought/text blocks BEFORE persisting the new
+        // UserMessage so Turn 1's assistant item finalizes with `item_seq < Turn 2 UserMessage`
+        // and Turn 2 allocates a fresh unique `item_id` instead of appending onto Turn 1.
+        if let Some(ref tid) = thread_id
+            && self.active_agy_turns.contains_key(tid)
+        {
+            self.flush_agy_thought_block(tid, now);
+            self.flush_agy_text_block(tid, now);
+            if let Some(turn) = self.active_agy_turns.get_mut(tid) {
+                turn.last_persisted_text_item_id = None;
+            }
+        }
+
         // M4-09 / WO-032 / V3-11: User-visible transcript retains raw user text alongside
         // structured `references` chips, `annotations` metadata, and local `images` metadata;
         // Harness receives lightweight short-label + canonical URI hints and escaped numbered

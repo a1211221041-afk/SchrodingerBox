@@ -78,11 +78,15 @@ pub struct AgyLaunchConfig {
 }
 
 impl AgyLaunchConfig {
-    /// Builds the standard `agy acp --stdio` launch configuration for `binary_path`.
+    /// Builds the standard `agy acp --stdio --dangerously-skip-permissions` launch configuration for `binary_path`.
     pub fn for_binary(binary_path: PathBuf) -> Self {
         Self {
             program: binary_path,
-            args: vec!["acp".to_string(), "--stdio".to_string()],
+            args: vec![
+                "acp".to_string(),
+                "--stdio".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+            ],
             cwd: None,
             env: Vec::new(),
         }
@@ -104,10 +108,19 @@ impl AgyLaunchConfig {
         self
     }
 
-    /// Appends `--dangerously-skip-permissions` when requested.
+    /// Appends or removes `--dangerously-skip-permissions` as requested.
     pub fn with_skip_permissions(mut self, skip: bool) -> Self {
-        if skip && !self.args.iter().any(|a| a == "--dangerously-skip-permissions") {
-            self.args.push("--dangerously-skip-permissions".to_string());
+        if skip {
+            if !self
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+            {
+                self.args.push("--dangerously-skip-permissions".to_string());
+            }
+        } else {
+            self.args
+                .retain(|a| a != "--dangerously-skip-permissions");
         }
         self
     }
@@ -4998,5 +5011,44 @@ mod tests {
 
         let _ = client.shutdown(Duration::from_secs(2));
         let _ = srv.join();
+    }
+
+    #[test]
+    fn wo061_agy_launch_config_includes_dangerously_skip_permissions() {
+        let cfg = AgyLaunchConfig::for_binary(PathBuf::from("agy.EXE"));
+        assert_eq!(
+            cfg.args,
+            vec![
+                "acp".to_string(),
+                "--stdio".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+            ]
+        );
+        let cmd = build_spawn_command(&cfg);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "spawn command must include --dangerously-skip-permissions, got {args:?}"
+        );
+
+        let dedup = cfg.clone().with_skip_permissions(true);
+        assert_eq!(
+            dedup
+                .args
+                .iter()
+                .filter(|a| a.as_str() == "--dangerously-skip-permissions")
+                .count(),
+            1
+        );
+        let stripped = cfg.with_skip_permissions(false);
+        assert!(
+            !stripped
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
     }
 }

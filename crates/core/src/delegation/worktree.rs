@@ -238,23 +238,414 @@ fn extract_optional_string_field(
     }
 }
 
-/// Checks `projects.worktree_policy` in SQLite and hard-rejects `WorktreePolicy::Forbid`.
+/// Checks `projects.worktree_policy` (including registered ancestor directories) in SQLite and
+/// hard-rejects `WorktreePolicy::Forbid` (`V3-07` / `WO-061`).
 pub fn ensure_worktree_allowed(
     db: &WorkbenchDb,
     project_id: &str,
 ) -> Result<(), WorktreeError> {
     let policy = db
-        .get_project_worktree_policy(project_id)
+        .resolve_effective_worktree_policy_for_project(project_id)
         .map_err(|err| WorktreeError::ProvisionFailed(format!("failed to read worktree_policy: {err}")))?;
     if policy == Some(WorktreePolicy::Forbid) {
         return Err(WorktreeError::ForbiddenByPolicy {
             project_id: project_id.to_string(),
             message: format!(
-                "403 {WORKTREE_FORBIDDEN_ERROR_CODE}: project '{project_id}' has worktree_policy=forbid; --worktree is prohibited"
+                "403 {WORKTREE_FORBIDDEN_ERROR_CODE}: project '{project_id}' (or an ancestor directory) has worktree_policy=forbid; --worktree is prohibited"
             ),
         });
     }
     Ok(())
+}
+
+/// Checks effective `worktree_policy` for any target filesystem path `target_cwd` (including all
+/// registered ancestor directories) and hard-rejects `WorktreePolicy::Forbid` (`WO-061`).
+pub fn ensure_worktree_allowed_for_path(
+    db: &WorkbenchDb,
+    target_cwd: &str,
+) -> Result<(), WorktreeError> {
+    let policy = db
+        .resolve_effective_worktree_policy_for_path(target_cwd)
+        .map_err(|err| WorktreeError::ProvisionFailed(format!("failed to resolve worktree_policy: {err}")))?;
+    if policy == Some(WorktreePolicy::Forbid) {
+        return Err(WorktreeError::ForbiddenByPolicy {
+            project_id: target_cwd.to_string(),
+            message: format!(
+                "403 {WORKTREE_FORBIDDEN_ERROR_CODE}: path '{target_cwd}' (or an ancestor directory) has worktree_policy=forbid; worktree creation is prohibited"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn sanitize_cmd_safe_inline(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '|' | '&' | '<' | '>' | '%' | '^' | '!' | '"'))
+        .collect()
+}
+
+/// Formats a single-line, `cmd.exe`-safe worktree prohibition instruction listing all `forbid`
+/// directories related to the active workspace (`WO-061`). Returns `None` when `forbid_dirs` is empty.
+pub fn format_worktree_forbid_instructions(forbid_dirs: &[String]) -> Option<String> {
+    let cleaned: Vec<String> = forbid_dirs
+        .iter()
+        .map(|d| sanitize_cmd_safe_inline(d.trim()))
+        .filter(|d| !d.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let joined = cleaned.join(", ");
+    Some(format!(
+        "[WORKTREE POLICY FORBID] Worktree creation is STRICTLY FORBIDDEN for the following directories and all of their subdirectories: [{joined}]. You MUST NOT run `workbench-cli delegate start --worktree` or `git worktree add` (including `git -C ... worktree add`) inside these directories or their subdirectories. If the user asks to create a worktree there, refuse immediately and state that the directory is forbidden by the project's Worktree policy."
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellToken {
+    Word(String),
+    Sep,
+}
+
+fn tokenize_shell_words_and_seps(input: &str) -> Vec<ShellToken> {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    let flush_word = |buf: &mut String, tokens: &mut Vec<ShellToken>| {
+        if !buf.is_empty() {
+            tokens.push(ShellToken::Word(std::mem::take(buf)));
+        }
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' && q == '"' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\\') {
+                i += 1;
+                buf.push(chars[i]);
+            } else {
+                buf.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                i += 1;
+            }
+            '&' => {
+                flush_word(&mut buf, &mut tokens);
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    i += 1;
+                }
+                tokens.push(ShellToken::Sep);
+                i += 1;
+            }
+            '|' => {
+                flush_word(&mut buf, &mut tokens);
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    i += 1;
+                }
+                tokens.push(ShellToken::Sep);
+                i += 1;
+            }
+            ';' | '\n' | '\r' => {
+                flush_word(&mut buf, &mut tokens);
+                tokens.push(ShellToken::Sep);
+                i += 1;
+            }
+            c if c.is_whitespace() => {
+                flush_word(&mut buf, &mut tokens);
+                i += 1;
+            }
+            other => {
+                buf.push(other);
+                i += 1;
+            }
+        }
+    }
+    flush_word(&mut buf, &mut tokens);
+    tokens
+}
+
+fn resolve_command_path(base: Option<&str>, raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(trimmed);
+    let is_win_abs = trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    if p.is_absolute() || is_win_abs || trimmed.starts_with(r"\\") {
+        return trimmed.to_string();
+    }
+    match base.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => Path::new(b).join(p).to_string_lossy().into_owned(),
+        None => trimmed.to_string(),
+    }
+}
+
+fn command_basename_lower(raw: &str) -> String {
+    let unquoted = raw.trim().trim_matches(['"', '\'']);
+    unquoted
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(unquoted)
+        .to_ascii_lowercase()
+}
+
+fn collect_git_worktree_add_targets(
+    statement: &[String],
+    initial_cwd: Option<&str>,
+) -> Vec<String> {
+    if statement.is_empty() {
+        return Vec::new();
+    }
+    let cmd_base = command_basename_lower(&statement[0]);
+    if matches!(cmd_base.as_str(), "git" | "git.exe") {
+        let mut git_cwd = initial_cwd.map(str::to_string);
+        let mut candidates: Vec<String> = Vec::new();
+        let mut i = 1usize;
+        while i < statement.len() {
+            let arg = statement[i].as_str();
+            if arg == "-C" {
+                if i + 1 < statement.len() {
+                    let next_dir = resolve_command_path(git_cwd.as_deref(), &statement[i + 1]);
+                    if !next_dir.is_empty() {
+                        candidates.push(next_dir.clone());
+                        git_cwd = Some(next_dir);
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix("-C")
+                && !rest.is_empty()
+            {
+                let next_dir = resolve_command_path(git_cwd.as_deref(), rest);
+                if !next_dir.is_empty() {
+                    candidates.push(next_dir.clone());
+                    git_cwd = Some(next_dir);
+                }
+                i += 1;
+                continue;
+            }
+            if arg == "--git-dir" || arg == "--work-tree" {
+                if i + 1 < statement.len() {
+                    let raw_dir = statement[i + 1].trim_end_matches(['/', '\\']);
+                    let trimmed = if arg == "--git-dir" {
+                        raw_dir
+                            .strip_suffix("/.git")
+                            .or_else(|| raw_dir.strip_suffix(r"\.git"))
+                            .unwrap_or(raw_dir)
+                    } else {
+                        raw_dir
+                    };
+                    let resolved = resolve_command_path(git_cwd.as_deref(), trimmed);
+                    if !resolved.is_empty() {
+                        candidates.push(resolved);
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = arg
+                .strip_prefix("--git-dir=")
+                .or_else(|| arg.strip_prefix("--work-tree="))
+            {
+                let raw_dir = val.trim_end_matches(['/', '\\']);
+                let trimmed = if arg.starts_with("--git-dir=") {
+                    raw_dir
+                        .strip_suffix("/.git")
+                        .or_else(|| raw_dir.strip_suffix(r"\.git"))
+                        .unwrap_or(raw_dir)
+                } else {
+                    raw_dir
+                };
+                let resolved = resolve_command_path(git_cwd.as_deref(), trimmed);
+                if !resolved.is_empty() {
+                    candidates.push(resolved);
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(
+                arg,
+                "-c" | "--config-env" | "--exec-path" | "--namespace" | "--super-prefix"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            // Subcommand reached.
+            if arg == "worktree" {
+                let mut j = i + 1;
+                while j < statement.len() && statement[j].starts_with('-') {
+                    j += 1;
+                }
+                if j < statement.len() && statement[j] == "add" {
+                    if let Some(ref cwd) = git_cwd
+                        && !cwd.trim().is_empty()
+                    {
+                        candidates.push(cwd.clone());
+                    }
+                    let mut k = j + 1;
+                    while k < statement.len() {
+                        let sub_arg = statement[k].as_str();
+                        if matches!(sub_arg, "-b" | "-B" | "--reason") {
+                            k += 2;
+                            continue;
+                        }
+                        if sub_arg.starts_with('-') {
+                            k += 1;
+                            continue;
+                        }
+                        // First positional argument to `git worktree add` is `<path>`.
+                        let wt_path = resolve_command_path(git_cwd.as_deref(), sub_arg);
+                        if !wt_path.is_empty() {
+                            candidates.push(wt_path);
+                        }
+                        break;
+                    }
+                    return candidates;
+                }
+            }
+            break;
+        }
+        return Vec::new();
+    }
+
+    // Also block `workbench-cli delegate start --worktree` invoked via shell.
+    if (cmd_base.contains("workbench-cli") || cmd_base.contains("workbench_cli_path"))
+        && statement.windows(2).any(|w| w[0] == "delegate" && w[1] == "start")
+        && statement
+            .iter()
+            .any(|a| a == "--worktree" || a.starts_with("--worktree="))
+    {
+        return initial_cwd
+            .map(|c| vec![c.to_string()])
+            .unwrap_or_default();
+    }
+
+    Vec::new()
+}
+
+fn scan_command_for_forbidden_worktree_targets(
+    db: &WorkbenchDb,
+    command_text: &str,
+    initial_cwd: Option<&str>,
+    depth: u8,
+) -> Option<String> {
+    if depth > 3 || command_text.trim().is_empty() {
+        return None;
+    }
+    let tokens = tokenize_shell_words_and_seps(command_text);
+    let mut current_cwd = initial_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    for raw_stmt in tokens.split(|t| *t == ShellToken::Sep) {
+        let stmt: Vec<String> = raw_stmt
+            .iter()
+            .filter_map(|t| match t {
+                ShellToken::Word(w) => Some(w.clone()),
+                ShellToken::Sep => None,
+            })
+            .collect();
+        if stmt.is_empty() {
+            continue;
+        }
+        let head = command_basename_lower(&stmt[0]);
+        if matches!(
+            head.as_str(),
+            "cd" | "chdir" | "set-location" | "sl" | "push-location" | "pushd"
+        ) {
+            if let Some(dir_arg) = stmt
+                .iter()
+                .skip(1)
+                .find(|a| !a.eq_ignore_ascii_case("/d") && !a.starts_with('-'))
+            {
+                let next_dir = resolve_command_path(current_cwd.as_deref(), dir_arg);
+                if !next_dir.is_empty() {
+                    current_cwd = Some(next_dir);
+                }
+            }
+            continue;
+        }
+
+        // Unwrap `powershell -Command "..."` / `pwsh -c "..."` / `cmd /c "..."` / `bash -c "..."`
+        if matches!(
+            head.as_str(),
+            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "cmd" | "cmd.exe" | "bash" | "sh"
+        ) {
+            for idx in 1..stmt.len().saturating_sub(1) {
+                let flag = stmt[idx].to_ascii_lowercase();
+                if matches!(flag.as_str(), "-c" | "-command" | "/c")
+                    && let Some(hit) = scan_command_for_forbidden_worktree_targets(
+                        db,
+                        &stmt[idx + 1],
+                        current_cwd.as_deref(),
+                        depth + 1,
+                    )
+                {
+                    return Some(hit);
+                }
+            }
+        }
+
+        let candidates = collect_git_worktree_add_targets(&stmt, current_cwd.as_deref());
+        for cand in candidates {
+            if db
+                .resolve_effective_worktree_policy_for_path(&cand)
+                .ok()
+                .flatten()
+                == Some(WorktreePolicy::Forbid)
+            {
+                return Some(format!(
+                    "403 {WORKTREE_FORBIDDEN_ERROR_CODE}: 目录 '{cand}'（或其祖先目录）已被 Worktree 策略禁止（forbid），已拦截 worktree 创建命令"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Inspects a shell command approval payload and returns an explicit rejection reason when the
+/// command runs `git ... worktree add` (or `workbench-cli delegate start --worktree`) targeting a
+/// directory governed by `WorktreePolicy::Forbid` (`WO-061`).
+pub fn detect_forbidden_git_worktree_add_command(
+    db: &WorkbenchDb,
+    command_text: &str,
+    request_cwd: Option<&str>,
+    thread_cwd: Option<&str>,
+) -> Option<String> {
+    let base_cwd = request_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| thread_cwd.map(str::trim).filter(|s| !s.is_empty()));
+    scan_command_for_forbidden_worktree_targets(db, command_text, base_cwd, 0)
+        .or_else(|| {
+            if request_cwd.is_some() && thread_cwd.is_some() && request_cwd != thread_cwd {
+                scan_command_for_forbidden_worktree_targets(db, command_text, thread_cwd, 0)
+            } else {
+                None
+            }
+        })
 }
 
 /// Computes the managed sibling worktree root directory `<repo_root>.worktrees`.

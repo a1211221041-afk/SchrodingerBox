@@ -596,6 +596,114 @@ impl WorkbenchDb {
         Ok(raw.map(|code| WorktreePolicy::from_code(&code).unwrap_or_default()))
     }
 
+    /// Resolves the effective [`WorktreePolicy`] for any filesystem path `target_path` by checking
+    /// exact matches and all registered ancestor project directories (case-insensitive on Windows,
+    /// trailing separators stripped). If `target_path` itself or any registered ancestor has
+    /// `WorktreePolicy::Forbid`, always returns `Some(WorktreePolicy::Forbid)` (`WO-061`).
+    pub fn resolve_effective_worktree_policy_for_path(
+        &self,
+        target_path: &str,
+    ) -> Result<Option<WorktreePolicy>, StoreError> {
+        let target_variants = normalized_path_component_variants(target_path);
+        if target_variants.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, worktree_policy FROM projects")?;
+        let rows = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            let policy_code: String = row.get(1)?;
+            Ok((
+                path,
+                WorktreePolicy::from_code(&policy_code).unwrap_or_default(),
+            ))
+        })?;
+
+        let mut best_match: Option<(usize, WorktreePolicy)> = None;
+        for row in rows {
+            let (proj_path, policy) = row?;
+            let proj_variants = normalized_path_component_variants(&proj_path);
+            let mut matched_len: Option<usize> = None;
+            for p_comps in &proj_variants {
+                for t_comps in &target_variants {
+                    if is_same_or_ancestor_components(p_comps, t_comps) {
+                        matched_len = Some(matched_len.map_or(p_comps.len(), |m| m.max(p_comps.len())));
+                    }
+                }
+            }
+            if let Some(depth) = matched_len {
+                if policy == WorktreePolicy::Forbid {
+                    return Ok(Some(WorktreePolicy::Forbid));
+                }
+                if best_match.is_none_or(|(best_depth, _)| depth >= best_depth) {
+                    best_match = Some((depth, policy));
+                }
+            }
+        }
+        Ok(best_match.map(|(_, policy)| policy))
+    }
+
+    /// Resolves the effective [`WorktreePolicy`] for `project_id`, enforcing ancestor `Forbid`
+    /// inheritance across all registered ancestor project directories (`WO-061`).
+    pub fn resolve_effective_worktree_policy_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<WorktreePolicy>, StoreError> {
+        let own = self.get_project_worktree_policy(project_id)?;
+        if own == Some(WorktreePolicy::Forbid) {
+            return Ok(Some(WorktreePolicy::Forbid));
+        }
+        if let Some(path) = self.get_project_path(project_id)?
+            && let Some(resolved) = self.resolve_effective_worktree_policy_for_path(&path)?
+        {
+            if resolved == WorktreePolicy::Forbid {
+                return Ok(Some(WorktreePolicy::Forbid));
+            }
+            if own.is_none() {
+                return Ok(Some(resolved));
+            }
+        }
+        Ok(own)
+    }
+
+    /// Collects all registered `WorktreePolicy::Forbid` project directory paths related to
+    /// `workspace_cwd` (exact match, registered ancestors, and registered descendant sub-projects),
+    /// sorted deterministically (`WO-061`).
+    pub fn collect_related_forbid_worktree_dirs(
+        &self,
+        workspace_cwd: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let ws_variants = normalized_path_component_variants(workspace_cwd);
+        if ws_variants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM projects WHERE worktree_policy = 'forbid'")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+
+        let mut matched: Vec<String> = Vec::new();
+        for row in rows {
+            let proj_path = row?;
+            let proj_variants = normalized_path_component_variants(&proj_path);
+            let is_related = proj_variants.iter().any(|p_comps| {
+                ws_variants.iter().any(|w_comps| {
+                    is_same_or_ancestor_components(p_comps, w_comps)
+                        || is_same_or_ancestor_components(w_comps, p_comps)
+                })
+            });
+            if is_related {
+                let display = crate::model::normalize_local_workspace_path(&proj_path);
+                if !display.is_empty() && !matched.contains(&display) {
+                    matched.push(display);
+                }
+            }
+        }
+        matched.sort();
+        Ok(matched)
+    }
+
     /// Persists a project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`).
     pub fn set_project_worktree_policy(
         &mut self,
@@ -4870,6 +4978,84 @@ fn derive_thread_title(content: &str) -> String {
     }
 }
 
+fn strip_windows_verbatim_for_policy(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn normalize_path_components_for_policy(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let cleaned = strip_windows_verbatim_for_policy(trimmed);
+    let is_windows_style = cfg!(windows)
+        || (cleaned.len() >= 2
+            && cleaned.as_bytes()[0].is_ascii_alphabetic()
+            && cleaned.as_bytes()[1] == b':')
+        || cleaned.starts_with(r"\\");
+
+    let has_drive_prefix = cleaned.len() >= 2
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':';
+    let is_unc = cleaned.starts_with(r"\\") || cleaned.starts_with("//");
+    let has_posix_root =
+        !has_drive_prefix && !is_unc && (cleaned.starts_with('/') || cleaned.starts_with('\\'));
+
+    let mut stack: Vec<String> = Vec::new();
+    if has_posix_root {
+        stack.push("/".to_string());
+    } else if is_unc {
+        stack.push("//".to_string());
+    }
+    let min_len = usize::from(has_drive_prefix || has_posix_root || is_unc);
+
+    for seg in cleaned.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.len() > min_len {
+                stack.pop();
+            }
+            continue;
+        }
+        let normalized_seg = if is_windows_style {
+            seg.to_ascii_lowercase()
+        } else {
+            seg.to_string()
+        };
+        stack.push(normalized_seg);
+    }
+    stack
+}
+
+fn normalized_path_component_variants(raw: &str) -> Vec<Vec<String>> {
+    let lexical = normalize_path_components_for_policy(raw);
+    if lexical.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![lexical];
+    if let Ok(canon) = std::fs::canonicalize(raw.trim()) {
+        let canon_comps = normalize_path_components_for_policy(&canon.to_string_lossy());
+        if !canon_comps.is_empty() && !variants.contains(&canon_comps) {
+            variants.push(canon_comps);
+        }
+    }
+    variants
+}
+
+fn is_same_or_ancestor_components(ancestor: &[String], target: &[String]) -> bool {
+    !ancestor.is_empty()
+        && target.len() >= ancestor.len()
+        && target[..ancestor.len()] == ancestor[..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7687,5 +7873,67 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo061_worktree_policy_inherits_forbid_ancestors_and_collects_related_dirs() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_766_100_000_000_i64;
+
+        let p_root = db
+            .open_or_create_project(r"D:\WorkSpace\Everything\", t0)
+            .unwrap();
+        let p_child = db
+            .open_or_create_project(r"D:\WorkSpace\Everything\codeg-src", t0 + 1)
+            .unwrap();
+        let p_sibling = db
+            .open_or_create_project(r"D:\WorkSpace\Everything2\other", t0 + 2)
+            .unwrap();
+
+        // Child forbids worktree while parent is Allow -> parent workspace collects child forbid dir.
+        db.set_project_worktree_policy(&p_child.id, WorktreePolicy::Forbid, t0 + 3)
+            .unwrap();
+        let related_from_parent = db
+            .collect_related_forbid_worktree_dirs(r"d:/workspace/everything")
+            .unwrap();
+        assert_eq!(
+            related_from_parent,
+            vec![r"D:\WorkSpace\Everything\codeg-src".to_string()]
+        );
+        assert!(
+            db.collect_related_forbid_worktree_dirs(r"D:\WorkSpace\Everything2")
+                .unwrap()
+                .is_empty(),
+            "prefix-similar sibling directory must never match"
+        );
+
+        // Parent becomes Forbid, child is Allow -> child & deeper nested paths inherit Forbid!
+        db.set_project_worktree_policy(&p_root.id, WorktreePolicy::Forbid, t0 + 4)
+            .unwrap();
+        db.set_project_worktree_policy(&p_child.id, WorktreePolicy::Allow, t0 + 5)
+            .unwrap();
+
+        assert_eq!(
+            db.resolve_effective_worktree_policy_for_project(&p_child.id)
+                .unwrap(),
+            Some(WorktreePolicy::Forbid)
+        );
+        assert_eq!(
+            db.resolve_effective_worktree_policy_for_path(
+                r"d:/workspace/everything/codeg-src/crates/core/"
+            )
+            .unwrap(),
+            Some(WorktreePolicy::Forbid)
+        );
+        assert_eq!(
+            db.resolve_effective_worktree_policy_for_project(&p_sibling.id)
+                .unwrap(),
+            Some(WorktreePolicy::Allow)
+        );
+        assert_eq!(
+            db.collect_related_forbid_worktree_dirs(r"d:\workspace\everything\codeg-src\")
+                .unwrap(),
+            vec![r"D:\WorkSpace\Everything".to_string()]
+        );
     }
 }

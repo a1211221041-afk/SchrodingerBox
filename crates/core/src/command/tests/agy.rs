@@ -4056,3 +4056,740 @@ fn v3_10_slash_templates_strict_3_fields_and_freeze_on_send() {
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo061_agy_two_turns_and_mid_turn_steer_keep_strict_turn_order_and_unique_item_ids() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::StreamDeltaBatcher;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo061-agy-turn-order-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo061-turns");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, _) = create_fake_agy_launch_config(&agy_dir, &workspace, true);
+
+    let factory: AgyClientFactory = {
+        let agy_dir = agy_dir.clone();
+        let workspace = workspace.clone();
+        Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir,
+                req.cwd.as_deref().unwrap_or(&workspace),
+                true,
+            );
+            AgyClient::spawn(&cfg)
+        })
+    };
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    let mut ui_store = WorkbenchStore::empty_state();
+    ui_store.apply_workspace_opened(ws.clone(), vec![ws.clone()]);
+    let mut batcher = StreamDeltaBatcher::default();
+
+    // 1. Mid-turn steer: Turn 1 streams partial text (not yet flushed to SQLite), then Turn 2 is sent.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws.id.clone(),
+            thread_id: None,
+            content: "WAIT_FOR_STEER".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut turn1_stream_id = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let ev = wait_event(&handle, &mut guard).event;
+        match ev {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                ui_store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::StreamTextDelta {
+                thread_id: t,
+                item_id,
+                delta,
+            } if t == thread_id => {
+                for b in batcher.push_delta(&t, &item_id, &delta, 10) {
+                    ui_store.apply_stream_batch(&b);
+                }
+                if let Some(tail) = batcher.flush_now() {
+                    ui_store.apply_stream_batch(&tail);
+                }
+                if delta.contains("Initial partial") {
+                    turn1_stream_id = Some(item_id);
+                    break;
+                }
+            }
+            CoreEvent::TranscriptItemUpserted { thread_id: t, item } => {
+                ui_store.apply_transcript_item_upserted(&t, item);
+            }
+            _ => {}
+        }
+    }
+    let turn1_stream_id = turn1_stream_id.expect("Turn 1 initial partial stream ID");
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws.id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "STEER:next-turn".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut turn2_stream_ids = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                ui_store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::StreamTextDelta {
+                thread_id: t,
+                item_id,
+                delta,
+            } if t == thread_id => {
+                turn2_stream_ids.push(item_id.clone());
+                for b in batcher.push_delta(&t, &item_id, &delta, 20) {
+                    ui_store.apply_stream_batch(&b);
+                }
+                if let Some(tail) = batcher.flush_now() {
+                    ui_store.apply_stream_batch(&tail);
+                }
+            }
+            CoreEvent::TranscriptItemUpserted { thread_id: t, item } if t == thread_id => {
+                if let Some(tail) = batcher.flush_now() {
+                    ui_store.apply_stream_batch(&tail);
+                }
+                ui_store.apply_transcript_item_upserted(&t, item);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+
+    assert!(
+        turn2_stream_ids.iter().all(|id| id != &turn1_stream_id),
+        "Turn 2 StreamTextDelta must NEVER reuse Turn 1 item_id '{turn1_stream_id}': {turn2_stream_ids:?}"
+    );
+
+    // 2. Back-to-back Turn 3 immediately after Turn 2 Completed.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws.id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "Turn 3 fast follow-up".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                ui_store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::StreamTextDelta {
+                thread_id: t,
+                item_id,
+                delta,
+            } if t == thread_id => {
+                for b in batcher.push_delta(&t, &item_id, &delta, 30) {
+                    ui_store.apply_stream_batch(&b);
+                }
+                if let Some(tail) = batcher.flush_now() {
+                    ui_store.apply_stream_batch(&tail);
+                }
+            }
+            CoreEvent::TranscriptItemUpserted { thread_id: t, item } if t == thread_id => {
+                if let Some(tail) = batcher.flush_now() {
+                    ui_store.apply_stream_batch(&tail);
+                }
+                ui_store.apply_transcript_item_upserted(&t, item);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+
+    let live_thread = ui_store
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .expect("live thread in ui_store");
+    let roles_and_texts: Vec<(&str, String)> = live_thread
+        .transcript
+        .iter()
+        .filter_map(|it| match it {
+            TranscriptItem::UserMessage { content, .. } => Some(("user", content.clone())),
+            TranscriptItem::AssistantMessage { content, .. } => Some(("assistant", content.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        roles_and_texts.len(),
+        6,
+        "expected 3 user + 3 assistant messages, got: {roles_and_texts:?}"
+    );
+    assert_eq!(roles_and_texts[0], ("user", "WAIT_FOR_STEER".to_string()));
+    assert_eq!(roles_and_texts[1].0, "assistant");
+    assert!(
+        !roles_and_texts[1].1.contains("[steered:next-turn]"),
+        "Turn 1 reply must NEVER contain Turn 2 reply: {:?}",
+        roles_and_texts[1].1
+    );
+    assert_eq!(roles_and_texts[2], ("user", "STEER:next-turn".to_string()));
+    assert_eq!(roles_and_texts[3].0, "assistant");
+    assert!(
+        roles_and_texts[3].1.contains("[steered:next-turn]"),
+        "Turn 2 reply must appear after Turn 2 user message: {:?}",
+        roles_and_texts[3].1
+    );
+    assert_eq!(roles_and_texts[4], ("user", "Turn 3 fast follow-up".to_string()));
+    assert_eq!(roles_and_texts[5].0, "assistant");
+
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: thread_id.clone(),
+            tail_limit: 50,
+        })
+        .unwrap();
+    let tail_items = loop {
+        if let CoreEvent::ThreadSelected {
+            thread, tail_page, ..
+        } = wait_event(&handle, &mut guard).event
+            && thread.id == thread_id
+        {
+            break tail_page.items;
+        }
+    };
+    let db_roles: Vec<(&str, String)> = tail_items
+        .iter()
+        .filter_map(|it| match &it.item {
+            TranscriptItem::UserMessage { content, .. } => Some(("user", content.clone())),
+            TranscriptItem::AssistantMessage { content, .. } => Some(("assistant", content.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        db_roles, roles_and_texts,
+        "SQLite item_seq ordering must match live transcript ordering"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_rejects_approvals() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+    use crate::model::WorktreePolicy;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo061-worktree-forbid-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let parent_ws = dir.join("Everything");
+    let child_ws = parent_ws.join("codeg-src");
+    let agy_state = dir.join("agy-state");
+    let pi_state = dir.join("pi-state");
+    std::fs::create_dir_all(&child_ws).unwrap();
+
+    let db_path = dir.join("workbench.db");
+    let (agy_cfg, agy_log) = create_fake_agy_launch_config(&agy_state, &parent_ws, false);
+    let (pi_cfg, pi_log) = create_fake_pi_launch_config(&pi_state, &parent_ws, None, false);
+
+    let (codex_c2s_read, codex_c2s_write) = std::io::pipe().unwrap();
+    let (codex_s2c_read, mut codex_s2c_write) = std::io::pipe().unwrap();
+    let codex_seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let codex_seen_prompts_srv = Arc::clone(&codex_seen_prompts);
+    let codex_srv = std::thread::spawn(move || {
+        let mut br = BufReader::new(codex_c2s_read);
+        let mut line = String::new();
+        let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+            let s = format!("{val}\n");
+            let _ = w.write_all(s.as_bytes());
+            let _ = w.flush();
+        };
+        while br.read_line(&mut line).unwrap_or(0) > 0 {
+            let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let id = msg.get("id").cloned();
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            match method {
+                "initialize" => send(
+                    &mut codex_s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "serverInfo": { "name": "codex-mock", "version": "0.177.0" } }
+                    }),
+                ),
+                "thread/start" => send(
+                    &mut codex_s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "thread": { "id": "codex-forbid-1" } }
+                    }),
+                ),
+                "turn/start" => {
+                    if let Some(items) = msg["params"]["input"].as_array() {
+                        for it in items {
+                            if let Some(txt) = it.get("text").and_then(|v| v.as_str()) {
+                                codex_seen_prompts_srv.lock().unwrap().push(txt.to_string());
+                            }
+                        }
+                    }
+                    send(
+                        &mut codex_s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "turn": { "id": "turn-forbid-1" } }
+                        }),
+                    );
+                    send(
+                        &mut codex_s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/started",
+                            "params": { "threadId": "codex-forbid-1", "turn": { "id": "turn-forbid-1" } }
+                        }),
+                    );
+                    send(
+                        &mut codex_s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": { "threadId": "codex-forbid-1", "turn": { "id": "turn-forbid-1", "status": "completed" } }
+                        }),
+                    );
+                }
+                _ => {}
+            }
+            line.clear();
+        }
+    });
+    let codex_slot = Arc::new(Mutex::new(Some(CodexClient::from_io(
+        codex_s2c_read,
+        codex_c2s_write,
+        None,
+    ))));
+    let codex_factory: CodexClientFactory = {
+        let slot = Arc::clone(&codex_slot);
+        Arc::new(move || {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| HarnessError::new("single-use codex client consumed"))
+        })
+    };
+    let agy_factory: AgyClientFactory = {
+        let agy_cfg = agy_cfg.clone();
+        Arc::new(move |req: &AgySessionLaunchRequest| {
+            let mut launch = agy_cfg.clone();
+            if let Some(ref cwd) = req.cwd {
+                launch = launch.with_cwd(cwd);
+            }
+            launch = launch.with_env_vars(&req.env);
+            AgyClient::spawn(&launch)
+        })
+    };
+    let pi_factory: PiClientFactory = {
+        let pi_cfg = pi_cfg.clone();
+        Arc::new(move |req: &PiSessionLaunchRequest| {
+            let mut launch = pi_cfg.clone();
+            if let Some(ref cwd) = req.cwd {
+                launch = launch.with_cwd(cwd);
+            }
+            if let Some(ref sf) = req.session_file {
+                launch = launch.with_session_file(sf);
+            }
+            if let Some(ref prompt) = req.append_system_prompt {
+                launch = launch.with_append_system_prompt(prompt.clone());
+            }
+            launch = launch.with_env_vars(&req.env);
+            PiClient::spawn(&launch)
+        })
+    };
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        Some(codex_factory),
+        Some(pi_factory),
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: parent_ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let parent_proj = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project,
+        other => panic!("expected WorkspaceOpened for parent, got {other:?}"),
+    };
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: child_ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let child_proj = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project,
+        other => panic!("expected WorkspaceOpened for child, got {other:?}"),
+    };
+
+    // 1. Ancestor `Everything` set to Forbid while child `codeg-src` stays Allow -> child `--worktree` rejected.
+    handle
+        .try_send(UiCommand::SetProjectWorktreePolicy {
+            project_id: parent_proj.id.clone(),
+            policy: WorktreePolicy::Forbid,
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::ProjectWorktreePolicyUpdated { .. } = wait_event(&handle, &mut guard).event {
+            break;
+        }
+    }
+
+    let db_check = WorkbenchDb::open(&db_path).unwrap();
+    assert!(
+        crate::delegation::ensure_worktree_allowed(&db_check, &child_proj.id).is_err(),
+        "ancestor Forbid must reject child project worktree"
+    );
+    assert!(
+        crate::delegation::ensure_worktree_allowed_for_path(
+            &db_check,
+            &child_ws.join("nested").to_string_lossy(),
+        )
+        .is_err(),
+        "ancestor Forbid must reject nested subdirectories"
+    );
+
+    // 2. Parent Allow + child Forbid -> parent session instructions & prompts inject child forbid path.
+    handle
+        .try_send(UiCommand::SetProjectWorktreePolicy {
+            project_id: parent_proj.id.clone(),
+            policy: WorktreePolicy::Allow,
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::ProjectWorktreePolicyUpdated { .. } = wait_event(&handle, &mut guard).event {
+            break;
+        }
+    }
+    handle
+        .try_send(UiCommand::SetProjectWorktreePolicy {
+            project_id: child_proj.id.clone(),
+            policy: WorktreePolicy::Forbid,
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::ProjectWorktreePolicyUpdated { .. } = wait_event(&handle, &mut guard).event {
+            break;
+        }
+    }
+
+    for harness in [HarnessKind::Agy, HarnessKind::Pi, HarnessKind::Codex] {
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: parent_proj.id.clone(),
+                thread_id: None,
+                content: "请检查仓库状态".into(),
+                harness,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let mut tid = String::new();
+        let dl = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < dl {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } if thread.harness == harness => {
+                    tid = thread.id;
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id: t,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if !tid.is_empty() && t == tid => break,
+                _ => {}
+            }
+        }
+        assert!(!tid.is_empty(), "{harness:?} thread must complete");
+    }
+
+    let child_path_str = crate::model::normalize_local_workspace_path(&child_ws.to_string_lossy());
+    let escaped_child = child_path_str.replace('\\', "\\\\");
+    let agy_wire = std::fs::read_to_string(&agy_log).unwrap();
+    assert!(
+        agy_wire.contains("[WORKTREE POLICY FORBID]") && agy_wire.contains(&escaped_child),
+        "agy must receive worktree forbid instructions with {child_path_str}"
+    );
+    let pi_wire = std::fs::read_to_string(&pi_log).unwrap();
+    assert!(
+        pi_wire.contains("[WORKTREE POLICY FORBID]") && pi_wire.contains(&escaped_child),
+        "Pi must receive worktree forbid instructions with {child_path_str}"
+    );
+    let codex_prompts = codex_seen_prompts.lock().unwrap().join("\n");
+    assert!(
+        codex_prompts.contains("[WORKTREE POLICY FORBID]") && codex_prompts.contains(&child_path_str),
+        "Codex turn/start input must receive worktree forbid instructions with {child_path_str}, got: {codex_prompts}"
+    );
+
+    let db_for_cmd = WorkbenchDb::open(&db_path).unwrap();
+    let blocked_cmd = format!(
+        "git -C \"{}\" worktree add -b test ../test-wt",
+        child_ws.display()
+    );
+    assert!(
+        crate::delegation::detect_forbidden_git_worktree_add_command(
+            &db_for_cmd,
+            &blocked_cmd,
+            Some(&parent_ws.to_string_lossy()),
+            Some(&parent_ws.to_string_lossy()),
+        )
+        .is_some(),
+        "approval gate helper must detect git -C <forbid_dir> worktree add"
+    );
+    let allowed_cmd = format!(
+        "git -C \"{}\" worktree add -b test ../ok-wt",
+        parent_ws.display()
+    );
+    assert!(
+        crate::delegation::detect_forbidden_git_worktree_add_command(
+            &db_for_cmd,
+            &allowed_cmd,
+            Some(&parent_ws.to_string_lossy()),
+            Some(&parent_ws.to_string_lossy()),
+        )
+        .is_none(),
+        "git -C <allow_dir> targeting non-forbidden sibling must not be blocked"
+    );
+
+    handle.shutdown();
+    let _ = codex_srv.join();
+
+    // 3. Live agy `session/request_permission` interception test via in-memory pipe pair.
+    let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+    let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+    let saw_reject = Arc::new(AtomicBool::new(false));
+    let saw_reject_srv = Arc::clone(&saw_reject);
+    let child_ws_for_srv = child_ws.clone();
+    let srv_handle = std::thread::spawn(move || {
+        let mut br = BufReader::new(c2s_read);
+        let mut line = String::new();
+        let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+            let s = format!("{val}\n");
+            let _ = w.write_all(s.as_bytes());
+            let _ = w.flush();
+        };
+        while br.read_line(&mut line).unwrap_or(0) > 0 {
+            let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let id = msg.get("id").cloned();
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            match method {
+                "initialize" => send(
+                    &mut s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
+                    }),
+                ),
+                "session/new" => send(
+                    &mut s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "sessionId": "agy-perm-block-1" }
+                    }),
+                ),
+                "session/prompt" => {
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 901,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "agy-perm-block-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-wt-1",
+                                    "name": "run_command",
+                                    "kind": "execute",
+                                    "args": {
+                                        "CommandLine": format!("git -C \"{}\" worktree add -b feat ../wt", child_ws_for_srv.display()),
+                                        "Cwd": child_ws_for_srv.to_string_lossy(),
+                                    }
+                                },
+                                "options": [
+                                    { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" },
+                                    { "optionId": "reject-1", "name": "Reject", "kind": "reject_once" }
+                                ]
+                            }
+                        }),
+                    );
+                    let mut reply_line = String::new();
+                    if br.read_line(&mut reply_line).unwrap_or(0) > 0 {
+                        let reply: serde_json::Value = serde_json::from_str(reply_line.trim()).unwrap();
+                        if reply.get("id") == Some(&serde_json::json!(901))
+                            && reply["result"]["outcome"]["optionId"] == "reject-1"
+                        {
+                            saw_reject_srv.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+            line.clear();
+        }
+        let _ = br.into_inner().read(&mut [0u8; 1]);
+    });
+
+    let client_slot = Arc::new(Mutex::new(Some(AgyClient::from_io(s2c_read, c2s_write))));
+    let factory_block: AgyClientFactory = {
+        let slot = Arc::clone(&client_slot);
+        Arc::new(move |_| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| HarnessError::new("single-use pipe client already consumed"))
+        })
+    };
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory_block),
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: parent_proj.id,
+            thread_id: None,
+            content: "在 codeg-src 创建 worktree".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_interaction_card = false;
+    let mut saw_blocked_notice = false;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::InteractionRequested { .. } => {
+                saw_interaction_card = true;
+            }
+            CoreEvent::TranscriptItemAppended { item, .. } => {
+                if let TranscriptItem::SystemNotice { content, .. } = item.item
+                    && content.contains("worktree_forbidden_by_project_policy")
+                {
+                    saw_blocked_notice = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_interaction_card,
+        "forbidden git worktree add permission must be rejected automatically, not surfaced as allow card"
+    );
+    assert!(
+        saw_blocked_notice,
+        "expected explicit worktree-policy-blocked notice on agy permission interception"
+    );
+    assert!(
+        saw_reject.load(Ordering::SeqCst),
+        "agy must receive reject_once optionId for forbidden git worktree add"
+    );
+
+    handle2.shutdown();
+    let _ = srv_handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

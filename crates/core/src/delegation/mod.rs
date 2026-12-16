@@ -32,8 +32,10 @@ pub use tools::{
 };
 pub use worktree::{
     ProvisionedWorktree, WORKTREE_FORBIDDEN_ERROR_CODE, WorktreeError, WorktreeSpec,
-    ensure_worktree_allowed, managed_worktrees_root, parse_delegate_worktree_spec,
-    provision_managed_worktree, validate_git_ref_arg, validate_worktree_spec_parts,
+    detect_forbidden_git_worktree_add_command, ensure_worktree_allowed,
+    ensure_worktree_allowed_for_path, format_worktree_forbid_instructions, managed_worktrees_root,
+    parse_delegate_worktree_spec, provision_managed_worktree, validate_git_ref_arg,
+    validate_worktree_spec_parts,
 };
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
