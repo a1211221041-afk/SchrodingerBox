@@ -193,6 +193,9 @@ pub struct AgySessionOpenResult {
     pub available_models: Vec<AgyAvailableModel>,
     pub modes: Option<AgyModesState>,
     pub config_options: Vec<AgyConfigOption>,
+    /// Non-replay control/metadata/interaction events concurrently consumed during `session/load`
+    /// (plus any post-load events already queued when the response arrived), in exact FIFO order.
+    pub retained_events: Vec<AgyEvent>,
     pub raw: Value,
 }
 
@@ -649,6 +652,30 @@ pub enum AgySessionUpdate {
     ConfigUpdate { config_options: Vec<AgyConfigOption> },
     ModeUpdate { current_mode_id: String },
     SessionInfo { title: Option<String> },
+    /// Control/metadata `session/update` variants not yet specialized (e.g. `available_commands_update`, `plan`).
+    Other { kind: String, raw: Value },
+}
+
+impl AgySessionUpdate {
+    /// Returns `true` ONLY for historical transcript content frames replayed during ACP
+    /// `session/load` that must be discarded to avoid duplicating persisted SQLite rows.
+    ///
+    /// Exhaustive match intentionally ensures control/metadata variants (including `Other`,
+    /// `available_commands_update`, `plan`, mode/config/usage/session info) are preserved.
+    pub fn is_historical_replay_frame(&self) -> bool {
+        match self {
+            Self::UserText { .. }
+            | Self::AgentText { .. }
+            | Self::AgentThought { .. }
+            | Self::ToolCall(_)
+            | Self::ToolUpdate(_) => true,
+            Self::UsageContext { .. }
+            | Self::ConfigUpdate { .. }
+            | Self::ModeUpdate { .. }
+            | Self::SessionInfo { .. }
+            | Self::Other { .. } => false,
+        }
+    }
 }
 
 /// One permission option advertised in ACP `session/request_permission`.
@@ -1165,6 +1192,34 @@ pub enum AgyEvent {
     },
 }
 
+impl AgyEvent {
+    /// Returns `true` ONLY for historical transcript replay frames that should be dropped
+    /// while ACP `session/load` is replaying prior conversation turns.
+    pub fn is_session_load_replay_frame(&self) -> bool {
+        match self {
+            Self::SessionUpdate { update, .. } => update.is_historical_replay_frame(),
+            Self::PermissionRequested(_)
+            | Self::ElicitationRequested(_)
+            | Self::ServerRequestRejected { .. }
+            | Self::PromptCompleted { .. }
+            | Self::TransportClosed { .. } => false,
+        }
+    }
+}
+
+struct ActiveSessionLoadGuard<'a> {
+    slot: &'a AtomicI64,
+    rpc_id: i64,
+}
+
+impl Drop for ActiveSessionLoadGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .slot
+            .compare_exchange(self.rpc_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
 struct PendingAgyServerRequestSlot {
     raw_id: Value,
     cancel_response: ServerRequestResponse,
@@ -1187,6 +1242,10 @@ pub struct AgyClient {
     pending_rpc: PendingRpcMap,
     in_flight_prompts: InFlightPromptMap,
     pending_server_requests: PendingServerRequestMap,
+    /// Non-zero JSON-RPC request ID while `session/load` is in flight so the reader thread
+    /// drops historical transcript replay frames strictly before the `session/load` response
+    /// arrives on stdout without touching the bounded event channel.
+    active_session_load_rpc_id: Arc<AtomicI64>,
     next_id: AtomicI64,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -1237,6 +1296,7 @@ impl AgyClient {
         let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let in_flight_prompts: InFlightPromptMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_server_requests: PendingServerRequestMap = Arc::new(Mutex::new(HashMap::new()));
+        let active_session_load_rpc_id = Arc::new(AtomicI64::new(0));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_thread = stderr.map(|err_stream| {
@@ -1290,6 +1350,7 @@ impl AgyClient {
         let reader_pending_rpc = Arc::clone(&pending_rpc);
         let reader_in_flight = Arc::clone(&in_flight_prompts);
         let reader_pending_srv = Arc::clone(&pending_server_requests);
+        let reader_active_load_id = Arc::clone(&active_session_load_rpc_id);
         let reader_writer_tx = writer_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
@@ -1300,6 +1361,7 @@ impl AgyClient {
                     reader_pending_rpc,
                     reader_in_flight,
                     reader_pending_srv,
+                    reader_active_load_id,
                     reader_writer_tx,
                     event_tx,
                     reader_stderr,
@@ -1314,6 +1376,7 @@ impl AgyClient {
             pending_rpc,
             in_flight_prompts,
             pending_server_requests,
+            active_session_load_rpc_id,
             next_id: AtomicI64::new(1),
             stderr_lines,
             reader_thread: Some(reader_thread),
@@ -1599,8 +1662,119 @@ impl AgyClient {
                 }),
             );
         }
-        let value = self.request("session/load", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
-        parse_session_open_result(value, Some(trimmed_sid))
+        let (value, retained_events) =
+            self.request_session_load(Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let mut parsed = parse_session_open_result(value, Some(trimmed_sid))?;
+        parsed.retained_events = retained_events;
+        Ok(parsed)
+    }
+
+    /// Sends `session/load` while concurrently consuming `self.event_rx` so unbounded replay
+    /// bursts (> `DEFAULT_EVENT_QUEUE_CAPACITY`) never stall the reader thread or drop
+    /// interleaved control/interaction events.
+    fn request_session_load(
+        &self,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(Value, Vec<AgyEvent>), HarnessError> {
+        enum LoadWaitItem {
+            Response(Result<Result<Value, HarnessError>, flume::RecvError>),
+            Event(Result<Box<AgyEvent>, flume::RecvError>),
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (resp_tx, resp_rx) = flume::bounded(1);
+        {
+            let mut map = self
+                .pending_rpc
+                .lock()
+                .map_err(|_| HarnessError::new("agy pending rpc map poisoned"))?;
+            map.insert(id, resp_tx);
+        }
+
+        self.active_session_load_rpc_id.store(id, Ordering::Release);
+        let _load_guard = ActiveSessionLoadGuard {
+            slot: &self.active_session_load_rpc_id,
+            rpc_id: id,
+        };
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": params,
+        });
+        let line = serde_json::to_string(&payload)
+            .map_err(|err| HarnessError::new(format!("序列化 agy ACP 请求失败：{err}")))?;
+
+        if let Err(err) = self.send_raw_line(line) {
+            if let Ok(mut map) = self.pending_rpc.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
+        }
+
+        let disconnect_err = || {
+            let stderr = self.recent_stderr();
+            let suffix = if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" | stderr: {}", stderr.join(" ; "))
+            };
+            HarnessError::new(format!(
+                "agy ACP 连接在等待 'session/load' 响应时断开{suffix}"
+            ))
+        };
+
+        let deadline = Instant::now() + timeout;
+        let mut retained_events = Vec::new();
+        let response_result = loop {
+            let now = Instant::now();
+            if now >= deadline {
+                if let Ok(mut map) = self.pending_rpc.lock() {
+                    map.remove(&id);
+                }
+                return Err(HarnessError::new(format!(
+                    "agy ACP 请求 'session/load' (id={id}) 超时（{}ms）",
+                    timeout.as_millis()
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match flume::Selector::new()
+                .recv(&resp_rx, LoadWaitItem::Response)
+                .recv(&self.event_rx, |res| LoadWaitItem::Event(res.map(Box::new)))
+                .wait_timeout(remaining)
+            {
+                Ok(LoadWaitItem::Response(Ok(res))) => break res,
+                Ok(LoadWaitItem::Response(Err(_))) => return Err(disconnect_err()),
+                Ok(LoadWaitItem::Event(Ok(ev))) => {
+                    if !ev.is_session_load_replay_frame() {
+                        retained_events.push(*ev);
+                    }
+                }
+                Ok(LoadWaitItem::Event(Err(_))) => match resp_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(res) => break res,
+                    Err(_) => return Err(disconnect_err()),
+                },
+                Err(flume::select::SelectError::Timeout) => {
+                    if let Ok(mut map) = self.pending_rpc.lock() {
+                        map.remove(&id);
+                    }
+                    return Err(HarnessError::new(format!(
+                        "agy ACP 请求 'session/load' (id={id}) 超时（{}ms）",
+                        timeout.as_millis()
+                    )));
+                }
+            }
+        };
+
+        let value = response_result?;
+        // Flush any events already queued in FIFO order (all pre-response historical replay
+        // frames were already filtered out in the reader thread before `resp_tx` was sent).
+        while let Ok(ev) = self.event_rx.try_recv() {
+            retained_events.push(ev);
+        }
+        Ok((value, retained_events))
     }
 
     /// Dispatches an ACP `session/prompt` request asynchronously without blocking the caller.
@@ -1861,11 +2035,13 @@ fn push_event(tx: &Sender<AgyEvent>, event: AgyEvent) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_reader_loop<R: Read>(
     reader: R,
     pending_rpc: PendingRpcMap,
     in_flight_prompts: InFlightPromptMap,
     pending_server_requests: PendingServerRequestMap,
+    active_session_load_rpc_id: Arc<AtomicI64>,
     writer_tx: Sender<WriterCommand>,
     event_tx: Sender<AgyEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
@@ -1889,6 +2065,7 @@ fn run_reader_loop<R: Read>(
                     &pending_rpc,
                     &in_flight_prompts,
                     &pending_server_requests,
+                    &active_session_load_rpc_id,
                     &writer_tx,
                     &event_tx,
                 );
@@ -1897,6 +2074,7 @@ fn run_reader_loop<R: Read>(
         }
     };
 
+    active_session_load_rpc_id.store(0, Ordering::Release);
     if let Ok(mut map) = pending_rpc.lock() {
         map.clear();
     }
@@ -1924,6 +2102,7 @@ fn handle_inbound_frame(
     pending_rpc: &PendingRpcMap,
     in_flight_prompts: &InFlightPromptMap,
     pending_server_requests: &PendingServerRequestMap,
+    active_session_load_rpc_id: &AtomicI64,
     writer_tx: &Sender<WriterCommand>,
     event_tx: &Sender<AgyEvent>,
 ) {
@@ -1939,6 +2118,15 @@ fn handle_inbound_frame(
         && let Some(id_num) = raw_id.as_i64()
     {
         let rpc_result = parse_rpc_response_result(obj);
+
+        // Clear the session/load replay gate strictly before waking the RPC waiter so all
+        // subsequent live frames on stdout pass through without race conditions.
+        let _ = active_session_load_rpc_id.compare_exchange(
+            id_num,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
 
         // Synchronous control request response
         let sync_waiter = pending_rpc.lock().ok().and_then(|mut map| map.remove(&id_num));
@@ -2046,6 +2234,11 @@ fn handle_inbound_frame(
         if let Some(raw_update) = params.get("update")
             && let Some(update) = parse_session_update(raw_update)
         {
+            if active_session_load_rpc_id.load(Ordering::Acquire) != 0
+                && update.is_historical_replay_frame()
+            {
+                return;
+            }
             push_event(
                 event_tx,
                 AgyEvent::SessionUpdate { session_id, update },
@@ -2128,6 +2321,7 @@ fn parse_session_open_result(
         available_models,
         modes,
         config_options,
+        retained_events: Vec::new(),
         raw: value,
     })
 }
@@ -2295,7 +2489,10 @@ pub fn parse_session_update(raw: &Value) -> Option<AgySessionUpdate> {
             let title = str_field(raw, "title");
             Some(AgySessionUpdate::SessionInfo { title })
         }
-        _ => None,
+        other => Some(AgySessionUpdate::Other {
+            kind: other.to_string(),
+            raw: raw.clone(),
+        }),
     }
 }
 
@@ -2747,6 +2944,8 @@ const { spawn } = require('child_process');
 const stateDir = process.env.FAKE_AGY_STATE_DIR || process.cwd();
 const spawnGrandchild = process.env.FAKE_AGY_SPAWN_GRANDCHILD === '1';
 const exitDelayMs = Number(process.env.FAKE_AGY_EXIT_DELAY_MS || '0') || 0;
+const loadReplayCount = Math.max(1, Number(process.env.FAKE_AGY_LOAD_REPLAY_COUNT || '1') || 1);
+const loadInterleaveEvents = process.env.FAKE_AGY_LOAD_INTERLEAVE_EVENTS === '1';
 const logPath = path.join(stateDir, 'agy-wire.log');
 fs.mkdirSync(stateDir, { recursive: true });
 
@@ -2918,11 +3117,121 @@ rl.on('line', async (line) => {
 
   if (method === 'session/load') {
     sessionId = params.sessionId;
-    // Simulate ACP history replay chunk during session/load (must not duplicate in SQLite)
-    sendUpdate({
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: '[replayed history]' },
-    });
+    // Simulate ACP history replay chunks during session/load (must not duplicate in SQLite
+    // and must not deadlock/drop events even when > 1024 frames are replayed).
+    if (loadReplayCount === 1 && !loadInterleaveEvents) {
+      sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '[replayed history]' },
+      });
+    } else {
+      for (let i = 0; i < loadReplayCount; i++) {
+        if (i % 5 === 0) {
+          sendUpdate({
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: `[replayed history user ${i}]` },
+          });
+        } else if (i % 5 === 1) {
+          sendUpdate({
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: `[replayed history thought ${i}]` },
+          });
+        } else if (i % 5 === 2) {
+          sendUpdate({
+            sessionUpdate: 'tool_call',
+            toolCallId: `replay-tool-${i}`,
+            name: 'read_file',
+            title: `Replayed read ${i}`,
+            kind: 'read',
+            status: 'in_progress',
+          });
+        } else if (i % 5 === 3) {
+          sendUpdate({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: `replay-tool-${i - 1}`,
+            status: 'completed',
+            rawOutput: `[replayed history tool output ${i}]`,
+          });
+        } else {
+          sendUpdate({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `[replayed history ${i}]` },
+          });
+        }
+
+        if (loadInterleaveEvents) {
+          if (i === 100) {
+            sendUpdate({
+              sessionUpdate: 'available_commands_update',
+              availableCommands: [
+                { name: 'plan', description: 'Enter plan mode' },
+                { name: 'compact', description: 'Compact session context' },
+              ],
+            });
+          } else if (i === 600) {
+            sendUpdate({
+              sessionUpdate: 'plan',
+              entries: [
+                { content: 'Drain session/load replay', status: 'in_progress' },
+                { content: 'Deliver interleaved controls', status: 'pending' },
+              ],
+            });
+          } else if (i === 1100) {
+            // Fire-and-forget bidirectional permission request (must NOT block session/load response)
+            void sendServerRequest(
+              'session/request_permission',
+              {
+                sessionId,
+                toolCall: {
+                  toolCallId: 'call-load-perm-701',
+                  name: 'run_command',
+                  title: 'Approve resumed command',
+                  kind: 'execute',
+                  args: { CommandLine: 'cargo test --lib' },
+                },
+                options: [
+                  { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+              701
+            );
+          } else if (i === 1500) {
+            sendUpdate({ sessionUpdate: 'session_info_update', title: '冷续超长回放核验' });
+            sendUpdate({ sessionUpdate: 'usage_update', used: 9000, size: 1000000 });
+          } else if (i === 1900) {
+            void sendServerRequest(
+              'elicitation/create',
+              {
+                sessionId,
+                mode: 'form',
+                message: 'Confirm resumed deployment target',
+                requestedSchema: {
+                  type: 'object',
+                  title: 'Resumed Target',
+                  properties: {
+                    env: {
+                      type: 'string',
+                      title: 'Select environment',
+                      oneOf: [
+                        { const: 'staging', title: 'Staging' },
+                        { const: 'prod', title: 'Production' },
+                      ],
+                    },
+                  },
+                  required: ['env'],
+                },
+              },
+              702
+            );
+          } else if (i === 2300) {
+            currentMode = 'plan';
+            sendUpdate({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' });
+            sendUpdate({ sessionUpdate: 'config_option_update', configOptions: makeConfigOptions() });
+          }
+        }
+      }
+    }
     writeMsg({
       jsonrpc: '2.0',
       id: msg.id,
@@ -3582,6 +3891,403 @@ mod tests {
         assert_eq!(loaded.session_id, sid);
         client2.shutdown(Duration::from_secs(5)).expect("shutdown 2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_08_session_load_concurrently_drains_2500_replay_and_over_1024_control_frames_preserving_events()
+    {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let (c2s_read, c2s_write) = std::io::pipe().expect("create c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("create s2c pipe");
+
+        let received_replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_replies_srv = Arc::clone(&received_replies);
+
+        let server_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_read);
+            let mut writer = s2c_write;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                if v.get("method").is_none() && v.get("id").is_some() {
+                    received_replies_srv.lock().unwrap().push(v);
+                    line.clear();
+                    continue;
+                }
+                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "session/load" {
+                    let sid = v
+                        .get("params")
+                        .and_then(|p| p.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("sess-v308")
+                        .to_string();
+
+                    let send_update = |w: &mut std::io::PipeWriter, update: Value| {
+                        let msg = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": { "sessionId": sid, "update": update },
+                        });
+                        writeln!(w, "{msg}").unwrap();
+                    };
+
+                    // Blast 2,500 historical replay frames (> DEFAULT_EVENT_QUEUE_CAPACITY = 1024)
+                    // interleaved with control/catalog/plan/permission/elicitation events AND
+                    // 1,200 retained `usage_update` control frames (> 1024) to verify concurrent drain!
+                    for i in 0..2500usize {
+                        match i % 5 {
+                            0 => send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "user_message_chunk",
+                                    "content": { "type": "text", "text": format!("replay-user-{i}") }
+                                }),
+                            ),
+                            1 => send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "agent_thought_chunk",
+                                    "content": { "type": "text", "text": format!("replay-thought-{i}") }
+                                }),
+                            ),
+                            2 => send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": format!("replay-tc-{i}"),
+                                    "name": "read_file",
+                                    "status": "in_progress"
+                                }),
+                            ),
+                            3 => send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": format!("replay-tc-{}", i - 1),
+                                    "status": "completed",
+                                    "rawOutput": format!("replay-out-{i}")
+                                }),
+                            ),
+                            _ => send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("replay-agent-{i}") }
+                                }),
+                            ),
+                        }
+
+                        if i < 1200 {
+                            send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "usage_update",
+                                    "used": (i + 1) as u64,
+                                    "size": 1_000_000u64
+                                }),
+                            );
+                        }
+
+                        match i {
+                            50 => send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "available_commands_update",
+                                    "availableCommands": [{ "name": "plan" }, { "name": "compact" }]
+                                }),
+                            ),
+                            700 => send_update(
+                                &mut writer,
+                                json!({
+                                    "sessionUpdate": "plan",
+                                    "entries": [{ "content": "Verify concurrent drain", "status": "in_progress" }]
+                                }),
+                            ),
+                            1300 => {
+                                writeln!(
+                                    writer,
+                                    "{}",
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 501,
+                                        "method": "session/request_permission",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "toolCall": {
+                                                "toolCallId": "call-501",
+                                                "name": "run_command",
+                                                "kind": "execute",
+                                                "args": { "CommandLine": "cargo test" }
+                                            },
+                                            "options": [
+                                                { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }
+                                            ]
+                                        }
+                                    })
+                                )
+                                .unwrap();
+                            }
+                            1800 => {
+                                writeln!(
+                                    writer,
+                                    "{}",
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 502,
+                                        "method": "elicitation/create",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "mode": "form",
+                                            "message": "Pick branch",
+                                            "requestedSchema": {
+                                                "type": "object",
+                                                "title": "Branch",
+                                                "properties": {
+                                                    "branch": { "type": "string", "title": "Branch name" }
+                                                }
+                                            }
+                                        }
+                                    })
+                                )
+                                .unwrap();
+                            }
+                            2100 => {
+                                send_update(
+                                    &mut writer,
+                                    json!({
+                                        "sessionUpdate": "current_mode_update",
+                                        "currentModeId": "plan"
+                                    }),
+                                );
+                                send_update(
+                                    &mut writer,
+                                    json!({
+                                        "sessionUpdate": "config_option_update",
+                                        "configOptions": [{
+                                            "id": "model",
+                                            "name": "Model",
+                                            "category": "model",
+                                            "type": "select",
+                                            "currentValue": "gemini-4-hydrogen",
+                                            "options": [{ "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" }]
+                                        }]
+                                    }),
+                                );
+                                send_update(
+                                    &mut writer,
+                                    json!({
+                                        "sessionUpdate": "session_info_update",
+                                        "title": "Preserved Title"
+                                    }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Send final `session/load` JSON-RPC response
+                    writeln!(
+                        writer,
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "modes": { "currentModeId": "default", "availableModes": [] },
+                                "configOptions": []
+                            }
+                        })
+                    )
+                    .unwrap();
+
+                    // Immediately send a post-load live frame right after response (must NOT be dropped!)
+                    send_update(
+                        &mut writer,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "LIVE_AFTER_LOAD" }
+                        }),
+                    );
+                    writer.flush().unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        let started = Instant::now();
+        let loaded = client
+            .session_load("sess-v308", "D:\\ws", &[])
+            .expect("session/load with 2500 replay + 1200 control frames must not timeout or deadlock");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "concurrent session/load drain should finish quickly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(loaded.session_id, "sess-v308");
+
+        // Collect all events: retained during session/load + any immediately following on event_rx
+        let mut all_events = loaded.retained_events;
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < drain_deadline {
+            let has_live = all_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AgyEvent::SessionUpdate {
+                        update: AgySessionUpdate::AgentText { text },
+                        ..
+                    } if text == "LIVE_AFTER_LOAD"
+                )
+            });
+            if has_live {
+                break;
+            }
+            if let Ok(ev) = client.event_receiver().recv_timeout(Duration::from_millis(50)) {
+                all_events.push(ev);
+            }
+        }
+
+        // 1. ZERO historical replay frames may leak through!
+        let leaked_replay = all_events.iter().any(|ev| match ev {
+            AgyEvent::SessionUpdate { update, .. } => match update {
+                AgySessionUpdate::UserText { text }
+                | AgySessionUpdate::AgentThought { text } => text.starts_with("replay-"),
+                AgySessionUpdate::AgentText { text } => text.starts_with("replay-"),
+                AgySessionUpdate::ToolCall(tc) | AgySessionUpdate::ToolUpdate(tc) => {
+                    tc.tool_call_id.starts_with("replay-tc-")
+                }
+                _ => false,
+            },
+            _ => false,
+        });
+        assert!(!leaked_replay, "zero historical replay frames may leak after session/load");
+
+        // 2. ALL 1,200 retained usage_update control frames (> 1024 channel capacity!) preserved!
+        let usage_count = all_events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    AgyEvent::SessionUpdate {
+                        update: AgySessionUpdate::UsageContext { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            usage_count, 1200,
+            "all 1200 retained usage_update control frames (> 1024 capacity) must be preserved"
+        );
+
+        // 3. AvailableCommands, Plan, ModeUpdate, ConfigUpdate, SessionInfo, PermissionRequested, ElicitationRequested ALL preserved!
+        assert!(all_events.iter().any(|ev| matches!(
+            ev,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::Other { kind, .. },
+                ..
+            } if kind == "available_commands_update"
+        )));
+        assert!(all_events.iter().any(|ev| matches!(
+            ev,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::Other { kind, .. },
+                ..
+            } if kind == "plan"
+        )));
+        assert!(all_events.iter().any(|ev| matches!(
+            ev,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ModeUpdate { current_mode_id },
+                ..
+            } if current_mode_id == "plan"
+        )));
+        assert!(all_events.iter().any(|ev| matches!(
+            ev,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::ConfigUpdate { config_options },
+                ..
+            } if config_options.iter().any(|c| c.current_value == "gemini-4-hydrogen")
+        )));
+        assert!(all_events.iter().any(|ev| matches!(
+            ev,
+            AgyEvent::SessionUpdate {
+                update: AgySessionUpdate::SessionInfo { title: Some(t) },
+                ..
+            } if t == "Preserved Title"
+        )));
+
+        let perm_req = all_events
+            .iter()
+            .find_map(|ev| match ev {
+                AgyEvent::PermissionRequested(req) => Some(req.clone()),
+                _ => None,
+            })
+            .expect("PermissionRequested during session/load must be preserved");
+        let elicit_req = all_events
+            .iter()
+            .find_map(|ev| match ev {
+                AgyEvent::ElicitationRequested(req) => Some(req.clone()),
+                _ => None,
+            })
+            .expect("ElicitationRequested during session/load must be preserved");
+
+        // 4. Post-load live frame MUST NOT be swallowed!
+        assert!(
+            all_events.iter().any(|ev| matches!(
+                ev,
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::AgentText { text },
+                    ..
+                } if text == "LIVE_AFTER_LOAD"
+            )),
+            "live event emitted right after session/load response must be preserved"
+        );
+
+        // 5. Preserved bidirectional requests remain live and answerable on wire!
+        assert!(
+            client
+                .reply_server_request(
+                    &perm_req.request_key,
+                    perm_req.build_response(&InteractionResolution::Approved { note: None }),
+                )
+                .expect("reply permission")
+        );
+        assert!(
+            client
+                .reply_server_request(
+                    &elicit_req.request_key,
+                    elicit_req.build_response(&InteractionResolution::Submitted {
+                        selected_options: Vec::new(),
+                        free_text: Some("wo/046".into()),
+                    }),
+                )
+                .expect("reply elicitation")
+        );
+
+        let reply_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < reply_deadline {
+            if received_replies.lock().unwrap().len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let replies = received_replies.lock().unwrap().clone();
+        assert_eq!(replies.len(), 2, "both preserved server requests must receive wire replies");
+
+        client.shutdown(Duration::from_secs(2)).expect("shutdown");
+        let _ = server_thread.join();
     }
 
     #[cfg(windows)]
