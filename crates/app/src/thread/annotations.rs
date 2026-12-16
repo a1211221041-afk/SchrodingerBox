@@ -10,7 +10,7 @@ use gpui::{
     MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
     Window, div, point, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_base::{GlobalState, TextSelection};
+use gpui_base::{ElementExt as _, GlobalState, TextSelection};
 use gpui_component::input::{Input, InputState};
 use gpui_component::text::{CaretAffinity, RangeHighlight, TextViewState};
 use gpui_kit_assets::IconName;
@@ -519,6 +519,7 @@ pub fn render_floating_annotate_button(
                 .text_color(theme.accent_ink)
                 .child("添加批注"),
         )
+        .keep_text_selection("keep-floating-add-annotation-btn")
 }
 
 /// Renders the floating inline annotation input popover for creating or editing a draft annotation.
@@ -718,6 +719,7 @@ pub fn render_annotation_popover(
                         ),
                 ),
         )
+        .keep_text_selection("keep-floating-annotation-popover")
 }
 
 /// Renders compact clickable anchor jump pills (e.g. `↩ #1`, `↩ #2`) under an assistant reply
@@ -931,6 +933,18 @@ mod tests {
 
             // 5. V3-17 right-panel `syntect` highlighter, Artifact annotation reuse, and preview cache eviction.
             crate::right_panel::files::verify_v3_17_headless_preview_and_cache_eviction(cx);
+
+            // 6. V3-11 `ElementExt::keep_text_selection` compiles & attaches cleanly onto GPUI containers
+            //    without panicking in headless context.
+            use gpui_base::ElementExt as _;
+            let _keep_btn = div()
+                .id("probe-keep-btn")
+                .child("添加批注")
+                .keep_text_selection("keep-floating-add-annotation-btn");
+            let _keep_pop = div()
+                .id("probe-keep-popover")
+                .child("批注框")
+                .keep_text_selection("keep-floating-annotation-popover");
 
             *verified_flag.lock().unwrap() = true;
             cx.quit();

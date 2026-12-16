@@ -1958,3 +1958,184 @@ fn v3_19_fork_store_origin_bar_jump_back_and_sidebar_non_delegation_isolation() 
     assert_eq!(store.active_thread_id.as_deref(), Some("thr-src-ui"));
     assert_eq!(store.active_thread().unwrap().transcript.len(), 2);
 }
+
+#[test]
+fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
+    use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, ImageFormat};
+    use workbench_core::model::{ActiveRemoteThreadState, ThreadRunState, TranscriptPage};
+    use workbench_core::peer::RemoteThreadSummary;
+
+    fn tiny_2x2_bmp_bytes() -> Vec<u8> {
+        let mut bmp = Vec::with_capacity(70);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&70u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&16u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0]);
+        bmp.extend_from_slice(&[0, 0, 255, 255, 255, 255, 0, 0]);
+        bmp
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v314-clipboard-{}-{}",
+        std::process::id(),
+        workbench_core::store::unix_epoch_ms()
+    ));
+    let attachments_dir = dir.join("attachments");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let draft_key = store.active_composer_draft_key();
+    let mut last_error: Option<String> = None;
+
+    // 1. Plain text passes through untouched (`handled = false`).
+    let text_out = compose::ingest_clipboard_item_into_store(
+        &ClipboardItem::new_string("TEXT_PASTE_WORKS".into()),
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(!text_out.handled);
+    assert!(store.draft_images_for(draft_key.as_deref()).is_empty());
+
+    // 2. IME composition active (`is_composing = true`) never intercepts paste.
+    let bmp_item = ClipboardItem::new_image(&gpui::Image::from_bytes(
+        ImageFormat::Bmp,
+        tiny_2x2_bmp_bytes(),
+    ));
+    let ime_out = compose::ingest_clipboard_item_into_store(
+        &bmp_item,
+        true,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(!ime_out.handled);
+    assert!(store.draft_images_for(draft_key.as_deref()).is_empty());
+
+    // 3. Windows CF_DIB (BMP) bitmap is intercepted, normalized to PNG in `attachments/`, and
+    //    attached to `draft_images`.
+    let bmp_out = compose::ingest_clipboard_item_into_store(
+        &bmp_item,
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(bmp_out.handled);
+    assert!(bmp_out.draft_payload.is_some());
+    assert!(last_error.is_none());
+    let imgs = store.draft_images_for(draft_key.as_deref()).to_vec();
+    assert_eq!(imgs.len(), 1);
+    let normalized_png =
+        std::fs::read(attachments_dir.join(&imgs[0].rel_path)).expect("persisted PNG on disk");
+
+    // 4. Direct PNG clipboard entry is intercepted and persisted.
+    let png_item = ClipboardItem::new_image(&gpui::Image::from_bytes(
+        ImageFormat::Png,
+        normalized_png.clone(),
+    ));
+    let png_out = compose::ingest_clipboard_item_into_store(
+        &png_item,
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(png_out.handled);
+    assert_eq!(store.draft_images_for(draft_key.as_deref()).len(), 2);
+
+    // 5. Windows CF_HDROP image file list is intercepted even if clipboard also has path text,
+    //    preventing local path text from leaking into the composer.
+    let png_path = dir.join("4k-test.png");
+    std::fs::write(&png_path, &normalized_png).unwrap();
+    let hdrop_item = ClipboardItem {
+        entries: vec![
+            ClipboardEntry::String(ClipboardString::new(png_path.to_string_lossy().into_owned())),
+            ClipboardEntry::ExternalPaths(ExternalPaths(vec![png_path].into())),
+        ],
+    };
+    let hdrop_out = compose::ingest_clipboard_item_into_store(
+        &hdrop_item,
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(hdrop_out.handled);
+    assert_eq!(store.draft_images_for(draft_key.as_deref()).len(), 3);
+
+    // 6. Non-image ExternalPaths falls through untouched (`handled = false`).
+    let txt_path = dir.join("readme.txt");
+    std::fs::write(&txt_path, "not an image").unwrap();
+    let non_img_out = compose::ingest_clipboard_item_into_store(
+        &ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                vec![txt_path].into(),
+            ))],
+        },
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(!non_img_out.handled);
+    assert_eq!(store.draft_images_for(draft_key.as_deref()).len(), 3);
+
+    // 7. Remote thread strictly rejects image paste with an explicit error (`handled = true`).
+    store.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        "peer-1".into(),
+        "Peer".into(),
+        RemoteThreadSummary {
+            host_id: "peer-1".into(),
+            shared_workspace_id: "sw-1".into(),
+            thread_id: "remote-thr-1".into(),
+            title: "Remote".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 0,
+            total_transcript_items: 0,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        },
+        TranscriptPage {
+            thread_id: "remote-thr-1".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            payload_blobs: Vec::new(),
+        },
+        1,
+    ));
+    let remote_out = compose::ingest_clipboard_item_into_store(
+        &png_item,
+        false,
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(remote_out.handled);
+    assert!(remote_out.draft_payload.is_none());
+    assert!(
+        last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("远端会话")),
+        "remote image paste must set explicit error: {last_error:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

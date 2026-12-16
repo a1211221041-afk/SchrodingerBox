@@ -1,7 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{ClipboardEntry, Context, Focusable as _, ImageFormat, KeyDownEvent, Window};
+use gpui::{
+    ClipboardEntry, ClipboardItem, Context, Focusable as _, ImageFormat, KeyDownEvent, Window,
+};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftPayload, HarnessKind,
@@ -381,8 +383,8 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Handles `Ctrl+V` inside the composer when the Windows clipboard carries an image bitmap/PNG
-    /// or copied image file(s) (`V3-14`).
+    /// Handles `Ctrl+V` / `Paste` inside the composer when the Windows clipboard carries an image
+    /// bitmap/PNG or copied image file(s) (`V3-14`).
     ///
     /// Returns `true` if the paste event was handled (either attached or explicitly rejected),
     /// or `false` to let `Textarea` perform ordinary text paste untouched.
@@ -390,114 +392,31 @@ impl WorkbenchShell {
         let Some(clip) = cx.read_from_clipboard() else {
             return false;
         };
+        self.paste_clipboard_item_into_composer(&clip, cx)
+    }
 
-        let mut clipboard_images: Vec<(Vec<u8>, Option<&'static str>, Option<String>)> = Vec::new();
-        let mut has_plain_text = false;
-        let mut file_image_paths = Vec::new();
-
-        for entry in clip.entries {
-            match entry {
-                ClipboardEntry::String(s) if !s.text.is_empty() => {
-                    has_plain_text = true;
-                }
-                ClipboardEntry::Image(img) => {
-                    let mime = match img.format {
-                        ImageFormat::Png => Some("image/png"),
-                        ImageFormat::Jpeg => Some("image/jpeg"),
-                        ImageFormat::Webp => Some("image/webp"),
-                        ImageFormat::Gif => Some("image/gif"),
-                        ImageFormat::Bmp => Some("image/bmp"),
-                        _ => None,
-                    };
-                    clipboard_images.push((img.bytes, mime, None));
-                }
-                ClipboardEntry::ExternalPaths(ext_paths) => {
-                    for p in ext_paths.paths() {
-                        if p.is_file() && is_supported_image_file_extension(p) {
-                            file_image_paths.push(p.clone());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // If clipboard contains plain text and no direct image bitmap, let Textarea paste text.
-        if clipboard_images.is_empty() && (has_plain_text || file_image_paths.is_empty()) {
+    /// Inspects an already-read [`ClipboardItem`] (from `Textarea::on_paste` or `capture_key_down`)
+    /// and intercepts clipboard image bitmaps / `CF_HDROP` image files (`V3-14`).
+    pub(crate) fn paste_clipboard_item_into_composer(
+        &mut self,
+        clip: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_composing = self.composer_textarea.read(cx).is_composing();
+        let outcome = ingest_clipboard_item_into_store(
+            clip,
+            is_composing,
+            &mut self.store,
+            &self.attachments_dir,
+            &mut self.last_core_error,
+        );
+        if !outcome.handled {
             return false;
         }
-
-        // Cross-host remote threads strictly forbid image attachments (v3 hard redline).
-        if self.store.active_remote_thread.is_some() {
-            self.last_core_error = Some(
-                "跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string(),
-            );
-            cx.notify();
-            return true;
-        }
-
-        if clipboard_images.is_empty() {
-            for path in file_image_paths {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string);
-                match std::fs::read(&path) {
-                    Ok(bytes) => clipboard_images.push((bytes, None, name)),
-                    Err(err) => {
-                        self.last_core_error =
-                            Some(format!("读取剪贴板图片文件失败（{}）：{err}", path.display()));
-                        cx.notify();
-                        return true;
-                    }
-                }
-            }
-        }
-
-        let active_key = self.store.active_composer_draft_key();
-        let now_ms = unix_epoch_ms();
-        let mut last_payload: Option<DraftPayload> = None;
-        let mut first_error: Option<String> = None;
-
-        for (raw_bytes, mime_hint, file_name) in clipboard_images {
-            match ingest_image_bytes(
-                &self.attachments_dir,
-                &raw_bytes,
-                mime_hint,
-                file_name.as_deref(),
-                now_ms,
-            ) {
-                Ok(att) => {
-                    match self.store.attach_draft_image(active_key.as_deref(), att) {
-                        Ok(payload) => {
-                            last_payload = Some(payload);
-                        }
-                        Err(err) => {
-                            if first_error.is_none() {
-                                first_error = Some(err);
-                            }
-                            break;
-                        }
-                    }
-                }
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
-        }
-
-        if let Some(payload) = last_payload {
-            if self.core_handle.is_some() {
-                self.schedule_draft_save(payload, cx);
-            }
-            if first_error.is_none() {
-                self.last_core_error = None;
-            }
-        }
-        if let Some(err) = first_error {
-            self.last_core_error = Some(err);
+        if let Some(payload) = outcome.draft_payload
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
         }
         cx.notify();
         true
@@ -1746,5 +1665,139 @@ impl WorkbenchShell {
         self.begin_new_slash_template(window, cx);
         self.slash_template_feedback = Some((false, format!("已删除模板 /{name}")));
         cx.notify();
+    }
+}
+
+pub(super) struct ClipboardPasteOutcome {
+    pub handled: bool,
+    pub draft_payload: Option<DraftPayload>,
+}
+
+/// Pure clipboard-item ingestion pipeline shared by `Textarea::on_paste` and `capture_key_down`
+/// (`V3-14`).
+pub(super) fn ingest_clipboard_item_into_store(
+    clip: &ClipboardItem,
+    is_composing: bool,
+    store: &mut WorkbenchStore,
+    attachments_dir: &Path,
+    last_error: &mut Option<String>,
+) -> ClipboardPasteOutcome {
+    if is_composing {
+        return ClipboardPasteOutcome {
+            handled: false,
+            draft_payload: None,
+        };
+    }
+
+    let mut clipboard_images: Vec<(Vec<u8>, Option<&'static str>, Option<String>)> = Vec::new();
+    let mut file_image_paths = Vec::new();
+
+    for entry in clip.entries() {
+        match entry {
+            ClipboardEntry::Image(img) => {
+                let mime = match img.format {
+                    ImageFormat::Png => Some("image/png"),
+                    ImageFormat::Jpeg => Some("image/jpeg"),
+                    ImageFormat::Webp => Some("image/webp"),
+                    ImageFormat::Gif => Some("image/gif"),
+                    ImageFormat::Bmp => Some("image/bmp"),
+                    _ => None,
+                };
+                clipboard_images.push((img.bytes.clone(), mime, None));
+            }
+            ClipboardEntry::ExternalPaths(ext_paths) => {
+                for p in ext_paths.paths() {
+                    if p.is_file() && is_supported_image_file_extension(p) {
+                        file_image_paths.push(p.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Ordinary text or non-image paths fall through untouched to `Textarea`.
+    if clipboard_images.is_empty() && file_image_paths.is_empty() {
+        return ClipboardPasteOutcome {
+            handled: false,
+            draft_payload: None,
+        };
+    }
+
+    // Cross-host remote threads strictly forbid image attachments (v3 hard redline).
+    if store.active_remote_thread.is_some() {
+        *last_error = Some(
+            "跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string(),
+        );
+        return ClipboardPasteOutcome {
+            handled: true,
+            draft_payload: None,
+        };
+    }
+
+    if clipboard_images.is_empty() {
+        for path in file_image_paths {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+            match std::fs::read(&path) {
+                Ok(bytes) => clipboard_images.push((bytes, None, name)),
+                Err(err) => {
+                    *last_error = Some(format!(
+                        "读取剪贴板图片文件失败（{}）：{err}",
+                        path.display()
+                    ));
+                    return ClipboardPasteOutcome {
+                        handled: true,
+                        draft_payload: None,
+                    };
+                }
+            }
+        }
+    }
+
+    let active_key = store.active_composer_draft_key();
+    let now_ms = unix_epoch_ms();
+    let mut last_payload: Option<DraftPayload> = None;
+    let mut first_error: Option<String> = None;
+
+    for (raw_bytes, mime_hint, file_name) in clipboard_images {
+        match ingest_image_bytes(
+            attachments_dir,
+            &raw_bytes,
+            mime_hint,
+            file_name.as_deref(),
+            now_ms,
+        ) {
+            Ok(att) => match store.attach_draft_image(active_key.as_deref(), att) {
+                Ok(payload) => {
+                    last_payload = Some(payload);
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    break;
+                }
+            },
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    if last_payload.is_some() && first_error.is_none() {
+        *last_error = None;
+    }
+    if let Some(err) = first_error {
+        *last_error = Some(err);
+    }
+
+    ClipboardPasteOutcome {
+        handled: true,
+        draft_payload: last_payload,
     }
 }

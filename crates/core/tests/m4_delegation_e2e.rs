@@ -1801,7 +1801,7 @@ fn m4_10_live_pi_cli_cold_resume_probe() {
     );
     let workdir = temp_test_dir("m4-10-live-pi-probe");
 
-    // 1. Spawn real `pi --mode rpc`, verify JSONL v3 sessionFile & sessionId, configure thinking level.
+    // 1. Spawn real `pi --mode rpc`, verify non-empty sessionId & sessionFile, configure thinking.
     let mut cfg1 = PiLaunchConfig::for_binary(pi_bin.clone());
     cfg1.cwd = Some(workdir.clone());
     let mut client1 = PiClient::spawn(&cfg1).expect("spawn live pi --mode rpc (gen 1)");
@@ -1817,14 +1817,112 @@ fn m4_10_live_pi_cli_cold_resume_probe() {
             .filter(|s| !s.trim().is_empty())
             .expect("live pi must report native JSONL v3 sessionFile"),
     );
-    let header1 = read_pi_session_header(&session_file)
-        .expect("live pi sessionFile must carry valid JSONL v3 header");
-    assert_eq!(header1.version, 3);
-    assert_eq!(header1.id, state1.session_id);
     let _ = client1.set_thinking_level("high");
     client1
         .shutdown(Duration::from_secs(3))
         .expect("shutdown live pi gen 1 cleanly");
+
+    // Pi 1.10.0 defers creating `sessionFile` on disk until the first message persists.
+    // Verify both:
+    // (a) CoreRuntime safely handles an unpersisted empty `sessionFile` on cold resume without
+    //     `os error 3` (restarting cleanly and preserving SQLite thinking_level);
+    // (b) `--session <file>` preserves the exact `sessionId` once a JSONL v3 file exists on disk.
+    let deferred_persistence = !session_file.is_file();
+    if deferred_persistence {
+        let db_path = workdir.join("unpersisted-pi-resume.db");
+        let tid = {
+            let mut db = WorkbenchDb::open(&db_path).expect("open db");
+            let now = unix_epoch_ms();
+            let ws = db
+                .open_or_create_project(&workdir.to_string_lossy(), now)
+                .expect("open workspace");
+            let thr = db
+                .create_thread(
+                    &ws.id,
+                    "Pi 1.10.0 未落盘空会话冷续探针",
+                    HarnessKind::Pi,
+                    None,
+                    Some(ThinkingLevel::High),
+                    None,
+                    now,
+                )
+                .expect("create thread");
+            db.update_thread_native_session_with_file(
+                &thr.id,
+                Some(&state1.session_id),
+                Some(&session_file.to_string_lossy()),
+                now,
+            )
+            .expect("seed unpersisted sessionFile");
+            thr.id
+        };
+
+        let pi_bin_for_factory = pi_bin.clone();
+        let live_factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+            let mut cfg = PiLaunchConfig::for_binary(pi_bin_for_factory.clone());
+            cfg.cwd = req.cwd.clone();
+            if let Some(ref sf) = req.session_file {
+                cfg = cfg.with_session_file(sf);
+            }
+            if let Some(ref prompt) = req.append_system_prompt {
+                cfg = cfg.with_append_system_prompt(prompt);
+            }
+            cfg.env = req.env.clone();
+            PiClient::spawn(&cfg)
+        });
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(live_factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::PreparePiSession {
+                thread_id: tid.clone(),
+            })
+            .expect("send PreparePiSession");
+        let ev = wait_for_event(&handle, &mut guard, Duration::from_secs(20), |ev| match ev {
+            CoreEvent::NativeSessionUpdated {
+                thread_id,
+                native_session_id,
+            } if thread_id == &tid => {
+                assert!(
+                    native_session_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "live Pi empty-session cold start must bind a valid sessionId"
+                );
+                true
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unpersisted Pi empty session cold resume must not fail ({operation}): {message}");
+            }
+            _ => false,
+        });
+        assert!(matches!(ev, CoreEvent::NativeSessionUpdated { .. }));
+        handle.shutdown();
+
+        // Materialize the JSONL v3 header for `session_file` to exercise `--session <file>`
+        // resume against real `pi` CLI without requiring network model calls.
+        if let Some(parent) = session_file.parent() {
+            std::fs::create_dir_all(parent).expect("create live pi session dir");
+        }
+        let header_line = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": state1.session_id,
+            "timestamp": "2026-12-16T00:00:00.000Z",
+            "cwd": workdir.to_string_lossy(),
+        });
+        std::fs::write(&session_file, format!("{header_line}\n"))
+            .expect("write JSONL v3 header for live --session probe");
+    }
+
+    let header1 = read_pi_session_header(&session_file)
+        .expect("live pi sessionFile must carry valid JSONL v3 header");
+    assert_eq!(header1.version, 3);
+    assert_eq!(header1.id, state1.session_id);
 
     // 2. Cold-resume with `--session <sessionFile>` and verify identical `sessionId`.
     let mut cfg2 = PiLaunchConfig::for_binary(pi_bin).with_session_file(session_file.clone());
@@ -1839,5 +1937,8 @@ fn m4_10_live_pi_cli_cold_resume_probe() {
         .shutdown(Duration::from_secs(3))
         .expect("shutdown live pi gen 2 cleanly");
 
+    if deferred_persistence && let Some(parent) = session_file.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
     let _ = std::fs::remove_dir_all(&workdir);
 }

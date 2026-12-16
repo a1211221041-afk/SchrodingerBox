@@ -441,7 +441,8 @@ pub fn render_composer_card(
                             props.image_thumbnails,
                             cx,
                         ))
-                        .child(
+                        .child({
+                            let paste_shell = cx.weak_entity();
                             div()
                                 .w_full()
                                 .text_size(px(theme.typo.ui_size))
@@ -449,9 +450,18 @@ pub fn render_composer_card(
                                 .child(
                                     Textarea::new(props.textarea)
                                         .appearance(false)
-                                        .bordered(false),
-                                ),
-                        )
+                                        .bordered(false)
+                                        .on_paste(move |clipboard, _window, cx| {
+                                            paste_shell
+                                                .update(cx, |this, cx| {
+                                                    this.paste_clipboard_item_into_composer(
+                                                        clipboard, cx,
+                                                    )
+                                                })
+                                                .unwrap_or(false)
+                                        }),
+                                )
+                        })
                         .child(
                             div()
                                 .flex()

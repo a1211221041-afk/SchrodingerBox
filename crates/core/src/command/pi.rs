@@ -170,22 +170,31 @@ impl CoreWorker {
         // M2-01 & M2-03: validate persisted native JSONL v3 session header (`type=="session"`,
         // `version==3`, `id == saved_native_session_id`, normalized `cwd` match) AND inspect
         // empty-session `model_change` / `thinking_level_change` entries BEFORE spawning Pi.
+        // Pi 1.10.0 allocates a `sessionFile` path in `get_state` before writing to disk until
+        // the first message persists; treat an absent file on disk as a legal unpersisted empty
+        // session rather than failing with `os error 3`.
         let pre_inspection = if let Some(ref sf) = saved_session_file {
             let path = PathBuf::from(sf);
-            let inspected = inspect_pi_session_file(
-                &path,
-                saved_native_session_id.as_deref(),
-                cwd_str.as_deref(),
-            )
-            .map_err(|err| HarnessError::new(format!("校验 Pi JSONL v3 会话文件失败：{err}")))?;
-            Some((path, inspected))
+            if path.is_file() {
+                let inspected = inspect_pi_session_file(
+                    &path,
+                    saved_native_session_id.as_deref(),
+                    cwd_str.as_deref(),
+                )
+                .map_err(|err| HarnessError::new(format!("校验 Pi JSONL v3 会话文件失败：{err}")))?;
+                Some((path, inspected))
+            } else {
+                None
+            }
         } else {
             None
         };
         let is_cold_resume = pre_inspection.is_some();
-        let expected_session_id = saved_native_session_id
-            .as_deref()
-            .or_else(|| pre_inspection.as_ref().map(|(_, i)| i.header.id.as_str()));
+        let expected_session_id = pre_inspection.as_ref().and_then(|(_, i)| {
+            saved_native_session_id
+                .as_deref()
+                .or(Some(i.header.id.as_str()))
+        });
 
         let session_env = self.build_session_control_env(local_tid, HarnessKind::Pi);
         let req = PiSessionLaunchRequest {
@@ -243,7 +252,8 @@ impl CoreWorker {
             .session_file
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or(saved_session_file);
+            .filter(|s| std::path::Path::new(s).is_file())
+            .or_else(|| saved_session_file.filter(|s| std::path::Path::new(s).is_file()));
 
         // If Pi reported a live sessionFile on disk, verify its JSONL v3 header (`id` + `cwd`).
         if let Some(ref sf) = native_file
@@ -1574,7 +1584,11 @@ impl CoreWorker {
                             metrics.context_window_tokens = usage.context_window;
                         }
                     }
-                    if let Some(sf) = state.session_file.filter(|s| !s.trim().is_empty()) {
+                    if let Some(sf) = state
+                        .session_file
+                        .filter(|s| !s.trim().is_empty())
+                        .filter(|s| std::path::Path::new(s).is_file())
+                    {
                         let sid = (!state.session_id.trim().is_empty())
                             .then(|| state.session_id.clone());
                         let _ = self.db.update_thread_native_session_with_file(

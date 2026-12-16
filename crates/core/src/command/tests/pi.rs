@@ -2496,3 +2496,275 @@ fn v3_04_pi_runtime_rejects_unknown_model_without_fallback() {
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m4_10_pi_unpersisted_empty_session_cold_resume_preserves_config_without_enoent() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m410-unpersisted-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let phantom_dir = dir.join("phantom-sessions");
+
+    let spawn_seq = Arc::new(AtomicUsize::new(0));
+    let seen_session_files = Arc::new(Mutex::new(Vec::<Option<PathBuf>>::new()));
+    let cfg_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let make_unpersisted_factory = |phantom_dir: PathBuf,
+                                    spawn_seq: Arc<AtomicUsize>,
+                                    seen_files: Arc<Mutex<Vec<Option<PathBuf>>>>,
+                                    cfg_calls: Arc<Mutex<Vec<String>>>|
+     -> PiClientFactory {
+        Arc::new(move |req: &PiSessionLaunchRequest| {
+            let idx = spawn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            seen_files.lock().unwrap().push(req.session_file.clone());
+            let sid = format!("pi-110-ephemeral-{idx}");
+            // Intentionally do NOT create this file on disk, matching Pi 1.10.0 deferred JSONL creation.
+            let sfile = phantom_dir
+                .join(format!("{sid}.jsonl"))
+                .to_string_lossy()
+                .into_owned();
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+            let cfg_log = Arc::clone(&cfg_calls);
+
+            std::thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut line = String::new();
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        line.clear();
+                        continue;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+                    let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    let cmd = msg.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let resp = match cmd {
+                        "get_state" => serde_json::json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_state",
+                            "success": true,
+                            "data": {
+                                "sessionId": sid,
+                                "sessionFile": sfile,
+                                "isStreaming": false,
+                                "thinkingLevel": "medium",
+                                "model": { "provider": "anthropic", "id": "claude-sonnet-4" }
+                            }
+                        }),
+                        "get_available_models" => serde_json::json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_available_models",
+                            "success": true,
+                            "data": {
+                                "models": [
+                                    { "provider": "anthropic", "id": "claude-sonnet-4", "name": "Claude Sonnet 4", "reasoning": true, "input": ["text", "image"] },
+                                    { "provider": "openai", "id": "gpt-5.3-codex", "name": "GPT 5.3 Codex", "reasoning": true, "input": ["text", "image"] }
+                                ]
+                            }
+                        }),
+                        "get_commands" => serde_json::json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_commands",
+                            "success": true,
+                            "data": { "commands": [] }
+                        }),
+                        "set_model" => {
+                            let p = msg["provider"].as_str().unwrap_or("");
+                            let m = msg["modelId"].as_str().unwrap_or("");
+                            cfg_log.lock().unwrap().push(format!("set_model:{p}/{m}"));
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "set_model",
+                                "success": true,
+                                "data": {}
+                            })
+                        }
+                        "set_thinking_level" => {
+                            let lvl = msg["level"].as_str().unwrap_or("");
+                            cfg_log.lock().unwrap().push(format!("set_thinking:{lvl}"));
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "set_thinking_level",
+                                "success": true,
+                                "data": {}
+                            })
+                        }
+                        _ => serde_json::json!({
+                            "type": "response",
+                            "id": id,
+                            "command": cmd,
+                            "success": true,
+                            "data": {}
+                        }),
+                    };
+                    let _ = writeln!(s2c_write, "{resp}");
+                    let _ = s2c_write.flush();
+                    line.clear();
+                }
+            });
+
+            Ok(PiClient::from_io(s2c_read, c2s_write))
+        })
+    };
+
+    let (ws_id, tid) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let now = unix_epoch_ms();
+        let ws = db
+            .open_or_create_project(&workspace.to_string_lossy(), now)
+            .unwrap();
+        let thr = db
+            .create_thread(
+                &ws.id,
+                "未落盘 Pi 空会话",
+                HarnessKind::Pi,
+                Some("openai/gpt-5.3-codex"),
+                Some(ThinkingLevel::Max),
+                None,
+                now,
+            )
+            .unwrap();
+        (ws.id, thr.id)
+    };
+
+    // 1. First session preparation on Pi 1.10.0 (unpersisted `sessionFile` must NOT be saved to SQLite).
+    {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(make_unpersisted_factory(
+                phantom_dir.clone(),
+                Arc::clone(&spawn_seq),
+                Arc::clone(&seen_session_files),
+                Arc::clone(&cfg_calls),
+            )),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::PreparePiSession {
+                thread_id: tid.clone(),
+            })
+            .unwrap();
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::NativeSessionFileUpdated {
+                    thread_id,
+                    native_session_file,
+                } if thread_id == tid => {
+                    assert_eq!(
+                        native_session_file, None,
+                        "unpersisted sessionFile must not be saved as a disk file"
+                    );
+                    break;
+                }
+                CoreEvent::Error { operation, message } => {
+                    panic!("unexpected error in {operation}: {message}");
+                }
+                _ => {}
+            }
+        }
+        handle.shutdown();
+
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        assert_eq!(db.get_thread_native_session_file(&tid).unwrap(), None);
+    }
+
+    // 2. Cold restart even if SQLite already contains a missing/unpersisted `native_session_file`
+    //    path: must NOT fail with `os error 3`, must launch cleanly without `--session`, and must
+    //    restore saved model + thinking level.
+    {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let missing_file = phantom_dir.join("never-written.jsonl");
+        db.update_thread_native_session_with_file(
+            &tid,
+            Some("pi-110-stale-sid"),
+            Some(&missing_file.to_string_lossy()),
+            unix_epoch_ms(),
+        )
+        .unwrap();
+    }
+    cfg_calls.lock().unwrap().clear();
+
+    {
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(make_unpersisted_factory(
+                phantom_dir,
+                Arc::clone(&spawn_seq),
+                Arc::clone(&seen_session_files),
+                Arc::clone(&cfg_calls),
+            )),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::PreparePiSession {
+                thread_id: tid.clone(),
+            })
+            .unwrap();
+        let saw_sid;
+        loop {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::NativeSessionUpdated {
+                    thread_id,
+                    native_session_id,
+                } if thread_id == tid => {
+                    saw_sid = native_session_id;
+                    break;
+                }
+                CoreEvent::Error { operation, message } => {
+                    panic!("cold resume of unpersisted empty Pi session must not fail ({operation}): {message}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(saw_sid.as_deref(), Some("pi-110-ephemeral-2"));
+        // Drain one round-trip via handle.shutdown() after ProcessReclaimUpdated/set_model/set_thinking_level.
+        handle
+            .try_send(UiCommand::UpdateThreadConfig {
+                thread_id: tid.clone(),
+                model_id: Some("openai/gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::ThreadConfigUpdated { thread_id, .. } =
+                wait_event(&handle, &mut guard).event
+                && thread_id == tid
+            {
+                break;
+            }
+        }
+        handle.shutdown();
+    }
+
+    let _ = ws_id;
+    let seen = seen_session_files.lock().unwrap().clone();
+    assert_eq!(seen, vec![None, None]);
+    let calls = cfg_calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|c| c == "set_model:openai/gpt-5.3-codex"),
+        "expected model restoration after unpersisted empty-session cold start: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "set_thinking:xhigh"),
+        "expected thinking restoration after unpersisted empty-session cold start: {calls:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
