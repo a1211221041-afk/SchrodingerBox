@@ -2685,3 +2685,471 @@ fn wo_066_annotation_jump_uses_ensure_right_panel_visible_in_ultra_narrow_drawer
     assert!(metrics.right_panel_is_drawer);
 }
 
+#[test]
+fn v4_16_engine_inheritance_priority_and_existing_thread_safety() {
+    // 1. Strict priority order:
+    //    explicit > project_default > project_recent > app_recent > global_default > Codex
+    assert_eq!(
+        resolve_new_thread_harness(
+            Some(HarnessKind::Agy),
+            Some(HarnessKind::Pi),
+            Some(HarnessKind::Codex),
+            Some(HarnessKind::Pi),
+            Some(HarnessKind::Codex),
+        ),
+        HarnessKind::Agy
+    );
+    assert_eq!(
+        resolve_new_thread_harness(
+            None,
+            Some(HarnessKind::Pi),
+            Some(HarnessKind::Agy),
+            Some(HarnessKind::Codex),
+            Some(HarnessKind::Agy),
+        ),
+        HarnessKind::Pi
+    );
+    assert_eq!(
+        resolve_new_thread_harness(
+            None,
+            None,
+            Some(HarnessKind::Agy),
+            Some(HarnessKind::Pi),
+            Some(HarnessKind::Codex),
+        ),
+        HarnessKind::Agy
+    );
+    assert_eq!(
+        resolve_new_thread_harness(
+            None,
+            None,
+            None,
+            Some(HarnessKind::Pi),
+            Some(HarnessKind::Agy),
+        ),
+        HarnessKind::Pi
+    );
+    assert_eq!(
+        resolve_new_thread_harness(None, None, None, None, Some(HarnessKind::Agy)),
+        HarnessKind::Agy
+    );
+    assert_eq!(
+        resolve_new_thread_harness(None, None, None, None, None),
+        HarnessKind::Codex
+    );
+
+    // 2. Security invariant: changing `new_thread_harness` or starting a new thread NEVER mutates
+    //    the engine (`harness`) of any existing historical thread.
+    let mut store = WorkbenchStore::with_demo_data();
+    let existing_tid = store.threads[0].id.clone();
+    let original_harness = store.threads[0].harness;
+    assert!(store.select_thread(&existing_tid, None));
+    store.set_new_thread_harness(HarnessKind::Agy);
+    assert_eq!(
+        store.threads.iter().find(|t| t.id == existing_tid).map(|t| t.harness),
+        Some(original_harness),
+        "setting new thread harness must never rewrite an existing historical thread's engine"
+    );
+
+    store.start_new_thread_with_harness(None, HarnessKind::Pi);
+    assert_eq!(store.active_thread_id, None);
+    assert_eq!(store.active_harness(), HarnessKind::Pi);
+    assert_eq!(
+        store.threads.iter().find(|t| t.id == existing_tid).map(|t| t.harness),
+        Some(original_harness)
+    );
+}
+
+#[test]
+fn v4_17_empty_projects_visible_in_permanent_tree_and_legacy_sidebar_toggles_removed() {
+    use crate::sidebar::sidebar_workspace_groups;
+    use workbench_core::model::WorkspaceProject;
+
+    // 1. 0-thread empty projects stay visible in both in-memory mode and SQLite persistence mode.
+    let mut store = WorkbenchStore::with_demo_data();
+    store.workspaces.push(WorkspaceProject::from_local_path(
+        "ws-empty-070",
+        r"D:\Projects\empty-workspace-070",
+    ));
+    assert_eq!(store.thread_count_for_workspace("ws-empty-070"), 0);
+
+    let in_memory_groups = sidebar_workspace_groups(&store);
+    assert!(
+        in_memory_groups.iter().any(|g| g.workspace.id == "ws-empty-070" && g.threads.is_empty()),
+        "0-thread empty project must be visible in permanent sidebar workspace tree"
+    );
+
+    // Simulate SQLite persistence mode where `sqlite_search_result_ids` is `Some(...)` even when
+    // the search box is empty.
+    store.sqlite_search_result_ids = Some(vec![store.threads[0].id.clone()]);
+    let sqlite_groups = sidebar_workspace_groups(&store);
+    assert!(
+        sqlite_groups.iter().any(|g| g.workspace.id == "ws-empty-070" && g.threads.is_empty()),
+        "0-thread empty project must stay visible when sqlite_search_result_ids is populated for empty search"
+    );
+
+    // Searching by workspace name or path also finds 0-thread empty projects.
+    store.sqlite_search_result_ids = Some(Vec::new());
+    store.set_search_query("empty-workspace-070");
+    let search_groups = sidebar_workspace_groups(&store);
+    assert_eq!(search_groups.len(), 1);
+    assert_eq!(search_groups[0].workspace.id, "ws-empty-070");
+    store.sqlite_search_result_ids = None;
+
+    // Inbox filter restricts to pending threads only.
+    store.clear_filters();
+    store.toggle_inbox_filter();
+    let inbox_groups = sidebar_workspace_groups(&store);
+    assert!(!inbox_groups.iter().any(|g| g.workspace.id == "ws-empty-070"));
+
+    // 2. R-068 N8 & V4-17 source invariants:
+    //    - No `btn-project-share-*` anywhere in sidebar
+    //    - No `btn-sidebar-new-*` 3-engine capsules or `nav-threads`/`nav-projects` tab switcher
+    //    - Footer settings links and workspace context menu route through `open_settings` (`cx.defer`)
+    //    - `open_projects_panel` stays in-place without switching to `SidebarNavTab::Projects` or opening settings
+    let sidebar_src = include_str!("../sidebar/mod.rs");
+    assert!(!sidebar_src.contains("btn-project-share-"));
+    assert!(!sidebar_src.contains("btn-sidebar-new-"));
+    assert!(!sidebar_src.contains("nav-threads"));
+    assert!(!sidebar_src.contains("nav-projects"));
+    assert!(sidebar_src.contains("btn-sidebar-nav-workspaces"));
+    assert!(sidebar_src.contains("btn-sidebar-nav-peers"));
+    assert!(sidebar_src.contains("btn-sidebar-nav-settings"));
+    assert!(sidebar_src.contains("btn-ws-ctx-manage-workspaces"));
+    assert!(sidebar_src.contains("btn-ws-ctx-open-explorer"));
+    assert!(sidebar_src.contains("btn-ws-ctx-new-thread"));
+
+    let nav_src = include_str!("navigation.rs");
+    let open_projects_body = nav_src
+        .split("pub fn open_projects_panel(")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn toggle_inbox_filter(").next())
+        .expect("open_projects_panel block");
+    assert!(!open_projects_body.contains("SidebarNavTab::Projects"));
+    assert!(!open_projects_body.contains("open_settings"));
+}
+
+#[test]
+fn v4_17_empty_state_workspace_switch_preserves_draft_and_prevents_misdelivery() {
+    use crate::composer::slash::{ConfirmedSlashCommand, ConfirmedSlashKind};
+    use workbench_core::model::{DraftAnnotation, ThreadReference, WorkspaceProject};
+
+    let mut store = WorkbenchStore::empty_state();
+    store.workspaces.push(WorkspaceProject::from_local_path(
+        "ws-alpha",
+        r"D:\Projects\alpha",
+    ));
+    store.workspaces.push(WorkspaceProject::from_local_path(
+        "ws-beta",
+        r"D:\Projects\beta",
+    ));
+    assert!(store.select_workspace("ws-alpha"));
+    assert_eq!(store.active_thread_id, None);
+
+    let mut cache = WorkspaceEmptyDraftCache::default();
+    let mut confirmed_slashes: BTreeMap<Option<String>, ConfirmedSlashCommand> = BTreeMap::new();
+
+    // 1. Author rich empty-state draft on `ws-alpha` (text + ref + annotation + confirmed slash).
+    store.set_draft(None, "在 alpha 项目修复鉴权".into());
+    store.attach_draft_reference(
+        None,
+        ThreadReference::local("thr-ref-1", "参考会话", HarnessKind::Codex),
+    );
+    store.upsert_draft_annotation(
+        None,
+        DraftAnnotation {
+            id: "ann-1".into(),
+            target_item_id: "msg-1".into(),
+            quote: "auth.rs".into(),
+            source_start: 0,
+            source_end: 7,
+            note: "检查 token 过期".into(),
+            extra_ranges: Vec::new(),
+        },
+    );
+    confirmed_slashes.insert(
+        None,
+        ConfirmedSlashCommand {
+            name: "plan".into(),
+            kind: ConfirmedSlashKind::AgyCommand,
+        },
+    );
+
+    // 2. Switch workspace in empty state to `ws-beta`:
+    //    - `ws-alpha` draft is stashed (NOT lost)
+    //    - `ws-beta` starts with an empty `None` draft slot so submitting on `ws-beta`
+    //      cannot silently misdeliver `ws-alpha`'s draft to `ws-beta`!
+    assert!(store.select_workspace("ws-beta"));
+    assert!(cache.switch_empty_workspace(&mut store, &mut confirmed_slashes, "ws-alpha", "ws-beta"));
+    assert!(cache.stashed_workspace_ids().contains("ws-alpha"));
+    assert_eq!(store.draft_for(None), "");
+    assert!(store.draft_references_for(None).is_empty());
+    assert!(store.draft_annotations_for(None).is_empty());
+    assert!(!confirmed_slashes.contains_key(&None));
+    assert_eq!(
+        store.submit_message(""),
+        None,
+        "empty draft on ws-beta must not silently send ws-alpha's draft"
+    );
+
+    // 3. Author an independent draft on `ws-beta`, then switch back to `ws-alpha`.
+    store.set_draft(None, "在 beta 项目补全单测".into());
+    assert!(store.select_workspace("ws-alpha"));
+    assert!(cache.switch_empty_workspace(&mut store, &mut confirmed_slashes, "ws-beta", "ws-alpha"));
+    assert!(cache.stashed_workspace_ids().contains("ws-beta"));
+    assert_eq!(store.draft_for(None), "在 alpha 项目修复鉴权");
+    assert_eq!(store.draft_references_for(None).len(), 1);
+    assert_eq!(store.draft_annotations_for(None).len(), 1);
+    assert_eq!(
+        confirmed_slashes.get(&None).map(|c| c.name.as_str()),
+        Some("plan")
+    );
+
+    // 4. Switch back to `ws-beta` and verify `ws-beta`'s draft also survived intact.
+    assert!(store.select_workspace("ws-beta"));
+    assert!(cache.switch_empty_workspace(&mut store, &mut confirmed_slashes, "ws-alpha", "ws-beta"));
+    assert_eq!(store.draft_for(None), "在 beta 项目补全单测");
+}
+
+#[test]
+fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_peers() {
+    use crate::sidebar::{
+        NEEDS_YOU_PINNED_LIMIT, NeedsYouSource, build_needs_you_projection,
+        remote_host_pending_truth_label,
+    };
+    use workbench_core::model::{
+        PeerConnectionStatus, PendingInteractionKind, PendingInteractionRef, ThreadRunState,
+        ThreadSummary, TurnMetrics,
+    };
+    use workbench_core::peer::{
+        PairedPeerRecord, RemotePendingInteraction, RemoteThreadSummary,
+    };
+
+    fn make_local_pending_thread(
+        id: &str,
+        ws_id: &str,
+        updated_at_ms: i64,
+        pending: Vec<PendingInteractionRef>,
+    ) -> ThreadSummary {
+        ThreadSummary {
+            id: id.into(),
+            workspace_id: ws_id.into(),
+            title: format!("本地任务 {id}"),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: if pending.is_empty() {
+                ThreadRunState::Idle
+            } else {
+                ThreadRunState::NeedsAttention
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: pending,
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 0,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+        }
+    }
+
+    // 1. 0 pending items -> completely hidden.
+    let mut store = WorkbenchStore::empty_state();
+    let empty_proj = build_needs_you_projection(&store, false);
+    assert!(empty_proj.is_hidden());
+    assert_eq!(empty_proj.total_count, 0);
+    assert!(empty_proj.visible_items.is_empty());
+
+    // 2. Add 3 local pending items (approvals + questions) and 2 remote pending items (`@办公室`),
+    //    plus 1 unsynced/offline paired host (`家里主机`) and 1 revoked paired host.
+    store.threads = vec![
+        make_local_pending_thread(
+            "thr-1",
+            "ws-workbench",
+            1000,
+            vec![PendingInteractionRef {
+                id: "int-1".into(),
+                kind: PendingInteractionKind::Approval,
+                summary: "执行 cargo test".into(),
+            }],
+        ),
+        make_local_pending_thread(
+            "thr-2",
+            "ws-workbench",
+            2000,
+            vec![PendingInteractionRef {
+                id: "int-2".into(),
+                kind: PendingInteractionKind::Question,
+                summary: "请选择部署环境".into(),
+            }],
+        ),
+        make_local_pending_thread(
+            "thr-3",
+            "ws-other",
+            3000,
+            vec![PendingInteractionRef {
+                id: "int-3".into(),
+                kind: PendingInteractionKind::Approval,
+                summary: "写入配置文件".into(),
+            }],
+        ),
+    ];
+
+    let office_peer = PairedPeerRecord {
+        host_id: "wb-office".into(),
+        display_name: "办公室".into(),
+        cert_sha256: "a".repeat(64),
+        endpoints: vec!["10.0.0.1:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: false,
+        updated_at_ms: 1000,
+    };
+    let home_offline_peer = PairedPeerRecord {
+        host_id: "wb-home".into(),
+        display_name: "家里台式机".into(),
+        cert_sha256: "b".repeat(64),
+        endpoints: vec!["10.0.0.2:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: false,
+        updated_at_ms: 1000,
+    };
+    let revoked_peer = PairedPeerRecord {
+        host_id: "wb-revoked".into(),
+        display_name: "已吊销机".into(),
+        cert_sha256: "c".repeat(64),
+        endpoints: Vec::new(),
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: true,
+        updated_at_ms: 1000,
+    };
+    store.set_paired_peers(vec![
+        office_peer.clone(),
+        home_offline_peer.clone(),
+        revoked_peer.clone(),
+    ]);
+
+    // Sync real V3-06 pending interactions onto `wb-office`.
+    let remote_pending_4 = RemotePendingInteraction {
+        host_id: "wb-office".into(),
+        shared_workspace_id: "sws-1".into(),
+        thread_id: "rthr-4".into(),
+        thread_title: "远端构建审批".into(),
+        harness: HarnessKind::Codex,
+        interaction_id: "rint-4".into(),
+        kind: PendingInteractionKind::Approval,
+        summary: "同意发布构件".into(),
+        updated_at_ms: 4000,
+    };
+    let remote_pending_5 = RemotePendingInteraction {
+        host_id: "wb-office".into(),
+        shared_workspace_id: "sws-1".into(),
+        thread_id: "rthr-5".into(),
+        thread_title: "远端提问".into(),
+        harness: HarnessKind::Pi,
+        interaction_id: "rint-5".into(),
+        kind: PendingInteractionKind::Question,
+        summary: "确认目标分支".into(),
+        updated_at_ms: 5000,
+    };
+    store.apply_remote_host_threads_loaded(workbench_core::peer::RemoteHostThreadsPage {
+        host_id: "wb-office".into(),
+        shared_workspace_id: None,
+        search: String::new(),
+        threads: vec![RemoteThreadSummary {
+            host_id: "wb-office".into(),
+            shared_workspace_id: "sws-1".into(),
+            thread_id: "rthr-4".into(),
+            title: "远端构建审批".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::NeedsAttention,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 4000,
+            total_transcript_items: 2,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 1,
+        }],
+        next_cursor: None,
+        has_more: false,
+        is_append: false,
+    });
+    store
+        .remote_host_states
+        .get_mut("wb-office")
+        .expect("wb-office state")
+        .pending_interactions = vec![remote_pending_4, remote_pending_5];
+    store.mark_remote_host_offline("wb-home", "连接超时".into());
+
+    // 3. Independent of search filter, pagination, and inbox toggle!
+    store.set_search_query("完全不存在的搜索词");
+    store.sqlite_search_result_ids = Some(Vec::new());
+    store.filter.inbox_only = true;
+
+    let pinned = build_needs_you_projection(&store, false);
+    assert!(!pinned.is_hidden());
+    assert_eq!(pinned.total_count, 5);
+    assert!(pinned.has_overflow);
+    assert_eq!(pinned.visible_items.len(), NEEDS_YOU_PINNED_LIMIT);
+    assert_eq!(NEEDS_YOU_PINNED_LIMIT, 3);
+
+    // Newest 3 items (`rint-5` Question @办公室, `rint-4` Approval @办公室, `int-3` Approval local):
+    assert_eq!(pinned.visible_items[0].interaction_id, "rint-5");
+    assert_eq!(pinned.visible_items[0].kind, PendingInteractionKind::Question);
+    assert!(matches!(
+        &pinned.visible_items[0].source,
+        NeedsYouSource::Remote { host_display_name, .. } if host_display_name == "办公室"
+    ));
+    assert_eq!(pinned.visible_items[1].interaction_id, "rint-4");
+    assert_eq!(pinned.visible_items[1].kind, PendingInteractionKind::Approval);
+    assert_eq!(pinned.visible_items[2].interaction_id, "int-3");
+    assert_eq!(pinned.visible_items[2].kind, PendingInteractionKind::Approval);
+    assert!(matches!(pinned.visible_items[2].source, NeedsYouSource::Local { .. }));
+
+    // Expanding shows all 5 items.
+    let expanded = build_needs_you_projection(&store, true);
+    assert_eq!(expanded.visible_items.len(), 5);
+
+    // 4. Truthful remote host pending status: offline/unsynced hosts NEVER report "0 待处理".
+    assert_eq!(pinned.uncertain_remote_hosts.len(), 1);
+    assert_eq!(pinned.uncertain_remote_hosts[0].host_id, "wb-home");
+    assert_eq!(
+        pinned.uncertain_remote_hosts[0].status,
+        PeerConnectionStatus::Offline
+    );
+    let offline_label = remote_host_pending_truth_label(&store, &home_offline_peer)
+        .expect("offline host returns unknown label");
+    assert!(!offline_label.contains('0'));
+    assert!(offline_label.contains("未知"));
+
+    // Unsynced (`Idle`) host also never reports "0 待处理".
+    let idle_peer = PairedPeerRecord {
+        host_id: "wb-unsynced".into(),
+        display_name: "未展开主机".into(),
+        ..home_offline_peer
+    };
+    let idle_label = remote_host_pending_truth_label(&store, &idle_peer)
+        .expect("unsynced host returns unknown label");
+    assert!(!idle_label.contains('0'));
+    assert!(idle_label.contains("未同步"));
+
+    // Online host with 2 pending interactions truthfully shows "2 待处理"; revoked returns None.
+    assert_eq!(
+        remote_host_pending_truth_label(&store, &office_peer).as_deref(),
+        Some("2 待处理")
+    );
+    assert_eq!(remote_host_pending_truth_label(&store, &revoked_peer), None);
+}
+

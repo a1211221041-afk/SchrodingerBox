@@ -55,7 +55,11 @@ use crate::right_panel::RightPanelViewTab;
 use crate::right_panel::files::RightPanelFilesState;
 use crate::sidebar::{
     PeerHostGroupState, PeerModalFeedback, ThreadContextMenuState, ThreadDragThresholdTracker,
+    WorkspaceContextMenuState,
 };
+use navigation::WorkspaceEmptyDraftCache;
+#[cfg(test)]
+use navigation::resolve_new_thread_harness;
 use crate::thread::TranscriptController;
 use crate::thread::annotations::PendingAnnotationPopover;
 use crate::window::LaunchConfig;
@@ -116,7 +120,7 @@ pub(crate) fn apply_main_shell_monitor_live(enabled: bool, cx: &mut gpui::App) {
     }
 }
 
-pub(crate) fn apply_main_shell_default_harness(harness: HarnessKind, cx: &mut gpui::App) {
+pub(crate) fn apply_main_shell_default_harness(_harness: HarnessKind, cx: &mut gpui::App) {
     let Some(shell) = cx
         .try_global::<MainShellBridge>()
         .and_then(|b| b.shell.upgrade())
@@ -124,7 +128,7 @@ pub(crate) fn apply_main_shell_default_harness(harness: HarnessKind, cx: &mut gp
         return;
     };
     shell.update(cx, |this, cx| {
-        this.select_new_thread_harness(harness, cx);
+        this.sync_global_default_harness(cx);
     });
 }
 
@@ -275,6 +279,7 @@ pub struct WorkbenchShell {
     mention_file_scan_task: Option<Task<()>>,
     mention_pinned_loaded_key: Option<(String, Option<String>)>,
     collapsed_parent_threads: BTreeSet<String>,
+    collapsed_workspaces: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
     remote_sync: RemoteHostSyncTracker,
     pending_remote_focus_interaction: Option<(String, String, String)>,
@@ -287,6 +292,14 @@ pub struct WorkbenchShell {
     peer_modal_feedback: Option<PeerModalFeedback>,
     peer_countdown_task: Option<Task<()>>,
     thread_context_menu: Option<ThreadContextMenuState>,
+    workspace_context_menu: Option<WorkspaceContextMenuState>,
+    new_thread_menu_open: bool,
+    needs_you_expanded: bool,
+    inline_workspace_path_open: bool,
+    app_recent_harness: Option<HarnessKind>,
+    project_recent_harnesses: BTreeMap<String, HarnessKind>,
+    empty_drafts: WorkspaceEmptyDraftCache,
+    pending_composer_draft_sync: bool,
     drag_tracker: ThreadDragThresholdTracker,
     question_inputs: BTreeMap<String, Entity<InputState>>,
     question_textareas: BTreeMap<String, Entity<TextareaState>>,
@@ -808,6 +821,8 @@ impl WorkbenchShell {
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let last_right_panel_visible = layout.metrics(vw, vh).right_panel_visible;
+        let initial_empty_draft_owner = (!store.active_workspace_id.is_empty())
+            .then(|| store.active_workspace_id.clone());
         let mut shell = Self {
             theme_mode: config.theme,
             layout,
@@ -866,6 +881,7 @@ impl WorkbenchShell {
             mention_file_scan_task: None,
             mention_pinned_loaded_key: None,
             collapsed_parent_threads: BTreeSet::new(),
+            collapsed_workspaces: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
             pending_remote_focus_interaction: None,
@@ -878,6 +894,17 @@ impl WorkbenchShell {
             peer_modal_feedback: None,
             peer_countdown_task: None,
             thread_context_menu: None,
+            workspace_context_menu: None,
+            new_thread_menu_open: false,
+            needs_you_expanded: false,
+            inline_workspace_path_open: false,
+            app_recent_harness: None,
+            project_recent_harnesses: BTreeMap::new(),
+            empty_drafts: WorkspaceEmptyDraftCache {
+                owner_workspace_id: initial_empty_draft_owner,
+                stashed: BTreeMap::new(),
+            },
+            pending_composer_draft_sync: false,
             drag_tracker: ThreadDragThresholdTracker::default(),
             question_inputs,
             question_textareas,
@@ -1145,7 +1172,25 @@ impl WorkbenchShell {
 
     pub fn select_new_thread_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         self.composer_menu = None;
-        self.store.set_new_thread_harness(harness);
+        self.new_thread_menu_open = false;
+        if self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none() {
+            self.app_recent_harness = Some(harness);
+            let active_ws = self.store.active_workspace_id.clone();
+            if !active_ws.is_empty() {
+                self.project_recent_harnesses.insert(active_ws, harness);
+            }
+            self.store.set_new_thread_harness(harness);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn sync_global_default_harness(&mut self, cx: &mut Context<Self>) {
+        self.app_recent_harness = None;
+        if self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none() {
+            let active_ws = self.store.active_workspace_id.clone();
+            let resolved = self.resolved_default_harness_for(&active_ws, cx);
+            self.store.set_new_thread_harness(resolved);
+        }
         cx.notify();
     }
 
