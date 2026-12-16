@@ -1,0 +1,511 @@
+use std::time::{Duration, Instant};
+
+use gpui::{
+    ClipboardItem, Context, CursorStyle, DragMoveEvent, Focusable as _, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
+};
+use workbench_core::command::UiCommand;
+use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab};
+use workbench_core::model::SidebarNavTab;
+use workbench_core::store::unix_epoch_ms;
+
+use crate::composer::DraggedThreadRef;
+use crate::right_panel::{RightPanelRenderProps, render_right_panel};
+use crate::sidebar::{
+    PeerManagerModalProps, SidebarRenderProps, SidebarRowPressTarget, render_peer_manager_modal,
+    render_sidebar, render_thread_context_menu,
+};
+use crate::theme::{GpuiTheme, apply_theme_mode};
+use crate::thread::{ThreadSheetProps, render_thread_sheet};
+
+use super::WorkbenchShell;
+
+const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
+
+pub(super) struct TabSlideAnim {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+}
+
+impl WorkbenchShell {
+    pub(super) fn is_viewing_changes_tab(&self, viewport_width: Option<f32>) -> bool {
+        let right_visible = match viewport_width {
+            Some(vw) => self.layout.metrics(vw, 900.0).right_panel_visible,
+            None => self.last_right_panel_visible,
+        };
+        right_visible && self.layout.right_panel_tab == RightPanelTab::Changes
+    }
+
+    pub(super) fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>) {
+        if !self.is_viewing_changes_tab(viewport_width) {
+            return;
+        }
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if self.store.mark_thread_changes_read(&tid) {
+            self.dispatch_core_command(UiCommand::MarkChangesRead { thread_id: tid });
+        }
+    }
+
+    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.toggle();
+        apply_theme_mode(self.theme_mode, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.layout.toggle_sidebar();
+        cx.notify();
+    }
+
+    pub fn toggle_right_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let vw = f32::from(window.viewport_size().width);
+        self.layout.toggle_right_panel(vw);
+        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
+        self.clear_active_unread_changes_if_viewing(Some(vw));
+        cx.notify();
+    }
+
+    pub fn close_right_panel(&mut self, cx: &mut Context<Self>) {
+        self.layout.close_right_panel();
+        self.last_right_panel_visible = false;
+        cx.notify();
+    }
+
+    pub fn reset_right_panel_width(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let vw = f32::from(window.viewport_size().width);
+        self.layout
+            .set_right_panel_width(RIGHT_PANEL_DEFAULT_WIDTH, vw);
+        cx.notify();
+    }
+
+    pub fn toggle_right_panel_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.collapsed_diff_files.remove(&path) {
+            self.collapsed_diff_files.insert(path);
+        }
+        cx.notify();
+    }
+
+    fn is_any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .workspace_path_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .pairing_code_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .composer_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .question_inputs
+                .values()
+                .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .question_textareas
+                .values()
+                .any(|ta| ta.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub fn select_right_tab(
+        &mut self,
+        tab: RightPanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vw = f32::from(window.viewport_size().width);
+        if self.layout.right_panel_tab == tab {
+            self.clear_active_unread_changes_if_viewing(Some(vw));
+            return;
+        }
+        let current_pos = self.current_tab_slider_position();
+        self.layout.set_right_panel_tab(tab);
+        self.tab_anim = Some(TabSlideAnim {
+            from: current_pos,
+            to: tab.index() as f32,
+            started_at: Instant::now(),
+        });
+        self.clear_active_unread_changes_if_viewing(Some(vw));
+        cx.notify();
+    }
+
+    fn current_tab_slider_position(&self) -> f32 {
+        match &self.tab_anim {
+            Some(anim) => {
+                let t = (anim.started_at.elapsed().as_secs_f32()
+                    / TAB_SLIDE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+                // Smooth cubic ease-out matching Oryn's 180ms pill transition
+                let eased = 1.0 - (1.0 - t).powi(3);
+                anim.from + (anim.to - anim.from) * eased
+            }
+            None => self.layout.right_panel_tab.index() as f32,
+        }
+    }
+
+    fn on_shell_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+
+        if mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
+            if !self.layout.sidebar_open {
+                self.layout.sidebar_open = true;
+            }
+            self.composer_menu = None;
+            self.store.set_nav_tab(SidebarNavTab::Threads);
+            self.layout.set_sidebar_nav(SidebarNavTab::Threads);
+            self.search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return;
+        }
+
+        // Ctrl+C copies active transcript segment/code-block selection ONLY when no input has focus.
+        if mods.control
+            && !mods.alt
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("c")
+            && !self.is_any_text_input_focused(window, cx)
+            && let Some(selected) = self
+                .store
+                .active_display_thread()
+                .and_then(|thread| self.transcript.selected_text(thread))
+                .map(str::to_string)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            cx.stop_propagation();
+            return;
+        }
+
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.peer_manager_open {
+                self.close_peer_manager_modal(cx);
+                return;
+            }
+            if self.thread_context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.composer_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if !self.is_any_text_input_focused(window, cx) && self.transcript.clear_selection() {
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_resizer_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count >= 2 {
+            self.reset_right_panel_width(window, cx);
+            return;
+        }
+        self.resizing_right = true;
+        cx.notify();
+    }
+
+    fn on_shell_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_tracker
+            .record_move(f32::from(event.position.x), f32::from(event.position.y));
+        if !self.resizing_right {
+            return;
+        }
+        let vw = f32::from(window.viewport_size().width);
+        let pointer_x = f32::from(event.position.x);
+        // Right sheet sits `OUTER_GAP` inside the right window edge.
+        // Clamp against `compute_layout`'s effective maximum right width to prevent retreat dead zones.
+        let desired_width = vw - OUTER_GAP - pointer_x;
+        self.layout.drag_right_panel_width(desired_width, vw);
+        cx.notify();
+    }
+
+    fn on_shell_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(target) = self.drag_tracker.finish_mouse_up_target() {
+            match target {
+                SidebarRowPressTarget::Local {
+                    thread_id,
+                    focus_interaction_id,
+                } => {
+                    self.select_thread(thread_id, focus_interaction_id, window, cx);
+                }
+                SidebarRowPressTarget::Remote {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id,
+                } => {
+                    self.open_remote_thread(
+                        host_id,
+                        thread_id,
+                        Some(shared_workspace_id),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            return;
+        }
+        if self.resizing_right {
+            self.resizing_right = false;
+            changed = true;
+        }
+        if self.transcript.end_selection() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for WorkbenchShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+
+        self.layout.sync_viewport_width(vw);
+        let metrics = self.layout.metrics(vw, vh);
+        self.last_right_panel_visible = metrics.right_panel_visible;
+
+        // Record real GPUI render cadence and delta-to-paint latency when automated bench is active.
+        if let Some(bench) = self.bench_state.as_mut()
+            && bench.recording
+        {
+            let now = Instant::now();
+            if let Some(prev) = bench.last_render_at {
+                bench
+                    .stats
+                    .record_frame_ms(now.duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            bench.last_render_at = Some(now);
+            if let Some(enqueued_at) = bench.awaiting_paint_for_commit.take() {
+                let weak = cx.weak_entity();
+                window.on_next_frame(move |_, cx| {
+                    let latency_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
+                    let _ = weak.update(cx, |this, _| {
+                        if let Some(b) = this.bench_state.as_mut() {
+                            b.stats.record_delta_to_paint_ms(latency_ms);
+                        }
+                    });
+                });
+            }
+        }
+
+        // Advance sliding pill animation only while active (zero idle frames)
+        let slider_pos = self.current_tab_slider_position();
+        if let Some(anim) = &self.tab_anim {
+            if anim.started_at.elapsed() >= TAB_SLIDE_DURATION {
+                self.tab_anim = None;
+            } else {
+                let entity_id = cx.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(entity_id));
+            }
+        }
+
+        let theme = cx.global::<GpuiTheme>().clone();
+        let chrome_mode = self.layout.chrome_mode;
+        let resizing = self.resizing_right;
+        let composer_snapshot = self.composer_textarea.read(cx);
+        let can_send = !composer_snapshot.value().trim().is_empty();
+        let is_submitting = self.submit_guard.is_submitting();
+        let is_composing = composer_snapshot.is_composing();
+        let open_composer_menu = self.composer_menu;
+        let store_snapshot = self.store.clone();
+        let search_input = self.search_input.clone();
+        let workspace_path_input = self.workspace_path_input.clone();
+        let pairing_code_input = self.pairing_code_input.clone();
+        let relay_url_input = self.relay_url_input.clone();
+        let composer_textarea = self.composer_textarea.clone();
+        let list_state = self.transcript.list_state.clone();
+        let transcript_focus = self.transcript.focus_handle.clone();
+        let show_jump_to_bottom = self.transcript.show_jump_to_bottom();
+        let (show_load_earlier, archived_pages_remaining) = self
+            .store
+            .active_thread()
+            .map(|thread| {
+                (
+                    self.transcript.show_load_earlier_banner(thread),
+                    thread.archived_history_page_count(),
+                )
+            })
+            .unwrap_or((false, 0));
+        let weak_shell = cx.weak_entity();
+        let right_panel_shell = weak_shell.clone();
+        let collapsed_diff_files = self.collapsed_diff_files.clone();
+        let collapsed_parent_threads = self.collapsed_parent_threads.clone();
+        let peer_host_groups = self.peer_host_groups.clone();
+        let peer_manager_open = self.peer_manager_open;
+        let issued_pairing_code = self.issued_pairing_code.clone();
+        let peer_modal_feedback = self.peer_modal_feedback.clone();
+        let copied_key = self.transcript.copied_feedback_key().map(str::to_string);
+        let thread_context_menu = self.thread_context_menu.clone();
+
+        div()
+            .id("workbench-shell-root")
+            .relative()
+            .size_full()
+            .p(px(metrics.outer_gap))
+            .bg(theme.bg)
+            .text_color(theme.text)
+            .font(theme.fonts.ui_font.clone())
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .when(resizing, |el| el.cursor(CursorStyle::ResizeLeftRight))
+            .on_key_down(cx.listener(Self::on_shell_key_down))
+            .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
+            .on_drag_move::<DraggedThreadRef>(cx.listener(
+                |this, event: &DragMoveEvent<DraggedThreadRef>, _, _| {
+                    let pos = event.event.position;
+                    this.drag_tracker
+                        .record_move(f32::from(pos.x), f32::from(pos.y));
+                },
+            ))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
+            // Left sidebar sheet + 8 DIP gap
+            .when(metrics.sidebar_visible, |root| {
+                root.child(render_sidebar(
+                    &theme,
+                    SidebarRenderProps {
+                        width: metrics.sidebar_width,
+                        chrome_mode,
+                        store: &store_snapshot,
+                        collapsed_parent_threads: &collapsed_parent_threads,
+                        peer_host_groups: &peer_host_groups,
+                        search_input: &search_input,
+                        workspace_path_input: &workspace_path_input,
+                    },
+                    window,
+                    cx,
+                ))
+                .child(div().w(px(metrics.outer_gap)).h_full().flex_shrink_0())
+            })
+            // Center conversation paper sheet (empty state or virtualized active thread)
+            .child(render_thread_sheet(
+                &theme,
+                ThreadSheetProps {
+                    metrics: &metrics,
+                    chrome_mode,
+                    store: &store_snapshot,
+                    composer: &composer_textarea,
+                    can_send,
+                    is_submitting,
+                    is_composing,
+                    open_composer_menu,
+                    list_state,
+                    transcript_focus,
+                    show_jump_to_bottom,
+                    show_load_earlier,
+                    archived_pages_remaining,
+                    core_error: self.last_core_error.as_deref(),
+                    shell: weak_shell,
+                },
+                window,
+                cx,
+            ))
+            // Interactive 8 DIP left-edge drag resizer + Right paper sheet
+            .when(metrics.right_panel_visible, |root| {
+                let handle_color = if resizing {
+                    theme.brand
+                } else {
+                    theme.line_strong.opacity(0.0)
+                };
+                let hover_bar = theme.brand.opacity(0.75);
+                root.child(
+                    div()
+                        .id("right-panel-resizer")
+                        .w(px(metrics.outer_gap))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(metrics.right_panel_resizable, |el| {
+                            el.cursor(CursorStyle::ResizeLeftRight)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::on_resizer_mouse_down),
+                                )
+                                .group("resizer")
+                        })
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .h(px(48.))
+                                .rounded_full()
+                                .bg(handle_color)
+                                .group_hover("resizer", move |s| s.bg(hover_bar)),
+                        ),
+                )
+                .child(render_right_panel(
+                    &theme,
+                    RightPanelRenderProps {
+                        metrics: &metrics,
+                        chrome_mode,
+                        active_tab: self.layout.right_panel_tab,
+                        slider_position: slider_pos,
+                        viewport_width: vw,
+                        viewport_height: vh,
+                        store: &store_snapshot,
+                        collapsed_diff_files: &collapsed_diff_files,
+                        shell: right_panel_shell,
+                    },
+                    window,
+                    cx,
+                ))
+            })
+            // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
+            .when_some(thread_context_menu, |root, menu| {
+                root.child(render_thread_context_menu(&theme, &menu, vw, vh, cx))
+            })
+            // Root-level multi-host pairing & shared workspace management modal (`M6-06`)
+            .when(peer_manager_open, |root| {
+                root.child(render_peer_manager_modal(
+                    &theme,
+                    PeerManagerModalProps {
+                        store: &store_snapshot,
+                        pairing_code_input: &pairing_code_input,
+                        relay_url_input: &relay_url_input,
+                        issued_pairing_code: issued_pairing_code.as_ref(),
+                        now_ms: unix_epoch_ms(),
+                        feedback: peer_modal_feedback.as_ref(),
+                        copied_key: copied_key.as_deref(),
+                    },
+                    window,
+                    cx,
+                ))
+            })
+    }
+}
