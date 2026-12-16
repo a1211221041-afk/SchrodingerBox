@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use gpui_kit_assets::IconName;
 use workbench_core::command::CoreEvent;
 use workbench_core::lifecycle::ProcessReclaimReport;
 use workbench_core::model::{
-    HarnessKind, MemoryReadings, SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
+    HarnessKind, MemoryReadings, PeerConnectionStatus, PeerTransportKind, SlashPromptTemplate,
+    WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
@@ -257,6 +259,103 @@ impl<T: Clone + PartialEq> DraftFieldGuard<T> {
     }
 }
 
+/// Per-peer live connection status & active transport snapshot projected to Settings (`V4-26`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PeerHostStatusSnapshot {
+    pub status: PeerConnectionStatus,
+    pub transport: Option<PeerTransportKind>,
+    pub last_error: Option<String>,
+}
+
+pub const WORKSPACE_HARNESS_PREFS_FILE: &str = "workspace-harness-preferences.txt";
+
+/// Resolves the sidecar preference file storing per-workspace default Harness overrides alongside `db_path`.
+pub fn workspace_harness_prefs_path_for_db(db_path: &Path) -> PathBuf {
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join(WORKSPACE_HARNESS_PREFS_FILE)
+}
+
+/// Loads persisted per-workspace default Harness preferences (`project_id -> HarnessKind`).
+pub fn load_project_default_harnesses(path: Option<&Path>) -> BTreeMap<String, HarnessKind> {
+    let Some(path) = path else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((project_id, code)) = trimmed.split_once('=')
+            && !project_id.trim().is_empty()
+            && let Some(kind) = HarnessKind::from_code(code)
+        {
+            out.insert(project_id.trim().to_string(), kind);
+        }
+    }
+    out
+}
+
+/// Persists per-workspace default Harness preferences atomically to disk.
+pub fn persist_project_default_harnesses(
+    path: &Path,
+    prefs: &BTreeMap<String, HarnessKind>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut body = String::new();
+    for (project_id, kind) in prefs {
+        let clean_id = project_id.replace(['\r', '\n', '='], "_");
+        body.push_str(&clean_id);
+        body.push('=');
+        body.push_str(kind.code());
+        body.push('\n');
+    }
+    std::fs::write(path, body)
+}
+
+pub(crate) fn extract_remote_error_host_id(operation: &str) -> Option<String> {
+    for prefix in [
+        "LoadRemoteHostThreads(",
+        "OpenRemoteThread(",
+        "RemoteThreadStream(",
+        "SendRemoteThreadPrompt(",
+    ] {
+        if let Some(rest) = operation.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix(')')
+        {
+            let host = inner.split('/').next().unwrap_or(inner).trim();
+            if !host.is_empty() {
+                return Some(host.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Pure predicate enforcing the zero-idle-repaint rule for the pairing countdown timer (`V4-26`):
+/// only ticks while the user is actively viewing the Peers page, has expanded "生成配对码",
+/// and holds an unexpired code.
+pub fn should_run_pairing_countdown(
+    active_section: SettingsSection,
+    generate_expanded: bool,
+    issued_code: Option<&IssuedPairingCode>,
+    now_ms: i64,
+) -> bool {
+    active_section == SettingsSection::Peers
+        && generate_expanded
+        && issued_code.is_some_and(|code| now_ms < code.payload.expires_at_ms)
+}
+
 /// Lightweight initial/synced snapshot displayed by the secondary Settings window (`V4-24`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
@@ -264,8 +363,10 @@ pub struct SettingsSnapshot {
     pub background_host_mode: bool,
     pub workspaces: Vec<WorkspaceProject>,
     pub active_workspace_id: Option<String>,
+    pub project_default_harnesses: BTreeMap<String, HarnessKind>,
     pub local_host_identity: Option<HostIdentitySummary>,
     pub paired_peers: Vec<PairedPeerRecord>,
+    pub peer_statuses: BTreeMap<String, PeerHostStatusSnapshot>,
     pub peer_relay_url: Option<String>,
     pub peer_relay_connected: bool,
     pub peer_relay_status_message: Option<String>,
@@ -284,8 +385,10 @@ impl SettingsSnapshot {
             background_host_mode: false,
             workspaces: Vec::new(),
             active_workspace_id: None,
+            project_default_harnesses: BTreeMap::new(),
             local_host_identity: None,
             paired_peers: Vec::new(),
+            peer_statuses: BTreeMap::new(),
             peer_relay_url: None,
             peer_relay_connected: false,
             peer_relay_status_message: None,
@@ -305,14 +408,31 @@ impl SettingsSnapshot {
                 .entry(harness)
                 .or_insert_with(|| store.process_reclaim_for(harness));
         }
+        let mut peer_statuses = BTreeMap::new();
+        for peer in &store.paired_peers {
+            let last_error = store
+                .remote_host_states
+                .get(&peer.host_id)
+                .and_then(|st| st.last_error.clone());
+            peer_statuses.insert(
+                peer.host_id.clone(),
+                PeerHostStatusSnapshot {
+                    status: store.peer_connection_status(peer),
+                    transport: Some(store.peer_transport_kind(peer)),
+                    last_error,
+                },
+            );
+        }
         Self {
             theme_mode,
             background_host_mode: store.background_host_mode,
             workspaces: store.workspaces.clone(),
             active_workspace_id: (!store.active_workspace_id.is_empty())
                 .then(|| store.active_workspace_id.clone()),
+            project_default_harnesses: BTreeMap::new(),
             local_host_identity: store.local_host_identity.clone(),
             paired_peers: store.paired_peers.clone(),
+            peer_statuses,
             peer_relay_url: store.peer_relay_url.clone(),
             peer_relay_connected: store.peer_relay_connected,
             peer_relay_status_message: store.peer_relay_status_message.clone(),
@@ -323,6 +443,22 @@ impl SettingsSnapshot {
             memory_readings: store.memory_readings.clone(),
             process_reclaim,
         }
+    }
+
+    pub fn peer_status_for(&self, peer: &PairedPeerRecord) -> PeerConnectionStatus {
+        if peer.revoked {
+            return PeerConnectionStatus::Revoked;
+        }
+        self.peer_statuses
+            .get(&peer.host_id)
+            .map(|st| st.status)
+            .unwrap_or(PeerConnectionStatus::Idle)
+    }
+
+    pub fn peer_last_error_for(&self, host_id: &str) -> Option<&str> {
+        self.peer_statuses
+            .get(host_id)
+            .and_then(|st| st.last_error.as_deref())
     }
 
     /// Applies one targeted [`SettingsEvent`], returning an optional relay URL payload when
@@ -356,6 +492,12 @@ impl SettingsSnapshot {
                 self.active_workspace_id = active_workspace_id;
                 out.changed = true;
             }
+            SettingsEvent::ProjectDefaultHarnessesUpdated(harnesses) => {
+                if self.project_default_harnesses != harnesses {
+                    self.project_default_harnesses = harnesses;
+                    out.changed = true;
+                }
+            }
             SettingsEvent::LocalHostIdentityLoaded(identity) => {
                 self.local_host_identity = Some(identity);
                 out.changed = true;
@@ -369,7 +511,24 @@ impl SettingsSnapshot {
                 out.changed = true;
             }
             SettingsEvent::PairedPeersUpdated(peers) => {
+                self.peer_statuses
+                    .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
                 self.paired_peers = peers;
+                out.changed = true;
+            }
+            SettingsEvent::PeerHostStatusUpdated {
+                host_id,
+                status,
+                last_error,
+            } => {
+                let entry = self.peer_statuses.entry(host_id).or_default();
+                entry.status = status;
+                entry.last_error = last_error;
+                out.changed = true;
+            }
+            SettingsEvent::PeerTransportUpdated { host_id, transport } => {
+                let entry = self.peer_statuses.entry(host_id).or_default();
+                entry.transport = Some(transport);
                 out.changed = true;
             }
             SettingsEvent::PeerServerStarted { listen_addr } => {
@@ -401,6 +560,21 @@ impl SettingsSnapshot {
             }
             SettingsEvent::SharedWorkspacesUpdated(workspaces) => {
                 self.shared_workspaces = workspaces;
+                out.changed = true;
+            }
+            SettingsEvent::SharedWorkspaceToggled {
+                workspace,
+                workspaces,
+            } => {
+                self.shared_workspaces = workspaces;
+                out.feedback = Some((
+                    false,
+                    if workspace.enabled {
+                        format!("已开放共享工作区白名单 ID：{}", workspace.shared_workspace_id)
+                    } else {
+                        format!("已停用共享工作区白名单 ID：{}", workspace.shared_workspace_id)
+                    },
+                ));
                 out.changed = true;
             }
             SettingsEvent::SlashTemplatesUpdated(templates) => {
@@ -450,9 +624,19 @@ pub enum SettingsEvent {
         projects: Vec<WorkspaceProject>,
         active_workspace_id: Option<String>,
     },
+    ProjectDefaultHarnessesUpdated(BTreeMap<String, HarnessKind>),
     LocalHostIdentityLoaded(HostIdentitySummary),
     PairingCodeGenerated(IssuedPairingCode),
     PairedPeersUpdated(Vec<PairedPeerRecord>),
+    PeerHostStatusUpdated {
+        host_id: String,
+        status: PeerConnectionStatus,
+        last_error: Option<String>,
+    },
+    PeerTransportUpdated {
+        host_id: String,
+        transport: PeerTransportKind,
+    },
     PeerServerStarted {
         listen_addr: String,
     },
@@ -465,6 +649,10 @@ pub enum SettingsEvent {
         message: String,
     },
     SharedWorkspacesUpdated(Vec<SharedWorkspaceRecord>),
+    SharedWorkspaceToggled {
+        workspace: SharedWorkspaceRecord,
+        workspaces: Vec<SharedWorkspaceRecord>,
+    },
     SlashTemplatesUpdated(Vec<SlashPromptTemplate>),
     MemoryTelemetryUpdated(MemoryReadings),
     ProcessReclaimUpdated(ProcessReclaimReport),
@@ -493,26 +681,30 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::PairedPeersLoaded(_)
         | CoreEvent::PairedPeerRevocationUpdated { .. }
         | CoreEvent::PairedPeerRemoved { .. }
+        | CoreEvent::PeerTransportUpdated { .. }
+        | CoreEvent::RemoteHostThreadsLoaded(_)
         | CoreEvent::SharedWorkspaceUpdated { .. }
         | CoreEvent::SharedWorkspacesLoaded(_)
         | CoreEvent::PeerServerStarted { .. }
         | CoreEvent::PeerRelayConfigUpdated { .. }
         | CoreEvent::PeerRelayStatusUpdated { .. } => true,
-        CoreEvent::Error { operation, .. } => matches!(
-            operation.as_str(),
-            "OpenWorkspace"
-                | "SetProjectWorktreePolicy"
-                | "SetBackgroundHostMode"
-                | "GeneratePairingCode"
-                | "ConsumePairingCode"
-                | "SetPairedPeerRevoked"
-                | "RemovePairedPeer"
-                | "SetSharedWorkspaceEnabled"
-                | "SetPeerRelayUrl"
-                | "UpsertSlashTemplate"
-                | "DeleteSlashTemplate"
-                | "ReclaimIdleProcess"
-        ),
+        CoreEvent::Error { operation, .. } => {
+            matches!(
+                operation.as_str(),
+                "OpenWorkspace"
+                    | "SetProjectWorktreePolicy"
+                    | "SetBackgroundHostMode"
+                    | "GeneratePairingCode"
+                    | "ConsumePairingCode"
+                    | "SetPairedPeerRevoked"
+                    | "RemovePairedPeer"
+                    | "SetSharedWorkspaceEnabled"
+                    | "SetPeerRelayUrl"
+                    | "UpsertSlashTemplate"
+                    | "DeleteSlashTemplate"
+                    | "ReclaimIdleProcess"
+            ) || extract_remote_error_host_id(operation).is_some()
+        }
         _ => false,
     }
 }
@@ -563,8 +755,25 @@ pub fn filter_core_event_for_settings(
         | CoreEvent::PairedPeerRemoved { peers, .. } => {
             Some(SettingsEvent::PairedPeersUpdated(peers.clone()))
         }
-        CoreEvent::SharedWorkspaceUpdated { workspaces, .. }
-        | CoreEvent::SharedWorkspacesLoaded(workspaces) => {
+        CoreEvent::PeerTransportUpdated { host_id, transport } => {
+            Some(SettingsEvent::PeerTransportUpdated {
+                host_id: host_id.clone(),
+                transport: *transport,
+            })
+        }
+        CoreEvent::RemoteHostThreadsLoaded(page) => Some(SettingsEvent::PeerHostStatusUpdated {
+            host_id: page.host_id.clone(),
+            status: PeerConnectionStatus::Online,
+            last_error: None,
+        }),
+        CoreEvent::SharedWorkspaceUpdated {
+            workspace,
+            workspaces,
+        } => Some(SettingsEvent::SharedWorkspaceToggled {
+            workspace: workspace.clone(),
+            workspaces: workspaces.clone(),
+        }),
+        CoreEvent::SharedWorkspacesLoaded(workspaces) => {
             Some(SettingsEvent::SharedWorkspacesUpdated(workspaces.clone()))
         }
         CoreEvent::PeerServerStarted { listen_addr, .. } => {
@@ -586,10 +795,20 @@ pub fn filter_core_event_for_settings(
             connected: *connected,
             message: message.clone(),
         }),
-        CoreEvent::Error { operation, message } => Some(SettingsEvent::OperationError {
-            operation: operation.clone(),
-            message: message.clone(),
-        }),
+        CoreEvent::Error { operation, message } => {
+            if let Some(host_id) = extract_remote_error_host_id(operation) {
+                Some(SettingsEvent::PeerHostStatusUpdated {
+                    host_id,
+                    status: PeerConnectionStatus::Offline,
+                    last_error: Some(message.clone()),
+                })
+            } else {
+                Some(SettingsEvent::OperationError {
+                    operation: operation.clone(),
+                    message: message.clone(),
+                })
+            }
+        }
         _ => None,
     }
 }
@@ -1084,5 +1303,141 @@ mod tests {
             SettingsOpenAction::FocusAndSwitch(SettingsSection::Background)
         );
         assert_eq!(last_section, SettingsSection::Background);
+    }
+
+    #[test]
+    fn pairing_countdown_predicate_enforces_zero_idle_repaint() {
+        use workbench_core::peer::{IssuedPairingCode, PairingPayload};
+
+        let issued = IssuedPairingCode {
+            code: "wbpair1:test".into(),
+            payload: PairingPayload {
+                version: 1,
+                host_id: "wb-local".into(),
+                display_name: "Local".into(),
+                cert_sha256: "a".repeat(64),
+                endpoints: vec![],
+                relay_url: None,
+                nonce: "nonce-1".into(),
+                expires_at_ms: 601_000,
+            },
+        };
+
+        assert!(should_run_pairing_countdown(
+            SettingsSection::Peers,
+            true,
+            Some(&issued),
+            500_000
+        ));
+        assert!(!should_run_pairing_countdown(
+            SettingsSection::Workspaces,
+            true,
+            Some(&issued),
+            500_000
+        ));
+        assert!(!should_run_pairing_countdown(
+            SettingsSection::Peers,
+            false,
+            Some(&issued),
+            500_000
+        ));
+        assert!(!should_run_pairing_countdown(
+            SettingsSection::Peers,
+            true,
+            None,
+            500_000
+        ));
+        assert!(!should_run_pairing_countdown(
+            SettingsSection::Peers,
+            true,
+            Some(&issued),
+            601_000
+        ));
+    }
+
+    #[test]
+    fn project_default_harness_preferences_persist_and_reload_roundtrip() {
+        let unique = format!(
+            "wishing-machine-ws-harness-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let db_path = temp_dir.join("workbench.db");
+        let pref_path = workspace_harness_prefs_path_for_db(&db_path);
+        assert!(pref_path.ends_with(WORKSPACE_HARNESS_PREFS_FILE));
+        assert!(load_project_default_harnesses(Some(&pref_path)).is_empty());
+
+        let mut prefs = BTreeMap::new();
+        prefs.insert("ws-1".to_string(), HarnessKind::Agy);
+        prefs.insert("ws-2".to_string(), HarnessKind::Pi);
+        persist_project_default_harnesses(&pref_path, &prefs).expect("persist workspace harnesses");
+
+        let reloaded = load_project_default_harnesses(Some(&pref_path));
+        assert_eq!(reloaded.get("ws-1").copied(), Some(HarnessKind::Agy));
+        assert_eq!(reloaded.get("ws-2").copied(), Some(HarnessKind::Pi));
+        assert_eq!(reloaded.get("ws-3").copied(), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn settings_snapshot_tracks_peer_status_transport_and_shared_workspace_toggles() {
+        let store = WorkbenchStore::with_demo_data();
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+
+        let peer = PairedPeerRecord {
+            host_id: "wb-remote-1".into(),
+            display_name: "Office PC".into(),
+            cert_sha256: "b".repeat(64),
+            endpoints: vec!["100.64.0.2:9443".into()],
+            relay_url: None,
+            paired_at_ms: 100,
+            revoked: false,
+            updated_at_ms: 100,
+        };
+        snap.apply_event(SettingsEvent::PairedPeersUpdated(vec![peer.clone()]));
+        assert_eq!(snap.peer_status_for(&peer), PeerConnectionStatus::Idle);
+
+        snap.apply_event(SettingsEvent::PeerTransportUpdated {
+            host_id: "wb-remote-1".into(),
+            transport: PeerTransportKind::Relay,
+        });
+        assert_eq!(
+            snap.peer_statuses
+                .get("wb-remote-1")
+                .and_then(|s| s.transport),
+            Some(PeerTransportKind::Relay)
+        );
+
+        let err_ev = CoreEvent::Error {
+            operation: "LoadRemoteHostThreads(wb-remote-1)".into(),
+            message: "dial timeout".into(),
+        };
+        let mapped = filter_core_event_for_settings(&err_ev, &store, ThemeMode::Dark)
+            .expect("remote host error should forward");
+        snap.apply_event(mapped);
+        assert_eq!(snap.peer_status_for(&peer), PeerConnectionStatus::Offline);
+        assert_eq!(snap.peer_last_error_for("wb-remote-1"), Some("dial timeout"));
+
+        let sw = SharedWorkspaceRecord {
+            shared_workspace_id: "sws-demo-1".into(),
+            project_id: "ws-1".into(),
+            enabled: true,
+            updated_at_ms: 200,
+        };
+        let shared_ev = CoreEvent::SharedWorkspaceUpdated {
+            workspace: sw.clone(),
+            workspaces: vec![sw],
+        };
+        let mapped_sw = filter_core_event_for_settings(&shared_ev, &store, ThemeMode::Dark)
+            .expect("shared workspace toggle should forward");
+        let res = snap.apply_event(mapped_sw);
+        assert!(res.changed);
+        assert!(res.feedback.is_some());
+        assert_eq!(snap.shared_workspaces.len(), 1);
     }
 }

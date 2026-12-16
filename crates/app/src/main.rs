@@ -11,6 +11,7 @@ mod thread;
 #[allow(clippy::collapsible_if)]
 mod window;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use gpui::{App, AppContext as _, Global, QuitMode, WeakEntity, WindowHandle};
 use gpui_component::Root;
 use gpui_kit_assets::icon_assets;
 use workbench_core::command::{CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
+use workbench_core::model::{HarnessKind, WorktreePolicy};
 use workbench_core::process::{
     CloseDecision, CloseRequest, LifecycleMode, ParentWatchTarget, WindowClosePolicy,
     arm_parent_exit_watchdog_from_env, spawn_parent_exit_watchdog,
@@ -31,7 +33,8 @@ use workbench_core::theme::ThemeMode;
 use crate::layout::WorkbenchShell;
 use crate::settings::{
     DualWindowCloseTarget, SettingsEvent, SettingsOpenAction, SettingsSection, SettingsSnapshot,
-    SettingsWindow, plan_dual_window_close, plan_settings_open,
+    SettingsWindow, load_project_default_harnesses, persist_project_default_harnesses,
+    plan_dual_window_close, plan_settings_open, workspace_harness_prefs_path_for_db,
 };
 use crate::theme::{
     FontConfig, GpuiTheme, apply_theme_mode, apply_theme_mode_ephemeral, current_theme_mode,
@@ -342,6 +345,9 @@ pub struct AppHostState {
     settings_view: Option<WeakEntity<SettingsWindow>>,
     last_settings_section: SettingsSection,
     last_active_thread_id: Option<String>,
+    pending_new_thread_workspace_id: Option<String>,
+    project_harness_pref_path: Option<PathBuf>,
+    project_default_harnesses: BTreeMap<String, HarnessKind>,
     explicit_exit_requested: bool,
     shutdown_completed: bool,
 }
@@ -452,14 +458,21 @@ pub fn remember_last_settings_section(section: SettingsSection, cx: &mut App) {
 
 /// Forwards a targeted lightweight [`SettingsEvent`] to the secondary Settings window if open
 /// (`V4-24`, P0 Red Line 7: never forwards `StreamTextDelta` or transcript stream items).
-pub fn push_settings_event(event: SettingsEvent, cx: &mut App) {
+pub fn push_settings_event(mut event: SettingsEvent, cx: &mut App) {
     if !cx.has_global::<AppHostState>() {
         return;
     }
-    let (settings_handle, settings_view) = {
+    let (settings_handle, settings_view, project_harnesses) = {
         let host = cx.global::<AppHostState>();
-        (host.settings_window, host.settings_view.clone())
+        (
+            host.settings_window,
+            host.settings_view.clone(),
+            host.project_default_harnesses.clone(),
+        )
     };
+    if let SettingsEvent::SnapshotReplaced(ref mut snap) = event {
+        snap.project_default_harnesses = project_harnesses;
+    }
     if let (Some(handle), Some(weak_view)) = (settings_handle, settings_view) {
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
@@ -469,6 +482,128 @@ pub fn push_settings_event(event: SettingsEvent, cx: &mut App) {
             });
         });
     }
+}
+
+/// Returns a snapshot of persisted per-workspace default Harness overrides.
+pub fn current_project_default_harnesses(cx: &App) -> BTreeMap<String, HarnessKind> {
+    if !cx.has_global::<AppHostState>() {
+        return BTreeMap::new();
+    }
+    cx.global::<AppHostState>().project_default_harnesses.clone()
+}
+
+/// Looks up the remembered default Harness for `project_id` (`None` = follow global).
+pub fn project_default_harness_for(project_id: &str, cx: &App) -> Option<HarnessKind> {
+    if project_id.trim().is_empty() || !cx.has_global::<AppHostState>() {
+        return None;
+    }
+    cx.global::<AppHostState>()
+        .project_default_harnesses
+        .get(project_id)
+        .copied()
+}
+
+/// Updates and persists a workspace's default Harness preference from the Settings window (`V4-25`).
+pub fn set_project_default_harness_from_settings(
+    project_id: String,
+    harness: Option<HarnessKind>,
+    cx: &mut App,
+) {
+    if project_id.trim().is_empty() || !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let (pref_path, updated_map) = {
+        let host = cx.global_mut::<AppHostState>();
+        match harness {
+            Some(kind) => {
+                host.project_default_harnesses.insert(project_id, kind);
+            }
+            None => {
+                host.project_default_harnesses.remove(&project_id);
+            }
+        }
+        (
+            host.project_harness_pref_path.clone(),
+            host.project_default_harnesses.clone(),
+        )
+    };
+    if let Some(path) = pref_path {
+        let _ = persist_project_default_harnesses(&path, &updated_map);
+    }
+}
+
+/// Requests the main window (`WorkbenchShell`) to start a new thread in `workspace_id` and
+/// activate itself, scheduled via `cx.defer` to avoid `double_lease_panic` (`V4-25`).
+pub fn create_new_thread_in_main_window(workspace_id: String, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.defer(move |cx| {
+        if !cx.has_global::<AppHostState>() {
+            return;
+        }
+        let (main_handle, active_shell) = {
+            let host = cx.global::<AppHostState>();
+            (host.main_window, host.active_shell.clone())
+        };
+        if let (Some(handle), Some(weak_shell)) = (main_handle, active_shell) {
+            let ok = handle.update(cx, |_, window, cx| {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.start_new_thread(Some(workspace_id.clone()), window, cx);
+                });
+                window.activate_window();
+                cx.activate(true);
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        {
+            let host = cx.global_mut::<AppHostState>();
+            host.last_active_thread_id = None;
+            host.pending_new_thread_workspace_id = Some(workspace_id);
+        }
+        open_or_focus_main_window(cx);
+    });
+}
+
+/// Synchronizes a workspace Worktree policy edit into the replay-mode main shell without switching threads.
+pub fn sync_workspace_worktree_policy_local(
+    project_id: String,
+    policy: WorktreePolicy,
+    cx: &mut App,
+) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let Some(weak_shell) = cx.global::<AppHostState>().active_shell.clone() else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = weak_shell.update(cx, |shell, cx| {
+            shell.set_project_worktree_policy(project_id, policy, cx);
+        });
+    });
+}
+
+/// Synchronizes a shared workspace whitelist toggle into the replay-mode main shell.
+pub fn sync_shared_workspace_local(
+    project_id: String,
+    shared_workspace_id: Option<String>,
+    enabled: bool,
+    cx: &mut App,
+) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let Some(weak_shell) = cx.global::<AppHostState>().active_shell.clone() else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = weak_shell.update(cx, |shell, cx| {
+            shell.set_shared_workspace_enabled(project_id, shared_workspace_id, enabled, cx);
+        });
+    });
 }
 
 /// Applies a shared theme change from Settings, persists it, and synchronizes all windows.
@@ -619,7 +754,7 @@ pub fn open_or_focus_settings(section: Option<SettingsSection>, cx: &mut App) {
             if !cx.has_global::<AppHostState>() {
                 return;
             }
-            let (final_section, main_alive, active_shell, weak_view) = {
+            let (final_section, main_alive, active_shell, weak_view, project_harnesses) = {
                 let host = cx.global_mut::<AppHostState>();
                 host.opening_settings = false;
                 let alive = host.main_window.is_some() && !host.explicit_exit_requested;
@@ -628,11 +763,16 @@ pub fn open_or_focus_settings(section: Option<SettingsSection>, cx: &mut App) {
                     alive,
                     host.active_shell.clone(),
                     host.settings_view.clone(),
+                    host.project_default_harnesses.clone(),
                 )
             };
             let latest_snapshot = active_shell
                 .and_then(|weak| weak.upgrade())
-                .map(|shell| shell.read(cx).build_settings_snapshot(cx));
+                .map(|shell| {
+                    let mut snap = shell.read(cx).build_settings_snapshot(cx);
+                    snap.project_default_harnesses = project_harnesses;
+                    snap
+                });
 
             if let Ok(window_handle) = opened {
                 if !main_alive {
@@ -847,12 +987,30 @@ pub fn open_or_focus_main_window(cx: &mut App) {
             if !cx.has_global::<AppHostState>() {
                 return;
             }
-            let host = cx.global_mut::<AppHostState>();
-            host.opening_window = false;
+            let (pending_ws, active_shell, bg_enabled) = {
+                let host = cx.global_mut::<AppHostState>();
+                host.opening_window = false;
+                (
+                    host.pending_new_thread_workspace_id.take(),
+                    host.active_shell.clone(),
+                    host.close_policy.is_background_host_mode(),
+                )
+            };
             if let Ok(window_handle) = opened {
-                host.main_window = Some(window_handle);
-                if host.close_policy.is_background_host_mode() {
-                    let _ = host.tray.sync(true, false);
+                {
+                    let host = cx.global_mut::<AppHostState>();
+                    host.main_window = Some(window_handle);
+                    if bg_enabled {
+                        let _ = host.tray.sync(true, false);
+                    }
+                }
+                if let (Some(ws_id), Some(weak_shell)) = (pending_ws, active_shell) {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = weak_shell.update(cx, |shell, cx| {
+                            shell.start_new_thread(Some(ws_id), window, cx);
+                        });
+                        window.activate_window();
+                    });
                 }
                 cx.activate(true);
             }
@@ -967,6 +1125,12 @@ fn main() {
             apply_theme_mode(effective_theme, cx);
         }
 
+        let project_harness_pref_path = resolved_db_path
+            .as_deref()
+            .map(workspace_harness_prefs_path_for_db);
+        let project_default_harnesses =
+            load_project_default_harnesses(project_harness_pref_path.as_deref());
+
         let core_handle = resolved_db_path.map(|db_path| {
             let runtime_cfg = CoreRuntimeConfig::default()
                 .with_codex_auto(automation.codex_path.clone())
@@ -1003,6 +1167,9 @@ fn main() {
             settings_view: None,
             last_settings_section: SettingsSection::default(),
             last_active_thread_id: None,
+            pending_new_thread_workspace_id: None,
+            project_harness_pref_path,
+            project_default_harnesses,
             explicit_exit_requested: false,
             shutdown_completed: false,
         });
