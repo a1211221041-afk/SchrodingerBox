@@ -37,7 +37,7 @@ use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 use workbench_core::model::SubmitOrigin;
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    DraftPayload, HarnessKind, InteractionPayload, TranscriptItem, WorkbenchStore,
+    DraftPayload, HarnessKind, InteractionPayload, ThinkingLevel, TranscriptItem, WorkbenchStore,
     decide_composer_enter_action,
 };
 use workbench_core::peer::IssuedPairingCode;
@@ -115,6 +115,19 @@ pub struct WorkbenchShell {
     next_annotation_seq: u64,
     composer_menu: Option<ComposerPopupMenu>,
     pending_agy_mode_switch: Option<(String, String)>,
+    slash_menu_manual_open: bool,
+    slash_menu_dismissed_text: Option<String>,
+    slash_menu_selected_index: usize,
+    slash_folded_expanded: bool,
+    slash_template_modal_open: bool,
+    slash_template_editing_original_name: Option<String>,
+    slash_template_name_input: Entity<InputState>,
+    slash_template_desc_input: Entity<InputState>,
+    slash_template_model_input: Entity<InputState>,
+    slash_template_body_textarea: Entity<TextareaState>,
+    slash_template_harness: Option<HarnessKind>,
+    slash_template_thinking: Option<ThinkingLevel>,
+    slash_template_feedback: Option<(bool, String)>,
     collapsed_parent_threads: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
     remote_sync: RemoteHostSyncTracker,
@@ -231,6 +244,27 @@ impl WorkbenchShell {
                 .placeholder("输入针对所选原文的批注或追问…")
                 .clean_on_escape()
         });
+        let slash_template_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 review / fix-test")
+                .clean_on_escape()
+        });
+        let slash_template_desc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("模板一句话说明")
+                .clean_on_escape()
+        });
+        let slash_template_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空不指定，如 gemini-4-neon / gpt-5.3-codex")
+                .clean_on_escape()
+        });
+        let slash_template_body_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入提示词正文（或粘贴含 --- 3 字段头的 Markdown）…")
+                .auto_grow(4, 10)
+                .submit_on_enter(false)
+        });
 
         let mut subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
@@ -285,13 +319,21 @@ impl WorkbenchShell {
                     }
                     InputEvent::PressEnter { shift, .. } => {
                         let snapshot = state.read(cx);
+                        let is_composing = snapshot.is_composing();
+                        if !is_composing && !*shift && this.is_slash_menu_open(cx) {
+                            let overlay = this.compute_slash_overlay_state(cx);
+                            if !overlay.projection.selectable_items().is_empty() {
+                                this.select_slash_menu_index(overlay.selected_index, window, cx);
+                                return;
+                            }
+                        }
                         let active_draft_key = this.store.active_composer_draft_key();
                         let has_annotations = !this
                             .store
                             .draft_annotations_for(active_draft_key.as_deref())
                             .is_empty();
                         let action = decide_composer_enter_action(
-                            snapshot.is_composing(),
+                            is_composing,
                             *shift,
                             !snapshot.value().trim().is_empty() || has_annotations,
                         );
@@ -513,6 +555,19 @@ impl WorkbenchShell {
             next_annotation_seq: 1,
             composer_menu: None,
             pending_agy_mode_switch: None,
+            slash_menu_manual_open: false,
+            slash_menu_dismissed_text: None,
+            slash_menu_selected_index: 0,
+            slash_folded_expanded: false,
+            slash_template_modal_open: false,
+            slash_template_editing_original_name: None,
+            slash_template_name_input,
+            slash_template_desc_input,
+            slash_template_model_input,
+            slash_template_body_textarea,
+            slash_template_harness: None,
+            slash_template_thinking: None,
+            slash_template_feedback: None,
             collapsed_parent_threads: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),

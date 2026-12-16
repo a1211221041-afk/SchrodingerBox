@@ -9,6 +9,8 @@
 //!   context usage (never fabricating missing values)
 //! - Explicit Chinese IME composition awareness (`is_composing` / `marked_range` guard)
 
+pub mod slash;
+
 use gpui::{
     Context, Entity, Focusable as _, Global, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
@@ -305,6 +307,15 @@ pub fn render_composer_card(
         .try_global::<ComposerAgyModeState>()
         .cloned()
         .filter(|st| st.visible && props.active_harness == HarnessKind::Agy);
+    let slash_btn_id = match props.placement {
+        ComposerPlacement::CenteredEmpty => "btn-composer-slash-empty",
+        ComposerPlacement::BottomDock => "btn-composer-slash-dock",
+    };
+    let slash_overlay = cx
+        .try_global::<slash::SlashMenuOverlayState>()
+        .cloned()
+        .unwrap_or_default();
+    let slash_open = slash_overlay.open && props.open_menu.is_none();
     let model_label = props
         .selected_model
         .map(|m| m.label.as_str())
@@ -326,6 +337,13 @@ pub fn render_composer_card(
         .relative()
         .w_full()
         // Floating L2 picker popover rendered cleanly above the composer dock (unclipped)
+        .when(slash_open, |wrap| {
+            wrap.child(slash::render_slash_autocomplete_popover(
+                theme,
+                &slash_overlay,
+                cx,
+            ))
+        })
         .when(model_open, |wrap| {
             wrap.child(render_model_popover(
                 theme,
@@ -467,6 +485,47 @@ pub fn render_composer_card(
                                                 .text_color(theme.text_faint),
                                         ),
                                 )
+                                // Unified `/` command & 3-field template button
+                                .child(
+                                    div()
+                                        .id(slash_btn_id)
+                                        .px(px(8.))
+                                        .h(px(26.))
+                                        .rounded(theme.r_sm)
+                                        .bg(if slash_open {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.inset
+                                        })
+                                        .border_1()
+                                        .border_color(if slash_open {
+                                            theme.brand.opacity(0.55)
+                                        } else {
+                                            theme.line
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_slash_menu_manual(window, cx);
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .font(theme.fonts.mono_font.clone())
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if slash_open {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child("/ 指令"),
+                                        ),
+                                )
                                 // Interactive thinking-level capsule
                                 .child(
                                     div()
@@ -577,6 +636,47 @@ pub fn render_composer_card(
                                             ),
                                     )
                                 })
+                                // Unified `/` command & 3-field template button (`V3-10`)
+                                .child(
+                                    div()
+                                        .id(slash_btn_id)
+                                        .px(px(8.))
+                                        .h(px(26.))
+                                        .rounded(theme.r_sm)
+                                        .bg(if slash_open {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.inset
+                                        })
+                                        .border_1()
+                                        .border_color(if slash_open {
+                                            theme.brand.opacity(0.55)
+                                        } else {
+                                            theme.line
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_slash_menu_manual(window, cx);
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .font(theme.fonts.mono_font.clone())
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if slash_open {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child("/ 指令"),
+                                        ),
+                                )
                                 // Active workspace pill (shown in centered empty state)
                                 .when(
                                     props.placement == ComposerPlacement::CenteredEmpty,

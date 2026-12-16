@@ -1,0 +1,1111 @@
+//! Unified `/` autocomplete overlay and lightweight 3-field prompt template manager modal (`V3-10`).
+//!
+//! Renders cleanly above the shared composer card via a per-render GPUI [`SlashMenuOverlayState`]
+//! global updated by `WorkbenchShell::render`, keeping `thread/mod.rs` untouched while working
+//! identically in both `CenteredEmpty` and `BottomDock` placements.
+
+use gpui::{
+    Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
+};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit_assets::IconName;
+use workbench_core::model::{
+    AgyCommandsSource, AgySlashCommand, HarnessKind, SlashMenuProjection, SlashPromptTemplate,
+    ThinkingLevel,
+};
+
+use crate::layout::WorkbenchShell;
+use crate::theme::GpuiTheme;
+
+/// Per-render snapshot synced into GPUI Global state by `WorkbenchShell::render` before rendering
+/// the composer card, avoiding invasive prop threading through `thread/mod.rs`.
+#[derive(Debug, Clone, Default)]
+pub struct SlashMenuOverlayState {
+    pub open: bool,
+    pub projection: SlashMenuProjection,
+    pub selected_index: usize,
+}
+
+impl gpui::Global for SlashMenuOverlayState {}
+
+/// Props for the root-level local `/` 3-field prompt template manager modal.
+pub struct SlashTemplateModalProps<'a> {
+    pub templates: &'a [SlashPromptTemplate],
+    pub editing_original_name: Option<&'a str>,
+    pub name_input: &'a Entity<InputState>,
+    pub desc_input: &'a Entity<InputState>,
+    pub model_input: &'a Entity<InputState>,
+    pub body_textarea: &'a Entity<TextareaState>,
+    pub selected_harness: Option<HarnessKind>,
+    pub selected_thinking: Option<ThinkingLevel>,
+    pub feedback: Option<&'a (bool, String)>,
+}
+
+/// Renders the floating unified `/` completion popover anchored cleanly above the composer dock.
+pub fn render_slash_autocomplete_popover(
+    theme: &GpuiTheme,
+    state: &SlashMenuOverlayState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let proj = &state.projection;
+    let query = proj.query.as_str();
+    let header_title = if query.is_empty() {
+        "统一 / 指令与本地模板".to_string()
+    } else {
+        format!("匹配 /{query}")
+    };
+
+    let mut running_idx = 0usize;
+    let template_rows: Vec<(usize, SlashPromptTemplate)> = proj
+        .local_templates
+        .iter()
+        .cloned()
+        .map(|tpl| {
+            let idx = running_idx;
+            running_idx += 1;
+            (idx, tpl)
+        })
+        .collect();
+    let regular_rows: Vec<(usize, AgySlashCommand)> = proj
+        .agy_commands
+        .iter()
+        .cloned()
+        .map(|cmd| {
+            let idx = running_idx;
+            running_idx += 1;
+            (idx, cmd)
+        })
+        .collect();
+    let folded_rows: Vec<(usize, AgySlashCommand)> = if proj.folded_visible {
+        proj.folded_commands
+            .iter()
+            .cloned()
+            .map(|cmd| {
+                let idx = running_idx;
+                running_idx += 1;
+                (idx, cmd)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let folded_count = proj.folded_commands.len();
+    let folded_auto_expanded = proj.folded_visible && !query.is_empty();
+    let agy_badge_label = proj.agy_source.badge_label();
+    let agy_badge_live = proj.agy_source == AgyCommandsSource::LiveSession;
+
+    div()
+        .id("composer-slash-popover")
+        .absolute()
+        .bottom_full()
+        .left(px(0.))
+        .right(px(0.))
+        .mb(px(8.))
+        .rounded(theme.r_lg)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_md.clone())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Header bar
+        .child(
+            div()
+                .px(px(12.))
+                .py(px(7.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(header_title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .child("↑↓ 选择 · Enter/Tab 确认 · Esc 关闭"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-open-slash-template-manager")
+                        .px(px(7.))
+                        .h(px(22.))
+                        .rounded(theme.r_xs)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_slash_template_manager(window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            svg()
+                                .path(IconName::Plus.path())
+                                .size(px(10.5))
+                                .text_color(theme.accent_ink),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child("管理模板"),
+                        ),
+                ),
+        )
+        // Scrollable body
+        .child(
+            div()
+                .id("composer-slash-popover-scroll")
+                .max_h(px(300.))
+                .overflow_y_scroll()
+                .p(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                // Section 1: Local 3-field prompt templates
+                .when(!template_rows.is_empty(), |col| {
+                    col.child(section_header(theme, "本地模板（可选 3 字段头）", None, false))
+                        .children(template_rows.into_iter().map(|(idx, tpl)| {
+                            let is_selected = idx == state.selected_index;
+                            let summary = tpl.config_summary();
+                            let desc = if !tpl.description.is_empty() {
+                                tpl.description.clone()
+                            } else {
+                                tpl.body.lines().next().unwrap_or("").trim().to_string()
+                            };
+                            div()
+                                .id(SharedString::from(format!("slash-tpl-row-{idx}")))
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(theme.r_sm)
+                                .cursor_pointer()
+                                .when(is_selected, |r| r.bg(theme.accent_soft))
+                                .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_slash_menu_index(idx, window, cx);
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .font(theme.fonts.mono_font.clone())
+                                                        .text_size(px(theme.typo.ui_sm_size))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(if is_selected {
+                                                            theme.accent_ink
+                                                        } else {
+                                                            theme.text
+                                                        })
+                                                        .child(tpl.display_command()),
+                                                )
+                                                .when_some(summary, |row, cfg| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(5.))
+                                                            .h(px(16.))
+                                                            .rounded(theme.r_xs)
+                                                            .bg(theme.inset)
+                                                            .border_1()
+                                                            .border_color(theme.line)
+                                                            .flex()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(cfg),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!desc.is_empty(), |item| {
+                                            item.child(
+                                                div()
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.text_faint)
+                                                    .truncate()
+                                                    .child(desc),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme.text_ghost)
+                                        .flex_shrink_0()
+                                        .child("模板"),
+                                )
+                        }))
+                })
+                // Section 2: agy native commands & skills
+                .when(!regular_rows.is_empty(), |col| {
+                    col.child(section_header(
+                        theme,
+                        "agy 原生指令与 Skills",
+                        Some(agy_badge_label),
+                        agy_badge_live,
+                    ))
+                    .children(regular_rows.into_iter().map(|(idx, cmd)| {
+                        render_agy_command_row(theme, idx, &cmd, idx == state.selected_index, false, cx)
+                    }))
+                })
+                // Section 3: Default-folded conflicting / high-token commands
+                .when(folded_count > 0, |col| {
+                    let toggle_label = if folded_auto_expanded {
+                        format!("更多 / 高耗命令（搜索命中 {folded_count} 项）")
+                    } else if proj.folded_visible {
+                        format!("更多 / 高耗命令（{folded_count} 项，已展开）")
+                    } else {
+                        format!("更多 / 高耗命令（{folded_count} 项，默认折叠 · 手输关键词可直接搜索）")
+                    };
+                    let chevron = if proj.folded_visible {
+                        IconName::ChevronDown.path()
+                    } else {
+                        IconName::ChevronRight.path()
+                    };
+                    col.child(
+                        div()
+                            .id("btn-toggle-slash-folded-section")
+                            .mt(px(2.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(theme.r_sm)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_slash_folded_section(cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        svg()
+                                            .path(chevron)
+                                            .size(px(11.))
+                                            .text_color(theme.text_faint),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text_muted)
+                                            .child(toggle_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .h(px(16.))
+                                    .rounded(theme.r_xs)
+                                    .bg(theme.caution.opacity(0.14))
+                                    .border_1()
+                                    .border_color(theme.caution.opacity(0.38))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(theme.caution_ink)
+                                            .child("冲突/高耗"),
+                                    ),
+                            ),
+                    )
+                    .children(folded_rows.into_iter().map(|(idx, cmd)| {
+                        render_agy_command_row(theme, idx, &cmd, idx == state.selected_index, true, cx)
+                    }))
+                })
+                // Empty state hint
+                .when(proj.is_empty(), |col| {
+                    let msg = if query.is_empty() {
+                        "当前工作区尚无缓存的 agy 命令或本地模板；可点击右上角「管理模板」创建本地 / 模板（不启动 agy 进程）。"
+                    } else {
+                        "未找到匹配的命令或本地模板。"
+                    };
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(12.))
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .child(msg),
+                    )
+                }),
+        )
+}
+
+fn section_header(
+    theme: &GpuiTheme,
+    title: &str,
+    badge: Option<&str>,
+    badge_live: bool,
+) -> impl IntoElement {
+    div()
+        .px(px(8.))
+        .pt(px(4.))
+        .pb(px(2.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text_faint)
+                .child(title.to_string()),
+        )
+        .when_some(badge, |row, label| {
+            row.child(
+                div()
+                    .px(px(5.))
+                    .h(px(16.))
+                    .rounded(theme.r_xs)
+                    .bg(if badge_live {
+                        theme.good.opacity(0.15)
+                    } else {
+                        theme.accent_soft
+                    })
+                    .border_1()
+                    .border_color(if badge_live {
+                        theme.good.opacity(0.4)
+                    } else {
+                        theme.brand.opacity(0.32)
+                    })
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if badge_live {
+                                theme.good_ink
+                            } else {
+                                theme.accent_ink
+                            })
+                            .child(label.to_string()),
+                    ),
+            )
+        })
+}
+
+fn render_agy_command_row(
+    theme: &GpuiTheme,
+    idx: usize,
+    cmd: &AgySlashCommand,
+    is_selected: bool,
+    is_folded: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    div()
+        .id(SharedString::from(format!("slash-agy-row-{idx}")))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(theme.r_sm)
+        .cursor_pointer()
+        .when(is_selected, |r| r.bg(theme.accent_soft))
+        .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.select_slash_menu_index(idx, window, cx);
+        }))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_selected {
+                                    theme.accent_ink
+                                } else {
+                                    theme.text
+                                })
+                                .child(cmd.display_command()),
+                        )
+                        .when_some(cmd.input_hint.as_ref(), |row, hint| {
+                            row.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_ghost)
+                                    .truncate()
+                                    .child(hint.clone()),
+                            )
+                        }),
+                )
+                .when(!cmd.description.is_empty(), |item| {
+                    item.child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .truncate()
+                            .child(cmd.description.clone()),
+                    )
+                }),
+        )
+        .when(is_folded, |row| {
+            row.child(
+                div()
+                    .px(px(5.))
+                    .h(px(16.))
+                    .rounded(theme.r_xs)
+                    .bg(theme.caution.opacity(0.14))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme.caution_ink)
+                            .child("高耗"),
+                    ),
+            )
+        })
+}
+
+/// Renders the root-level modal for creating, editing, and deleting local `/` 3-field templates.
+pub fn render_slash_template_modal(
+    theme: &GpuiTheme,
+    props: SlashTemplateModalProps<'_>,
+    _window: &Window,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let is_editing = props.editing_original_name.is_some();
+    let delete_target = props.editing_original_name.map(str::to_string);
+
+    div()
+        .id("slash-template-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(theme.bg.opacity(0.68))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.close_slash_template_manager(cx);
+        }))
+        .child(
+            div()
+                .id("slash-template-modal-card")
+                .w(px(680.))
+                .max_w_full()
+                .max_h(px(580.))
+                .rounded(theme.r_xl)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_md.clone())
+                .overflow_hidden()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                // Modal header
+                .child(
+                    div()
+                        .px(px(18.))
+                        .py(px(13.))
+                        .border_b_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("本地 / 提示词模板（轻量 3 字段）"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .child("仅支持可选 3 字段头（harness / model / thinking）；选中一次性填入输入坞，发送即冻结。"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-slash-template-modal")
+                                .w(px(26.))
+                                .h(px(26.))
+                                .rounded(theme.r_sm)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_slash_template_manager(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(13.))
+                                        .text_color(theme.text_muted),
+                                ),
+                        ),
+                )
+                // Split body: left list + right editor
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_row()
+                        // Left template list
+                        .child(
+                            div()
+                                .w(px(210.))
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(theme.line)
+                                .p(px(10.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("btn-new-slash-template")
+                                        .px(px(10.))
+                                        .h(px(28.))
+                                        .rounded(theme.r_md)
+                                        .bg(theme.accent_soft)
+                                        .border_1()
+                                        .border_color(theme.brand.opacity(0.4))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.begin_new_slash_template(window, cx);
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            svg()
+                                                .path(IconName::Plus.path())
+                                                .size(px(12.))
+                                                .text_color(theme.accent_ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent_ink)
+                                                .child("新建本地模板"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("slash-template-list-scroll")
+                                        .flex_1()
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .when(props.templates.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(12.))
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.text_ghost)
+                                                    .child("暂无本地模板"),
+                                            )
+                                        })
+                                        .children(props.templates.iter().enumerate().map(
+                                            |(idx, tpl)| {
+                                                let active = props.editing_original_name
+                                                    == Some(tpl.name.as_str());
+                                                let edit_tpl = tpl.clone();
+                                                let cfg = tpl.config_summary();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "tpl-list-item-{idx}"
+                                                    )))
+                                                    .px(px(8.))
+                                                    .py(px(6.))
+                                                    .rounded(theme.r_sm)
+                                                    .cursor_pointer()
+                                                    .when(active, |r| r.bg(theme.accent_soft))
+                                                    .when(!active, |r| {
+                                                        r.hover(|s| s.bg(theme.hover))
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.edit_slash_template(
+                                                                edit_tpl.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .font(theme.fonts.mono_font.clone())
+                                                            .text_size(px(theme.typo.ui_sm_size))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if active {
+                                                                theme.accent_ink
+                                                            } else {
+                                                                theme.text
+                                                            })
+                                                            .truncate()
+                                                            .child(tpl.display_command()),
+                                                    )
+                                                    .when_some(cfg, |row, summary| {
+                                                        row.child(
+                                                            div()
+                                                                .text_size(px(10.))
+                                                                .text_color(theme.text_faint)
+                                                                .truncate()
+                                                                .child(summary),
+                                                        )
+                                                    })
+                                            },
+                                        )),
+                                ),
+                        )
+                        // Right editor form (strictly 3 optional header fields + body)
+                        .child(
+                            div()
+                                .id("slash-template-editor-scroll")
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_y_scroll()
+                                .p(px(14.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                // Name + Description row
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .w(px(160.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.))
+                                                .child(field_label(theme, "命令名（不含 /）"))
+                                                .child(Input::new(props.name_input)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.))
+                                                .child(field_label(theme, "简介（可选）"))
+                                                .child(Input::new(props.desc_input)),
+                                        ),
+                                )
+                                // Header field 1/3: harness
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(field_label(theme, "1/3 · harness（可选）"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(5.))
+                                                .children(
+                                                    [
+                                                        (None, "不指定"),
+                                                        (Some(HarnessKind::Codex), "Codex"),
+                                                        (Some(HarnessKind::Pi), "Pi"),
+                                                        (Some(HarnessKind::Agy), "agy"),
+                                                    ]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(i, (val, label))| {
+                                                        let active = props.selected_harness == val;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "tpl-harness-opt-{i}"
+                                                            )))
+                                                            .px(px(8.))
+                                                            .h(px(24.))
+                                                            .rounded(theme.r_sm)
+                                                            .bg(if active {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                theme.inset
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                theme.brand.opacity(0.55)
+                                                            } else {
+                                                                theme.line
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.hover))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.set_slash_template_harness(
+                                                                        val, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .flex()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(
+                                                                        theme.typo.caption_size,
+                                                                    ))
+                                                                    .text_color(if active {
+                                                                        theme.accent_ink
+                                                                    } else {
+                                                                        theme.text_muted
+                                                                    })
+                                                                    .child(label),
+                                                            )
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                // Header field 2/3: model
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(field_label(theme, "2/3 · model（可选模型 ID）"))
+                                        .child(Input::new(props.model_input)),
+                                )
+                                // Header field 3/3: thinking
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(field_label(theme, "3/3 · thinking（可选思考档位）"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(5.))
+                                                .children(
+                                                    [
+                                                        (None, "不指定"),
+                                                        (Some(ThinkingLevel::Off), "关闭"),
+                                                        (Some(ThinkingLevel::Low), "低"),
+                                                        (Some(ThinkingLevel::Medium), "中"),
+                                                        (Some(ThinkingLevel::High), "高"),
+                                                        (Some(ThinkingLevel::Max), "极高"),
+                                                    ]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(i, (val, label))| {
+                                                        let active = props.selected_thinking == val;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "tpl-thinking-opt-{i}"
+                                                            )))
+                                                            .px(px(8.))
+                                                            .h(px(24.))
+                                                            .rounded(theme.r_sm)
+                                                            .bg(if active {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                theme.inset
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                theme.brand.opacity(0.55)
+                                                            } else {
+                                                                theme.line
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.hover))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.set_slash_template_thinking(
+                                                                        val, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .flex()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(
+                                                                        theme.typo.caption_size,
+                                                                    ))
+                                                                    .text_color(if active {
+                                                                        theme.accent_ink
+                                                                    } else {
+                                                                        theme.text_muted
+                                                                    })
+                                                                    .child(label),
+                                                            )
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                // Prompt body textarea
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(field_label(
+                                            theme,
+                                            "提示词正文（可粘贴含 --- 3 字段头的 Markdown，拒绝非 3 字段）",
+                                        ))
+                                        .child(
+                                            div()
+                                                .rounded(theme.r_md)
+                                                .bg(theme.inset)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .p(px(6.))
+                                                .child(
+                                                    Textarea::new(props.body_textarea)
+                                                        .appearance(false)
+                                                        .bordered(false),
+                                                ),
+                                        ),
+                                )
+                                // Feedback banner
+                                .when_some(props.feedback, |col, (is_err, msg)| {
+                                    col.child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .rounded(theme.r_sm)
+                                            .bg(if *is_err {
+                                                theme.bad.opacity(0.14)
+                                            } else {
+                                                theme.good.opacity(0.14)
+                                            })
+                                            .border_1()
+                                            .border_color(if *is_err {
+                                                theme.bad.opacity(0.45)
+                                            } else {
+                                                theme.good.opacity(0.42)
+                                            })
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(if *is_err {
+                                                theme.bad
+                                            } else {
+                                                theme.good_ink
+                                            })
+                                            .child(msg.clone()),
+                                    )
+                                })
+                                // Footer action buttons
+                                .child(
+                                    div()
+                                        .pt(px(4.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div().when(is_editing, |wrap| {
+                                                let name_to_del =
+                                                    delete_target.clone().unwrap_or_default();
+                                                wrap.child(
+                                                    div()
+                                                        .id("btn-delete-slash-template")
+                                                        .px(px(10.))
+                                                        .h(px(28.))
+                                                        .rounded(theme.r_md)
+                                                        .bg(theme.bad.opacity(0.14))
+                                                        .border_1()
+                                                        .border_color(theme.bad.opacity(0.45))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.bad.opacity(0.22)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.delete_slash_template(
+                                                                    name_to_del.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(
+                                                                    theme.typo.caption_size,
+                                                                ))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(theme.bad)
+                                                                .child("删除模板"),
+                                                        ),
+                                                )
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .id("btn-cancel-slash-template")
+                                                        .px(px(10.))
+                                                        .h(px(28.))
+                                                        .rounded(theme.r_md)
+                                                        .bg(theme.inset)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.hover))
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.close_slash_template_manager(
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(
+                                                                    theme.typo.caption_size,
+                                                                ))
+                                                                .text_color(theme.text_muted)
+                                                                .child("关闭"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-save-slash-template")
+                                                        .px(px(12.))
+                                                        .h(px(28.))
+                                                        .rounded(theme.r_md)
+                                                        .bg(theme.brand)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.save_slash_template_form(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(
+                                                                    theme.typo.caption_size,
+                                                                ))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(theme.brand_fg)
+                                                                .child("保存模板"),
+                                                        ),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn field_label(theme: &GpuiTheme, text: &str) -> impl IntoElement {
+    div()
+        .text_size(px(theme.typo.caption_size))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_muted)
+        .child(text.to_string())
+}

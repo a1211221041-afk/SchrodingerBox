@@ -69,6 +69,8 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         paired_peers: Vec::new(),
         shared_workspaces: Vec::new(),
         peer_relay_url: None,
+        agy_workspace_commands: BTreeMap::new(),
+        slash_templates: Vec::new(),
     };
     store.apply_initial_snapshot(snap);
     assert!(store.background_host_mode);
@@ -1381,4 +1383,104 @@ fn v3_09_shell_store_agy_mode_sync_blocks_auto_pref_and_preserves_per_thread_iso
     ];
     assert!(store.apply_agy_modes_loaded(acp_modes.clone()));
     assert_eq!(store.agy_available_modes(), acp_modes);
+}
+
+#[test]
+fn v3_10_slash_menu_trigger_ime_guard_folded_search_and_template_freeze() {
+    use workbench_core::model::{
+        AgyCommandsSource, AgySlashCommand, SlashKeyAction, SlashMenuItem, SlashPromptTemplate,
+        ThinkingLevel, decide_slash_key_action, detect_slash_trigger, replace_slash_trigger,
+    };
+
+    let mut store = WorkbenchStore::empty_state();
+    let ws_id = store.active_workspace_id.clone();
+
+    // Seed workspace cache + local 3-field template.
+    store.apply_agy_commands_updated(
+        ws_id,
+        None,
+        vec![
+            AgySlashCommand::new("plan", "规划模式", Some("[goal]".into())),
+            AgySlashCommand::new("boost", "深度推理高耗命令", None),
+            AgySlashCommand::new("swarm", "多代理蜂群", None),
+        ],
+    );
+    let tpl = SlashPromptTemplate {
+        name: "tdd".into(),
+        description: "先写失败测试".into(),
+        body: "先建立失败测试，再实现最小修复。".into(),
+        harness: Some(HarnessKind::Agy),
+        model: Some("gemini-2.5-pro".into()),
+        thinking: Some(ThinkingLevel::Max),
+    };
+    store.upsert_slash_template_local(tpl.clone()).unwrap();
+
+    // 1. Line-start / word-start `/` trigger + IME strict pass-through.
+    let trigger = detect_slash_trigger("请运行 /boo", "请运行 /boo".len()).unwrap();
+    assert_eq!(trigger.query, "boo");
+    assert_eq!(
+        decide_slash_key_action(true, true, true, "enter", false, false),
+        SlashKeyAction::PassThrough
+    );
+    assert_eq!(
+        decide_slash_key_action(true, true, true, "tab", false, false),
+        SlashKeyAction::PassThrough
+    );
+
+    // 2. Folded command `/boost` is hidden on browse, visible and selectable on search.
+    let browse = store.build_slash_menu_projection("", false);
+    assert_eq!(browse.agy_source, AgyCommandsSource::WorkspaceCache);
+    assert!(!browse.folded_visible);
+    assert_eq!(browse.folded_commands.len(), 2);
+
+    let search = store.build_slash_menu_projection(&trigger.query, false);
+    assert!(search.folded_visible);
+    let hits = search.selectable_items();
+    assert!(matches!(
+        hits.first(),
+        Some(SlashMenuItem::AgyCommand { command, folded: true }) if command.name == "boost"
+    ));
+    let (replaced, _) = replace_slash_trigger("请运行 /boo", &trigger, "/boost ");
+    assert_eq!(replaced, "请运行 /boost ");
+
+    // 3. Selecting 3-field template fills blank composer; submitting freezes message & thread.
+    let outcome = store.apply_slash_template(&tpl);
+    assert_eq!(outcome.applied_harness, Some(HarnessKind::Agy));
+    assert_eq!(store.active_harness(), HarnessKind::Agy);
+    assert_eq!(store.selected_model_id, "gemini-2.5-pro");
+    assert_eq!(store.thinking_level, ThinkingLevel::Max);
+
+    let created_tid = store
+        .submit_message(&outcome.body)
+        .expect("submit templated prompt");
+    // Delete template afterwards; created thread and submitted message remain frozen.
+    assert!(store.delete_slash_template_local("tdd"));
+    let thread = store
+        .threads
+        .iter()
+        .find(|t| t.id == created_tid)
+        .expect("created thread");
+    assert_eq!(thread.harness, HarnessKind::Agy);
+    assert_eq!(thread.model_id.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(thread.thinking_level, Some(ThinkingLevel::Max));
+    match thread.transcript.first().unwrap() {
+        TranscriptItem::UserMessage { content, .. } => {
+            assert_eq!(content, "先建立失败测试，再实现最小修复。");
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // 4. Applying a template specifying a different harness inside an existing thread preserves
+    //    the existing thread's harness and emits a clear notice.
+    let codex_tpl = SlashPromptTemplate {
+        name: "codex-only".into(),
+        description: String::new(),
+        body: "仅插入正文".into(),
+        harness: Some(HarnessKind::Codex),
+        model: Some("gpt-5.3-codex".into()),
+        thinking: Some(ThinkingLevel::Low),
+    };
+    let existing_outcome = store.apply_slash_template(&codex_tpl);
+    assert!(existing_outcome.notice.is_some());
+    assert_eq!(store.active_harness(), HarnessKind::Agy);
 }

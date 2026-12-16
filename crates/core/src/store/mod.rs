@@ -22,13 +22,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, HarnessKind, InitialStoreSnapshot,
-    InteractionPayload, InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
-    PayloadSliceRange, PendingInteractionRef, SequencedTranscriptItem, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary,
-    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
-    WorkspaceProject, decode_draft_attachments_json, encode_draft_attachments_json,
-    is_draft_attachments_json_empty, snap_to_char_boundary,
+    AgySlashCommand, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, HarnessKind,
+    InitialStoreSnapshot, InteractionPayload, InteractionResolution, PayloadBlobKind,
+    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
+    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
+    ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary, ToolPayload, ToolStatus,
+    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    decode_draft_attachments_json, encode_draft_attachments_json,
+    is_draft_attachments_json_empty, normalize_agy_slash_commands, normalize_slash_command_name,
+    snap_to_char_boundary,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -43,6 +45,10 @@ pub const INLINE_PAYLOAD_PREVIEW_BYTES: usize = 8 * 1024;
 pub const PREF_BACKGROUND_HOST_MODE: &str = "background_host_mode";
 /// Preference key in `app_preferences` storing the local host's default cloud Relay WSS URL (`M7-03`).
 pub const PREF_PEER_RELAY_URL: &str = "peer_relay_url";
+/// Preference key prefix in `app_preferences` storing workspace-cached `agy` slash commands (`V3-10`).
+pub const PREF_AGY_WORKSPACE_COMMANDS_PREFIX: &str = "agy_workspace_commands:";
+/// Preference key in `app_preferences` storing user-authored local `/` 3-field prompt templates (`V3-10`).
+pub const PREF_SLASH_PROMPT_TEMPLATES: &str = "slash_prompt_templates";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -2274,6 +2280,139 @@ impl WorkbenchDb {
         }
     }
 
+    fn agy_workspace_commands_pref_key(workspace_id: &str) -> Result<String, StoreError> {
+        let ws = workspace_id.trim();
+        if ws.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "workspace_id must not be empty".into(),
+            ));
+        }
+        Ok(format!("{PREF_AGY_WORKSPACE_COMMANDS_PREFIX}{ws}"))
+    }
+
+    /// Persists the latest `agy` ACP `available_commands_update` list for `workspace_id` in
+    /// `app_preferences` so blank/unstarted sessions can display cached `/` commands without
+    /// spawning `agy.EXE` (`V3-10`, zero Schema version bump).
+    pub fn save_agy_workspace_commands(
+        &mut self,
+        workspace_id: &str,
+        commands: &[AgySlashCommand],
+        now_ms: i64,
+    ) -> Result<Vec<AgySlashCommand>, StoreError> {
+        let key = Self::agy_workspace_commands_pref_key(workspace_id)?;
+        let normalized = normalize_agy_slash_commands(commands.to_vec());
+        let encoded = serde_json::to_string(&normalized)?;
+        self.set_preference(&key, &encoded, now_ms)?;
+        Ok(normalized)
+    }
+
+    /// Loads cached `agy` slash commands for one `workspace_id` from `app_preferences` (`V3-10`).
+    pub fn load_agy_workspace_commands(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<AgySlashCommand>, StoreError> {
+        let key = Self::agy_workspace_commands_pref_key(workspace_id)?;
+        let Some(raw) = self.get_preference(&key)? else {
+            return Ok(Vec::new());
+        };
+        let parsed: Vec<AgySlashCommand> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(normalize_agy_slash_commands(parsed))
+    }
+
+    /// Loads all workspace-scoped `agy` slash command caches from `app_preferences` (`V3-10`).
+    pub fn load_all_agy_workspace_commands(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<AgySlashCommand>>, StoreError> {
+        let like_pattern = format!("{PREF_AGY_WORKSPACE_COMMANDS_PREFIX}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT key, value FROM app_preferences WHERE key LIKE ?1 ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map(params![like_pattern], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (key, raw) = row?;
+            let Some(ws_id) = key.strip_prefix(PREF_AGY_WORKSPACE_COMMANDS_PREFIX) else {
+                continue;
+            };
+            if ws_id.trim().is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Vec<AgySlashCommand>>(&raw) {
+                let normalized = normalize_agy_slash_commands(parsed);
+                if !normalized.is_empty() {
+                    out.insert(ws_id.to_string(), normalized);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads persisted local `/` 3-field prompt templates from `app_preferences` (`V3-10`).
+    pub fn load_slash_templates(&self) -> Result<Vec<SlashPromptTemplate>, StoreError> {
+        let Some(raw) = self.get_preference(PREF_SLASH_PROMPT_TEMPLATES)? else {
+            return Ok(Vec::new());
+        };
+        let parsed: Vec<SlashPromptTemplate> = serde_json::from_str(&raw)?;
+        let mut out = Vec::with_capacity(parsed.len());
+        for tpl in parsed {
+            if let Ok(valid) = tpl.validated() {
+                out.push(valid);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        Ok(out)
+    }
+
+    /// Validates and upserts a local `/` 3-field prompt template into `app_preferences` (`V3-10`).
+    pub fn upsert_slash_template(
+        &mut self,
+        template: SlashPromptTemplate,
+        now_ms: i64,
+    ) -> Result<Vec<SlashPromptTemplate>, StoreError> {
+        let validated = template.validated().map_err(StoreError::InvalidInput)?;
+        let mut templates = self.load_slash_templates()?;
+        let key = validated.name.to_ascii_lowercase();
+        if let Some(existing) = templates
+            .iter_mut()
+            .find(|t| t.name.to_ascii_lowercase() == key)
+        {
+            *existing = validated;
+        } else {
+            templates.push(validated);
+        }
+        templates.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        let encoded = serde_json::to_string(&templates)?;
+        self.set_preference(PREF_SLASH_PROMPT_TEMPLATES, &encoded, now_ms)?;
+        Ok(templates)
+    }
+
+    /// Deletes a local `/` prompt template by name from `app_preferences` (`V3-10`).
+    pub fn delete_slash_template(
+        &mut self,
+        name: &str,
+        now_ms: i64,
+    ) -> Result<Vec<SlashPromptTemplate>, StoreError> {
+        let key = normalize_slash_command_name(name).to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(StoreError::InvalidInput("模板命令名不能为空".into()));
+        }
+        let mut templates = self.load_slash_templates()?;
+        templates.retain(|t| t.name.to_ascii_lowercase() != key);
+        let encoded = serde_json::to_string(&templates)?;
+        self.set_preference(PREF_SLASH_PROMPT_TEMPLATES, &encoded, now_ms)?;
+        Ok(templates)
+    }
+
     /// Inserts or updates a paired remote host in `paired_peers` (`Schema v7`, `M6-01`).
     pub fn upsert_paired_peer(
         &mut self,
@@ -2816,6 +2955,8 @@ impl WorkbenchDb {
         let peer_relay_url = self.get_peer_relay_url()?;
         let paired_peers = self.list_paired_peers(true)?;
         let shared_workspaces = self.list_shared_workspaces(false)?;
+        let agy_workspace_commands = self.load_all_agy_workspace_commands()?;
+        let slash_templates = self.load_slash_templates()?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -2827,6 +2968,8 @@ impl WorkbenchDb {
             paired_peers,
             shared_workspaces,
             peer_relay_url,
+            agy_workspace_commands,
+            slash_templates,
         })
     }
 
@@ -6050,5 +6193,56 @@ mod tests {
             }
             other => panic!("expected UserMessage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn v3_10_workspace_agy_commands_and_slash_templates_persist_in_app_preferences() {
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let now = 1_770_000_000_000i64;
+        let ws_a = db.open_or_create_project(r"D:\ws\alpha", now).unwrap();
+        let ws_b = db.open_or_create_project(r"D:\ws\beta", now + 1).unwrap();
+
+        // Workspace A caches native commands; workspace B stays independent.
+        let cmds_a = vec![
+            AgySlashCommand::new("/plan", "Plan mode", Some("[goal]".into())),
+            AgySlashCommand::new("swarm", "Swarm", None),
+            AgySlashCommand::new("PLAN", "dup", None),
+        ];
+        let saved_a = db
+            .save_agy_workspace_commands(&ws_a.id, &cmds_a, now + 10)
+            .expect("save ws_a commands");
+        assert_eq!(saved_a.len(), 2);
+        assert_eq!(db.load_agy_workspace_commands(&ws_a.id).unwrap(), saved_a);
+        assert!(db.load_agy_workspace_commands(&ws_b.id).unwrap().is_empty());
+
+        // Local 3-field prompt templates persist cleanly and reject invalid inputs.
+        let tpl1 = SlashPromptTemplate {
+            name: "/review".into(),
+            description: "代码评审".into(),
+            body: "请重点检查边界条件。".into(),
+            harness: Some(HarnessKind::Agy),
+            model: Some("gemini-4-neon".into()),
+            thinking: Some(ThinkingLevel::High),
+        };
+        let list1 = db
+            .upsert_slash_template(tpl1, now + 20)
+            .expect("upsert review template");
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1[0].name, "review");
+
+        // Initial snapshot hydrates both caches with zero schema changes.
+        let snap = db.load_initial_snapshot(20, now + 30).unwrap();
+        assert_eq!(
+            snap.agy_workspace_commands.get(&ws_a.id).unwrap().len(),
+            2
+        );
+        assert!(!snap.agy_workspace_commands.contains_key(&ws_b.id));
+        assert_eq!(snap.slash_templates.len(), 1);
+        assert_eq!(snap.slash_templates[0].name, "review");
+
+        // Delete removes template cleanly.
+        let after_del = db.delete_slash_template("review", now + 40).unwrap();
+        assert!(after_del.is_empty());
+        assert!(db.load_slash_templates().unwrap().is_empty());
     }
 }

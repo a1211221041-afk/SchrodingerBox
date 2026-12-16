@@ -36,10 +36,11 @@ use crate::harness::{
     apply_sanitized_harness_env, thinking_level_from_agy,
 };
 use crate::model::{
-    AgyModeOption, AgyPlanEntry, AgyPlanStepStatus, ApprovalDetail, ApprovalTargetKind,
-    HarnessKind, InteractionCard, InteractionPayload, InteractionResolution, ModelOption,
-    PendingInteractionKind, PendingInteractionRef, QuestionDetail, QuestionOption, ThinkingLevel,
-    ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    AgyModeOption, AgyPlanEntry, AgyPlanStepStatus, AgySlashCommand, ApprovalDetail,
+    ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload, InteractionResolution,
+    ModelOption, PendingInteractionKind, PendingInteractionRef, QuestionDetail, QuestionOption,
+    ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    normalize_agy_slash_commands,
 };
 use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_agy_binary};
 use crate::theme::ToolCategory;
@@ -668,7 +669,9 @@ pub enum AgySessionUpdate {
     SessionInfo { title: Option<String> },
     /// Standard ACP `sessionUpdate: "plan"` snapshot (`V3-12`).
     Plan { entries: Vec<AgyPlanEntry> },
-    /// Control/metadata `session/update` variants not yet specialized (e.g. `available_commands_update`).
+    /// Standard ACP `sessionUpdate: "available_commands_update"` slash command catalog (`V3-10`).
+    AvailableCommands { commands: Vec<AgySlashCommand> },
+    /// Control/metadata `session/update` variants not yet specialized.
     Other { kind: String, raw: Value },
 }
 
@@ -677,7 +680,7 @@ impl AgySessionUpdate {
     /// `session/load` that must be discarded to avoid duplicating persisted SQLite rows.
     ///
     /// Exhaustive match intentionally ensures control/metadata variants (including `Plan`,
-    /// `Other`, `available_commands_update`, mode/config/usage/session info) are preserved.
+    /// `AvailableCommands`, `Other`, mode/config/usage/session info) are preserved.
     pub fn is_historical_replay_frame(&self) -> bool {
         match self {
             Self::UserText { .. }
@@ -690,6 +693,7 @@ impl AgySessionUpdate {
             | Self::ModeUpdate { .. }
             | Self::SessionInfo { .. }
             | Self::Plan { .. }
+            | Self::AvailableCommands { .. }
             | Self::Other { .. } => false,
         }
     }
@@ -2510,11 +2514,40 @@ pub fn parse_session_update(raw: &Value) -> Option<AgySessionUpdate> {
             let entries = parse_plan_entries_from_value(raw);
             Some(AgySessionUpdate::Plan { entries })
         }
+        "available_commands_update" => {
+            let commands = parse_available_commands_from_value(raw);
+            Some(AgySessionUpdate::AvailableCommands { commands })
+        }
         other => Some(AgySessionUpdate::Other {
             kind: other.to_string(),
             raw: raw.clone(),
         }),
     }
+}
+
+fn parse_available_commands_from_value(raw: &Value) -> Vec<AgySlashCommand> {
+    let Some(arr) = raw
+        .get("availableCommands")
+        .or_else(|| raw.get("available_commands"))
+        .or_else(|| raw.get("commands"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut parsed = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = str_field(item, "name").or_else(|| str_field(item, "command")) else {
+            continue;
+        };
+        let description = str_field(item, "description").unwrap_or_default();
+        let input_hint = item
+            .get("input")
+            .and_then(|inp| str_field(inp, "hint"))
+            .or_else(|| str_field(item, "inputHint"))
+            .or_else(|| str_field(item, "input_hint"));
+        parsed.push(AgySlashCommand::new(name, description, input_hint));
+    }
+    normalize_agy_slash_commands(parsed)
 }
 
 /// Returns `true` when an ACP `tool_call`/`tool_call_update` represents agy's native
@@ -3252,8 +3285,13 @@ rl.on('line', async (line) => {
             sendUpdate({
               sessionUpdate: 'available_commands_update',
               availableCommands: [
-                { name: 'plan', description: 'Enter plan mode' },
+                { name: 'plan', description: 'Enter plan mode', input: { hint: '[goal]' } },
                 { name: 'compact', description: 'Compact session context' },
+                { name: 'codexhost-delegation', description: 'Delegate sub-session via codexhost' },
+                { name: 'swarm', description: 'Launch multi-agent swarm' },
+                { name: 'teamwork', description: 'Start multi-agent teamwork' },
+                { name: 'run-workflow', description: 'Run python workflow orchestration' },
+                { name: 'boost', description: 'Deep multi-perspective boost mode' },
               ],
             });
           } else if (i === 600) {
@@ -4378,9 +4416,10 @@ mod tests {
         assert!(all_events.iter().any(|ev| matches!(
             ev,
             AgyEvent::SessionUpdate {
-                update: AgySessionUpdate::Other { kind, .. },
+                update: AgySessionUpdate::AvailableCommands { commands },
                 ..
-            } if kind == "available_commands_update"
+            } if commands.iter().any(|c| c.name == "plan")
+                && commands.iter().any(|c| c.name == "compact")
         )));
         assert!(all_events.iter().any(|ev| matches!(
             ev,
@@ -4613,5 +4652,37 @@ mod tests {
             alive_after.is_empty(),
             "Job Object must have 0 alive child processes after shutdown, got {alive_after:?}"
         );
+    }
+
+    #[test]
+    fn v3_10_parse_available_commands_update_and_non_replay_flag() {
+        let frame = serde_json::json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "/plan", "description": "Enter plan mode", "input": { "hint": "[goal]" } },
+                { "name": "compact", "description": "Compact context" },
+                { "name": "PLAN", "description": "Duplicate case-insensitive" },
+                { "name": "swarm", "description": "Multi-agent swarm" },
+                { "name": "   ", "description": "Empty ignored" }
+            ]
+        });
+        let update = parse_session_update(&frame).expect("must parse available_commands_update");
+        assert!(
+            !update.is_historical_replay_frame(),
+            "AvailableCommands must NEVER be treated as a historical replay frame during session/load"
+        );
+        match update {
+            AgySessionUpdate::AvailableCommands { commands } => {
+                assert_eq!(commands.len(), 3);
+                assert_eq!(commands[0].name, "plan");
+                assert_eq!(commands[0].description, "Enter plan mode");
+                assert_eq!(commands[0].input_hint.as_deref(), Some("[goal]"));
+                assert_eq!(commands[1].name, "compact");
+                assert_eq!(commands[2].name, "swarm");
+                assert!(commands[2].is_folded_by_default());
+                assert!(!commands[0].is_folded_by_default());
+            }
+            other => panic!("expected AgySessionUpdate::AvailableCommands, got {other:?}"),
+        }
     }
 }
