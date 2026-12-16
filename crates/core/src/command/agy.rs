@@ -270,40 +270,29 @@ impl CoreWorker {
             }
         };
 
-        let mut replayed_title: Option<String> = None;
-        let mut replayed_usage: Option<(u64, u64)> = None;
-        if is_cold_resume {
-            // Drain historical `session/update` frames replayed by ACP `session/load` before
-            // entering the live event loop so SQLite never duplicates prior transcript rows.
-            while let Ok(ev) = client.event_receiver().try_recv() {
-                if let AgyEvent::SessionUpdate { update, .. } = ev {
-                    match update {
-                        AgySessionUpdate::ConfigUpdate { config_options }
-                            if !config_options.is_empty() =>
-                        {
-                            open_res.config_options = config_options;
-                        }
-                        AgySessionUpdate::ModeUpdate { current_mode_id } => {
-                            if let Some(ref mut modes) = open_res.modes {
-                                modes.current_mode_id = Some(current_mode_id);
-                            } else {
-                                open_res.modes = Some(AgyModesState {
-                                    current_mode_id: Some(current_mode_id),
-                                    available_modes: Vec::new(),
-                                });
-                            }
-                        }
-                        AgySessionUpdate::SessionInfo { title } => {
-                            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-                                replayed_title = Some(t);
-                            }
-                        }
-                        AgySessionUpdate::UsageContext { used, size } => {
-                            replayed_usage = Some((used, size));
-                        }
-                        _ => {}
+        let mut deferred_events = Vec::new();
+        for ev in std::mem::take(&mut open_res.retained_events) {
+            match ev {
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ConfigUpdate { config_options },
+                    ..
+                } if !config_options.is_empty() => {
+                    open_res.config_options = config_options;
+                }
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ModeUpdate { current_mode_id },
+                    ..
+                } if !current_mode_id.trim().is_empty() => {
+                    if let Some(ref mut modes) = open_res.modes {
+                        modes.current_mode_id = Some(current_mode_id);
+                    } else {
+                        open_res.modes = Some(AgyModesState {
+                            current_mode_id: Some(current_mode_id),
+                            available_modes: Vec::new(),
+                        });
                     }
                 }
+                other => deferred_events.push(other),
             }
         }
 
@@ -366,35 +355,6 @@ impl CoreWorker {
                 mode_id: mode_id.clone(),
             });
         }
-        if let Some(title) = replayed_title
-            && self
-                .db
-                .update_thread_title(local_tid, &title, now)
-                .unwrap_or(false)
-        {
-            self.emit(CoreEvent::ThreadTitleUpdated {
-                thread_id: local_tid.to_string(),
-                title,
-            });
-        }
-        if let Some((used, size)) = replayed_usage {
-            let mut metrics = self
-                .db
-                .get_thread_metadata(local_tid, now)
-                .ok()
-                .flatten()
-                .map(|m| m.turn_metrics)
-                .unwrap_or_else(TurnMetrics::empty);
-            metrics.context_used_tokens = Some(used);
-            if size > 0 {
-                metrics.context_window_tokens = Some(size);
-            }
-            let _ = self.db.update_thread_turn_metrics(local_tid, &metrics, now);
-            self.emit(CoreEvent::TurnMetricsUpdated {
-                thread_id: local_tid.to_string(),
-                turn_metrics: metrics,
-            });
-        }
 
         self.agy_config_options
             .insert(local_tid.to_string(), open_res.config_options);
@@ -433,6 +393,13 @@ impl CoreWorker {
                 format!("已通过 session/load 冷续 agy 原会话 {sid}（耗时 {latency_ms} ms）"),
                 false,
             );
+        }
+
+        // Process preserved control/metadata/interaction events that arrived during `session/load`
+        // (and any post-load events already queued) in exact arrival order now that the client
+        // and session state are registered.
+        for ev in deferred_events {
+            self.handle_agy_event(local_tid.to_string(), ev);
         }
 
         self.sample_and_emit_memory();
@@ -639,8 +606,16 @@ impl CoreWorker {
                         confirmed_file_changes: Vec::new(),
                     },
                 );
-                let running = ThreadRunState::Running {
-                    action_summary: initial_summary,
+                let has_pending_interactions = self
+                    .pending_agy_interactions
+                    .values()
+                    .any(|p| p.local_thread_id == thread.id);
+                let running = if has_pending_interactions {
+                    ThreadRunState::NeedsAttention
+                } else {
+                    ThreadRunState::Running {
+                        action_summary: initial_summary,
+                    }
                 };
                 let _ = self
                     .db
@@ -1481,6 +1456,7 @@ impl CoreWorker {
                         });
                     }
                 }
+                AgySessionUpdate::Other { .. } => {}
             },
             AgyEvent::PermissionRequested(req) => {
                 if self.is_stale_agy_stream_event(&local_tid) {

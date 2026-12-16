@@ -2329,3 +2329,282 @@ fn r014_agy_stop_turn_flushes_in_flight_thought_and_text_to_sqlite() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_08_agy_cold_resume_session_load_drains_2500_frames_without_deadlock_and_delivers_controls_and_interactions()
+{
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::InteractionPayload;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v3-08-session-load-2500-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-v3-08");
+    let agy_dir = dir.join("agy-state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    let make_agy_factory = |agy_dir: PathBuf,
+                            workspace: PathBuf,
+                            replay_count: Option<usize>,
+                            interleave: bool|
+     -> AgyClientFactory {
+        Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (mut cfg, _) = create_fake_agy_launch_config(
+                &agy_dir,
+                req.cwd.as_deref().unwrap_or(&workspace),
+                false,
+            );
+            if let Some(count) = replay_count {
+                cfg.env
+                    .push(("FAKE_AGY_LOAD_REPLAY_COUNT".to_string(), count.to_string()));
+            }
+            if interleave {
+                cfg.env
+                    .push(("FAKE_AGY_LOAD_INTERLEAVE_EVENTS".to_string(), "1".to_string()));
+            }
+            AgyClient::spawn(&cfg)
+        })
+    };
+
+    // Session 1: establish persisted agy thread & native session ID, then shut down.
+    let handle1 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(make_agy_factory(agy_dir.clone(), workspace.clone(), None, false)),
+    );
+    let mut guard1 = EventSeqGuard::new();
+    handle1
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle1, &mut guard1).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+    handle1
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "初始会话建连".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut native_sid = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle1, &mut guard1).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => native_sid = sid,
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(!thread_id.is_empty() && !native_sid.is_empty());
+    handle1.shutdown();
+
+    // Session 2: cold-resume with 2,500 replayed history frames (> 1024 capacity) interleaved
+    // with available_commands_update, plan, mode/config/title/usage updates, permission & elicitation!
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(make_agy_factory(agy_dir, workspace, Some(2500), true)),
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "校验2500帧冷续无死锁".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_mode_plan = false;
+    let mut saw_title = false;
+    let mut saw_usage_9000 = false;
+    let mut saw_models = false;
+    let mut saw_permission_card = false;
+    let mut saw_elicitation_card = false;
+    let mut resolved_interactions = 0usize;
+    let mut resumed_reply = String::new();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::ModelsLoaded {
+                harness: HarnessKind::Agy,
+                models,
+            } if !models.is_empty() => {
+                saw_models = true;
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id && mode_id == "plan" => {
+                saw_mode_plan = true;
+            }
+            CoreEvent::ThreadTitleUpdated {
+                thread_id: t,
+                title,
+            } if t == thread_id && title == "冷续超长回放核验" => {
+                saw_title = true;
+            }
+            CoreEvent::TurnMetricsUpdated {
+                thread_id: t,
+                turn_metrics,
+            } if t == thread_id && turn_metrics.context_used_tokens == Some(9000) => {
+                saw_usage_9000 = true;
+            }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } if updated_thread.id == thread_id => {
+                if let TranscriptItem::Interaction { card, .. } = item.item {
+                    match card.payload {
+                        InteractionPayload::Approval(ref detail) => {
+                            assert_eq!(detail.command.as_deref(), Some("cargo test --lib"));
+                            saw_permission_card = true;
+                            handle2
+                                .try_send(UiCommand::ResolveApproval {
+                                    thread_id: thread_id.clone(),
+                                    interaction_id: card.id,
+                                    approved: true,
+                                    note: None,
+                                })
+                                .unwrap();
+                        }
+                        InteractionPayload::Question(ref detail) => {
+                            assert!(detail.prompt.contains("Select environment"));
+                            saw_elicitation_card = true;
+                            handle2
+                                .try_send(UiCommand::ResolveQuestion {
+                                    thread_id: thread_id.clone(),
+                                    interaction_id: card.id,
+                                    selected_options: vec!["opt-0".into()],
+                                    free_text: None,
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            CoreEvent::InteractionResolved { updated_thread, .. }
+                if updated_thread.id == thread_id =>
+            {
+                resolved_interactions += 1;
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item
+                    && content.contains("校验2500帧冷续无死锁")
+                {
+                    resumed_reply = content;
+                }
+            }
+            _ => {}
+        }
+        if saw_mode_plan
+            && saw_title
+            && saw_usage_9000
+            && saw_models
+            && saw_permission_card
+            && saw_elicitation_card
+            && resolved_interactions >= 2
+            && !resumed_reply.is_empty()
+        {
+            break;
+        }
+    }
+
+    assert!(saw_models, "ModelsLoaded must be preserved during 2500-frame session/load");
+    assert!(saw_mode_plan, "ModeUpdate('plan') must be preserved during 2500-frame session/load");
+    assert!(saw_title, "SessionInfo title must be preserved during 2500-frame session/load");
+    assert!(saw_usage_9000, "UsageContext(9000) must be preserved during 2500-frame session/load");
+    assert!(
+        saw_permission_card,
+        "PermissionRequested interleaved during 2500-frame session/load must reach CoreWorker"
+    );
+    assert!(
+        saw_elicitation_card,
+        "ElicitationRequested interleaved during 2500-frame session/load must reach CoreWorker"
+    );
+    assert_eq!(resolved_interactions, 2, "both preserved interactions must resolve cleanly");
+    assert!(
+        resumed_reply.contains(&format!("AGY_ECHO({native_sid}): 校验2500帧冷续无死锁")),
+        "post-load prompt must succeed on resumed native session, got: {resumed_reply}"
+    );
+
+    // Wait briefly for fake agy to log both JSON-RPC replies before shutdown.
+    let log_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < log_deadline {
+        if let Ok(text) = std::fs::read_to_string(&log_path)
+            && text.contains("\"event\":\"server_request_reply\",\"id\":701")
+            && text.contains("\"event\":\"server_request_reply\",\"id\":702")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    handle2.shutdown();
+
+    let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+    assert!(
+        wire_log.contains("\"event\":\"server_request_reply\",\"id\":701")
+            && wire_log.contains("\"optionId\":\"allow-once\""),
+        "preserved permission request 701 must receive allow-once reply on wire"
+    );
+    assert!(
+        wire_log.contains("\"event\":\"server_request_reply\",\"id\":702")
+            && wire_log.contains("\"env\":\"staging\""),
+        "preserved elicitation request 702 must receive staging reply on wire"
+    );
+
+    // Verify SQLite has ZERO leaked `[replayed history` messages or `Replayed read` tool calls!
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let tail = db.load_transcript_tail(&thread_id, 200).unwrap();
+    let leaked = tail.items.iter().any(|s| match &s.item {
+        TranscriptItem::AssistantMessage { content, .. }
+        | TranscriptItem::UserMessage { content, .. } => content.contains("[replayed history"),
+        TranscriptItem::ToolCall(rec) => {
+            rec.summary.contains("Replayed read")
+                || matches!(&rec.payload, ToolPayload::Text { detail } if detail.contains("[replayed history"))
+                || matches!(&rec.payload, ToolPayload::ReadResult { preview, .. } if preview.contains("[replayed history"))
+        }
+        _ => false,
+    });
+    assert!(
+        !leaked,
+        "2500 historical replay frames during session/load must be completely drained from SQLite"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

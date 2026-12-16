@@ -283,15 +283,6 @@ pub fn detect_agy_background_task(
     }
 
     let compact = compact_tool_name(tool_name);
-    let is_command_tool = compact == "runcommand" || kind == Some("execute");
-    if is_command_tool {
-        return Some(DetectedAgyBackgroundTask {
-            task_id,
-            session_id,
-            task_number,
-        });
-    }
-
     if compact == "schedule" {
         if has_non_empty_str(read_arg(
             &unwrapped,
@@ -305,6 +296,15 @@ pub fn detect_agy_background_task(
         )) {
             return None;
         }
+        return Some(DetectedAgyBackgroundTask {
+            task_id,
+            session_id,
+            task_number,
+        });
+    }
+
+    let is_command_tool = compact == "runcommand" || kind == Some("execute");
+    if is_command_tool {
         return Some(DetectedAgyBackgroundTask {
             task_id,
             session_id,
@@ -1682,6 +1682,103 @@ mod tests {
                 Some(&json!({ "CommandLine": "echo hi" })),
                 output,
                 Some("other-session"),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn v3_08_schedule_with_execute_kind_checks_cron_and_duration_before_generic_execute() {
+        let sid = "agy-sess-v308";
+        let output = "Tool is running as a background task with task id: agy-sess-v308/task-12";
+
+        // 1. Recurring cron schedule with kind="execute" -> MUST be excluded (regression for V3-08)
+        assert!(
+            detect_agy_background_task(
+                "schedule",
+                Some("execute"),
+                Some(&json!({ "CronExpression": "*/5 * * * *", "Prompt": "poll" })),
+                output,
+                Some(sid),
+            )
+            .is_none(),
+            "schedule with kind='execute' and CronExpression must be excluded"
+        );
+        assert!(
+            detect_agy_background_task(
+                "default_api:schedule",
+                Some("execute"),
+                Some(&json!({ "cron_expression": "0 * * * *", "duration_seconds": 30 })),
+                output,
+                Some(sid),
+            )
+            .is_none(),
+            "namespaced schedule with kind='execute' and cron_expression must be excluded even if duration_seconds is present"
+        );
+
+        // 2. Schedule with kind="execute" but missing/invalid DurationSeconds -> MUST be excluded
+        assert!(
+            detect_agy_background_task(
+                "schedule",
+                Some("execute"),
+                Some(&json!({ "Prompt": "missing duration" })),
+                output,
+                Some(sid),
+            )
+            .is_none(),
+            "schedule with kind='execute' and no DurationSeconds must not fall through to generic execute"
+        );
+        assert!(
+            detect_agy_background_task(
+                "schedule",
+                Some("execute"),
+                Some(&json!({ "DurationSeconds": "not-a-number", "Prompt": "bad duration" })),
+                output,
+                Some(sid),
+            )
+            .is_none()
+        );
+
+        // 3. One-shot schedule with kind="execute" and finite DurationSeconds -> MUST be tracked
+        let oneshot = detect_agy_background_task(
+            "default_api:schedule",
+            Some("execute"),
+            Some(&json!({ "DurationSeconds": 45, "Prompt": "one-shot check" })),
+            output,
+            Some(sid),
+        )
+        .expect("one-shot schedule with kind='execute' and finite DurationSeconds must be tracked");
+        assert_eq!(oneshot.task_id, "agy-sess-v308/task-12");
+        assert_eq!(oneshot.task_number, "12");
+
+        // 4. Contrast: normal run_command and generic execute tools continue to be tracked unless IsDaemon=true
+        let cmd = detect_agy_background_task(
+            "run_command",
+            Some("execute"),
+            Some(&json!({ "CommandLine": "cargo test" })),
+            output,
+            Some(sid),
+        )
+        .expect("normal run_command with kind='execute' must remain tracked");
+        assert_eq!(cmd.task_id, "agy-sess-v308/task-12");
+
+        let custom_exec = detect_agy_background_task(
+            "shell_exec",
+            Some("execute"),
+            Some(&json!({ "CommandLine": "echo ok" })),
+            output,
+            Some(sid),
+        )
+        .expect("non-schedule tool with kind='execute' must remain tracked");
+        assert_eq!(custom_exec.task_id, "agy-sess-v308/task-12");
+
+        assert!(
+            detect_agy_background_task(
+                "run_command",
+                Some("execute"),
+                Some(&json!({ "CommandLine": "npm run dev", "IsDaemon": true })),
+                output,
+                Some(sid),
             )
             .is_none()
         );
