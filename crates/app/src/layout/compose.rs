@@ -1,0 +1,767 @@
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Window};
+use workbench_core::command::UiCommand;
+use workbench_core::model::{
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, SubmitOrigin, ThinkingLevel, ThreadReference,
+    ThreadReferenceExcerpt, TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text,
+    format_manual_thread_excerpt_block,
+};
+use workbench_core::store::truncate_utf8_bytes;
+
+use crate::composer::ComposerPopupMenu;
+
+use super::WorkbenchShell;
+
+pub(super) const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Active submission kind protected by [`SubmitGuardState`] (`WO-033`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PendingSubmitKind {
+    OptimisticNewLocal {
+        temp_thread_id: String,
+        saved_draft_text: String,
+        saved_draft_references: Vec<ThreadReference>,
+    },
+    ExistingLocal {
+        thread_id: String,
+    },
+    Remote {
+        host_id: String,
+        thread_id: String,
+        draft_key: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingSubmitGuard {
+    id: u64,
+    kind: PendingSubmitKind,
+    started_at: Instant,
+}
+
+/// Re-entrancy lock for composer submissions (empty-state optimistic new thread, existing local
+/// thread follow-up, and remote thread prompt) (`WO-033`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct SubmitGuardState {
+    next_id: u64,
+    active: Option<PendingSubmitGuard>,
+}
+
+impl SubmitGuardState {
+    pub(super) fn is_submitting(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(super) fn try_begin(&mut self, kind: PendingSubmitKind, now: Instant) -> Option<u64> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.active = Some(PendingSubmitGuard {
+            id,
+            kind,
+            started_at: now,
+        });
+        Some(id)
+    }
+
+    pub(super) fn clear_if_id(&mut self, id: u64) -> Option<PendingSubmitGuard> {
+        if self.active.as_ref().is_some_and(|g| g.id == id) {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn cancel_active(&mut self) -> Option<PendingSubmitGuard> {
+        self.active.take()
+    }
+
+    /// Handles a `CoreEvent::PromptSubmitted` receipt.
+    ///
+    /// Strictly ignores background origins (`Delegation` / `WatchWake`): they NEVER unlock the
+    /// user's submit guard or claim the user's optimistic placeholder thread.
+    /// Returns `Some(temp_thread_id)` when a user-created thread matches an in-flight optimistic
+    /// placeholder that must be replaced in place.
+    pub(super) fn on_prompt_submitted(
+        &mut self,
+        origin: &SubmitOrigin,
+        target_thread_id: &str,
+        created_new_thread: bool,
+    ) -> Option<String> {
+        if !origin.is_user() {
+            return None;
+        }
+        let guard = self.active.as_ref()?;
+        match &guard.kind {
+            PendingSubmitKind::OptimisticNewLocal { .. } if created_new_thread => {
+                let Some(PendingSubmitGuard {
+                    kind: PendingSubmitKind::OptimisticNewLocal { temp_thread_id, .. },
+                    ..
+                }) = self.active.take()
+                else {
+                    return None;
+                };
+                Some(temp_thread_id)
+            }
+            PendingSubmitKind::ExistingLocal { thread_id }
+                if !created_new_thread && thread_id == target_thread_id =>
+            {
+                self.active = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn on_remote_prompt_submitted(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        draft_key: &str,
+    ) -> bool {
+        let matches = matches!(
+            &self.active,
+            Some(PendingSubmitGuard {
+                kind: PendingSubmitKind::Remote {
+                    host_id: ph,
+                    thread_id: pt,
+                    draft_key: pk,
+                },
+                ..
+            }) if (ph == host_id && pt == thread_id) || pk == draft_key
+        );
+        if matches {
+            self.active = None;
+        }
+        matches
+    }
+
+    /// Handles a `CoreEvent::Error` receipt.
+    ///
+    /// Returns `Some((temp_thread_id, saved_text, saved_references))` when an optimistic new-thread
+    /// submission failed and must be rolled back.
+    pub(super) fn on_core_error(
+        &mut self,
+        operation: &str,
+    ) -> Option<(String, String, Vec<ThreadReference>)> {
+        let guard = self.active.as_ref()?;
+        match (&guard.kind, operation) {
+            (PendingSubmitKind::OptimisticNewLocal { .. }, "SubmitPrompt") => {
+                let Some(PendingSubmitGuard {
+                    kind:
+                        PendingSubmitKind::OptimisticNewLocal {
+                            temp_thread_id,
+                            saved_draft_text,
+                            saved_draft_references,
+                        },
+                    ..
+                }) = self.active.take()
+                else {
+                    return None;
+                };
+                Some((temp_thread_id, saved_draft_text, saved_draft_references))
+            }
+            (PendingSubmitKind::ExistingLocal { .. }, "SubmitPrompt") => {
+                self.active = None;
+                None
+            }
+            (PendingSubmitKind::Remote { .. }, op)
+                if op.starts_with("SendRemoteThreadPrompt(") =>
+            {
+                self.active = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn expire_if_timed_out(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<PendingSubmitGuard> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|g| now.saturating_duration_since(g.started_at) >= timeout)
+        {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl WorkbenchShell {
+    fn arm_submit_guard_timeout(
+        &mut self,
+        guard_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_guard_timeout_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(SUBMIT_GUARD_TIMEOUT).await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let Some(expired) = this.submit_guard.clear_if_id(guard_id) else {
+                    return;
+                };
+                this.submit_guard_timeout_task = None;
+                if let PendingSubmitKind::OptimisticNewLocal {
+                    temp_thread_id,
+                    saved_draft_text,
+                    saved_draft_references,
+                } = expired.kind
+                {
+                    this.rollback_optimistic_new_thread_ui(
+                        &temp_thread_id,
+                        saved_draft_text,
+                        saved_draft_references,
+                        window,
+                        cx,
+                    );
+                }
+                this.last_core_error = Some("提交响应超时，已解除发送锁定，请重试".to_string());
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn clear_submit_guard_timeout(&mut self) {
+        if !self.submit_guard.is_submitting() {
+            self.submit_guard_timeout_task = None;
+        }
+    }
+
+    pub(super) fn rollback_optimistic_new_thread_ui(
+        &mut self,
+        temp_thread_id: &str,
+        saved_draft_text: String,
+        saved_draft_references: Vec<ThreadReference>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let switched_back = self.store.rollback_optimistic_new_thread(
+            temp_thread_id,
+            saved_draft_text,
+            saved_draft_references,
+        );
+        if switched_back {
+            self.transcript.reset_for_thread(None, None);
+            self.sync_composer_from_store_draft(window, cx);
+            crate::remember_active_thread_id(cx, None);
+        }
+    }
+
+    pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        if self.store.draft_for(active_key.as_deref()) == text {
+            return;
+        }
+        let payload = self.store.set_draft_text(active_key.as_deref(), text);
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    fn schedule_draft_save(&mut self, payload: DraftPayload, cx: &mut Context<Self>) {
+        let should_stage = self
+            .pending_draft_flush
+            .as_ref()
+            .is_none_or(|prev| prev.draft_key != payload.draft_key || payload.version >= prev.version);
+        if should_stage {
+            self.pending_draft_flush = Some(payload);
+        }
+        self.draft_save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
+            let _ = weak.update(cx, |this, _| {
+                this.flush_pending_draft_save();
+            });
+        }));
+    }
+
+    pub(super) fn flush_pending_draft_save(&mut self) {
+        self.draft_save_task = None;
+        if let Some(payload) = self.pending_draft_flush.take() {
+            self.dispatch_core_command(UiCommand::SaveDraft { payload });
+        }
+    }
+
+    /// Attaches `reference` as a deduplicated Thread Reference Chip to the currently active
+    /// composer draft (local or remote thread, `M4-07`/`M4-08`/`M6-06`) without changing
+    /// active thread, touching `composer_textarea`, or interrupting IME composition.
+    pub fn attach_reference_to_active_composer(
+        &mut self,
+        reference: ThreadReference,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        let active_key = self.store.active_composer_draft_key();
+        if let Some(payload) = self
+            .store
+            .attach_draft_reference(active_key.as_deref(), reference)
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    /// Handles a GPUI `.on_drop::<DraggedThreadRef>` onto the composer dock (`M4-08`/`M6-06`).
+    pub fn drop_thread_reference_into_composer(
+        &mut self,
+        reference: ThreadReference,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_tracker.mark_dropped();
+        self.attach_reference_to_active_composer(reference, cx);
+    }
+
+    /// Removes one Thread Reference Chip by URI from the active composer draft (`M4-08`/`M6-06`)
+    /// without touching `composer_textarea` or interrupting IME composition.
+    pub fn remove_draft_reference(&mut self, uri: String, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        if let Some(payload) = self
+            .store
+            .remove_draft_reference(active_key.as_deref(), &uri)
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    /// Requests a strictly byte-bounded read-only excerpt for `reference` and inserts it into the
+    /// active composer draft without disrupting IME composition (`M4-09`/`M6-06`).
+    pub fn request_insert_thread_reference_excerpt(
+        &mut self,
+        reference: ThreadReference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_textarea.read(cx).is_composing() {
+            return;
+        }
+        let active_key = self.store.active_composer_draft_key();
+        let target_draft_key = DraftPayload::draft_key_for(active_key.as_deref());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ExtractThreadReferenceExcerpt {
+                target_draft_key,
+                reference,
+                max_bytes: DEFAULT_MANUAL_EXCERPT_MAX_BYTES,
+            });
+            cx.notify();
+            return;
+        }
+
+        // In-memory / offline remote fallback without CoreRuntime:
+        if reference.is_remote() {
+            if let Some((snippet, item_seq, truncated)) = self
+                .store
+                .extract_cached_remote_excerpt(&reference, DEFAULT_MANUAL_EXCERPT_MAX_BYTES)
+            {
+                let excerpt = ThreadReferenceExcerpt {
+                    target_draft_key,
+                    thread_id: reference.thread_id.clone(),
+                    uri: reference.canonical_uri(),
+                    title: reference.title.clone(),
+                    harness: reference.harness,
+                    byte_len: snippet.len(),
+                    excerpt: snippet,
+                    item_seq,
+                    truncated,
+                    available: true,
+                    unavailable_reason: Some("对端离线，已从本地缓存视图插入受限摘录".into()),
+                };
+                self.apply_thread_reference_excerpt_ready(excerpt, window, cx);
+            } else {
+                self.last_core_error = Some(format!(
+                    "远端主机 '{}' 离线或未连通，且本地无该会话缓存摘录",
+                    reference.host_id.as_deref().unwrap_or("remote")
+                ));
+            }
+            cx.notify();
+            return;
+        }
+
+        // In-memory demo fallback without CoreRuntime: read latest finalized assistant or user text.
+        if let Some(thread) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == reference.thread_id)
+        {
+            let latest_text = thread
+                .transcript
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    TranscriptItem::AssistantMessage {
+                        content,
+                        is_streaming: false,
+                        ..
+                    } if !content.trim().is_empty() => Some(content.as_str()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    thread.transcript.iter().rev().find_map(|item| match item {
+                        TranscriptItem::UserMessage { content, .. }
+                            if !content.trim().is_empty() =>
+                        {
+                            Some(content.as_str())
+                        }
+                        _ => None,
+                    })
+                });
+            if let Some(raw) = latest_text {
+                let (snippet, truncated) =
+                    truncate_utf8_bytes(raw, DEFAULT_MANUAL_EXCERPT_MAX_BYTES);
+                let excerpt = ThreadReferenceExcerpt {
+                    target_draft_key,
+                    thread_id: reference.thread_id.clone(),
+                    uri: reference.canonical_uri(),
+                    title: reference.title.clone(),
+                    harness: reference.harness,
+                    excerpt: snippet.to_string(),
+                    item_seq: None,
+                    byte_len: snippet.len(),
+                    truncated,
+                    available: true,
+                    unavailable_reason: None,
+                };
+                self.apply_thread_reference_excerpt_ready(excerpt, window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn apply_thread_reference_excerpt_ready(
+        &mut self,
+        excerpt: ThreadReferenceExcerpt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active_key_opt = self.store.active_composer_draft_key();
+        let active_key = DraftPayload::draft_key_for(active_key_opt.as_deref());
+        if excerpt.target_draft_key != active_key {
+            return false;
+        }
+        if !excerpt.available || excerpt.excerpt.trim().is_empty() {
+            if let Some(reason) = excerpt.unavailable_reason {
+                self.last_core_error = Some(reason);
+                return true;
+            }
+            return false;
+        }
+        // Protect active IME composition: never call `set_value` while user is composing.
+        if self.composer_textarea.read(cx).is_composing() {
+            return false;
+        }
+        if let Some(notice) = excerpt.unavailable_reason {
+            self.last_core_error = Some(notice);
+        }
+        let block = format_manual_thread_excerpt_block(
+            &excerpt.title,
+            &excerpt.uri,
+            &excerpt.excerpt,
+            excerpt.truncated,
+        );
+        let current_text = self.composer_textarea.read(cx).value().to_string();
+        let merged = append_excerpt_to_draft_text(&current_text, &block);
+        let payload = self
+            .store
+            .set_draft_text(active_key_opt.as_deref(), merged.clone());
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.set_value(merged, window, cx));
+        true
+    }
+
+    pub fn toggle_composer_menu(&mut self, menu: ComposerPopupMenu, cx: &mut Context<Self>) {
+        self.composer_menu = if self.composer_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        cx.notify();
+    }
+
+    pub fn select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if self.store.select_model(&model_id)
+            && let Some(thread_id) = self.store.active_thread_id.clone()
+        {
+            self.dispatch_core_command(UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id: Some(model_id),
+                thinking_level: Some(self.store.thinking_level),
+            });
+        }
+        self.composer_menu = None;
+        cx.notify();
+    }
+
+    pub fn set_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
+        self.store.set_thinking_level(level);
+        if let Some(thread_id) = self.store.active_thread_id.clone() {
+            self.dispatch_core_command(UiCommand::UpdateThreadConfig {
+                thread_id,
+                model_id: Some(self.store.selected_model_id.clone()),
+                thinking_level: Some(level),
+            });
+        }
+        self.composer_menu = None;
+        cx.notify();
+    }
+
+    pub fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        // Cancel any active local replay stream before settling the turn in the store.
+        self.replay_stream_task = None;
+        self.flush_pending_stream_deltas(true, cx);
+        if self.core_handle.is_some() {
+            if let Some(thread_id) = self.store.active_thread_id.clone() {
+                if WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+                    return;
+                }
+                self.dispatch_core_command(UiCommand::StopTurn { thread_id });
+            }
+            return;
+        }
+        if let Some(outcome) = self.store.stop_active_turn() {
+            self.transcript
+                .on_turn_stopped(outcome.notice_index, &outcome.interrupted_tool_indices);
+            cx.notify();
+        }
+    }
+
+    pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Safety net: clear any stale lock that exceeded `SUBMIT_GUARD_TIMEOUT` even before the
+        // background timeout timer fires.
+        if let Some(expired) = self
+            .submit_guard
+            .expire_if_timed_out(Instant::now(), SUBMIT_GUARD_TIMEOUT)
+        {
+            self.submit_guard_timeout_task = None;
+            if let PendingSubmitKind::OptimisticNewLocal {
+                temp_thread_id,
+                saved_draft_text,
+                saved_draft_references,
+            } = expired.kind
+            {
+                self.rollback_optimistic_new_thread_ui(
+                    &temp_thread_id,
+                    saved_draft_text,
+                    saved_draft_references,
+                    window,
+                    cx,
+                );
+            }
+        }
+        // Re-entrancy guard: block rapid button clicks and repeated Enter presses while an
+        // in-flight submission (new thread, follow-up, or remote prompt) is awaiting receipt.
+        if self.submit_guard.is_submitting() {
+            return;
+        }
+        // State-layer IME protection: never submit while an active IME marked range is composing.
+        let snapshot = self.composer_textarea.read(cx);
+        if snapshot.is_composing() {
+            return;
+        }
+        let raw = snapshot.value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.draft_save_task = None;
+        self.pending_draft_flush = None;
+
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let draft_key = remote.draft_key();
+            let draft_payload = self.store.draft_payload_for(Some(&draft_key));
+            if self.core_handle.is_some() {
+                let Some(guard_id) = self.submit_guard.try_begin(
+                    PendingSubmitKind::Remote {
+                        host_id: remote.host_id.clone(),
+                        thread_id: remote.summary.thread_id.clone(),
+                        draft_key: draft_key.clone(),
+                    },
+                    Instant::now(),
+                ) else {
+                    return;
+                };
+                if self
+                    .try_dispatch_core_command(UiCommand::SendRemoteThreadPrompt {
+                        host_id: remote.host_id,
+                        thread_id: remote.summary.thread_id,
+                        shared_workspace_id: Some(remote.shared_workspace_id),
+                        content: raw,
+                        references: draft_payload.references,
+                        draft_key,
+                        draft_version: draft_payload.version,
+                    })
+                    .is_ok()
+                {
+                    self.arm_submit_guard_timeout(guard_id, window, cx);
+                } else {
+                    self.submit_guard.cancel_active();
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.core_handle.is_some() {
+            let workspace_id = self.store.active_workspace_id.clone();
+            if self.store.active_thread_id.is_none() && workspace_id.is_empty() {
+                self.open_projects_panel(window, cx);
+                return;
+            }
+            let thread_id = self.store.active_thread_id.clone();
+            if thread_id
+                .as_deref()
+                .is_some_and(WorkbenchStore::is_optimistic_thread_id)
+            {
+                return;
+            }
+            let draft_payload = self.store.draft_payload_for(thread_id.as_deref());
+            let harness = self.store.active_harness();
+            let model_id = Some(self.store.selected_model_id.clone());
+            let thinking_level = Some(self.store.thinking_level);
+            let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
+            let references = draft_payload.references;
+
+            if thread_id.is_none() {
+                // 0ms optimistic new local thread: immediately insert placeholder thread & user
+                // message (with reference chips), switch view, and clear composer before backend
+                // confirmation arrives.
+                let Some(temp_thread_id) = self
+                    .store
+                    .begin_optimistic_new_thread(&raw, references.clone())
+                else {
+                    return;
+                };
+                let Some(guard_id) = self.submit_guard.try_begin(
+                    PendingSubmitKind::OptimisticNewLocal {
+                        temp_thread_id: temp_thread_id.clone(),
+                        saved_draft_text: raw.clone(),
+                        saved_draft_references: references.clone(),
+                    },
+                    Instant::now(),
+                ) else {
+                    self.store.rollback_optimistic_new_thread(
+                        &temp_thread_id,
+                        raw,
+                        references,
+                    );
+                    return;
+                };
+                self.transcript
+                    .reset_for_thread(self.store.active_thread(), None);
+                self.layout.set_sidebar_nav(self.store.nav_tab);
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+
+                if self
+                    .try_dispatch_core_command(UiCommand::SubmitPrompt {
+                        workspace_id,
+                        thread_id: None,
+                        content: raw,
+                        harness,
+                        model_id,
+                        thinking_level,
+                        origin,
+                        references,
+                    })
+                    .is_ok()
+                {
+                    self.arm_submit_guard_timeout(guard_id, window, cx);
+                } else if let Some(PendingSubmitGuard {
+                    kind:
+                        PendingSubmitKind::OptimisticNewLocal {
+                            temp_thread_id,
+                            saved_draft_text,
+                            saved_draft_references,
+                        },
+                    ..
+                }) = self.submit_guard.cancel_active()
+                {
+                    self.rollback_optimistic_new_thread_ui(
+                        &temp_thread_id,
+                        saved_draft_text,
+                        saved_draft_references,
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+
+            let existing_tid = thread_id.clone().expect("checked Some above");
+            let Some(guard_id) = self.submit_guard.try_begin(
+                PendingSubmitKind::ExistingLocal {
+                    thread_id: existing_tid,
+                },
+                Instant::now(),
+            ) else {
+                return;
+            };
+            if self
+                .try_dispatch_core_command(UiCommand::SubmitPrompt {
+                    workspace_id,
+                    thread_id,
+                    content: raw,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references,
+                })
+                .is_ok()
+            {
+                self.arm_submit_guard_timeout(guard_id, window, cx);
+            } else {
+                self.submit_guard.cancel_active();
+            }
+            cx.notify();
+            return;
+        }
+
+        let prev_thread_id = self.store.active_thread_id.clone();
+        if self.store.submit_message(&raw).is_some() {
+            let created_or_switched = prev_thread_id != self.store.active_thread_id;
+            if created_or_switched {
+                self.transcript
+                    .reset_for_thread(self.store.active_thread(), None);
+            } else if let Some(thread) = self.store.active_thread()
+                && let Some(last_idx) = thread.transcript.len().checked_sub(1)
+            {
+                self.transcript.on_user_message_appended(last_idx);
+            }
+            self.layout.set_sidebar_nav(self.store.nav_tab);
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_composer_from_store_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_key = self.store.active_composer_draft_key();
+        let draft = self.store.draft_for(active_key.as_deref()).to_string();
+        if self.composer_textarea.read(cx).value().as_ref() != draft.as_str() {
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
+        }
+    }
+}
