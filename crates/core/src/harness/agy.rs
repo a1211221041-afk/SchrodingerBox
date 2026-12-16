@@ -141,6 +141,8 @@ pub struct AgyInitializeResult {
     pub agent_version: Option<String>,
     pub supports_load_session: bool,
     pub supports_resume_session: bool,
+    /// Explicitly reported ACP `agentCapabilities.promptCapabilities.image` flag (`V3-14`).
+    pub supports_image_prompt: Option<bool>,
     pub raw: Value,
 }
 
@@ -150,6 +152,8 @@ pub struct AgyConfigOptionChoice {
     pub value: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub supports_image: Option<bool>,
 }
 
 /// One session configuration option advertised by `session/new`, `session/load`,
@@ -194,6 +198,44 @@ pub struct AgyModesState {
 pub struct AgyAvailableModel {
     pub model_id: String,
     pub name: String,
+    #[serde(default)]
+    pub supports_image: Option<bool>,
+}
+
+/// Base64-encoded image content block sent in ACP `session/prompt` (`V3-14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyImageBlock {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+/// Builds the ACP `session/prompt` `prompt` array combining optional text and `image` blocks.
+pub fn build_agy_prompt_blocks(
+    text: &str,
+    images: &[AgyImageBlock],
+) -> Result<Vec<Value>, HarnessError> {
+    let mut blocks = Vec::new();
+    if !text.trim().is_empty() {
+        blocks.push(json!({
+            "type": "text",
+            "text": text,
+        }));
+    }
+    for img in images {
+        let mime = img.mime_type.trim();
+        if mime.is_empty() || img.data_base64.is_empty() {
+            return Err(HarnessError::new("agy ACP 图像块缺少 mimeType 或 base64 数据"));
+        }
+        blocks.push(json!({
+            "type": "image",
+            "data": img.data_base64,
+            "mimeType": mime,
+        }));
+    }
+    if blocks.is_empty() {
+        return Err(HarnessError::new("agy prompt 不能为空（既无正文也无图片附件）"));
+    }
+    Ok(blocks)
 }
 
 /// Result returned by ACP `session/new` or `session/load`.
@@ -261,6 +303,7 @@ pub fn project_agy_config_options(
                 label,
                 harness: HarnessKind::Agy,
                 context_window_tokens: None,
+                supports_image: choice.supports_image,
             });
         }
     }
@@ -276,6 +319,7 @@ pub fn project_agy_config_options(
                 label,
                 harness: HarnessKind::Agy,
                 context_window_tokens: None,
+                supports_image: avail.supports_image,
             });
         }
     }
@@ -1570,6 +1614,10 @@ impl AgyClient {
             .and_then(|c| c.get("sessionCapabilities").or_else(|| c.get("session_capabilities")))
             .and_then(|sc| sc.get("resume"))
             .is_some();
+        let supports_image_prompt = caps
+            .and_then(|c| c.get("promptCapabilities").or_else(|| c.get("prompt_capabilities")))
+            .and_then(|pc| pc.get("image"))
+            .and_then(Value::as_bool);
 
         Ok(AgyInitializeResult {
             protocol_version,
@@ -1577,6 +1625,7 @@ impl AgyClient {
             agent_version,
             supports_load_session,
             supports_resume_session,
+            supports_image_prompt,
             raw: value,
         })
     }
@@ -1804,6 +1853,18 @@ impl AgyClient {
     /// mid-turn steering (`M3-01`). When the server responds to this request ID, [`AgyEvent::PromptCompleted`]
     /// is emitted on `event_receiver()`.
     pub fn session_prompt_async(&self, session_id: &str, text: &str) -> Result<i64, HarnessError> {
+        self.session_prompt_with_images_async(session_id, text, &[])
+    }
+
+    /// Dispatches an ACP `session/prompt` request asynchronously carrying optional text and
+    /// ACP `image` content blocks (`V3-14`).
+    pub fn session_prompt_with_images_async(
+        &self,
+        session_id: &str,
+        text: &str,
+        images: &[AgyImageBlock],
+    ) -> Result<i64, HarnessError> {
+        let prompt_blocks = build_agy_prompt_blocks(text, images)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut map = self
@@ -1819,7 +1880,7 @@ impl AgyClient {
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": text }],
+                "prompt": prompt_blocks,
             }
         });
         let line = serde_json::to_string(&payload)
@@ -2298,7 +2359,12 @@ fn parse_session_open_result(
                 .filter_map(|entry| {
                     let model_id = str_field(entry, "modelId")?;
                     let name = str_field(entry, "name").unwrap_or_else(|| model_id.clone());
-                    Some(AgyAvailableModel { model_id, name })
+                    let supports_image = parse_agy_supports_image(entry);
+                    Some(AgyAvailableModel {
+                        model_id,
+                        name,
+                        supports_image,
+                    })
                 })
                 .collect()
         })
@@ -2394,11 +2460,40 @@ fn parse_config_choice(item: &Value) -> Option<AgyConfigOptionChoice> {
     let value = str_field(item, "value")?;
     let name = str_field(item, "name").unwrap_or_else(|| value.clone());
     let description = str_field(item, "description");
+    let supports_image = parse_agy_supports_image(item);
     Some(AgyConfigOptionChoice {
         value,
         name,
         description,
+        supports_image,
     })
+}
+
+fn parse_agy_supports_image(val: &Value) -> Option<bool> {
+    if let Some(arr) = val
+        .get("inputModalities")
+        .or_else(|| val.get("input_modalities"))
+        .or_else(|| val.get("input"))
+        .and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        return Some(arr.iter().any(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("image"))
+        }));
+    }
+    for key in [
+        "supportsImage",
+        "supports_image",
+        "supportsVision",
+        "supports_vision",
+    ] {
+        if let Some(flag) = val.get(key).and_then(Value::as_bool) {
+            return Some(flag);
+        }
+    }
+    None
 }
 
 fn parse_prompt_usage(raw: &Value) -> Option<AgyPromptUsage> {

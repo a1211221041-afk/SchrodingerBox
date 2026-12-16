@@ -589,6 +589,32 @@ pub struct PiNativeModel {
     pub reasoning: bool,
     pub api: Option<String>,
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub supports_image: Option<bool>,
+}
+
+/// Base64-encoded image entry sent in Pi RPC `prompt` / `steer` `images` array (`V3-14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiImageContent {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+/// Builds the Pi RPC `images` array (`{ type: "image", data, mimeType }`).
+pub fn build_pi_images_payload(images: &[PiImageContent]) -> Result<Vec<Value>, HarnessError> {
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        let mime = img.mime_type.trim();
+        if mime.is_empty() || img.data_base64.is_empty() {
+            return Err(HarnessError::new("Pi 图像载荷缺少 mimeType 或 base64 数据"));
+        }
+        out.push(json!({
+            "type": "image",
+            "data": img.data_base64,
+            "mimeType": mime,
+        }));
+    }
+    Ok(out)
 }
 
 impl PiNativeModel {
@@ -615,6 +641,7 @@ impl PiNativeModel {
             label,
             harness: HarnessKind::Pi,
             context_window_tokens: self.context_window,
+            supports_image: self.supports_image,
         }
     }
 }
@@ -1581,16 +1608,52 @@ impl PiClient {
 
     /// Starts a new prompt turn (`prompt`).
     pub fn prompt(&self, message: &str) -> Result<(), HarnessError> {
+        self.prompt_with_images(message, &[])
+    }
+
+    /// Starts a new prompt turn (`prompt`) with optional Pi RPC `images` payload (`V3-14`).
+    pub fn prompt_with_images(
+        &self,
+        message: &str,
+        images: &[PiImageContent],
+    ) -> Result<(), HarnessError> {
+        if message.trim().is_empty() && images.is_empty() {
+            return Err(HarnessError::new("Pi prompt 不能为空（既无正文也无图片附件）"));
+        }
         let mut payload = serde_json::Map::new();
         payload.insert("message".to_string(), Value::String(message.to_string()));
+        if !images.is_empty() {
+            payload.insert(
+                "images".to_string(),
+                Value::Array(build_pi_images_payload(images)?),
+            );
+        }
         let _ = self.request("prompt", payload, DEFAULT_RPC_TIMEOUT)?;
         Ok(())
     }
 
     /// Injects a steering message into an active turn (`steer`).
     pub fn steer(&self, message: &str) -> Result<PiSteerResult, HarnessError> {
+        self.steer_with_images(message, &[])
+    }
+
+    /// Injects a steering message with optional Pi RPC `images` payload into an active turn (`V3-14`).
+    pub fn steer_with_images(
+        &self,
+        message: &str,
+        images: &[PiImageContent],
+    ) -> Result<PiSteerResult, HarnessError> {
+        if message.trim().is_empty() && images.is_empty() {
+            return Err(HarnessError::new("Pi steer 消息不能为空（既无正文也无图片附件）"));
+        }
         let mut payload = serde_json::Map::new();
         payload.insert("message".to_string(), Value::String(message.to_string()));
+        if !images.is_empty() {
+            payload.insert(
+                "images".to_string(),
+                Value::Array(build_pi_images_payload(images)?),
+            );
+        }
         let data = self.request("steer", payload, DEFAULT_RPC_TIMEOUT)?;
         let disposition = str_field(&data, "disposition");
         Ok(PiSteerResult {
@@ -2234,6 +2297,25 @@ fn parse_pi_native_model(val: &Value) -> Option<PiNativeModel> {
         .get("contextWindow")
         .or_else(|| obj.get("context_window"))
         .and_then(Value::as_u64);
+    let supports_image = if let Some(arr) = obj
+        .get("input")
+        .or_else(|| obj.get("inputModalities"))
+        .or_else(|| obj.get("input_modalities"))
+        .and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        Some(arr.iter().any(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("image"))
+        }))
+    } else {
+        obj.get("supportsImage")
+            .or_else(|| obj.get("supports_image"))
+            .or_else(|| obj.get("supportsVision"))
+            .or_else(|| obj.get("supports_vision"))
+            .and_then(Value::as_bool)
+    };
 
     Some(PiNativeModel {
         provider,
@@ -2242,6 +2324,7 @@ fn parse_pi_native_model(val: &Value) -> Option<PiNativeModel> {
         reasoning,
         api,
         context_window,
+        supports_image,
     })
 }
 
@@ -3601,6 +3684,7 @@ mod tests {
                 reasoning: true,
                 api: None,
                 context_window: Some(200_000),
+                supports_image: Some(true),
             },
             PiNativeModel {
                 provider: "openai".into(),
@@ -3609,6 +3693,7 @@ mod tests {
                 reasoning: false,
                 api: None,
                 context_window: Some(128_000),
+                supports_image: Some(true),
             },
         ];
 

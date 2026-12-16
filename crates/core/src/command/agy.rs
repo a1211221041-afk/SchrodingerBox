@@ -146,6 +146,7 @@ impl CoreWorker {
         self.agy_session_ids.clear();
         self.agy_config_options.clear();
         self.agy_available_models.clear();
+        self.agy_prompt_image_support.clear();
         self.agy_current_modes.clear();
         self.active_agy_turns.clear();
         self.agy_aborted_prompt_ids.clear();
@@ -266,12 +267,17 @@ impl CoreWorker {
                 return Err(err);
             }
         };
-        if let Err(err) = client.initialize() {
-            let _ = client.shutdown(Duration::from_secs(2));
-            self.session_credentials
-                .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
-            return Err(err);
-        }
+        let init_res = match client.initialize() {
+            Ok(init) => init,
+            Err(err) => {
+                let _ = client.shutdown(Duration::from_secs(2));
+                self.session_credentials
+                    .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                return Err(err);
+            }
+        };
+        self.agy_prompt_image_support
+            .insert(local_tid.to_string(), init_res.supports_image_prompt);
 
         let is_cold_resume = saved_native_session_id.is_some();
         let workbench_instructions = Some(workbench_cli_system_instructions());
@@ -571,6 +577,7 @@ impl CoreWorker {
         &mut self,
         thread: &ThreadSummary,
         content: &str,
+        images: Vec<ImageAttachment>,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         submitted_at: Instant,
@@ -579,6 +586,13 @@ impl CoreWorker {
             return;
         }
         let now = unix_epoch_ms();
+        if content.trim().is_empty() && images.is_empty() {
+            self.emit(CoreEvent::Error {
+                operation: "AgySubmitPrompt".into(),
+                message: "agy prompt 不能为空（既无正文也无图片附件）".to_string(),
+            });
+            return;
+        }
         self.touch_agy_activity(&thread.id);
         if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
             observer.cancel_expected_wake();
@@ -592,7 +606,59 @@ impl CoreWorker {
                 self.agy_session_ids.get(&thread.id).cloned(),
             )
         {
-            match client.session_prompt_async(&sid, content) {
+            let agy_images_res: Result<Vec<AgyImageBlock>, HarnessError> = if images.is_empty() {
+                Ok(Vec::new())
+            } else {
+                let effective_model = model_id.clone().or_else(|| thread.model_id.clone());
+                let prompt_cap = self
+                    .agy_prompt_image_support
+                    .get(&thread.id)
+                    .copied()
+                    .flatten();
+                let cfg_opts = self
+                    .agy_config_options
+                    .get(&thread.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let avail = self
+                    .agy_available_models
+                    .get(&thread.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                validate_agy_supports_images(
+                    prompt_cap,
+                    cfg_opts,
+                    avail,
+                    effective_model.as_deref(),
+                )
+                .and_then(|()| encode_validated_images_base64(self.db.attachments_dir(), &images))
+                .map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(mime_type, data_base64)| AgyImageBlock {
+                            mime_type,
+                            data_base64,
+                        })
+                        .collect()
+                })
+            };
+            let agy_images = match agy_images_res {
+                Ok(imgs) => imgs,
+                Err(err) => {
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "agy-err",
+                        format!("agy 图像引导被拒绝：{}", err.message),
+                        now,
+                    );
+                    self.emit(CoreEvent::Error {
+                        operation: "AgySteer".into(),
+                        message: err.message,
+                    });
+                    return;
+                }
+            };
+            match client.session_prompt_with_images_async(&sid, content, &agy_images) {
                 Ok(req_id) => {
                     if let Some(turn) = self.active_agy_turns.get_mut(&thread.id) {
                         turn.in_flight_prompt_ids.insert(req_id);
@@ -655,6 +721,41 @@ impl CoreWorker {
             )
             .map_err(|err| (err, false))?;
 
+            let agy_images: Vec<AgyImageBlock> = if images.is_empty() {
+                Vec::new()
+            } else {
+                let prompt_cap = self
+                    .agy_prompt_image_support
+                    .get(&thread.id)
+                    .copied()
+                    .flatten();
+                let cfg_opts = self
+                    .agy_config_options
+                    .get(&thread.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let avail = self
+                    .agy_available_models
+                    .get(&thread.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                validate_agy_supports_images(
+                    prompt_cap,
+                    cfg_opts,
+                    avail,
+                    effective_model.as_deref(),
+                )
+                .map_err(|err| (err, false))?;
+                encode_validated_images_base64(self.db.attachments_dir(), &images)
+                    .map_err(|err| (err, false))?
+                    .into_iter()
+                    .map(|(mime_type, data_base64)| AgyImageBlock {
+                        mime_type,
+                        data_base64,
+                    })
+                    .collect()
+            };
+
             let client = self
                 .agy_clients
                 .get(&thread.id)
@@ -663,7 +764,7 @@ impl CoreWorker {
                 wake.dispatch_attempted = true;
             }
             let req_id = client
-                .session_prompt_async(&sid, content)
+                .session_prompt_with_images_async(&sid, content, &agy_images)
                 .map_err(|err| (err, true))?;
             Ok((sid, req_id))
         })();
@@ -876,6 +977,7 @@ impl CoreWorker {
         self.agy_session_ids.remove(&local_tid);
         self.agy_config_options.remove(&local_tid);
         self.agy_available_models.remove(&local_tid);
+        self.agy_prompt_image_support.remove(&local_tid);
         self.agy_current_modes.remove(&local_tid);
         self.agy_aborted_prompt_ids.remove(&local_tid);
         self.agy_last_activity_at.remove(&local_tid);

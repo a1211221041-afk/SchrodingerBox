@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 10;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -224,6 +224,46 @@ ALTER TABLE delegation_requests ADD COLUMN worktree_base_ref TEXT;
 ALTER TABLE delegation_requests ADD COLUMN worktree_path TEXT;
 "#;
 
+const MIGRATION_010_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS draft_attachments (
+    draft_key TEXT NOT NULL REFERENCES drafts(draft_key) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    attachment_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    file_name TEXT,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (draft_key, ordinal),
+    UNIQUE (draft_key, attachment_id)
+);
+CREATE INDEX IF NOT EXISTS idx_draft_attachments_key
+    ON draft_attachments (draft_key, ordinal);
+
+CREATE TABLE IF NOT EXISTS message_attachments (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    attachment_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    file_name TEXT,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, item_id, ordinal),
+    UNIQUE (thread_id, item_id, attachment_id),
+    FOREIGN KEY (thread_id, item_id) REFERENCES transcript_items(thread_id, item_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_message_attachments_thread_item
+    ON message_attachments (thread_id, item_id, ordinal);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -355,6 +395,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 9;
+    }
+
+    if current < 10 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_010_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                10_i64,
+                "010_local_image_attachment_indexes",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 10;
     }
 
     Ok(current)

@@ -659,6 +659,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     temp_thread_id: temp_id.clone(),
                     saved_draft_text: draft_before.text.clone(),
                     saved_draft_references: draft_before.references.clone(),
+                    saved_draft_images: Vec::new(),
                 },
                 Instant::now(),
             )
@@ -846,6 +847,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     temp_thread_id: temp_fail_id.clone(),
                     saved_draft_text: draft_fail.text.clone(),
                     saved_draft_references: draft_fail.references.clone(),
+                    saved_draft_images: Vec::new(),
                 },
                 Instant::now(),
             )
@@ -854,10 +856,11 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
     assert_eq!(store.active_thread_id.as_deref(), Some(temp_fail_id.as_str()));
     assert!(store.draft_for(None).is_empty());
 
-    let (rollback_tid, restored_text, restored_refs) = guard
+    let (rollback_tid, restored_text, restored_refs, restored_imgs) = guard
         .on_core_error("SubmitPrompt")
         .expect("SubmitPrompt error must yield rollback payload");
     assert_eq!(rollback_tid, temp_fail_id);
+    assert!(restored_imgs.is_empty());
     assert!(!guard.is_submitting());
 
     let switched_back =
@@ -1486,4 +1489,103 @@ fn v3_10_slash_menu_trigger_ime_guard_folded_search_and_template_freeze() {
     let existing_outcome = store.apply_slash_template(&codex_tpl);
     assert!(existing_outcome.notice.is_some());
     assert_eq!(store.active_harness(), HarnessKind::Agy);
+}
+
+#[test]
+fn v3_14_image_only_composer_bypass_and_optimistic_rollback_restores_images() {
+    use workbench_core::model::{
+        ComposerEnterAction, ImageAttachment, decide_composer_enter_action,
+    };
+
+    let sample_img = ImageAttachment {
+        id: "img-test-1".into(),
+        rel_path: "img-0123456789abcdef01234567.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: 1024,
+        width: 320,
+        height: 180,
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        file_name: Some("error-shot.png".into()),
+    };
+
+    // 1. Composer Enter decision & send enablement accept image-only (empty body + 1 image),
+    //    while still deferring to IME when composing.
+    assert_eq!(
+        decide_composer_enter_action(false, false, true),
+        ComposerEnterAction::Submit
+    );
+    assert_eq!(
+        decide_composer_enter_action(true, false, true),
+        ComposerEnterAction::DeferToIme
+    );
+
+    // 2. Empty-state optimistic new thread accepts image-only submission and rolls back images cleanly.
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.workspaces.push(
+        workbench_core::model::WorkspaceProject::from_local_path("ws-1", r"D:\Projects\demo"),
+    );
+    store.active_workspace_id = "ws-1".into();
+
+    let draft_p = store
+        .attach_draft_image(None, sample_img.clone())
+        .expect("attach image to empty-state draft");
+    assert_eq!(draft_p.version, 1);
+    assert_eq!(store.draft_images_for(None), std::slice::from_ref(&sample_img));
+
+    let temp_id = store
+        .begin_optimistic_new_thread_with_images("   ", Vec::new(), vec![sample_img.clone()])
+        .expect("image-only optimistic new thread must succeed");
+    assert!(WorkbenchStore::is_optimistic_thread_id(&temp_id));
+    assert!(store.draft_images_for(None).is_empty());
+
+    let mut guard = SubmitGuardState::default();
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::OptimisticNewLocal {
+                    temp_thread_id: temp_id.clone(),
+                    saved_draft_text: String::new(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_images: vec![sample_img.clone()],
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    let (rb_tid, rb_text, rb_refs, rb_imgs) = guard
+        .on_core_error("SubmitPrompt")
+        .expect("SubmitPrompt error yields rollback payload with images");
+    assert_eq!(rb_tid, temp_id);
+    assert_eq!(rb_imgs, vec![sample_img.clone()]);
+    assert!(store.rollback_optimistic_new_thread_with_images(&rb_tid, rb_text, rb_refs, rb_imgs));
+    assert_eq!(store.draft_images_for(None), std::slice::from_ref(&sample_img));
+
+    // 3. Offline `submit_message` accepts empty text + image on both new thread and existing thread.
+    let new_tid = store
+        .submit_message("   ")
+        .expect("offline image-only new thread submit must pass");
+    assert!(store.draft_images_for(None).is_empty());
+    let created = store
+        .threads
+        .iter()
+        .find(|t| t.id == new_tid)
+        .expect("created thread");
+    match created.transcript.first().unwrap() {
+        TranscriptItem::UserMessage {
+            content, images, ..
+        } => {
+            assert!(content.is_empty());
+            assert_eq!(images, std::slice::from_ref(&sample_img));
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // Existing thread image-only follow-up also succeeds and clears draft images.
+    store
+        .attach_draft_image(Some(&new_tid), sample_img.clone())
+        .expect("attach image to existing thread draft");
+    assert_eq!(store.submit_message(""), Some(new_tid.clone()));
+    assert!(store.draft_images_for(Some(&new_tid)).is_empty());
+    let updated = store.threads.iter().find(|t| t.id == new_tid).unwrap();
+    assert_eq!(updated.transcript.len(), 2);
 }

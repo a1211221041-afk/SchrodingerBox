@@ -11,16 +11,19 @@
 
 pub mod slash;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use gpui::{
-    Context, Entity, Focusable as _, Global, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
-    svg,
+    Context, Entity, Focusable as _, Global, Image, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
+    Window, div, img, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    AgyActiveModeView, AgyModeOption, DraftAnnotation, HarnessKind, ModelOption, ThinkingLevel,
-    ThreadReference, TurnMetrics, agy_mode_label, format_compact_tokens,
+    AgyActiveModeView, AgyModeOption, DraftAnnotation, HarnessKind, ImageAttachment, ModelOption,
+    ThinkingLevel, ThreadReference, TurnMetrics, agy_mode_label, format_compact_tokens,
 };
 
 use crate::layout::WorkbenchShell;
@@ -217,6 +220,8 @@ pub struct ComposerCardProps<'a> {
     pub open_menu: Option<ComposerPopupMenu>,
     pub references: &'a [ThreadReference],
     pub annotations: &'a [DraftAnnotation],
+    pub images: &'a [ImageAttachment],
+    pub image_thumbnails: &'a BTreeMap<String, Arc<Image>>,
     pub paired_peers: &'a [workbench_core::peer::PairedPeerRecord],
     pub turn_metrics: &'a TurnMetrics,
     pub status_left: String,
@@ -404,8 +409,8 @@ pub fn render_composer_card(
                         .flex_col()
                         .gap(px(10.))
                         // Always keep stable sibling slots above Textarea so attaching or removing
-                        // Thread Reference Chips / Draft Annotation Cards NEVER shifts Textarea's
-                        // child slot or breaks IME composition.
+                        // Thread Reference Chips / Draft Annotation Cards / Image Chips NEVER
+                        // shifts Textarea's child slot or breaks IME composition.
                         .child(render_reference_chips_slot(
                             theme,
                             props.references,
@@ -413,6 +418,12 @@ pub fn render_composer_card(
                             cx,
                         ))
                         .child(render_annotation_cards_slot(theme, props.annotations, cx))
+                        .child(render_image_chips_slot(
+                            theme,
+                            props.images,
+                            props.image_thumbnails,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .w_full()
@@ -986,6 +997,110 @@ fn render_annotation_cards_slot(
                                                 .size(px(11.))
                                                 .text_color(theme.text_faint),
                                         ),
+                                ),
+                        )
+                }))
+        })
+}
+
+fn render_image_chips_slot(
+    theme: &GpuiTheme,
+    images: &[ImageAttachment],
+    thumbnails: &BTreeMap<String, Arc<Image>>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("composer-image-chips-slot")
+        .w_full()
+        .when(!images.is_empty(), |slot| {
+            slot.flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .children(images.iter().enumerate().map(|(idx, att)| {
+                    let remove_id = att.id.clone();
+                    let thumb = thumbnails.get(&att.sha256).cloned();
+                    let name = att.display_name();
+                    let meta_label =
+                        format!("{}×{} · {}", att.width, att.height, att.format_size());
+
+                    div()
+                        .id(SharedString::from(format!("composer-img-chip-{idx}")))
+                        .p(px(5.))
+                        .pr(px(7.))
+                        .rounded(theme.r_md)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(44.))
+                                .h(px(44.))
+                                .rounded(theme.r_sm)
+                                .bg(theme.raised)
+                                .border_1()
+                                .border_color(theme.line)
+                                .overflow_hidden()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(thumb, |box_el, thumb_img| {
+                                    box_el.child(
+                                        img(thumb_img)
+                                            .w(px(44.))
+                                            .h(px(44.))
+                                            .object_fit(ObjectFit::Cover),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(148.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                        .child(meta_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("btn-remove-img-{idx}")))
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded(theme.r_xs)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_draft_image(remove_id.clone(), cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(11.))
+                                        .text_color(theme.text_faint),
                                 ),
                         )
                 }))

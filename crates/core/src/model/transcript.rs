@@ -18,6 +18,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use super::annotations::DraftAnnotation;
+use super::attachments::ImageAttachment;
 use super::cards::{InteractionCard, ToolCallRecord};
 use super::composer::ThreadReference;
 
@@ -133,6 +134,8 @@ pub enum TranscriptItem {
         references: Vec<ThreadReference>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         annotations: Vec<DraftAnnotation>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     AssistantMessage {
         id: String,
@@ -181,12 +184,24 @@ impl TranscriptItem {
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
     ) -> Self {
+        Self::user_with_media(id, content, timestamp, references, annotations, Vec::new())
+    }
+
+    pub fn user_with_media(
+        id: impl Into<String>,
+        content: impl Into<String>,
+        timestamp: impl Into<String>,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+    ) -> Self {
         Self::UserMessage {
             id: id.into(),
             content: content.into(),
             timestamp: timestamp.into(),
             references,
             annotations,
+            images,
         }
     }
 
@@ -1514,12 +1529,14 @@ fn main() {
                 timestamp,
                 references,
                 annotations,
+                images,
             } => {
                 assert_eq!(id, "u-legacy-1");
                 assert_eq!(content, "历史消息");
                 assert_eq!(timestamp, "10:00");
                 assert!(references.is_empty());
                 assert!(annotations.is_empty());
+                assert!(images.is_empty());
             }
             other => panic!("expected UserMessage, got {other:?}"),
         }

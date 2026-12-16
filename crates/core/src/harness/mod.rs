@@ -253,6 +253,105 @@ pub fn validate_codex_model_and_effort(
     Ok((resolved_model, resolved_effort))
 }
 
+/// Validates whether the resolved Codex model supports image attachments (`V3-14`).
+///
+/// Only rejects when the catalog explicitly declares `supports_image == Some(false)` (never
+/// guesses or silently drops images).
+pub fn validate_codex_model_supports_images(
+    catalog: &[codex::CodexModelInfo],
+    resolved_model: Option<&str>,
+) -> Result<(), HarnessError> {
+    let target = match resolved_model.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => catalog
+            .iter()
+            .find(|m| m.model.eq_ignore_ascii_case(name) || m.id.eq_ignore_ascii_case(name)),
+        None => catalog
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| (catalog.len() == 1).then(|| &catalog[0])),
+    };
+    if let Some(info) = target
+        && info.supports_image == Some(false)
+    {
+        return Err(HarnessError::new(format!(
+            "Codex 模型 '{}' 不支持视觉/图像输入，已拒绝发送图片附件（绝不丢图降级为纯文本）",
+            info.model
+        )));
+    }
+    Ok(())
+}
+
+/// Validates whether the resolved Pi model supports image attachments (`V3-14`).
+pub fn validate_pi_model_supports_images(
+    catalog: &[pi::PiNativeModel],
+    model_ref: Option<&str>,
+) -> Result<(), HarnessError> {
+    let target = match model_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if let Some((provider, id)) = raw.split_once('/') {
+                catalog.iter().find(|m| {
+                    m.provider.eq_ignore_ascii_case(provider.trim())
+                        && m.id.eq_ignore_ascii_case(id.trim())
+                })
+            } else {
+                catalog
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(raw) || m.model_ref().eq_ignore_ascii_case(raw))
+            }
+        }
+        None => (catalog.len() == 1).then(|| &catalog[0]),
+    };
+    if let Some(info) = target
+        && info.supports_image == Some(false)
+    {
+        return Err(HarnessError::new(format!(
+            "Pi 模型 '{}' 不支持视觉/图像输入，已拒绝发送图片附件（绝不丢图降级为纯文本）",
+            info.model_ref()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates whether an `agy` ACP session and selected model support image attachments (`V3-14`).
+pub fn validate_agy_supports_images(
+    prompt_supports_image: Option<bool>,
+    config_options: &[agy::AgyConfigOption],
+    available_models: &[agy::AgyAvailableModel],
+    effective_model: Option<&str>,
+) -> Result<(), HarnessError> {
+    if prompt_supports_image == Some(false) {
+        return Err(HarnessError::new(
+            "当前 agy ACP 代理声明不支持图像输入（promptCapabilities.image = false），已拒绝发送图片附件（绝不丢图降级为纯文本）",
+        ));
+    }
+    let needle = effective_model.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target) = needle {
+        if let Some(model_opt) = config_options
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some("model") || opt.id == "model")
+            && let Some(choice) = model_opt.options.iter().find(|c| {
+                c.value.eq_ignore_ascii_case(target) || c.name.eq_ignore_ascii_case(target)
+            })
+            && choice.supports_image == Some(false)
+        {
+            return Err(HarnessError::new(format!(
+                "agy 模型 '{}' 不支持视觉/图像输入，已拒绝发送图片附件（绝不丢图降级为纯文本）",
+                choice.value
+            )));
+        }
+        if let Some(avail) = available_models.iter().find(|m| {
+            m.model_id.eq_ignore_ascii_case(target) || m.name.eq_ignore_ascii_case(target)
+        }) && avail.supports_image == Some(false)
+        {
+            return Err(HarnessError::new(format!(
+                "agy 模型 '{}' 不支持视觉/图像输入，已拒绝发送图片附件（绝不丢图降级为纯文本）",
+                avail.model_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Maps workbench [`ThinkingLevel`] to Pi RPC `set_thinking_level` wire values.
 pub const fn pi_thinking_level_str(level: ThinkingLevel) -> &'static str {
     match level {
@@ -591,6 +690,7 @@ mod tests {
                 description: String::new(),
                 default_reasoning_effort: Some("high".into()),
                 supported_reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                supports_image: Some(true),
                 is_default: true,
                 hidden: false,
             },
@@ -601,6 +701,7 @@ mod tests {
                 description: String::new(),
                 default_reasoning_effort: Some("none".into()),
                 supported_reasoning_efforts: vec!["none".into(), "low".into()],
+                supports_image: Some(true),
                 is_default: false,
                 hidden: false,
             },

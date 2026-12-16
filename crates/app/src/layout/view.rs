@@ -434,8 +434,17 @@ impl Render for WorkbenchShell {
         } else {
             None
         };
+        self.sync_active_draft_thumbnails(cx);
+        let active_draft_key_for_send = self.store.active_composer_draft_key();
+        let has_draft_images = !self
+            .store
+            .draft_images_for(active_draft_key_for_send.as_deref())
+            .is_empty();
         let composer_snapshot = self.composer_textarea.read(cx);
-        let can_send = !composer_snapshot.value().trim().is_empty() || has_draft_annotations;
+        let can_send = !composer_snapshot.value().trim().is_empty()
+            || has_draft_annotations
+            || has_draft_images;
+        let draft_image_thumbnails = self.draft_thumb_cache.clone();
         let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
@@ -538,6 +547,7 @@ impl Render for WorkbenchShell {
                     store: &store_snapshot,
                     composer: &composer_textarea,
                     can_send,
+                    draft_image_thumbnails: &draft_image_thumbnails,
                     is_submitting,
                     is_composing,
                     open_composer_menu,

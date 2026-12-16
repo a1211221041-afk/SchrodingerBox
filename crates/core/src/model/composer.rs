@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::HarnessKind;
 use super::annotations::DraftAnnotation;
+use super::attachments::ImageAttachment;
 
 /// Selectable LLM model option presented in the floating composer dock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +17,10 @@ pub struct ModelOption {
     pub label: String,
     pub harness: HarnessKind,
     pub context_window_tokens: Option<u64>,
+    /// Explicitly reported vision/image input capability (`Some(false)` = known text-only model;
+    /// `None` = catalog did not advertise modality capabilities).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image: Option<bool>,
 }
 
 impl ModelOption {
@@ -27,30 +32,35 @@ impl ModelOption {
                 label: "GPT-5.3 Codex".into(),
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(200_000),
+                supports_image: Some(true),
             },
             Self {
                 id: "gpt-5.2-codex".into(),
                 label: "GPT-5.2 Codex".into(),
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(200_000),
+                supports_image: Some(true),
             },
             Self {
                 id: "o4-mini".into(),
                 label: "o4-mini".into(),
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(128_000),
+                supports_image: Some(true),
             },
             Self {
                 id: "claude-sonnet-4".into(),
                 label: "Claude Sonnet 4".into(),
                 harness: HarnessKind::Pi,
                 context_window_tokens: Some(200_000),
+                supports_image: Some(true),
             },
             Self {
                 id: "gemini-2.5-pro".into(),
                 label: "Gemini 2.5 Pro".into(),
                 harness: HarnessKind::Agy,
                 context_window_tokens: Some(1_000_000),
+                supports_image: Some(true),
             },
         ]
     }
@@ -464,6 +474,8 @@ pub struct DraftPayload {
     pub references: Vec<ThreadReference>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<DraftAnnotation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     #[serde(default)]
     pub version: u64,
 }
@@ -479,12 +491,16 @@ impl DraftPayload {
             text: String::new(),
             references: Vec::new(),
             annotations: Vec::new(),
+            images: Vec::new(),
             version,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.references.is_empty() && self.annotations.is_empty()
+        self.text.is_empty()
+            && self.references.is_empty()
+            && self.annotations.is_empty()
+            && self.images.is_empty()
     }
 
     pub fn thread_id(&self) -> Option<&str> {

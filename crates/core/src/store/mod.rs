@@ -13,7 +13,7 @@ pub mod schema;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,15 +23,15 @@ use serde::{Deserialize, Serialize};
 use crate::delegation::DelegationPhase;
 use crate::model::{
     AgySlashCommand, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, HarnessKind,
-    InitialStoreSnapshot, InteractionPayload, InteractionResolution, PayloadBlobKind,
-    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
-    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
-    ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus,
-    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
-    WorktreePolicy, decode_draft_attachments_json, detect_unity_project,
-    encode_draft_attachments_json, is_draft_attachments_json_empty, normalize_agy_slash_commands,
-    normalize_slash_command_name,
-    snap_to_char_boundary,
+    ImageAttachment, InitialStoreSnapshot, InteractionPayload, InteractionResolution,
+    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
+    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
+    ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo,
+    ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
+    WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path, decode_draft_attachments_json,
+    detect_unity_project, encode_draft_attachments_json, is_draft_attachments_json_empty,
+    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
+    validate_image_attachments_batch,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -304,6 +304,7 @@ pub struct WorkbenchDb {
     conn: Connection,
     journal_mode: String,
     schema_version: i64,
+    attachments_dir: PathBuf,
 }
 
 /// Paginated thread summaries strictly scoped to enabled shared workspaces (`M6-04`/`M6-05`).
@@ -327,15 +328,29 @@ impl WorkbenchDb {
         let mut conn = Connection::open(path)?;
         let journal_mode = schema::apply_pragmas(&conn)?;
         let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
+        let attachments_dir = attachments_dir_for_db_path(path);
         Ok(Self {
             conn,
             journal_mode,
             schema_version,
+            attachments_dir,
         })
     }
 
     /// Opens an isolated in-memory SQLite database with full schema migrations applied.
     pub fn open_in_memory() -> Result<Self, StoreError> {
+        let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-mem-attachments-{}-{seq}",
+            std::process::id()
+        ));
+        Self::open_in_memory_with_attachments_dir(dir)
+    }
+
+    /// Opens an isolated in-memory SQLite database backed by an explicit local `attachments/` dir.
+    pub fn open_in_memory_with_attachments_dir(
+        attachments_dir: impl AsRef<Path>,
+    ) -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
         let journal_mode = schema::apply_pragmas(&conn)?;
         let schema_version = schema::migrate(&mut conn, unix_epoch_ms())?;
@@ -343,6 +358,7 @@ impl WorkbenchDb {
             conn,
             journal_mode,
             schema_version,
+            attachments_dir: attachments_dir.as_ref().to_path_buf(),
         })
     }
 
@@ -352,6 +368,11 @@ impl WorkbenchDb {
 
     pub fn schema_version(&self) -> i64 {
         self.schema_version
+    }
+
+    /// Local directory storing original image attachments and thumbnails alongside the database.
+    pub fn attachments_dir(&self) -> &Path {
+        &self.attachments_dir
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -2178,19 +2199,139 @@ impl WorkbenchDb {
         }
     }
 
-    /// Saves or clears a versioned [`DraftPayload`] (`Schema v4`, `M4-06`).
+    /// Saves or clears a versioned [`DraftPayload`] (`Schema v4`/`v10`, `M4-06`/`V3-14`).
     ///
     /// Strictly enforces `WHERE excluded.version >= drafts.version` (or `version <= ?2` on empty
-    /// delete), silently ignoring stale older versions. Returns `true` if applied.
+    /// delete), silently ignoring stale older versions. Image attachment rows in
+    /// `draft_attachments` share the exact same `draft_version` optimistic lock transactionally.
     pub fn save_draft(&mut self, payload: &DraftPayload, now_ms: i64) -> Result<bool, StoreError> {
+        if !payload.images.is_empty() {
+            validate_image_attachments_batch(&payload.images, None)
+                .map_err(StoreError::InvalidInput)?;
+        }
+        let key = payload.thread_id().unwrap_or("");
+        let version = payload.version as i64;
         let refs_json = encode_draft_attachments_json(&payload.references, &payload.annotations)?;
-        self.save_draft_versioned(
-            payload.thread_id(),
-            &payload.text,
-            payload.version as i64,
-            &refs_json,
-            now_ms,
-        )
+        let refs = if refs_json.trim().is_empty() {
+            "[]"
+        } else {
+            refs_json.trim()
+        };
+        let is_empty_draft = payload.text.is_empty()
+            && is_draft_attachments_json_empty(refs)
+            && payload.images.is_empty();
+
+        let tx = self.conn.transaction()?;
+        if is_empty_draft {
+            let deleted = tx.execute(
+                "DELETE FROM drafts WHERE draft_key = ?1 AND version <= ?2",
+                params![key, version],
+            )?;
+            tx.commit()?;
+            return Ok(deleted > 0);
+        }
+
+        let changed = tx.execute(
+            "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(draft_key) DO UPDATE SET
+                text = excluded.text,
+                version = excluded.version,
+                references_json = excluded.references_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.version >= drafts.version",
+            params![key, payload.text, version, refs, now_ms],
+        )?;
+        if changed > 0 {
+            tx.execute(
+                "DELETE FROM draft_attachments WHERE draft_key = ?1",
+                params![key],
+            )?;
+            for (ordinal, img) in payload.images.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO draft_attachments (
+                        draft_key, ordinal, attachment_id, rel_path, mime_type,
+                        byte_len, width, height, sha256, file_name, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        key,
+                        ordinal as i64,
+                        img.id,
+                        img.rel_path,
+                        img.mime_type,
+                        img.byte_len as i64,
+                        img.width as i64,
+                        img.height as i64,
+                        img.sha256,
+                        img.file_name,
+                        now_ms,
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Lists persisted [`ImageAttachment`] rows for one `draft_key` (`Schema v10`).
+    pub fn list_draft_attachments(
+        &self,
+        draft_key: &str,
+    ) -> Result<Vec<ImageAttachment>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT attachment_id, rel_path, mime_type, byte_len, width, height, sha256, file_name
+             FROM draft_attachments
+             WHERE draft_key = ?1
+             ORDER BY ordinal ASC",
+        )?;
+        let rows = stmt.query_map(params![draft_key], |row| {
+            Ok(ImageAttachment {
+                id: row.get(0)?,
+                rel_path: row.get(1)?,
+                mime_type: row.get(2)?,
+                byte_len: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                width: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                height: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                sha256: row.get(6)?,
+                file_name: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists persisted [`ImageAttachment`] rows for one `(thread_id, item_id)` (`Schema v10`).
+    pub fn list_message_attachments(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<ImageAttachment>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT attachment_id, rel_path, mime_type, byte_len, width, height, sha256, file_name
+             FROM message_attachments
+             WHERE thread_id = ?1 AND item_id = ?2
+             ORDER BY ordinal ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, item_id], |row| {
+            Ok(ImageAttachment {
+                id: row.get(0)?,
+                rel_path: row.get(1)?,
+                mime_type: row.get(2)?,
+                byte_len: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                width: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                height: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                sha256: row.get(6)?,
+                file_name: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Loads one versioned [`DraftPayload`] by `thread_id` (`None` = empty-state draft).
@@ -2199,11 +2340,13 @@ impl WorkbenchDb {
             return Ok(None);
         };
         let (references, annotations) = decode_draft_attachments_json(&rec.references_json);
+        let images = self.list_draft_attachments(&rec.draft_key)?;
         Ok(Some(DraftPayload {
             draft_key: rec.draft_key,
             text: rec.text,
             references,
             annotations,
+            images,
             version: u64::try_from(rec.version).unwrap_or(0),
         }))
     }
@@ -2246,6 +2389,7 @@ impl WorkbenchDb {
         for row in rows {
             let (draft_key, text, version, references_json) = row?;
             let (references, annotations) = decode_draft_attachments_json(&references_json);
+            let images = self.list_draft_attachments(&draft_key)?;
             let map_key = if draft_key.is_empty() {
                 None
             } else {
@@ -2258,6 +2402,7 @@ impl WorkbenchDb {
                     text,
                     references,
                     annotations,
+                    images,
                     version: u64::try_from(version).unwrap_or(0),
                 },
             );
@@ -3242,16 +3387,17 @@ impl WorkbenchDb {
             origin,
             references,
             &[],
+            &[],
             now_ms,
         )
     }
 
-    /// Atomically submits a prompt together with attached [`ThreadReference`] chips and
-    /// [`DraftAnnotation`] cards (`V3-11`).
+    /// Atomically submits a prompt together with attached [`ThreadReference`] chips,
+    /// [`DraftAnnotation`] cards (`V3-11`), and local [`ImageAttachment`] metadata (`V3-14`).
     ///
     /// Strictly keeps `UserMessage.content` equal to the clean trimmed user text (never embedding
-    /// the escaped annotation wrapper sent to the Harness) so local FTS5 and `thread read` remain
-    /// completely unpolluted.
+    /// the escaped annotation wrapper sent to the Harness) and persists only lightweight image
+    /// metadata in `message_attachments` (never writing image binaries into `payload_blobs`).
     #[allow(clippy::too_many_arguments)]
     pub fn submit_prompt_with_attachments(
         &mut self,
@@ -3264,11 +3410,15 @@ impl WorkbenchDb {
         origin: &SubmitOrigin,
         references: &[ThreadReference],
         annotations: &[DraftAnnotation],
+        images: &[ImageAttachment],
         now_ms: i64,
     ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
         let content = raw_content.trim();
-        if content.is_empty() && annotations.is_empty() {
+        if content.is_empty() && annotations.is_empty() && images.is_empty() {
             return Err(StoreError::InvalidInput("prompt must not be empty".into()));
+        }
+        if !images.is_empty() {
+            validate_image_attachments_batch(images, None).map_err(StoreError::InvalidInput)?;
         }
 
         let created_new;
@@ -3305,9 +3455,16 @@ impl WorkbenchDb {
 
         let tx = self.conn.transaction()?;
         if created_new {
+            let image_fallback_title = if images.len() == 1 {
+                format!("截图 · {}", images[0].display_name())
+            } else if !images.is_empty() {
+                format!("截图（{} 张图片）", images.len())
+            } else {
+                String::new()
+            };
             let title_source = if !content.is_empty() {
                 content
-            } else {
+            } else if !annotations.is_empty() {
                 annotations
                     .first()
                     .map(|ann| {
@@ -3319,6 +3476,10 @@ impl WorkbenchDb {
                         }
                     })
                     .unwrap_or("行内批注")
+            } else if !image_fallback_title.is_empty() {
+                image_fallback_title.as_str()
+            } else {
+                "图片消息"
             };
             let title = derive_thread_title(title_source);
             let status_summary = format!("已创建会话，准备派发给 {}…", harness.label());
@@ -3373,14 +3534,37 @@ impl WorkbenchDb {
         }
 
         let msg_id = next_unique_id("msg-u", now_ms);
-        let user_item = TranscriptItem::user_with_attachments(
-            msg_id,
+        let user_item = TranscriptItem::user_with_media(
+            msg_id.clone(),
             content,
             "刚刚",
             references.to_vec(),
             annotations.to_vec(),
+            images.to_vec(),
         );
         let item_seq = insert_transcript_item_in_tx(&tx, &target_thread_id, &user_item, now_ms)?;
+        for (ordinal, img) in images.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO message_attachments (
+                    thread_id, item_id, ordinal, attachment_id, rel_path, mime_type,
+                    byte_len, width, height, sha256, file_name, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    target_thread_id,
+                    msg_id,
+                    ordinal as i64,
+                    img.id,
+                    img.rel_path,
+                    img.mime_type,
+                    img.byte_len as i64,
+                    img.width as i64,
+                    img.height as i64,
+                    img.sha256,
+                    img.file_name,
+                    now_ms,
+                ],
+            )?;
+        }
         let journal_payload = serde_json::json!({
             "item_id": user_item.id(),
             "item_seq": item_seq,
@@ -4461,6 +4645,7 @@ mod tests {
                     text: "继续追问 Job Object 退出超时".into(),
                     references: Vec::new(),
                     annotations: Vec::new(),
+                    images: Vec::new(),
                     version: 1,
                 },
                 t0 + 2300,
@@ -4472,6 +4657,7 @@ mod tests {
                     text: "新建会话草稿：校验中文输入".into(),
                     references: Vec::new(),
                     annotations: Vec::new(),
+                    images: Vec::new(),
                     version: 1,
                 },
                 t0 + 2400,
@@ -4983,6 +5169,7 @@ mod tests {
                         text: "empty-state legacy compat".into(),
                         references: Vec::new(),
                         annotations: Vec::new(),
+                        images: Vec::new(),
                         version: 1,
                     },
                     t0 + 30,
@@ -5060,6 +5247,7 @@ mod tests {
             text: "用户最新草稿 v2".into(),
             references: vec![ref_chip.clone()],
             annotations: Vec::new(),
+            images: Vec::new(),
             version: 2,
         };
         assert!(db.save_draft(&v2, t0 + 20).unwrap());
@@ -5069,6 +5257,7 @@ mod tests {
             text: "迟到旧草稿 v1".into(),
             references: Vec::new(),
             annotations: Vec::new(),
+            images: Vec::new(),
             version: 1,
         };
         assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -5085,6 +5274,7 @@ mod tests {
             text: "新会话空态草稿 v3".into(),
             references: vec![ref_chip.clone()],
             annotations: Vec::new(),
+            images: Vec::new(),
             version: 3,
         };
         assert!(db.save_draft(&empty_v3, t0 + 30).unwrap());
@@ -6292,6 +6482,7 @@ mod tests {
             text: "请结合两条批注给出最小修改".into(),
             references: vec![ref_chip.clone()],
             annotations: vec![ann1.clone(), ann2.clone()],
+            images: Vec::new(),
             version: 2,
         };
         assert!(db.save_draft(&draft_v2, t0 + 20).unwrap());
@@ -6302,6 +6493,7 @@ mod tests {
             text: "stale".into(),
             references: Vec::new(),
             annotations: Vec::new(),
+            images: Vec::new(),
             version: 1,
         };
         assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -6327,6 +6519,7 @@ mod tests {
                 &origin,
                 &draft_v2.references,
                 &draft_v2.annotations,
+                &[],
                 t0 + 30,
             )
             .expect("submit prompt with annotations");
@@ -6396,6 +6589,7 @@ mod tests {
                 &origin_only,
                 &[],
                 &[ann1],
+                &[],
                 t0 + 50,
             )
             .expect("annotation-only submit must succeed");
@@ -6536,8 +6730,8 @@ mod tests {
         // Open -> smoothly migrates v8 -> v9 losslessly.
         {
             let mut db = WorkbenchDb::open(&db_path).expect("migrate v8 -> v9");
-            assert_eq!(db.schema_version(), 9);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 9);
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 9);
 
             // Legacy project defaults to `allow` and preserves all fields.
             let proj = db.get_project("ws-v8", t0 + 10).unwrap().expect("legacy project");
@@ -6586,7 +6780,8 @@ mod tests {
         // Re-open -> idempotent migration & persisted v9 data survive restart.
         {
             let db = WorkbenchDb::open(&db_path).expect("reopen v9");
-            assert_eq!(db.schema_version(), 9);
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 9);
             let snap = db.load_initial_snapshot(20, t0 + 100).unwrap();
             let wt = snap
                 .thread_worktrees
@@ -6651,6 +6846,199 @@ mod tests {
             .unwrap();
         assert!(updated.is_unity_project);
         assert_eq!(updated.worktree_policy, WorktreePolicy::Forbid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_14_schema_v9_to_v10_migration_persists_attachments_with_zero_payload_blobs_and_cascade_delete()
+    {
+        use crate::model::{
+            THUMBNAIL_MAX_EDGE, ingest_image_bytes, load_thumbnail_png_bytes,
+        };
+        use image::{ImageFormat as RasterFormat, ImageReader, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-migrate-v9-to-v10-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy-v9.sqlite");
+        let t0 = 1_766_000_000_000_i64;
+
+        // 1. Seed a genuine Schema v9 database before opening with v10 WorkbenchDb.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            schema::apply_pragmas(&conn).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL, worktree_policy TEXT NOT NULL DEFAULT 'allow');
+                 CREATE TABLE threads (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, harness TEXT NOT NULL, native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT, pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0, elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0, native_session_file TEXT, parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL, delegation_request_id TEXT, worktree_path TEXT, worktree_branch TEXT, worktree_base_ref TEXT);
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, item_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_id));
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, references_json TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE delegation_requests (id TEXT PRIMARY KEY, caller_principal TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, parent_thread_id TEXT, child_thread_id TEXT, target_host_id TEXT, workspace_id TEXT NOT NULL, harness TEXT NOT NULL, phase TEXT NOT NULL, native_acceptance_json TEXT, result_cursor_seq INTEGER, error_message TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, worktree_branch TEXT, worktree_base_ref TEXT, worktree_path TEXT, UNIQUE (caller_principal, request_id));
+                 CREATE TABLE delegation_watches (id TEXT PRIMARY KEY, delegation_request_id TEXT, target_thread_id TEXT NOT NULL, target_host_id TEXT, notify_thread_id TEXT NOT NULL, state TEXT NOT NULL, terminal_outcome TEXT, result_cursor_seq INTEGER, failure_reason TEXT, delivery_acceptance_json TEXT, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, delivered_at_ms INTEGER);
+                 CREATE TABLE app_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE paired_peers (host_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, cert_sha256 TEXT NOT NULL UNIQUE, endpoints_json TEXT NOT NULL, relay_url TEXT, paired_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE shared_workspaces (shared_workspace_id TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1,'001',1),(2,'002',1),(3,'003',1),(4,'004',1),(5,'005',1),(6,'006',1),(7,'007',1),(8,'008',1),(9,'009',1);
+                 INSERT INTO projects VALUES ('ws-v9', 'v9-repo', 'D:\\v9-repo', 'V9', 1766000000000, 'allow');
+                 INSERT INTO threads (id, project_id, title, harness, status_kind, created_at_ms, updated_at_ms) VALUES ('thr-v9-1', 'ws-v9', 'v9 历史会话', 'codex', 'idle', 1766000000000, 1766000000000);"
+            ).unwrap();
+        }
+
+        // Helper PNG (600x300) representing a pasted screenshot.
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(600, 300, Rgba([16, 185, 129, 255])))
+            .write_to(&mut Cursor::new(&mut png_bytes), RasterFormat::Png)
+            .unwrap();
+
+        let att_rel_path: String;
+        let att_sha256: String;
+        let submitted_item_id: String;
+
+        // 2. Open with v10 WorkbenchDb -> upgrades v9 -> v10 transactionally & persists attachments.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("migrate v9 -> v10");
+            assert_eq!(db.schema_version(), 10);
+            assert_eq!(db.attachments_dir(), dir.join("attachments"));
+
+            let att = ingest_image_bytes(
+                db.attachments_dir(),
+                &png_bytes,
+                Some("image/png"),
+                Some("compile-err.png"),
+                t0 + 10,
+            )
+            .expect("ingest screenshot png");
+            att_rel_path = att.rel_path.clone();
+            att_sha256 = att.sha256.clone();
+            assert!(db.attachments_dir().join(&att_rel_path).is_file());
+
+            // Verify thumbnail is bounded <= THUMBNAIL_MAX_EDGE.
+            let thumb_bytes = load_thumbnail_png_bytes(db.attachments_dir(), &att).unwrap();
+            let (tw, th) = ImageReader::new(Cursor::new(&thumb_bytes))
+                .with_guessed_format()
+                .unwrap()
+                .into_dimensions()
+                .unwrap();
+            assert!(tw <= THUMBNAIL_MAX_EDGE && th <= THUMBNAIL_MAX_EDGE);
+
+            // Draft image-only save at v2 + stale v1 rejection (shared `draft_version` lock).
+            let draft_v2 = DraftPayload {
+                draft_key: "thr-v9-1".into(),
+                text: String::new(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: vec![att.clone()],
+                version: 2,
+            };
+            assert!(db.save_draft(&draft_v2, t0 + 20).unwrap());
+
+            let stale_v1 = DraftPayload {
+                draft_key: "thr-v9-1".into(),
+                text: "stale overwrite".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+                version: 1,
+            };
+            assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
+            let loaded_draft = db
+                .load_draft(Some("thr-v9-1"))
+                .unwrap()
+                .expect("image-only draft must persist");
+            assert_eq!(loaded_draft, draft_v2);
+            assert_eq!(db.list_draft_attachments("thr-v9-1").unwrap(), vec![att.clone()]);
+
+            // Empty text + no annotations + no images MUST still be rejected.
+            let origin_empty = SubmitOrigin::user(Some("thr-v9-1"), 2);
+            assert!(
+                db.submit_prompt_with_attachments(
+                    "ws-v9",
+                    Some("thr-v9-1"),
+                    "   ",
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    &origin_empty,
+                    &[],
+                    &[],
+                    &[],
+                    t0 + 28,
+                )
+                .is_err()
+            );
+
+            // Image-only submission (empty body + 1 image) MUST succeed, clear draft_attachments
+            // via cascade, write `message_attachments`, and write ZERO rows to `payload_blobs`!
+            let origin_img = SubmitOrigin::user(Some("thr-v9-1"), 2);
+            let (_thr, seq_item, created_new) = db
+                .submit_prompt_with_attachments(
+                    "ws-v9",
+                    Some("thr-v9-1"),
+                    "   ",
+                    HarnessKind::Codex,
+                    Some("gpt-5.3-codex"),
+                    Some(ThinkingLevel::High),
+                    &origin_img,
+                    &[],
+                    &[],
+                    std::slice::from_ref(&att),
+                    t0 + 30,
+                )
+                .expect("image-only submit must succeed");
+            assert!(!created_new);
+            submitted_item_id = seq_item.item.id().to_string();
+
+            assert!(db.load_draft(Some("thr-v9-1")).unwrap().is_none());
+            assert!(db.list_draft_attachments("thr-v9-1").unwrap().is_empty());
+            assert_eq!(
+                db.list_message_attachments("thr-v9-1", &submitted_item_id)
+                    .unwrap(),
+                vec![att.clone()]
+            );
+
+            // Hard invariant: ZERO binary image payloads in `payload_blobs` TEXT table.
+            let blob_count: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM payload_blobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                blob_count, 0,
+                "images MUST NEVER be written into payload_blobs TEXT table"
+            );
+        }
+
+        // 3. Re-open upgraded v10 DB -> idempotent migration, persisted metadata survives, and
+        //    deleting the thread cascades `message_attachments`.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen v10");
+            assert_eq!(db.schema_version(), 10);
+            let rows = db
+                .list_message_attachments("thr-v9-1", &submitted_item_id)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].rel_path, att_rel_path);
+            assert_eq!(rows[0].sha256, att_sha256);
+
+            db.conn()
+                .execute("DELETE FROM threads WHERE id = 'thr-v9-1'", [])
+                .unwrap();
+            let remaining: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM message_attachments", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                remaining, 0,
+                "message_attachments must cascade delete when parent thread is deleted"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
