@@ -1,0 +1,508 @@
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Window};
+use workbench_core::command::UiCommand;
+use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, PeerConnectionStatus};
+use workbench_core::peer::PairedPeerRecord;
+use workbench_core::store::unix_epoch_ms;
+
+use crate::sidebar::PeerModalFeedback;
+
+use super::WorkbenchShell;
+
+pub(super) const REMOTE_SYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Window-activation gated, single-flight remote host sync coordinator (`WO-033`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct RemoteHostSyncTracker {
+    window_is_active: bool,
+    in_flight: BTreeMap<String, Instant>,
+}
+
+impl RemoteHostSyncTracker {
+    pub(super) fn new(window_is_active: bool) -> Self {
+        Self {
+            window_is_active,
+            in_flight: BTreeMap::new(),
+        }
+    }
+
+    /// Updates window activation state. Returns `true` iff the window transitioned from inactive to
+    /// active (`!prev && now_active`).
+    pub(super) fn on_window_activation_changed(&mut self, now_active: bool) -> bool {
+        let became_active = !self.window_is_active && now_active;
+        self.window_is_active = now_active;
+        became_active
+    }
+
+    fn prune_expired(&mut self, now: Instant, timeout: Duration) {
+        self.in_flight
+            .retain(|_, started_at| now.saturating_duration_since(*started_at) < timeout);
+    }
+
+    pub(super) fn mark_started(&mut self, host_id: &str, now: Instant) {
+        self.in_flight.insert(host_id.to_string(), now);
+    }
+
+    pub(super) fn mark_finished(&mut self, host_id: &str) {
+        self.in_flight.remove(host_id);
+    }
+
+    /// Collects expanded, non-revoked paired remote hosts that are eligible for a silent refresh
+    /// right now. Strictly returns empty when the window is inactive (zero background polling) and
+    /// deduplicates per host with timeout-bounded single-flight tracking.
+    pub(super) fn collect_due_hosts(
+        &mut self,
+        expanded_hosts: &[String],
+        paired_peers: &[PairedPeerRecord],
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<String> {
+        if !self.window_is_active {
+            return Vec::new();
+        }
+        self.prune_expired(now, timeout);
+        let mut due = Vec::new();
+        for host_id in expanded_hosts {
+            let is_eligible = paired_peers
+                .iter()
+                .find(|p| p.host_id == *host_id)
+                .is_some_and(|p| !p.revoked);
+            if !is_eligible || self.in_flight.contains_key(host_id) {
+                continue;
+            }
+            self.in_flight.insert(host_id.clone(), now);
+            due.push(host_id.clone());
+        }
+        due
+    }
+}
+
+impl WorkbenchShell {
+    pub(super) fn on_window_activation_changed(&mut self, now_active: bool, cx: &mut Context<Self>) {
+        let became_active = self.remote_sync.on_window_activation_changed(now_active);
+        if !became_active || self.core_handle.is_none() {
+            return;
+        }
+        // Immediately silent-refresh all expanded, non-revoked remote hosts on focus regain.
+        self.sync_expanded_remote_hosts_silent();
+
+        // Also ensure an actively opened remote thread view has a live subscription/snapshot if
+        // its host went offline or disconnected while unfocused.
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let is_revoked = self
+                .store
+                .paired_peers
+                .iter()
+                .find(|p| p.host_id == remote.host_id)
+                .is_none_or(|p| p.revoked);
+            let host_not_online = self
+                .store
+                .remote_host_states
+                .get(&remote.host_id)
+                .is_none_or(|st| st.status != PeerConnectionStatus::Online);
+            if !is_revoked && (host_not_online || remote.subscription_id == 0) {
+                self.dispatch_core_command(UiCommand::OpenRemoteThread {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    stream_queue_capacity: None,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn poll_expanded_remote_hosts_if_active(&mut self) {
+        if self.core_handle.is_none() {
+            return;
+        }
+        self.sync_expanded_remote_hosts_silent();
+    }
+
+    fn sync_expanded_remote_hosts_silent(&mut self) {
+        let expanded_hosts = self.peer_host_groups.expanded_remote_host_ids();
+        if expanded_hosts.is_empty() {
+            return;
+        }
+        let due_hosts = self.remote_sync.collect_due_hosts(
+            &expanded_hosts,
+            &self.store.paired_peers,
+            Instant::now(),
+            REMOTE_SYNC_IN_FLIGHT_TIMEOUT,
+        );
+        if due_hosts.is_empty() {
+            return;
+        }
+        let query = self.store.filter.search_query.trim().to_string();
+        let search = (!query.is_empty()).then_some(query);
+        for host_id in due_hosts {
+            // Silent refresh: intentionally NEVER calls `mark_remote_host_loading` to prevent
+            // sidebar loading flicker during focus-regain or periodic polling.
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                    host_id: host_id.clone(),
+                    shared_workspace_id: None,
+                    search: search.clone(),
+                    cursor: None,
+                    limit: 20,
+                })
+                .is_err()
+            {
+                self.remote_sync.mark_finished(&host_id);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M6-06: Multi-host sidebar grouping, pairing modal & remote thread views
+    // -------------------------------------------------------------------------
+
+    pub fn toggle_local_host_group(&mut self, cx: &mut Context<Self>) {
+        self.peer_host_groups.toggle_local();
+        cx.notify();
+    }
+
+    pub fn toggle_remote_host_group(&mut self, host_id: String, cx: &mut Context<Self>) {
+        let now_expanded = self.peer_host_groups.toggle_remote_host(&host_id);
+        let is_revoked = self
+            .store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == host_id)
+            .is_some_and(|p| p.revoked);
+        if now_expanded && !is_revoked {
+            self.refresh_remote_host_threads(host_id, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_remote_host_threads(&mut self, host_id: String, cx: &mut Context<Self>) {
+        let query = self.store.filter.search_query.trim().to_string();
+        let search = (!query.is_empty()).then_some(query);
+        self.store.mark_remote_host_loading(&host_id);
+        if self.core_handle.is_some() {
+            self.remote_sync.mark_started(&host_id, Instant::now());
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                    host_id: host_id.clone(),
+                    shared_workspace_id: None,
+                    search,
+                    cursor: None,
+                    limit: 20,
+                })
+                .is_err()
+            {
+                self.remote_sync.mark_finished(&host_id);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn load_more_remote_host_threads(
+        &mut self,
+        host_id: String,
+        cursor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.store.filter.search_query.trim().to_string();
+        let search = (!query.is_empty()).then_some(query);
+        self.store.mark_remote_host_loading(&host_id);
+        if self.core_handle.is_some() {
+            self.remote_sync.mark_started(&host_id, Instant::now());
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                    host_id: host_id.clone(),
+                    shared_workspace_id: None,
+                    search,
+                    cursor,
+                    limit: 20,
+                })
+                .is_err()
+            {
+                self.remote_sync.mark_finished(&host_id);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_remote_thread(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
+        {
+            return;
+        }
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.flush_pending_draft_save();
+        self.pending_history_anchor = None;
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::OpenRemoteThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                stream_queue_capacity: None,
+            });
+        } else if let Some(summary) = self
+            .store
+            .remote_host_states
+            .get(&host_id)
+            .and_then(|s| s.threads.iter().find(|t| t.thread_id == thread_id))
+            .cloned()
+        {
+            let empty_page = workbench_core::model::TranscriptPage {
+                thread_id: thread_id.clone(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: summary.total_transcript_items,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            };
+            self.store
+                .apply_remote_thread_opened(host_id, summary, empty_page, 1);
+            self.transcript
+                .reset_for_thread(self.store.active_display_thread(), None);
+            self.sync_composer_from_store_draft(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_remote_thread_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_draft_save();
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        if self.store.close_active_remote_thread() {
+            self.transcript
+                .reset_for_thread(self.store.active_display_thread(), None);
+            self.sync_composer_from_store_draft(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_peer_manager_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.peer_manager_open = true;
+        if self.core_handle.is_some() {
+            if self.store.local_host_identity.is_none() {
+                self.dispatch_core_command(UiCommand::GetLocalHostIdentity);
+            }
+            self.dispatch_core_command(UiCommand::ListPairedPeers {
+                include_revoked: true,
+            });
+            self.dispatch_core_command(UiCommand::ListSharedWorkspaces {
+                only_enabled: false,
+            });
+        }
+        self.ensure_peer_countdown_task(cx);
+        let _ = window;
+        cx.notify();
+    }
+
+    pub fn close_peer_manager_modal(&mut self, cx: &mut Context<Self>) {
+        if self.peer_manager_open {
+            self.peer_manager_open = false;
+            self.peer_countdown_task = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn ensure_peer_countdown_task(&mut self, cx: &mut Context<Self>) {
+        if !self.peer_manager_open || self.issued_pairing_code.is_none() {
+            self.peer_countdown_task = None;
+            return;
+        }
+        if self.peer_countdown_task.is_some() {
+            return;
+        }
+        self.peer_countdown_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if !this.peer_manager_open {
+                            this.peer_countdown_task = None;
+                            return false;
+                        }
+                        let active = this
+                            .issued_pairing_code
+                            .as_ref()
+                            .is_some_and(|c| unix_epoch_ms() < c.payload.expires_at_ms);
+                        cx.notify();
+                        if !active {
+                            this.peer_countdown_task = None;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub fn generate_pairing_code(&mut self, cx: &mut Context<Self>) {
+        let display_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Windows-Host".to_string());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::GeneratePairingCode {
+                display_name,
+                endpoints: Vec::new(),
+                relay_url: self.store.peer_relay_url.clone(),
+                ttl_ms: None,
+            });
+        } else {
+            self.peer_modal_feedback = Some(PeerModalFeedback::Error(
+                "回放模式未连接本地核心运行时，无法签发配对码".into(),
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn save_peer_relay_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.relay_url_input.read(cx).value().trim().to_string();
+        let relay_url = (!raw.is_empty()).then_some(raw);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetPeerRelayUrl { relay_url });
+        } else {
+            self.store.set_peer_relay_url(relay_url.clone());
+            self.peer_modal_feedback = Some(PeerModalFeedback::Success(match relay_url {
+                Some(url) => format!("回放模式已更新 Relay 地址：{url}"),
+                None => "回放模式已清空 Relay 地址".to_string(),
+            }));
+            let _ = window;
+        }
+        cx.notify();
+    }
+
+    pub fn submit_pairing_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.pairing_code_input.read(cx).value().trim().to_string();
+        if code.is_empty() {
+            return;
+        }
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ConsumePairingCode { code });
+        } else {
+            self.peer_modal_feedback = Some(PeerModalFeedback::Error(
+                "回放模式未连接本地核心运行时，无法写入配对记录".into(),
+            ));
+            let _ = window;
+        }
+        cx.notify();
+    }
+
+    pub fn set_paired_peer_revoked(
+        &mut self,
+        host_id: String,
+        revoked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetPairedPeerRevoked { host_id, revoked });
+        } else if let Some(peer) = self
+            .store
+            .paired_peers
+            .iter_mut()
+            .find(|p| p.host_id == host_id)
+        {
+            peer.revoked = revoked;
+            let updated = self.store.paired_peers.clone();
+            self.store.set_paired_peers(updated);
+        }
+        cx.notify();
+    }
+
+    pub fn remove_paired_peer(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::RemovePairedPeer { host_id });
+        } else {
+            self.peer_host_groups.remove_remote_host(&host_id);
+            let remaining = self
+                .store
+                .paired_peers
+                .iter()
+                .filter(|p| p.host_id != host_id)
+                .cloned()
+                .collect();
+            self.store.apply_paired_peer_removed(&host_id, remaining);
+        }
+        cx.notify();
+    }
+
+    pub fn set_shared_workspace_enabled(
+        &mut self,
+        project_id: String,
+        shared_workspace_id: Option<String>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetSharedWorkspaceEnabled {
+                project_id,
+                shared_workspace_id,
+                enabled,
+            });
+        } else {
+            let now = unix_epoch_ms();
+            let sw_id = shared_workspace_id.unwrap_or_else(|| format!("sws-{project_id}"));
+            if let Some(existing) = self
+                .store
+                .shared_workspaces
+                .iter_mut()
+                .find(|w| w.project_id == project_id)
+            {
+                existing.enabled = enabled;
+                existing.updated_at_ms = now;
+            } else {
+                self.store
+                    .shared_workspaces
+                    .push(workbench_core::peer::SharedWorkspaceRecord {
+                        shared_workspace_id: sw_id,
+                        project_id,
+                        enabled,
+                        updated_at_ms: now,
+                    });
+            }
+        }
+        cx.notify();
+    }
+}
+
+pub(super) fn extract_remote_error_host_id(operation: &str) -> Option<String> {
+    for prefix in [
+        "LoadRemoteHostThreads(",
+        "OpenRemoteThread(",
+        "RemoteThreadStream(",
+        "SendRemoteThreadPrompt(",
+    ] {
+        if let Some(rest) = operation.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix(')')
+        {
+            let host = inner.split('/').next().unwrap_or(inner).trim();
+            if !host.is_empty() {
+                return Some(host.to_string());
+            }
+        }
+    }
+    None
+}
