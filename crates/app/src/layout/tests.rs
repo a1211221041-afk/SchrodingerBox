@@ -1,0 +1,868 @@
+use super::*;
+use workbench_core::delegation::DelegationPhase;
+use workbench_core::model::SequencedTranscriptItem;
+
+#[test]
+fn shell_store_background_prompt_submitted_keeps_active_thread_and_composer_draft() {
+    let mut store = WorkbenchStore::with_demo_data();
+    let active_id = store.active_thread_id.clone().expect("active thread");
+    let draft = store.set_draft_text(Some(&active_id), "微软拼音输入中未发送正文".into());
+    assert_eq!(draft.version, 1);
+
+    let attached_ref = store.threads[1].to_reference();
+    let draft_with_chip = store
+        .attach_draft_reference(Some(&active_id), attached_ref.clone())
+        .expect("attach chip");
+    assert_eq!(draft_with_chip.version, 2);
+
+    // Simulate background Delegation PromptSubmitted arriving while user is composing.
+    let mut child = store.threads[0].clone();
+    child.id = "thr-bg-ui-check".into();
+    child.parent_thread_id = Some(active_id.clone());
+    child.delegation_phase = Some(DelegationPhase::Accepted);
+    let bg_origin = SubmitOrigin::Delegation {
+        request_id: "req-ui-bg".into(),
+        parent_thread_id: active_id.clone(),
+    };
+    let outcome = store.apply_prompt_submitted(
+        child,
+        SequencedTranscriptItem {
+            item_seq: 1,
+            item: TranscriptItem::user("bg-msg-1", "子会话后台启动", "刚刚"),
+        },
+        true,
+        &bg_origin,
+    );
+
+    assert!(!outcome.switched_active_thread);
+    assert!(!outcome.cleared_matching_draft);
+    assert_eq!(store.active_thread_id.as_deref(), Some(active_id.as_str()));
+    assert_eq!(store.draft_for(Some(&active_id)), "微软拼音输入中未发送正文");
+    assert_eq!(store.draft_references_for(Some(&active_id)), &[attached_ref]);
+}
+
+#[test]
+fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
+    use workbench_core::model::{InitialStoreSnapshot, ThreadSearchPage};
+    use workbench_core::process::{CloseDecision, CloseRequest, LifecycleMode, WindowClosePolicy};
+
+    let mut store = WorkbenchStore::empty_for_persistence();
+    assert!(!store.background_host_mode);
+    assert_eq!(store.lifecycle_mode(), LifecycleMode::DesktopCoupled);
+
+    let snap = InitialStoreSnapshot {
+        projects: Vec::new(),
+        threads_page: ThreadSearchPage {
+            query: String::new(),
+            inbox_only: false,
+            page: 0,
+            page_size: 50,
+            total_matches: 0,
+            has_more: false,
+            threads: Vec::new(),
+        },
+        drafts: BTreeMap::new(),
+        draft_payloads: BTreeMap::new(),
+        native_session_files: BTreeMap::new(),
+        background_host_mode: true,
+        local_host_identity: None,
+        paired_peers: Vec::new(),
+        shared_workspaces: Vec::new(),
+        peer_relay_url: None,
+    };
+    store.apply_initial_snapshot(snap);
+    assert!(store.background_host_mode);
+    assert_eq!(store.lifecycle_mode(), LifecycleMode::BackgroundHost);
+
+    let mut policy = WindowClosePolicy::from_background_host_mode(store.background_host_mode);
+    assert_eq!(
+        policy.decide(CloseRequest::WindowClose),
+        CloseDecision::HideToTray
+    );
+
+    store.set_background_host_mode(false);
+    policy.set_background_host_mode(store.background_host_mode);
+    assert_eq!(store.lifecycle_mode(), LifecycleMode::DesktopCoupled);
+    assert_eq!(
+        policy.decide(CloseRequest::WindowClose),
+        CloseDecision::ShutdownAndExit
+    );
+}
+
+#[test]
+fn shell_store_pairing_revocation_removal_shared_workspace_and_bidirectional_cross_host_drafts()
+{
+    use workbench_core::model::{PeerConnectionStatus, ThreadRunState, TranscriptPage};
+    use workbench_core::peer::{PairedPeerRecord, RemoteThreadSummary, SharedWorkspaceRecord};
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let local_tid = store.active_thread_id.clone().expect("active local thread");
+    let project_id = store.workspaces[0].id.clone();
+
+    // 1. Toggle shared workspace whitelist on local project.
+    assert!(store.shared_workspace_for_project(&project_id).is_none());
+    store.set_shared_workspaces(vec![SharedWorkspaceRecord {
+        shared_workspace_id: "sws-local-main".into(),
+        project_id: project_id.clone(),
+        enabled: true,
+        updated_at_ms: 1000,
+    }]);
+    let sw = store
+        .shared_workspace_for_project(&project_id)
+        .expect("shared workspace record");
+    assert!(sw.enabled);
+    assert_eq!(sw.shared_workspace_id, "sws-local-main");
+
+    // 2. Paired peer lifecycle: paired -> revoked -> restored -> removed.
+    let mut peer = PairedPeerRecord {
+        host_id: "wb-home-01".into(),
+        display_name: "Home Desktop".into(),
+        cert_sha256: "f".repeat(64),
+        endpoints: vec!["100.64.8.8:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: false,
+        updated_at_ms: 1000,
+    };
+    store.set_paired_peers(vec![peer.clone()]);
+    assert_eq!(store.peer_connection_status(&peer), PeerConnectionStatus::Idle);
+
+    peer.revoked = true;
+    store.set_paired_peers(vec![peer.clone()]);
+    assert_eq!(
+        store.peer_connection_status(&peer),
+        PeerConnectionStatus::Revoked
+    );
+
+    peer.revoked = false;
+    store.set_paired_peers(vec![peer.clone()]);
+
+    // 3. Bidirectional cross-host drag drafts:
+    //    (a) Remote thread dropped into local thread composer.
+    let remote_summary = RemoteThreadSummary {
+        host_id: "wb-home-01".into(),
+        shared_workspace_id: "sws-home".into(),
+        thread_id: "rthr-home-1".into(),
+        title: "家用机编译日志".into(),
+        harness: HarnessKind::Codex,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 2000,
+        total_transcript_items: 1,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let remote_ref = remote_summary.to_reference();
+    let local_draft = store
+        .attach_draft_reference(Some(&local_tid), remote_ref.clone())
+        .expect("attach remote ref into local composer");
+    assert_eq!(local_draft.version, 1);
+    assert_eq!(
+        local_draft.references[0].canonical_uri(),
+        "thread://wb-home-01/rthr-home-1"
+    );
+
+    //    (b) Open remote thread & drop local thread into remote composer (independent draft key!).
+    store.apply_remote_thread_opened(
+        "wb-home-01".into(),
+        remote_summary,
+        TranscriptPage {
+            thread_id: "rthr-home-1".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            payload_blobs: Vec::new(),
+        },
+        15,
+    );
+    let remote_draft_key = store
+        .active_composer_draft_key()
+        .expect("remote composer draft key");
+    assert_eq!(remote_draft_key, "remote::wb-home-01::rthr-home-1");
+
+    let local_ref = store.threads[0].to_reference();
+    let remote_draft = store
+        .attach_draft_reference(Some(&remote_draft_key), local_ref.clone())
+        .expect("attach local ref into remote composer");
+    assert_eq!(remote_draft.version, 1);
+    assert_eq!(remote_draft.references, vec![local_ref]);
+    // Local composer draft remains untouched.
+    assert_eq!(store.draft_references_for(Some(&local_tid)), &[remote_ref]);
+
+    // 4. Removing paired peer clears active remote view & host sidebar state.
+    store.apply_paired_peer_removed("wb-home-01", Vec::new());
+    assert!(store.paired_peers.is_empty());
+    assert!(store.active_remote_thread.is_none());
+    assert!(!store.remote_host_states.contains_key("wb-home-01"));
+
+    // 5. Error operation parser extracts remote host ID cleanly.
+    assert_eq!(
+        extract_remote_error_host_id("LoadRemoteHostThreads(wb-home-01)"),
+        Some("wb-home-01".to_string())
+    );
+    assert_eq!(
+        extract_remote_error_host_id("OpenRemoteThread(wb-home-01/rthr-1)"),
+        Some("wb-home-01".to_string())
+    );
+    assert_eq!(extract_remote_error_host_id("SaveDraft"), None);
+}
+
+#[test]
+fn wo_032_user_message_references_survive_optimistic_submit_and_core_receipt() {
+    use workbench_core::model::{
+        HarnessKind, SequencedTranscriptItem, SubmitOrigin, ThreadReference, TranscriptItem,
+        WorkbenchStore,
+    };
+
+    // 1. In-memory / optimistic `submit_message` preserves attached references on both
+    //    existing-thread follow-up and empty-state new thread creation, then clears draft chips.
+    let mut store = WorkbenchStore::with_demo_data();
+    let active_tid = store.active_thread_id.clone().expect("demo active thread");
+    let ref_pi = ThreadReference::local("thr-physics", "出一道高二物理题", HarnessKind::Pi);
+    let ref_remote =
+        ThreadReference::remote("wb-office-01", "rthr-9", "远端压测报告", HarnessKind::Codex);
+    store.attach_draft_reference(Some(&active_tid), ref_pi.clone());
+    store.attach_draft_reference(Some(&active_tid), ref_remote.clone());
+    assert_eq!(store.draft_references_for(Some(&active_tid)).len(), 2);
+
+    let submitted_tid = store
+        .submit_message("总结会话")
+        .expect("submit follow-up message");
+    assert_eq!(submitted_tid, active_tid);
+    assert!(
+        store.draft_references_for(Some(&active_tid)).is_empty(),
+        "submitted draft references must be cleared"
+    );
+    let last_item = store
+        .active_thread()
+        .and_then(|t| t.transcript.last())
+        .expect("appended user item");
+    match last_item {
+        TranscriptItem::UserMessage {
+            content,
+            references,
+            ..
+        } => {
+            assert_eq!(content, "总结会话");
+            assert_eq!(references, &vec![ref_pi.clone(), ref_remote.clone()]);
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // Empty-state new thread creation via `submit_message`.
+    store.active_thread_id = None;
+    store.attach_draft_reference(None, ref_pi.clone());
+    let new_tid = store
+        .submit_message("基于引用开新会话")
+        .expect("submit new thread from empty state");
+    assert!(store.draft_references_for(None).is_empty());
+    let new_first = store
+        .threads
+        .iter()
+        .find(|t| t.id == new_tid)
+        .and_then(|t| t.transcript.first())
+        .expect("new thread first message");
+    match new_first {
+        TranscriptItem::UserMessage {
+            content,
+            references,
+            ..
+        } => {
+            assert_eq!(content, "基于引用开新会话");
+            assert_eq!(references, &vec![ref_pi.clone()]);
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // 2. CoreRuntime `apply_prompt_submitted` receipt preserves references on the rendered
+    //    bubble and clears matching draft version cleanly.
+    let active_meta = store
+        .threads
+        .iter()
+        .find(|t| t.id == new_tid)
+        .cloned()
+        .expect("active thread metadata");
+    let p = store
+        .attach_draft_reference(Some(&new_tid), ref_remote.clone())
+        .expect("attach ref for core receipt");
+    let user_item = SequencedTranscriptItem {
+        item_seq: 2,
+        item: TranscriptItem::user_with_references(
+            "msg-core-2",
+            "核对远端差异",
+            "刚刚",
+            vec![ref_remote.clone()],
+        ),
+    };
+    let outcome = store.apply_prompt_submitted(
+        active_meta,
+        user_item,
+        false,
+        &SubmitOrigin::user(Some(&new_tid), p.version),
+    );
+    assert!(outcome.cleared_matching_draft);
+    assert!(store.draft_references_for(Some(&new_tid)).is_empty());
+    let idx = outcome.appended_index.expect("appended user index");
+    match &store.active_thread().expect("active thread").transcript[idx] {
+        TranscriptItem::UserMessage {
+            content,
+            references,
+            ..
+        } => {
+            assert_eq!(content, "核对远端差异");
+            assert_eq!(references, &vec![ref_remote]);
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+}
+
+#[test]
+fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
+    use workbench_core::model::ThreadRunState;
+    use workbench_core::peer::{
+        PairedPeerRecord, RemoteHostThreadsPage, RemoteThreadSummary,
+    };
+
+    let peer_expanded = PairedPeerRecord {
+        host_id: "wb-office-01".into(),
+        display_name: "Office Desktop".into(),
+        cert_sha256: "a".repeat(64),
+        endpoints: vec!["100.64.1.10:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: false,
+        updated_at_ms: 1000,
+    };
+    let peer_collapsed = PairedPeerRecord {
+        host_id: "wb-laptop-02".into(),
+        display_name: "Laptop".into(),
+        cert_sha256: "b".repeat(64),
+        endpoints: vec!["100.64.1.11:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: false,
+        updated_at_ms: 1000,
+    };
+    let peer_revoked = PairedPeerRecord {
+        host_id: "wb-revoked-03".into(),
+        display_name: "Revoked Box".into(),
+        cert_sha256: "c".repeat(64),
+        endpoints: vec!["100.64.1.12:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: true,
+        updated_at_ms: 1000,
+    };
+    let peers = vec![peer_expanded, peer_collapsed, peer_revoked];
+
+    let mut groups = PeerHostGroupState::new();
+    assert!(groups.toggle_remote_host("wb-office-01"));
+    assert!(groups.toggle_remote_host("wb-revoked-03"));
+    let expanded = groups.expanded_remote_host_ids();
+
+    let t0 = Instant::now();
+    let mut tracker = RemoteHostSyncTracker::new(false);
+
+    // 1. While unfocused, periodic poll MUST NOT trigger any remote host sync.
+    assert!(
+        tracker
+            .collect_due_hosts(&expanded, &peers, t0, REMOTE_SYNC_IN_FLIGHT_TIMEOUT)
+            .is_empty(),
+        "unfocused window must skip remote host polling"
+    );
+
+    // 2. Window transitions inactive -> active: immediately triggers expanded non-revoked host only.
+    assert!(tracker.on_window_activation_changed(true));
+    assert!(!tracker.on_window_activation_changed(true));
+    let due_on_focus =
+        tracker.collect_due_hosts(&expanded, &peers, t0, REMOTE_SYNC_IN_FLIGHT_TIMEOUT);
+    assert_eq!(due_on_focus, vec!["wb-office-01".to_string()]);
+
+    // 3. Single-flight deduplication prevents piling up requests while in-flight.
+    let t1 = t0 + Duration::from_secs(3);
+    assert!(
+        tracker
+            .collect_due_hosts(&expanded, &peers, t1, REMOTE_SYNC_IN_FLIGHT_TIMEOUT)
+            .is_empty(),
+        "in-flight host must not be re-dispatched"
+    );
+
+    // 4. Stale in-flight entries auto-expire after timeout (15s) so sync recovers cleanly.
+    let t_expired = t0 + REMOTE_SYNC_IN_FLIGHT_TIMEOUT + Duration::from_secs(1);
+    let due_after_timeout =
+        tracker.collect_due_hosts(&expanded, &peers, t_expired, REMOTE_SYNC_IN_FLIGHT_TIMEOUT);
+    assert_eq!(due_after_timeout, vec!["wb-office-01".to_string()]);
+
+    // 5. Normal completion clears in-flight immediately, allowing the next active poll.
+    tracker.mark_finished("wb-office-01");
+    let due_after_finish = tracker.collect_due_hosts(
+        &expanded,
+        &peers,
+        t_expired + Duration::from_secs(3),
+        REMOTE_SYNC_IN_FLIGHT_TIMEOUT,
+    );
+    assert_eq!(due_after_finish, vec!["wb-office-01".to_string()]);
+
+    // 6. Returning to unfocused stops polling immediately.
+    tracker.mark_finished("wb-office-01");
+    assert!(!tracker.on_window_activation_changed(false));
+    assert!(
+        tracker
+            .collect_due_hosts(
+                &expanded,
+                &peers,
+                t_expired + Duration::from_secs(6),
+                REMOTE_SYNC_IN_FLIGHT_TIMEOUT
+            )
+            .is_empty()
+    );
+
+    // 7. Silent head refresh merges 3 newly created remote threads at the top, updates
+    //    existing thread state/title/timestamp, never flickers `loading`, and preserves
+    //    older tail rows previously loaded via "Load more".
+    let make_remote = |id: &str, title: &str, state: ThreadRunState, ts: i64| {
+        RemoteThreadSummary {
+            host_id: "wb-office-01".into(),
+            shared_workspace_id: "sws-office".into(),
+            thread_id: id.into(),
+            title: title.into(),
+            harness: HarnessKind::Codex,
+            state,
+            updated_label: "刚刚".into(),
+            updated_at_ms: ts,
+            total_transcript_items: 2,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        }
+    };
+
+    let mut store = WorkbenchStore::with_demo_data();
+    store.set_paired_peers(peers);
+    // Initial head page (2 items) + appended tail page (1 older item).
+    store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+        host_id: "wb-office-01".into(),
+        shared_workspace_id: None,
+        search: String::new(),
+        threads: vec![
+            make_remote("r-old-2", "旧会话 2", ThreadRunState::Idle, 2000),
+            make_remote("r-old-1", "旧会话 1", ThreadRunState::Idle, 1000),
+        ],
+        next_cursor: Some("cursor-2".into()),
+        has_more: true,
+        is_append: false,
+    });
+    store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+        host_id: "wb-office-01".into(),
+        shared_workspace_id: None,
+        search: String::new(),
+        threads: vec![make_remote(
+            "r-tail-0",
+            "历史翻页尾条",
+            ThreadRunState::Completed,
+            500,
+        )],
+        next_cursor: None,
+        has_more: false,
+        is_append: true,
+    });
+    assert_eq!(store.remote_host_states["wb-office-01"].threads.len(), 3);
+    assert!(!store.remote_host_states["wb-office-01"].loading);
+
+    // Silent refresh returns 3 brand-new remote threads + updated `r-old-2` (now Running),
+    // with `has_more = true` (indicating older items remain on remote host).
+    store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+        host_id: "wb-office-01".into(),
+        shared_workspace_id: None,
+        search: String::new(),
+        threads: vec![
+            make_remote(
+                "r-new-3",
+                "远端新增 3",
+                ThreadRunState::Running {
+                    action_summary: "执行中".into(),
+                },
+                5000,
+            ),
+            make_remote("r-new-2", "远端新增 2", ThreadRunState::Idle, 4000),
+            make_remote("r-new-1", "远端新增 1", ThreadRunState::Idle, 3000),
+            make_remote(
+                "r-old-2",
+                "旧会话 2（标题已变）",
+                ThreadRunState::Running {
+                    action_summary: "运行中".into(),
+                },
+                2500,
+            ),
+        ],
+        next_cursor: Some("cursor-head-4".into()),
+        has_more: true,
+        is_append: false,
+    });
+
+    let host_state = &store.remote_host_states["wb-office-01"];
+    assert!(!host_state.loading);
+    let ids: Vec<&str> = host_state
+        .threads
+        .iter()
+        .map(|t| t.thread_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["r-new-3", "r-new-2", "r-new-1", "r-old-2", "r-old-1", "r-tail-0"]
+    );
+    assert_eq!(host_state.threads[3].title, "旧会话 2（标题已变）");
+    assert!(host_state.threads[3].state.is_running());
+    assert_eq!(host_state.threads[3].updated_at_ms, 2500);
+    // Preserved appended pagination state (`has_more` stayed `false` since tail was already fetched).
+    assert!(!host_state.has_more);
+}
+
+#[test]
+fn wo_033_submit_guard_blocks_rapid_reentry_and_unlocks_on_receipt_error_or_timeout() {
+    let mut guard = SubmitGuardState::default();
+    let t0 = Instant::now();
+    let mut dispatched_count = 0usize;
+
+    // 1. Existing local thread submission blocks rapid double-click / Enter spam.
+    for _ in 0..5 {
+        if guard
+            .try_begin(
+                PendingSubmitKind::ExistingLocal {
+                    thread_id: "thr-1".into(),
+                },
+                t0,
+            )
+            .is_some()
+        {
+            dispatched_count += 1;
+        }
+    }
+    assert_eq!(dispatched_count, 1, "only 1 SubmitPrompt may be dispatched");
+    assert!(guard.is_submitting());
+
+    // Error for unrelated operation does NOT unlock.
+    assert!(guard.on_core_error("SaveDraft").is_none());
+    assert!(guard.is_submitting());
+
+    // Error for SubmitPrompt unlocks and allows subsequent submit.
+    assert!(guard.on_core_error("SubmitPrompt").is_none());
+    assert!(!guard.is_submitting());
+
+    // 2. Remote prompt submission locks and unlocks cleanly on RemotePromptSubmitted or Error.
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::Remote {
+                    host_id: "wb-remote-1".into(),
+                    thread_id: "rthr-1".into(),
+                    draft_key: "remote::wb-remote-1::rthr-1".into(),
+                },
+                t0,
+            )
+            .is_some()
+    );
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::Remote {
+                    host_id: "wb-remote-1".into(),
+                    thread_id: "rthr-1".into(),
+                    draft_key: "remote::wb-remote-1::rthr-1".into(),
+                },
+                t0,
+            )
+            .is_none()
+    );
+    assert!(guard.on_remote_prompt_submitted(
+        "wb-remote-1",
+        "rthr-1",
+        "remote::wb-remote-1::rthr-1"
+    ));
+    assert!(!guard.is_submitting());
+
+    // 3. Timeout fallback clears a stuck submission guard cleanly.
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::ExistingLocal {
+                    thread_id: "thr-timeout".into(),
+                },
+                t0,
+            )
+            .is_some()
+    );
+    assert!(
+        guard
+            .expire_if_timed_out(t0 + Duration::from_secs(5), SUBMIT_GUARD_TIMEOUT)
+            .is_none()
+    );
+    assert!(
+        guard
+            .expire_if_timed_out(
+                t0 + SUBMIT_GUARD_TIMEOUT + Duration::from_secs(1),
+                SUBMIT_GUARD_TIMEOUT
+            )
+            .is_some()
+    );
+    assert!(!guard.is_submitting());
+}
+
+#[test]
+fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
+    use workbench_core::model::{
+        HarnessKind, SequencedTranscriptItem, SubmitOrigin, ThreadReference, ThreadRunState,
+        ThreadSummary, TranscriptItem, TurnMetrics, WorkbenchStore,
+    };
+
+    // --- Part A: 0ms optimistic creation -> background Delegation/WatchWake arrival MUST NOT
+    //     unlock or hijack -> real User PromptSubmitted replaces placeholder in place ---
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.workspaces.push(workbench_core::model::WorkspaceProject {
+        id: "ws-main".into(),
+        name: "main-repo".into(),
+        path: r"D:\Projects\main-repo".into(),
+        short_badge: "MR".into(),
+        last_active_label: "刚刚".into(),
+    });
+    store.active_workspace_id = "ws-main".into();
+    store.selected_new_thread_harness = HarnessKind::Codex;
+
+    let chip_local = ThreadReference::local("thr-ref-1", "参考设计文档", HarnessKind::Pi);
+    let chip_remote =
+        ThreadReference::remote("wb-home-01", "rthr-8", "远端测试日志", HarnessKind::Codex);
+    store.set_draft_text(None, "实现工单 033 乐观新建".into());
+    store.attach_draft_reference(None, chip_local.clone());
+    let draft_before = store
+        .attach_draft_reference(None, chip_remote.clone())
+        .expect("attach second chip");
+
+    let mut guard = SubmitGuardState::default();
+    let temp_id = store
+        .begin_optimistic_new_thread(&draft_before.text, draft_before.references.clone())
+        .expect("create 0ms optimistic thread");
+    assert!(WorkbenchStore::is_optimistic_thread_id(&temp_id));
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::OptimisticNewLocal {
+                    temp_thread_id: temp_id.clone(),
+                    saved_draft_text: draft_before.text.clone(),
+                    saved_draft_references: draft_before.references.clone(),
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+
+    // Immediately visible: 1 thread in store, selected, Running processing state, user bubble with 2 chips, empty draft cleared.
+    assert_eq!(store.threads.len(), 1);
+    assert_eq!(store.active_thread_id.as_deref(), Some(temp_id.as_str()));
+    assert!(store.draft_for(None).is_empty());
+    assert!(store.draft_references_for(None).is_empty());
+    let opt_thread = store.active_thread().expect("optimistic active thread");
+    assert!(matches!(
+        &opt_thread.state,
+        ThreadRunState::Running { action_summary } if action_summary.contains("正在创建会话")
+    ));
+    assert_eq!(opt_thread.transcript.len(), 1);
+    match &opt_thread.transcript[0] {
+        TranscriptItem::UserMessage {
+            content,
+            references,
+            ..
+        } => {
+            assert_eq!(content, "实现工单 033 乐观新建");
+            assert_eq!(references, &vec![chip_local.clone(), chip_remote.clone()]);
+        }
+        other => panic!("expected optimistic UserMessage, got {other:?}"),
+    }
+
+    // Background Delegation & WatchWake PromptSubmitted arrive while user's submit is in flight!
+    let bg_delegation = SubmitOrigin::Delegation {
+        request_id: "req-bg-1".into(),
+        parent_thread_id: "thr-parent".into(),
+    };
+    assert_eq!(
+        guard.on_prompt_submitted(&bg_delegation, "thr-bg-child", true),
+        None
+    );
+    assert!(
+        guard.is_submitting(),
+        "background Delegation MUST NOT unlock user's submit guard"
+    );
+    let bg_watch = SubmitOrigin::WatchWake {
+        watch_ids: vec!["watch-1".into()],
+    };
+    assert_eq!(
+        guard.on_prompt_submitted(&bg_watch, "thr-bg-watch", true),
+        None
+    );
+    assert!(
+        guard.is_submitting(),
+        "background WatchWake MUST NOT unlock user's submit guard"
+    );
+    // Applying background child to store must keep optimistic placeholder intact & active.
+    let bg_child_meta = ThreadSummary {
+        id: "thr-bg-child".into(),
+        workspace_id: "ws-main".into(),
+        title: "后台委派子任务".into(),
+        harness: HarnessKind::Pi,
+        native_session_id: None,
+        model_id: None,
+        thinking_level: None,
+        state: ThreadRunState::Running {
+            action_summary: "后台委派执行中".into(),
+        },
+        updated_label: "刚刚".into(),
+        updated_at_ms: 900,
+        turn_metrics: TurnMetrics::empty(),
+        pending_interactions: Vec::new(),
+        transcript: Vec::new(),
+        archived_history_pages: Vec::new(),
+        total_transcript_items: 1,
+        earliest_loaded_seq: None,
+        has_older_history: true,
+        transcript_loaded: false,
+        turn_changes: Vec::new(),
+        has_unread_changes: false,
+        parent_thread_id: Some("thr-parent".into()),
+        delegation_request_id: Some("req-bg-1".into()),
+        delegation_phase: Some(DelegationPhase::Accepted),
+    };
+    store.apply_prompt_submitted(
+        bg_child_meta,
+        SequencedTranscriptItem {
+            item_seq: 1,
+            item: TranscriptItem::user("msg-bg", "后台委派", "刚刚"),
+        },
+        true,
+        &bg_delegation,
+    );
+    assert_eq!(store.active_thread_id.as_deref(), Some(temp_id.as_str()));
+
+    // Now real User PromptSubmitted arrives: unlocks guard and replaces `temp_id` in place!
+    let user_origin = SubmitOrigin::user(None, draft_before.version);
+    let claimed_temp = guard
+        .on_prompt_submitted(&user_origin, "thr-real-033", true)
+        .expect("must claim optimistic temp_thread_id");
+    assert_eq!(claimed_temp, temp_id);
+    assert!(!guard.is_submitting());
+
+    let real_meta = ThreadSummary {
+        id: "thr-real-033".into(),
+        workspace_id: "ws-main".into(),
+        title: "实现工单 033 乐观新建".into(),
+        harness: HarnessKind::Codex,
+        native_session_id: None,
+        model_id: Some(store.selected_model_id.clone()),
+        thinking_level: Some(store.thinking_level),
+        state: ThreadRunState::Running {
+            action_summary: "已创建会话，准备派发给 Codex…".into(),
+        },
+        updated_label: "刚刚".into(),
+        updated_at_ms: 1000,
+        turn_metrics: TurnMetrics::empty(),
+        pending_interactions: Vec::new(),
+        transcript: Vec::new(),
+        archived_history_pages: Vec::new(),
+        total_transcript_items: 1,
+        earliest_loaded_seq: Some(1),
+        has_older_history: false,
+        transcript_loaded: true,
+        turn_changes: Vec::new(),
+        has_unread_changes: false,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+    };
+    let real_user_item = SequencedTranscriptItem {
+        item_seq: 1,
+        item: TranscriptItem::user_with_references(
+            "msg-real-1",
+            "实现工单 033 乐观新建",
+            "刚刚",
+            vec![chip_local.clone(), chip_remote.clone()],
+        ),
+    };
+    let outcome =
+        store.commit_optimistic_new_thread(&claimed_temp, real_meta, real_user_item, &user_origin);
+    assert!(outcome.switched_active_thread);
+    assert_eq!(store.active_thread_id.as_deref(), Some("thr-real-033"));
+    // Zero leftover optimistic placeholders, zero duplicate user threads, exactly 1 user message!
+    assert!(
+        !store
+            .threads
+            .iter()
+            .any(|t| WorkbenchStore::is_optimistic_thread_id(&t.id))
+    );
+    let user_threads: Vec<&ThreadSummary> = store
+        .threads
+        .iter()
+        .filter(|t| t.parent_thread_id.is_none())
+        .collect();
+    assert_eq!(user_threads.len(), 1);
+    assert_eq!(user_threads[0].id, "thr-real-033");
+    assert_eq!(user_threads[0].transcript.len(), 1);
+    match &user_threads[0].transcript[0] {
+        TranscriptItem::UserMessage {
+            id,
+            content,
+            references,
+            ..
+        } => {
+            assert_eq!(id, "msg-real-1");
+            assert_eq!(content, "实现工单 033 乐观新建");
+            assert_eq!(references, &vec![chip_local.clone(), chip_remote.clone()]);
+        }
+        other => panic!("expected real UserMessage, got {other:?}"),
+    }
+
+    // --- Part B: SubmitPrompt failure gracefully rolls back optimistic placeholder and
+    //     restores exact draft text & attached reference chips ---
+    store.start_new_thread(None);
+    store.set_draft_text(None, "失败后需要完整恢复的草稿正文".into());
+    store.attach_draft_reference(None, chip_local.clone());
+    let draft_fail = store
+        .attach_draft_reference(None, chip_remote.clone())
+        .expect("attach ref for rollback test");
+    let temp_fail_id = store
+        .begin_optimistic_new_thread(&draft_fail.text, draft_fail.references.clone())
+        .expect("optimistic thread for rollback");
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::OptimisticNewLocal {
+                    temp_thread_id: temp_fail_id.clone(),
+                    saved_draft_text: draft_fail.text.clone(),
+                    saved_draft_references: draft_fail.references.clone(),
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    assert_eq!(store.active_thread_id.as_deref(), Some(temp_fail_id.as_str()));
+    assert!(store.draft_for(None).is_empty());
+
+    let (rollback_tid, restored_text, restored_refs) = guard
+        .on_core_error("SubmitPrompt")
+        .expect("SubmitPrompt error must yield rollback payload");
+    assert_eq!(rollback_tid, temp_fail_id);
+    assert!(!guard.is_submitting());
+
+    let switched_back =
+        store.rollback_optimistic_new_thread(&rollback_tid, restored_text, restored_refs);
+    assert!(switched_back);
+    assert!(store.active_thread_id.is_none());
+    assert!(!store.threads.iter().any(|t| t.id == temp_fail_id));
+    assert_eq!(store.draft_for(None), "失败后需要完整恢复的草稿正文");
+    assert_eq!(
+        store.draft_references_for(None),
+        &[chip_local, chip_remote]
+    );
+}

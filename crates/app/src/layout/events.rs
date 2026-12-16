@@ -1,0 +1,662 @@
+use gpui::{Context, Window};
+use workbench_core::command::{CoreEvent, UiCommand};
+use workbench_core::lifecycle::DisconnectBannerState;
+use workbench_core::model::TranscriptItem;
+
+use crate::sidebar::PeerModalFeedback;
+
+use super::{WorkbenchShell, extract_remote_error_host_id};
+
+impl WorkbenchShell {
+    pub(super) fn apply_sequenced_event_batch(
+        &mut self,
+        batch: Vec<workbench_core::command::SequencedEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut needs_notify = false;
+        for raw_ev in batch {
+            let Some(accepted) = self.event_seq_guard.accept(raw_ev) else {
+                continue;
+            };
+            if self.apply_core_event(accepted.event, window, cx) {
+                needs_notify = true;
+            }
+        }
+        if needs_notify {
+            cx.notify();
+        }
+    }
+
+    fn apply_core_event(
+        &mut self,
+        event: CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match event {
+            CoreEvent::InitialStateLoaded(snapshot) => {
+                let explicit_override = self
+                    .lifecycle_mode_explicit
+                    .then_some(self.store.background_host_mode);
+                self.store.apply_initial_snapshot(snapshot);
+                if let Some(bg_override) = explicit_override {
+                    self.store.set_background_host_mode(bg_override);
+                }
+                let effective_bg = self.store.background_host_mode;
+                crate::sync_app_background_host_mode(cx, effective_bg);
+                let relay_val = self.store.peer_relay_url.clone().unwrap_or_default();
+                self.relay_url_input
+                    .update(cx, |input, cx| input.set_value(relay_val, window, cx));
+                self.initial_state_loaded = true;
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::WorkspaceOpened { project, projects } => {
+                self.store.apply_workspace_opened(project, projects);
+                true
+            }
+            CoreEvent::ThreadCreated { thread, tail_page } => {
+                self.store.apply_thread_tail_page(thread, tail_page, None);
+                self.transcript
+                    .reset_for_thread(self.store.active_thread(), None);
+                self.ensure_question_inputs_for_active_thread(window, cx);
+                self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                    window.viewport_size().width,
+                )));
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::ThreadSelected {
+                thread,
+                tail_page,
+                draft,
+            } => {
+                if self.store.active_thread_id.as_deref() != Some(thread.id.as_str()) {
+                    return false;
+                }
+                self.store.apply_thread_tail_page(thread, tail_page, draft);
+                self.transcript.reset_for_thread(
+                    self.store.active_thread(),
+                    self.store.focused_interaction_id.as_deref(),
+                );
+                self.ensure_question_inputs_for_active_thread(window, cx);
+                self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                    window.viewport_size().width,
+                )));
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::SearchResults(page) => {
+                if page.query != self.store.filter.search_query
+                    || page.inbox_only != self.store.filter.inbox_only
+                {
+                    return false;
+                }
+                let append = page.page > 0;
+                self.store.apply_search_page(page, append);
+                true
+            }
+            CoreEvent::OlderTranscriptPageLoaded(page) => {
+                if self.store.active_thread_id.as_deref() != Some(page.thread_id.as_str()) {
+                    return false;
+                }
+                let fallback_top = self
+                    .pending_history_anchor
+                    .take()
+                    .filter(|(tid, _)| tid == &page.thread_id)
+                    .and_then(|(_, snap)| snap);
+                let prepended = self.store.apply_older_transcript_page(page);
+                if prepended > 0
+                    && let Some(thread) = self.store.active_thread()
+                {
+                    self.transcript
+                        .apply_history_prepend(thread, prepended, fallback_top);
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                true
+            }
+            CoreEvent::PayloadChunkLoaded(slice) => {
+                let thread_id = slice.thread_id.clone();
+                if let Some(row_idx) = self.store.apply_payload_slice(slice)
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.transcript.remeasure_item(row_idx);
+                }
+                true
+            }
+            CoreEvent::DraftSaved { .. } => false,
+            CoreEvent::ThreadConfigUpdated {
+                thread_id,
+                model_id,
+                thinking_level,
+            } => {
+                self.store
+                    .apply_thread_config_updated(&thread_id, model_id, thinking_level);
+                true
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id,
+                native_session_id,
+            } => {
+                self.store
+                    .apply_native_session_updated(&thread_id, native_session_id);
+                true
+            }
+            CoreEvent::NativeSessionFileUpdated {
+                thread_id,
+                native_session_file,
+            } => {
+                self.store
+                    .apply_native_session_file_updated(&thread_id, native_session_file);
+                true
+            }
+            CoreEvent::ThreadTitleUpdated { thread_id, title } => {
+                self.store.apply_thread_title_updated(&thread_id, title);
+                true
+            }
+            CoreEvent::SessionModeUpdated { .. } => false,
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                let target_thread_id = thread.id.clone();
+                // Background origins (Delegation / WatchWake) MUST NEVER unlock the user's
+                // submit guard or replace the user's optimistic placeholder thread.
+                let optimistic_temp_id = self.submit_guard.on_prompt_submitted(
+                    &origin,
+                    &target_thread_id,
+                    created_new_thread,
+                );
+                self.clear_submit_guard_timeout();
+
+                let outcome = if let Some(ref temp_id) = optimistic_temp_id {
+                    self.store
+                        .commit_optimistic_new_thread(temp_id, thread, user_item, &origin)
+                } else {
+                    self.store.apply_prompt_submitted(
+                        thread,
+                        user_item,
+                        created_new_thread,
+                        &origin,
+                    )
+                };
+
+                if origin.is_user() {
+                    let is_active_target = outcome.switched_active_thread
+                        || self.store.active_thread_id.as_deref()
+                            == Some(target_thread_id.as_str());
+                    if outcome.switched_active_thread {
+                        self.transcript
+                            .reset_for_thread(self.store.active_thread(), None);
+                        crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                    } else if is_active_target && let Some(idx) = outcome.appended_index {
+                        self.transcript.on_user_message_appended(idx);
+                    }
+                    self.layout.set_sidebar_nav(self.store.nav_tab);
+                    // Only clear composer when we did not already clear it during 0ms optimistic
+                    // new-thread creation, and only when draft_version still matches.
+                    if optimistic_temp_id.is_none()
+                        && outcome.cleared_matching_draft
+                        && is_active_target
+                    {
+                        self.composer_textarea
+                            .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                    }
+                } else if self.store.active_thread_id.as_deref()
+                    == Some(target_thread_id.as_str())
+                    && let Some(idx) = outcome.appended_index
+                {
+                    // Background origin (Delegation / WatchWake): NEVER switch active thread,
+                    // NEVER reset transcript, NEVER touch composer_textarea or user drafts.
+                    self.transcript.on_user_message_appended(idx);
+                }
+                true
+            }
+            CoreEvent::TurnStopped {
+                updated_thread,
+                notice_item,
+                ..
+            } => {
+                let tid = updated_thread.id.clone();
+                if let Some((notice_idx, interrupted)) =
+                    self.store.apply_turn_stopped(updated_thread, notice_item)
+                    && self.store.active_thread_id.as_deref() == Some(tid.as_str())
+                {
+                    self.transcript.on_turn_stopped(notice_idx, &interrupted);
+                }
+                true
+            }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } => {
+                let tid = updated_thread.id.clone();
+                let is_active = self.store.active_thread_id.as_deref() == Some(tid.as_str());
+                if let Some(res) = self.store.apply_interaction_requested(updated_thread, item)
+                    && is_active
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                if is_active {
+                    // R-005: dynamically provision & subscribe InputState for newly pushed question cards.
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                true
+            }
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                interaction_id,
+                resolution,
+            } => {
+                let tid = updated_thread.id.clone();
+                self.question_inputs.remove(&interaction_id);
+                self.question_textareas.remove(&interaction_id);
+                if let Some(row_idx) = self.store.apply_interaction_resolved(
+                    updated_thread,
+                    &interaction_id,
+                    resolution,
+                ) && self.store.active_thread_id.as_deref() == Some(tid.as_str())
+                {
+                    self.transcript.remeasure_item(row_idx);
+                }
+                true
+            }
+            CoreEvent::TurnChangesUpdated { thread_id, changes } => {
+                let vw = f32::from(window.viewport_size().width);
+                let viewing_changes = self.is_viewing_changes_tab(Some(vw));
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                self.store
+                    .apply_turn_changes_updated(&thread_id, changes, viewing_changes);
+                if is_active && viewing_changes {
+                    self.dispatch_core_command(UiCommand::MarkChangesRead { thread_id });
+                }
+                true
+            }
+            CoreEvent::TranscriptItemAppended { thread_id, item } => {
+                let is_interaction = matches!(item.item, TranscriptItem::Interaction { .. });
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thread.total_transcript_items = thread.total_transcript_items.saturating_add(1);
+                    if thread.transcript_loaded {
+                        let new_idx = thread.transcript.len();
+                        thread.transcript.push(item.item);
+                        if is_active {
+                            self.transcript.on_user_message_appended(new_idx);
+                        }
+                    }
+                }
+                if is_interaction && is_active {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                true
+            }
+            CoreEvent::PayloadBlobStored { meta } => {
+                if self.store.active_thread_id.as_deref() == Some(meta.thread_id.as_str()) {
+                    self.store
+                        .payload_blob_metas
+                        .insert(meta.item_id.clone(), meta);
+                }
+                false
+            }
+            CoreEvent::ModelsLoaded { harness, models } => {
+                self.store.apply_models_loaded(harness, models);
+                true
+            }
+            CoreEvent::ThinkingLevelsLoaded { harness, levels } => {
+                self.store.apply_thinking_levels_loaded(harness, levels);
+                true
+            }
+            CoreEvent::MemoryTelemetryUpdated(telemetry) => {
+                self.store.apply_memory_telemetry(&telemetry);
+                self.memory_reports_seen = self.memory_reports_seen.saturating_add(1);
+                true
+            }
+            CoreEvent::ProcessReclaimUpdated(report) => {
+                self.store.apply_process_reclaim_updated(report);
+                self.reclaim_reports_seen = self.reclaim_reports_seen.saturating_add(1);
+                true
+            }
+            CoreEvent::AgyBackgroundStatusUpdated { thread_id, status } => {
+                self.store
+                    .apply_agy_background_status_updated(thread_id, status);
+                true
+            }
+            CoreEvent::DisconnectCheckPending {
+                thread_id,
+                native_session_id,
+                prompt_text,
+                expected_turn_id,
+                reason,
+            } => {
+                self.store.set_disconnect_banner(
+                    thread_id,
+                    DisconnectBannerState::PendingCheck {
+                        native_session_id,
+                        prompt_text,
+                        expected_turn_id,
+                        reason,
+                    },
+                );
+                true
+            }
+            CoreEvent::DisconnectRetryPrompt {
+                thread_id,
+                prompt_text,
+                reason,
+            } => {
+                self.store.set_disconnect_banner(
+                    thread_id,
+                    DisconnectBannerState::RetryPrompt {
+                        prompt_text,
+                        reason,
+                    },
+                );
+                true
+            }
+            CoreEvent::DisconnectRecoveryResolved { thread_id, .. } => {
+                self.store.clear_disconnect_banner(&thread_id);
+                true
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state,
+                turn_metrics,
+            } => {
+                self.store
+                    .apply_thread_state_updated(&thread_id, state, turn_metrics);
+                true
+            }
+            CoreEvent::TurnMetricsUpdated {
+                thread_id,
+                turn_metrics,
+            } => {
+                self.store
+                    .apply_turn_metrics_updated(&thread_id, turn_metrics);
+                true
+            }
+            CoreEvent::TranscriptItemUpserted { thread_id, item } => {
+                let is_interaction = matches!(item.item, TranscriptItem::Interaction { .. });
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                if matches!(item.item, TranscriptItem::AssistantMessage { .. }) {
+                    self.flush_pending_stream_deltas(true, cx);
+                }
+                if let Some(res) = self.store.apply_transcript_item_upserted(&thread_id, item)
+                    && is_active
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                if is_interaction && is_active {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                true
+            }
+            CoreEvent::StreamTextDelta {
+                thread_id,
+                item_id,
+                delta,
+            } => {
+                self.enqueue_stream_delta(&thread_id, &item_id, &delta, cx);
+                false
+            }
+            CoreEvent::ReasoningDelta {
+                thread_id,
+                item_id,
+                delta,
+                is_summary,
+            } => {
+                if let Some(res) = self
+                    .store
+                    .apply_reasoning_delta(&thread_id, &item_id, &delta, is_summary)
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                true
+            }
+            CoreEvent::ToolOutputDelta {
+                thread_id,
+                item_id,
+                delta,
+            } => {
+                if let Some(res) = self
+                    .store
+                    .apply_tool_output_delta(&thread_id, &item_id, &delta)
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                true
+            }
+            CoreEvent::ThreadReferenceExcerptReady(excerpt) => {
+                self.apply_thread_reference_excerpt_ready(excerpt, window, cx)
+            }
+            CoreEvent::BackgroundHostModeChanged { enabled } => {
+                self.lifecycle_mode_explicit = false;
+                crate::clear_cli_lifecycle_override(cx);
+                self.store.set_background_host_mode(enabled);
+                crate::sync_app_background_host_mode(cx, enabled);
+                true
+            }
+            CoreEvent::LocalHostIdentityLoaded(identity) => {
+                self.store.set_local_host_identity(identity);
+                true
+            }
+            CoreEvent::PairingCodeGenerated(issued) => {
+                self.issued_pairing_code = Some(issued);
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(
+                    "已生成一次性配对码（10 分钟有效，单次消费防重放）".into(),
+                ));
+                self.ensure_peer_countdown_task(cx);
+                true
+            }
+            CoreEvent::PeerPaired { peer, peers } => {
+                let name = peer.display_name.clone();
+                self.store.set_paired_peers(peers);
+                self.pairing_code_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(format!(
+                    "已配对远程主机「{name}」并固定 mTLS 证书指纹"
+                )));
+                true
+            }
+            CoreEvent::PairedPeersLoaded(peers) => {
+                self.store.set_paired_peers(peers);
+                true
+            }
+            CoreEvent::PairedPeerRevocationUpdated {
+                host_id,
+                revoked,
+                peers,
+            } => {
+                if revoked {
+                    self.remote_sync.mark_finished(&host_id);
+                }
+                self.store.set_paired_peers(peers);
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(if revoked {
+                    format!("已吊销远程主机 {host_id} 的 mTLS 信任")
+                } else {
+                    format!("已恢复远程主机 {host_id} 的 mTLS 信任")
+                }));
+                true
+            }
+            CoreEvent::PairedPeerRemoved { host_id, peers } => {
+                let was_viewing = self
+                    .store
+                    .active_remote_thread
+                    .as_ref()
+                    .is_some_and(|v| v.host_id == host_id);
+                self.remote_sync.mark_finished(&host_id);
+                self.peer_host_groups.remove_remote_host(&host_id);
+                self.store.apply_paired_peer_removed(&host_id, peers);
+                if was_viewing {
+                    self.transcript
+                        .reset_for_thread(self.store.active_display_thread(), None);
+                    self.sync_composer_from_store_draft(window, cx);
+                }
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(format!(
+                    "已解除与远程主机 {host_id} 的配对并吊销信任"
+                )));
+                true
+            }
+            CoreEvent::SharedWorkspaceUpdated {
+                workspace,
+                workspaces,
+            } => {
+                self.store.set_shared_workspaces(workspaces);
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(if workspace.enabled {
+                    format!("已开放共享工作区白名单 ID：{}", workspace.shared_workspace_id)
+                } else {
+                    format!("已停用共享工作区白名单 ID：{}", workspace.shared_workspace_id)
+                }));
+                true
+            }
+            CoreEvent::SharedWorkspacesLoaded(workspaces) => {
+                self.store.set_shared_workspaces(workspaces);
+                true
+            }
+            CoreEvent::PeerServerStarted { listen_addr, .. } => {
+                self.store.set_peer_server_listen_addr(Some(listen_addr));
+                true
+            }
+            CoreEvent::PeerRelayConfigUpdated { relay_url } => {
+                let text = relay_url.clone().unwrap_or_default();
+                self.store.set_peer_relay_url(relay_url.clone());
+                self.relay_url_input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                self.peer_modal_feedback = Some(PeerModalFeedback::Success(match relay_url {
+                    Some(url) => format!("已保存 Relay 地址：{url}"),
+                    None => "已关闭云端 Relay 穿透配置".to_string(),
+                }));
+                true
+            }
+            CoreEvent::PeerRelayStatusUpdated {
+                relay_url,
+                connected,
+                message,
+            } => {
+                self.store
+                    .set_peer_relay_status(relay_url, connected, Some(message));
+                true
+            }
+            CoreEvent::PeerTransportUpdated { host_id, transport } => {
+                self.store.set_peer_active_transport(&host_id, transport);
+                true
+            }
+            CoreEvent::RemoteHostThreadsLoaded(page) => {
+                self.remote_sync.mark_finished(&page.host_id);
+                self.store.apply_remote_host_threads_loaded(page);
+                true
+            }
+            CoreEvent::RemoteThreadOpened {
+                host_id,
+                thread,
+                snapshot,
+                subscription_id,
+            } => {
+                self.store
+                    .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
+                self.question_inputs.clear();
+                self.question_textareas.clear();
+                self.transcript
+                    .reset_for_thread(self.store.active_display_thread(), None);
+                self.sync_composer_from_store_draft(window, cx);
+                true
+            }
+            CoreEvent::RemoteThreadUpdated {
+                host_id,
+                thread_id,
+                update,
+                ..
+            } => {
+                if let Some(res) =
+                    self.store
+                        .apply_remote_thread_updated(&host_id, &thread_id, &update)
+                {
+                    self.transcript.apply_tail_stream_update(res);
+                }
+                true
+            }
+            CoreEvent::RemoteThreadResynced {
+                host_id,
+                thread_id,
+                items,
+                reason,
+                ..
+            } => {
+                if self
+                    .store
+                    .apply_remote_thread_resynced(&host_id, &thread_id, items, reason)
+                {
+                    self.transcript
+                        .reset_for_thread(self.store.active_display_thread(), None);
+                }
+                true
+            }
+            CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                if self.store.apply_remote_thread_closed(&host_id, &thread_id) {
+                    self.transcript
+                        .reset_for_thread(self.store.active_display_thread(), None);
+                    self.sync_composer_from_store_draft(window, cx);
+                }
+                true
+            }
+            CoreEvent::RemotePromptSubmitted {
+                host_id,
+                thread_id,
+                draft_key,
+                draft_version,
+            } => {
+                self.submit_guard
+                    .on_remote_prompt_submitted(&host_id, &thread_id, &draft_key);
+                self.clear_submit_guard_timeout();
+                let cleared = self
+                    .store
+                    .clear_draft_if_version_matches(Some(&draft_key), draft_version);
+                let active_key = self.store.active_composer_draft_key();
+                if cleared
+                    && active_key.as_deref() == Some(draft_key.as_str())
+                    && !self.composer_textarea.read(cx).is_composing()
+                {
+                    self.composer_textarea
+                        .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                }
+                true
+            }
+            CoreEvent::RemoteDelegationsReconciled { .. } => true,
+            CoreEvent::Error { operation, message } => {
+                if let Some((temp_thread_id, saved_text, saved_references)) =
+                    self.submit_guard.on_core_error(&operation)
+                {
+                    self.rollback_optimistic_new_thread_ui(
+                        &temp_thread_id,
+                        saved_text,
+                        saved_references,
+                        window,
+                        cx,
+                    );
+                }
+                self.clear_submit_guard_timeout();
+                if let Some(host_id) = extract_remote_error_host_id(&operation) {
+                    self.remote_sync.mark_finished(&host_id);
+                    self.store.mark_remote_host_offline(&host_id, message.clone());
+                }
+                if matches!(
+                    operation.as_str(),
+                    "GeneratePairingCode"
+                        | "ConsumePairingCode"
+                        | "SetPairedPeerRevoked"
+                        | "RemovePairedPeer"
+                        | "SetSharedWorkspaceEnabled"
+                ) {
+                    self.peer_modal_feedback = Some(PeerModalFeedback::Error(message.clone()));
+                }
+                self.last_core_error = Some(format!("{operation}: {message}"));
+                true
+            }
+            CoreEvent::ShutdownComplete => false,
+        }
+    }
+}
