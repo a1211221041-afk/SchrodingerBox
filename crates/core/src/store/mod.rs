@@ -1240,18 +1240,17 @@ impl WorkbenchDb {
             let line_count = count_text_lines(&full_content);
             tx.execute(
                 "INSERT INTO payload_blobs (
-                    item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+                    thread_id, item_id, kind, content, byte_len, line_count, updated_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(item_id) DO UPDATE SET
-                    thread_id = excluded.thread_id,
+                 ON CONFLICT(thread_id, item_id) DO UPDATE SET
                     kind = excluded.kind,
                     content = excluded.content,
                     byte_len = excluded.byte_len,
                     line_count = excluded.line_count,
                     updated_at_ms = excluded.updated_at_ms",
                 params![
-                    stored_item.id(),
                     thread_id,
+                    stored_item.id(),
                     kind.code(),
                     full_content,
                     byte_len as i64,
@@ -1420,7 +1419,7 @@ impl WorkbenchDb {
 
         let mut payload_blobs = Vec::new();
         for seq_item in &items {
-            if let Some(meta) = self.get_payload_blob_meta(seq_item.item.id())? {
+            if let Some(meta) = self.get_payload_blob_meta(thread_id, seq_item.item.id())? {
                 payload_blobs.push(meta);
             }
         }
@@ -1671,18 +1670,17 @@ impl WorkbenchDb {
         let line_count = count_text_lines(content);
         self.conn.execute(
             "INSERT INTO payload_blobs (
-                item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+                thread_id, item_id, kind, content, byte_len, line_count, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(item_id) DO UPDATE SET
-                thread_id = excluded.thread_id,
+             ON CONFLICT(thread_id, item_id) DO UPDATE SET
                 kind = excluded.kind,
                 content = excluded.content,
                 byte_len = excluded.byte_len,
                 line_count = excluded.line_count,
                 updated_at_ms = excluded.updated_at_ms",
             params![
-                item_id,
                 thread_id,
+                item_id,
                 kind.code(),
                 content,
                 byte_len as i64,
@@ -1699,17 +1697,19 @@ impl WorkbenchDb {
         })
     }
 
-    /// Reads lightweight metadata for a stored payload blob without reading its content.
+    /// Reads lightweight metadata for a stored payload blob scoped by `(thread_id, item_id)`
+    /// without reading its content.
     pub fn get_payload_blob_meta(
         &self,
+        thread_id: &str,
         item_id: &str,
     ) -> Result<Option<PayloadBlobMeta>, StoreError> {
         self.conn
             .query_row(
                 "SELECT item_id, thread_id, kind, byte_len, line_count
                  FROM payload_blobs
-                 WHERE item_id = ?1",
-                params![item_id],
+                 WHERE thread_id = ?1 AND item_id = ?2",
+                params![thread_id, item_id],
                 |row| {
                     let kind_code: String = row.get(2)?;
                     let kind = PayloadBlobKind::from_code(&kind_code)
@@ -1727,16 +1727,18 @@ impl WorkbenchDb {
             .map_err(StoreError::from)
     }
 
-    /// Reads an on-demand byte range or line range slice from `payload_blobs`.
+    /// Reads an on-demand byte range or line range slice from `payload_blobs` scoped strictly
+    /// by `(thread_id, item_id)`.
     ///
     /// Byte ranges use SQLite `SUBSTR(CAST(content AS BLOB), ...)` so multi-megabyte blobs
     /// are never loaded whole into RAM, and snap cleanly to UTF-8 character boundaries.
     pub fn read_payload_slice(
         &self,
+        thread_id: &str,
         item_id: &str,
         range: PayloadSliceRange,
     ) -> Result<Option<PayloadSlice>, StoreError> {
-        let Some(meta) = self.get_payload_blob_meta(item_id)? else {
+        let Some(meta) = self.get_payload_blob_meta(thread_id, item_id)? else {
             return Ok(None);
         };
 
@@ -1762,8 +1764,8 @@ impl WorkbenchDb {
                 let raw: Vec<u8> = self.conn.query_row(
                     "SELECT SUBSTR(CAST(content AS BLOB), ?1, ?2)
                      FROM payload_blobs
-                     WHERE item_id = ?3",
-                    params![sql_start, sql_len, item_id],
+                     WHERE thread_id = ?3 AND item_id = ?4",
+                    params![sql_start, sql_len, thread_id, item_id],
                     |row| row.get(0),
                 )?;
 
@@ -1804,8 +1806,8 @@ impl WorkbenchDb {
                 }
 
                 let full: String = self.conn.query_row(
-                    "SELECT content FROM payload_blobs WHERE item_id = ?1",
-                    params![item_id],
+                    "SELECT content FROM payload_blobs WHERE thread_id = ?1 AND item_id = ?2",
+                    params![thread_id, item_id],
                     |row| row.get(0),
                 )?;
 
@@ -3442,7 +3444,7 @@ impl WorkbenchDb {
             )?;
             let mut blob_stmt = tx.prepare(
                 "INSERT INTO payload_blobs (
-                    item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+                    thread_id, item_id, kind, content, byte_len, line_count, updated_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
 
@@ -3501,8 +3503,8 @@ impl StressBatchWriter<'_, '_> {
         let byte_len = content.len() as i64;
         let line_count = count_text_lines(content) as i64;
         self.blob_stmt.execute(params![
-            item_id,
             thread_id,
+            item_id,
             kind.code(),
             content,
             byte_len,
@@ -3550,18 +3552,17 @@ fn insert_transcript_item_in_tx(
         let line_count = count_text_lines(&full_content) as i64;
         tx.execute(
             "INSERT INTO payload_blobs (
-                item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms
+                thread_id, item_id, kind, content, byte_len, line_count, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(item_id) DO UPDATE SET
-                thread_id = excluded.thread_id,
+             ON CONFLICT(thread_id, item_id) DO UPDATE SET
                 kind = excluded.kind,
                 content = excluded.content,
                 byte_len = excluded.byte_len,
                 line_count = excluded.line_count,
                 updated_at_ms = excluded.updated_at_ms",
             params![
-                stored_item.id(),
                 thread_id,
+                stored_item.id(),
                 kind.code(),
                 full_content,
                 byte_len,
@@ -4154,7 +4155,11 @@ mod tests {
         let mut chunks = 0usize;
         loop {
             let slice = db
-                .read_payload_slice("tool-big-log", PayloadSliceRange::Bytes { offset, limit: 113 })
+                .read_payload_slice(
+                    &thr.id,
+                    "tool-big-log",
+                    PayloadSliceRange::Bytes { offset, limit: 113 },
+                )
                 .unwrap()
                 .expect("blob exists");
             reconstructed.push_str(&slice.content);
@@ -4186,6 +4191,7 @@ mod tests {
         .unwrap();
         let slice_lines = db
             .read_payload_slice(
+                &thr.id,
                 "tool-big-diff",
                 PayloadSliceRange::Lines {
                     start_line: 10,
@@ -4930,12 +4936,12 @@ mod tests {
             .unwrap();
         }
 
-        // Upgrade v6 -> v7: existing rows survive, peer & shared workspace CRUD + revoke/restore work.
+        // Upgrade v6 -> current (>= v7): existing rows survive, peer & shared workspace CRUD + revoke/restore work.
         let fp = "a1b2c3d4".repeat(8);
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v6 to v7");
-            assert_eq!(db.schema_version(), 7);
-            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 7);
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v6 to current");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 7);
             assert!(db.get_background_host_mode().unwrap());
             assert_eq!(
                 db.get_thread_metadata("thr-v6", t0 + 1000)
@@ -4997,8 +5003,8 @@ mod tests {
 
         // Cold reopen confirms v7 tables persist cleanly and unpair removes peer.
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("reopen v7 db");
-            assert_eq!(db.schema_version(), 7);
+            let mut db = WorkbenchDb::open(&db_path).expect("reopen migrated db");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             let snap = db.load_initial_snapshot(20, t0 + 7000).unwrap();
             assert_eq!(snap.paired_peers.len(), 1);
             assert_eq!(snap.shared_workspaces.len(), 1);
@@ -5058,7 +5064,7 @@ mod tests {
 
         {
             let mut db = WorkbenchDb::open(&db_path).expect("open file db");
-            assert_eq!(db.schema_version(), 7);
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             let ws = db
                 .open_or_create_project(r"D:\wo032-ws", t0)
                 .expect("open workspace");
@@ -5133,7 +5139,7 @@ mod tests {
         // Cold reopen confirms zero-migration compatibility + full references roundtrip.
         {
             let db = WorkbenchDb::open(&db_path).expect("reopen file db");
-            assert_eq!(db.schema_version(), 7);
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             let page = db.load_transcript_tail(&thread_id, 20).expect("load tail");
             assert_eq!(page.items.len(), 3);
 
@@ -5173,5 +5179,517 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v7_migrates_losslessly_to_v8_payload_blobs_composite_pk() {
+        let db_path = temp_db_path("migrate-v7-to-v8-payload-blobs");
+        let t0 = 1_760_000_000_000_i64;
+
+        let legacy_cmd_content = (0..180)
+            .map(|i| format!("旧库日志行 {i:03}: v7-legacy-command-output"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let legacy_diff_content = (0..40)
+            .map(|i| format!("+pub const LEGACY_V7_LINE_{i}: usize = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Seed an authentic Schema v7 database with single-column `item_id TEXT PRIMARY KEY`
+        // and existing rows in `payload_blobs`.
+        {
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1760000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1760000000100);
+                 INSERT INTO schema_migrations VALUES (3, '003_native_session_file', 1760000000200);
+                 INSERT INTO schema_migrations VALUES (4, '004_delegation_state_machine_and_lineage', 1760000000300);
+                 INSERT INTO schema_migrations VALUES (5, '005_delegation_watches', 1760000000400);
+                 INSERT INTO schema_migrations VALUES (6, '006_app_preferences', 1760000000500);
+                 INSERT INTO schema_migrations VALUES (7, '007_paired_peers_and_shared_workspaces', 1760000000600);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, harness TEXT NOT NULL,
+                    native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT,
+                    pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0,
+                    elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    turn_changes_json TEXT NOT NULL DEFAULT '[]', has_unread_changes INTEGER NOT NULL DEFAULT 0,
+                    native_session_file TEXT,
+                    parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                    delegation_request_id TEXT
+                 );
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (
+                    item_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    byte_len INTEGER NOT NULL,
+                    line_count INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX idx_payload_blobs_thread ON payload_blobs (thread_id);
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, references_json TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE delegation_requests (
+                    id TEXT PRIMARY KEY, caller_principal TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                    parent_thread_id TEXT, child_thread_id TEXT, target_host_id TEXT, workspace_id TEXT NOT NULL,
+                    harness TEXT NOT NULL, phase TEXT NOT NULL, native_acceptance_json TEXT, result_cursor_seq INTEGER,
+                    error_message TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (caller_principal, request_id)
+                 );
+                 CREATE TABLE delegation_watches (
+                    id TEXT PRIMARY KEY, delegation_request_id TEXT, target_thread_id TEXT NOT NULL, target_host_id TEXT,
+                    notify_thread_id TEXT NOT NULL, state TEXT NOT NULL, terminal_outcome TEXT, result_cursor_seq INTEGER,
+                    failure_reason TEXT, delivery_acceptance_json TEXT, created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, delivered_at_ms INTEGER
+                 );
+                 CREATE TABLE app_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE paired_peers (host_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, cert_sha256 TEXT NOT NULL UNIQUE, endpoints_json TEXT NOT NULL, relay_url TEXT, paired_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE shared_workspaces (shared_workspace_id TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO projects VALUES ('ws-v7', 'v7-repo', 'D:\\v7-repo', 'V', 1760000000000);
+                 INSERT INTO threads VALUES ('thr-v7-a', 'ws-v7', 'v7原会话', 'codex', 'nat-7a', NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1760000000000, 1760000000000, '[]', 0, NULL, NULL, NULL);
+                 INSERT INTO threads VALUES ('thr-v7-b', 'ws-v7', 'v7分叉会话', 'codex', 'nat-7b', NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1760000000000, 1760000000100, '[]', 0, NULL, NULL, NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_blobs (item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "legacy-tool-1",
+                    "thr-v7-a",
+                    "command_output",
+                    legacy_cmd_content,
+                    legacy_cmd_content.len() as i64,
+                    180_i64,
+                    t0 + 10,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_blobs (item_id, thread_id, kind, content, byte_len, line_count, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "legacy-diff-1",
+                    "thr-v7-a",
+                    "unified_diff",
+                    legacy_diff_content,
+                    legacy_diff_content.len() as i64,
+                    40_i64,
+                    t0 + 20,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Open DB -> auto-upgrades v7 -> v8, preserving all legacy payload_blobs losslessly.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("upgrade v7 to v8");
+            assert_eq!(db.schema_version(), 8);
+            assert_eq!(schema::CURRENT_SCHEMA_VERSION, 8);
+
+            // Inspect SQLite table metadata to confirm composite PRIMARY KEY (thread_id, item_id).
+            let pk_cols: Vec<(String, i64)> = {
+                let mut stmt = db
+                    .conn()
+                    .prepare("PRAGMA table_info(payload_blobs)")
+                    .unwrap();
+                stmt.query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?)))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .filter(|(_, pk)| *pk > 0)
+                    .collect()
+            };
+            assert_eq!(
+                pk_cols,
+                vec![("thread_id".to_string(), 1), ("item_id".to_string(), 2)]
+            );
+
+            // Verify legacy byte-range slicing across multi-byte UTF-8 boundaries.
+            let mut rebuilt = String::new();
+            let mut offset = 0usize;
+            loop {
+                let slice = db
+                    .read_payload_slice(
+                        "thr-v7-a",
+                        "legacy-tool-1",
+                        PayloadSliceRange::Bytes { offset, limit: 97 },
+                    )
+                    .unwrap()
+                    .expect("legacy command blob survived v7->v8 migration");
+                assert_eq!(slice.thread_id, "thr-v7-a");
+                assert_eq!(slice.kind, PayloadBlobKind::CommandOutput);
+                rebuilt.push_str(&slice.content);
+                offset = slice.next_cursor;
+                if !slice.has_more {
+                    break;
+                }
+            }
+            assert_eq!(rebuilt, legacy_cmd_content);
+
+            // Verify legacy line-range slicing.
+            let diff_slice = db
+                .read_payload_slice(
+                    "thr-v7-a",
+                    "legacy-diff-1",
+                    PayloadSliceRange::Lines {
+                        start_line: 5,
+                        line_count: 3,
+                    },
+                )
+                .unwrap()
+                .expect("legacy diff blob survived v7->v8 migration");
+            assert_eq!(diff_slice.total_lines, 40);
+            assert_eq!(
+                diff_slice.content,
+                "+pub const LEGACY_V7_LINE_5: usize = 5;\n+pub const LEGACY_V7_LINE_6: usize = 6;\n+pub const LEGACY_V7_LINE_7: usize = 7;"
+            );
+
+            // Post-migration: another thread can now reuse `legacy-tool-1` without colliding!
+            db.put_payload_blob(
+                "legacy-tool-1",
+                "thr-v7-b",
+                PayloadBlobKind::CommandOutput,
+                "forked-thread-b-independent-payload",
+                t0 + 300,
+            )
+            .expect("insert same item_id on second thread after v8 migration");
+
+            let slice_b = db
+                .read_payload_slice(
+                    "thr-v7-b",
+                    "legacy-tool-1",
+                    PayloadSliceRange::Bytes {
+                        offset: 0,
+                        limit: 1024,
+                    },
+                )
+                .unwrap()
+                .expect("thread b blob exists");
+            assert_eq!(slice_b.content, "forked-thread-b-independent-payload");
+
+            // Original thread A's legacy blob remains completely untouched.
+            let meta_a = db
+                .get_payload_blob_meta("thr-v7-a", "legacy-tool-1")
+                .unwrap()
+                .expect("thread a legacy blob still intact");
+            assert_eq!(meta_a.byte_len, legacy_cmd_content.len());
+        }
+
+        // Cold reopen verifies migration idempotency and durability.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen v8 db");
+            assert_eq!(db.schema_version(), 8);
+            let total_rows: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM payload_blobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(total_rows, 3);
+            let slice_a = db
+                .read_payload_slice(
+                    "thr-v7-a",
+                    "legacy-tool-1",
+                    PayloadSliceRange::Lines {
+                        start_line: 0,
+                        line_count: 1,
+                    },
+                )
+                .unwrap()
+                .expect("thread a blob durable across reopen");
+            assert_eq!(slice_a.content, "旧库日志行 000: v7-legacy-command-output");
+            let slice_b = db
+                .read_payload_slice(
+                    "thr-v7-b",
+                    "legacy-tool-1",
+                    PayloadSliceRange::Bytes {
+                        offset: 0,
+                        limit: 1024,
+                    },
+                )
+                .unwrap()
+                .expect("thread b blob durable across reopen");
+            assert_eq!(slice_b.content, "forked-thread-b-independent-payload");
+        }
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn payload_blobs_composite_pk_isolates_same_item_id_across_threads_and_cascades_delete() {
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let t0 = 1_760_100_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\WorkSpace\fork-iso", t0).unwrap();
+        let thread_a = db
+            .create_thread(&ws.id, "原线程 A", HarnessKind::Codex, None, None, None, t0 + 1)
+            .unwrap();
+        let thread_b = db
+            .create_thread(&ws.id, "分叉线程 B", HarnessKind::Codex, None, None, None, t0 + 2)
+            .unwrap();
+
+        let shared_tool_id = "tool-fork-shared-01";
+        let shared_diff_id = "diff-fork-shared-02";
+
+        // 1. Oversized tool outputs with identical item_id appended/upserted into both threads.
+        let output_a = (0..220)
+            .map(|i| format!("线程A-日志-{i:03}: alpha-secret-payload-content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let output_b = (0..260)
+            .map(|i| format!("线程B-日志-{i:03}: beta-independent-payload-content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(output_a.len() > INLINE_PAYLOAD_PREVIEW_BYTES);
+        assert!(output_b.len() > INLINE_PAYLOAD_PREVIEW_BYTES);
+
+        let make_tool = |output: String| {
+            TranscriptItem::tool_call(ToolCallRecord {
+                id: shared_tool_id.into(),
+                category: ToolCategory::Exec,
+                tool_name: "bash".into(),
+                summary: "run build".into(),
+                status: ToolStatus::Succeeded,
+                line_count: None,
+                duration_ms: Some(42),
+                payload: ToolPayload::Command {
+                    command: "cargo test".into(),
+                    output,
+                    exit_code: Some(0),
+                    cwd: None,
+                },
+                expanded: false,
+            })
+        };
+
+        db.append_transcript_item(&thread_a.id, &make_tool(output_a.clone()), t0 + 10)
+            .unwrap();
+        db.append_transcript_item(&thread_b.id, &make_tool(output_b.clone()), t0 + 20)
+            .unwrap();
+
+        // 2. Direct put_payload_blob with identical item_id on both threads.
+        let diff_a = "diff-a-line0\ndiff-a-line1\ndiff-a-line2";
+        let diff_b = "diff-b-line0\ndiff-b-line1\ndiff-b-line2\ndiff-b-line3\ndiff-b-line4";
+        db.put_payload_blob(
+            shared_diff_id,
+            &thread_a.id,
+            PayloadBlobKind::UnifiedDiff,
+            diff_a,
+            t0 + 30,
+        )
+        .unwrap();
+        db.put_payload_blob(
+            shared_diff_id,
+            &thread_b.id,
+            PayloadBlobKind::UnifiedDiff,
+            diff_b,
+            t0 + 40,
+        )
+        .unwrap();
+
+        // 3. Verify metadata, transcript tail page, byte slicing, and line slicing are strictly isolated.
+        let meta_a = db
+            .get_payload_blob_meta(&thread_a.id, shared_tool_id)
+            .unwrap()
+            .expect("thread_a tool blob meta");
+        let meta_b = db
+            .get_payload_blob_meta(&thread_b.id, shared_tool_id)
+            .unwrap()
+            .expect("thread_b tool blob meta");
+        assert_eq!(meta_a.thread_id, thread_a.id);
+        assert_eq!(meta_b.thread_id, thread_b.id);
+        assert_eq!(meta_a.byte_len, output_a.len());
+        assert_eq!(meta_b.byte_len, output_b.len());
+        assert_eq!(meta_a.line_count, 220);
+        assert_eq!(meta_b.line_count, 260);
+
+        let tail_a = db.load_transcript_tail(&thread_a.id, 10).unwrap();
+        let tail_b = db.load_transcript_tail(&thread_b.id, 10).unwrap();
+        assert_eq!(tail_a.payload_blobs.len(), 1);
+        assert_eq!(tail_a.payload_blobs[0].thread_id, thread_a.id);
+        assert_eq!(tail_a.payload_blobs[0].byte_len, output_a.len());
+        assert_eq!(tail_b.payload_blobs.len(), 1);
+        assert_eq!(tail_b.payload_blobs[0].thread_id, thread_b.id);
+        assert_eq!(tail_b.payload_blobs[0].byte_len, output_b.len());
+
+        let slice_a_bytes = db
+            .read_payload_slice(
+                &thread_a.id,
+                shared_tool_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 64 * 1024,
+                },
+            )
+            .unwrap()
+            .expect("thread_a tool slice");
+        let slice_b_bytes = db
+            .read_payload_slice(
+                &thread_b.id,
+                shared_tool_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 64 * 1024,
+                },
+            )
+            .unwrap()
+            .expect("thread_b tool slice");
+        assert_eq!(slice_a_bytes.content, output_a);
+        assert_eq!(slice_b_bytes.content, output_b);
+
+        let slice_a_lines = db
+            .read_payload_slice(
+                &thread_a.id,
+                shared_diff_id,
+                PayloadSliceRange::Lines {
+                    start_line: 1,
+                    line_count: 2,
+                },
+            )
+            .unwrap()
+            .expect("thread_a diff lines");
+        let slice_b_lines = db
+            .read_payload_slice(
+                &thread_b.id,
+                shared_diff_id,
+                PayloadSliceRange::Lines {
+                    start_line: 1,
+                    line_count: 3,
+                },
+            )
+            .unwrap()
+            .expect("thread_b diff lines");
+        assert_eq!(slice_a_lines.content, "diff-a-line1\ndiff-a-line2");
+        assert_eq!(slice_b_lines.content, "diff-b-line1\ndiff-b-line2\ndiff-b-line3");
+
+        // 4. Upserting thread_b's tool item and overwriting thread_b's diff blob must never clobber thread_a.
+        let output_b_v2 = format!("{output_b}\n线程B-追加最终行");
+        db.upsert_transcript_item(&thread_b.id, &make_tool(output_b_v2.clone()), t0 + 50)
+            .unwrap();
+        db.put_payload_blob(
+            shared_diff_id,
+            &thread_b.id,
+            PayloadBlobKind::UnifiedDiff,
+            "diff-b-updated",
+            t0 + 60,
+        )
+        .unwrap();
+
+        assert_eq!(
+            db.read_payload_slice(
+                &thread_a.id,
+                shared_tool_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 64 * 1024,
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .content,
+            output_a
+        );
+        assert_eq!(
+            db.read_payload_slice(
+                &thread_b.id,
+                shared_tool_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 64 * 1024,
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .content,
+            output_b_v2
+        );
+        assert_eq!(
+            db.read_payload_slice(
+                &thread_a.id,
+                shared_diff_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 1024,
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .content,
+            diff_a
+        );
+        assert_eq!(
+            db.read_payload_slice(
+                &thread_b.id,
+                shared_diff_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 1024,
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .content,
+            "diff-b-updated"
+        );
+
+        // 5. Deleting thread_b cascades ONLY thread_b's payload_blobs, keeping thread_a intact.
+        db.conn_mut()
+            .execute("DELETE FROM threads WHERE id = ?1", params![thread_b.id])
+            .unwrap();
+
+        assert!(
+            db.read_payload_slice(
+                &thread_b.id,
+                shared_tool_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 1024,
+                },
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.read_payload_slice(
+                &thread_b.id,
+                shared_diff_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 1024,
+                },
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            db.read_payload_slice(
+                &thread_a.id,
+                shared_tool_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 64 * 1024,
+                },
+            )
+            .unwrap()
+            .expect("thread_a tool blob must survive deleting thread_b")
+            .content,
+            output_a
+        );
+        assert_eq!(
+            db.read_payload_slice(
+                &thread_a.id,
+                shared_diff_id,
+                PayloadSliceRange::Bytes {
+                    offset: 0,
+                    limit: 1024,
+                },
+            )
+            .unwrap()
+            .expect("thread_a diff blob must survive deleting thread_b")
+            .content,
+            diff_a
+        );
     }
 }

@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -58,13 +58,14 @@ CREATE INDEX IF NOT EXISTS idx_transcript_items_thread_item_id
     ON transcript_items (thread_id, item_id);
 
 CREATE TABLE IF NOT EXISTS payload_blobs (
-    item_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     content TEXT NOT NULL,
     byte_len INTEGER NOT NULL,
     line_count INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS idx_payload_blobs_thread
     ON payload_blobs (thread_id);
@@ -189,6 +190,30 @@ CREATE INDEX IF NOT EXISTS idx_shared_workspaces_enabled
     ON shared_workspaces (enabled, updated_at_ms DESC);
 "#;
 
+const MIGRATION_008_SQL: &str = r#"
+DROP TABLE IF EXISTS payload_blobs_v8;
+CREATE TABLE payload_blobs_v8 (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    line_count INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, item_id)
+);
+INSERT INTO payload_blobs_v8 (
+    thread_id, item_id, kind, content, byte_len, line_count, updated_at_ms
+)
+SELECT
+    thread_id, item_id, kind, content, byte_len, line_count, updated_at_ms
+FROM payload_blobs;
+DROP TABLE payload_blobs;
+ALTER TABLE payload_blobs_v8 RENAME TO payload_blobs;
+CREATE INDEX IF NOT EXISTS idx_payload_blobs_thread
+    ON payload_blobs (thread_id);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -294,6 +319,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 7;
+    }
+
+    if current < 8 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_008_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![8_i64, "008_payload_blobs_composite_pk", now_ms],
+        )?;
+        tx.commit()?;
+        current = 8;
     }
 
     Ok(current)

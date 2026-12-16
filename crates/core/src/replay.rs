@@ -1028,6 +1028,7 @@ mod tests {
                     .clone();
                 let slice = db
                     .read_payload_slice(
+                        tid,
                         &blob_item_id,
                         PayloadSliceRange::Bytes {
                             offset: 0,
