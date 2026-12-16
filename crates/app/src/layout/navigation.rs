@@ -1,18 +1,137 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind,
+    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind,
     REMOTE_FORK_UNSUPPORTED_MESSAGE, SearchJumpTarget, SidebarNavTab, ThreadReference,
     TranscriptSearchHit, WorkbenchStore,
 };
 
-use crate::sidebar::ThreadContextMenuState;
+use crate::composer::slash::ConfirmedSlashCommand;
+use crate::sidebar::{ThreadContextMenuState, WorkspaceContextMenuState};
 
 use super::WorkbenchShell;
 
 const SEARCH_QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
+
+/// Resolves the effective default engine for creating a brand-new thread (`V4-16`).
+///
+/// Priority order:
+/// 1. Explicit selection (e.g. split menu `▾` or empty-state picker)
+/// 2. Current project's remembered default (Settings) or most-recent engine
+/// 3. Application most-recent engine or global default preference
+/// 4. Fallback `HarnessKind::Codex`
+pub fn resolve_new_thread_harness(
+    explicit_harness: Option<HarnessKind>,
+    project_default_harness: Option<HarnessKind>,
+    project_recent_harness: Option<HarnessKind>,
+    app_recent_harness: Option<HarnessKind>,
+    global_default_harness: Option<HarnessKind>,
+) -> HarnessKind {
+    explicit_harness
+        .or(project_default_harness)
+        .or(project_recent_harness)
+        .or(app_recent_harness)
+        .or(global_default_harness)
+        .unwrap_or(HarnessKind::Codex)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashedEmptyDraft {
+    pub payload: DraftPayload,
+    pub confirmed_slash: Option<ConfirmedSlashCommand>,
+}
+
+/// Protects per-workspace empty-state composer drafts across workspace switches (`V4-17`).
+///
+/// `WorkbenchStore` shares a single `None` draft slot across the empty state; this cache tracks
+/// which workspace currently owns that slot and automatically stashes/restores non-empty drafts
+/// whenever the active workspace changes so drafts are never lost and never silently sent to the
+/// wrong project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceEmptyDraftCache {
+    pub owner_workspace_id: Option<String>,
+    pub stashed: BTreeMap<String, StashedEmptyDraft>,
+}
+
+impl WorkspaceEmptyDraftCache {
+    fn has_non_empty_content(
+        payload: &DraftPayload,
+        slash: Option<&ConfirmedSlashCommand>,
+    ) -> bool {
+        !payload.text.is_empty()
+            || !payload.references.is_empty()
+            || !payload.annotations.is_empty()
+            || !payload.images.is_empty()
+            || slash.is_some()
+    }
+
+    pub fn stashed_workspace_ids(&self) -> BTreeSet<String> {
+        self.stashed.keys().cloned().collect()
+    }
+
+    pub fn needs_reconcile(&self, active_workspace_id: &str) -> bool {
+        !active_workspace_id.is_empty()
+            && self.owner_workspace_id.as_deref() != Some(active_workspace_id)
+    }
+
+    /// Stashes the current `None` empty-state draft under its owning workspace and restores any
+    /// stashed empty-state draft belonging to `next_workspace_id`.
+    pub fn switch_empty_workspace(
+        &mut self,
+        store: &mut WorkbenchStore,
+        confirmed_slash_commands: &mut BTreeMap<Option<String>, ConfirmedSlashCommand>,
+        prev_workspace_id: &str,
+        next_workspace_id: &str,
+    ) -> bool {
+        if next_workspace_id.is_empty() {
+            return false;
+        }
+        let current_owner = self
+            .owner_workspace_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| prev_workspace_id.to_string());
+        if self.owner_workspace_id.is_some() && current_owner == next_workspace_id {
+            return false;
+        }
+
+        if !current_owner.is_empty() && current_owner != next_workspace_id {
+            let payload = store.draft_payload_for(None);
+            let slash = confirmed_slash_commands.remove(&None);
+            if Self::has_non_empty_content(&payload, slash.as_ref()) {
+                self.stashed.insert(
+                    current_owner,
+                    StashedEmptyDraft {
+                        payload,
+                        confirmed_slash: slash,
+                    },
+                );
+            } else {
+                self.stashed.remove(&current_owner);
+            }
+            let ver = store.draft_version_for(None);
+            let _ = store.clear_draft_if_version_matches(None, ver);
+        }
+
+        if let Some(mut saved) = self.stashed.remove(next_workspace_id) {
+            let next_ver = store
+                .draft_version_for(None)
+                .max(saved.payload.version)
+                .saturating_add(1);
+            saved.payload.version = next_ver;
+            store.hydrate_draft_from_db(None, Some(saved.payload));
+            if let Some(chip) = saved.confirmed_slash {
+                confirmed_slash_commands.insert(None, chip);
+            }
+        }
+
+        self.owner_workspace_id = Some(next_workspace_id.to_string());
+        true
+    }
+}
 
 impl WorkbenchShell {
     /// Expands or collapses delegated child rows beneath `parent_thread_id` (`M4-07`).
@@ -35,6 +154,8 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.composer_menu = None;
+        self.new_thread_menu_open = false;
+        self.workspace_context_menu = None;
         self.thread_context_menu = Some(ThreadContextMenuState {
             reference,
             x: f32::from(position.x),
@@ -46,6 +167,164 @@ impl WorkbenchShell {
     pub fn dismiss_thread_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.thread_context_menu.take().is_some() {
             cx.notify();
+        }
+    }
+
+    pub fn toggle_new_thread_harness_menu(&mut self, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.new_thread_menu_open = !self.new_thread_menu_open;
+        cx.notify();
+    }
+
+    pub fn dismiss_new_thread_harness_menu(&mut self, cx: &mut Context<Self>) {
+        if self.new_thread_menu_open {
+            self.new_thread_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_needs_you_expanded(&mut self, cx: &mut Context<Self>) {
+        self.needs_you_expanded = !self.needs_you_expanded;
+        cx.notify();
+    }
+
+    pub fn toggle_workspace_collapsed(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        if !self.collapsed_workspaces.remove(&workspace_id) {
+            self.collapsed_workspaces.insert(workspace_id);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_inline_workspace_path_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inline_workspace_path_open = !self.inline_workspace_path_open;
+        if self.inline_workspace_path_open {
+            self.workspace_path_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn open_workspace_context_menu(
+        &mut self,
+        workspace_id: String,
+        workspace_name: String,
+        workspace_path: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.new_thread_menu_open = false;
+        self.workspace_context_menu = Some(WorkspaceContextMenuState {
+            workspace_id,
+            workspace_name,
+            workspace_path,
+            x: f32::from(position.x),
+            y: f32::from(position.y),
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss_workspace_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn open_workspace_in_explorer(&mut self, path: String, cx: &mut Context<Self>) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !std::path::Path::new(trimmed).exists() {
+            self.last_core_error = Some(format!("本地目录不存在：{trimmed}"));
+            cx.notify();
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if let Err(err) = std::process::Command::new("explorer.exe").arg(trimmed).spawn() {
+                self.last_core_error = Some(format!("打开资源管理器失败：{err}"));
+                cx.notify();
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.last_core_error = Some(format!("当前平台不支持 explorer.exe：{trimmed}"));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn resolved_default_harness_for(
+        &self,
+        workspace_id: &str,
+        cx: &gpui::App,
+    ) -> HarnessKind {
+        let project_default = crate::project_default_harness_for(workspace_id, cx);
+        let project_recent = (!workspace_id.is_empty())
+            .then(|| {
+                self.project_recent_harnesses
+                    .get(workspace_id)
+                    .copied()
+                    .or_else(|| {
+                        self.store
+                            .threads
+                            .iter()
+                            .filter(|t| t.workspace_id == workspace_id)
+                            .max_by_key(|t| t.updated_at_ms)
+                            .map(|t| t.harness)
+                    })
+            })
+            .flatten();
+        let app_recent = self.app_recent_harness;
+        let global_default = cx
+            .has_global::<crate::theme::UiPreferencesState>()
+            .then(|| crate::theme::current_ui_preferences(cx).default_harness);
+        resolve_new_thread_harness(
+            None,
+            project_default,
+            project_recent,
+            app_recent,
+            global_default,
+        )
+    }
+
+    pub(super) fn reconcile_empty_draft_workspace_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.active_thread_id.is_none()
+            && self.store.active_remote_thread.is_none()
+            && self
+                .empty_drafts
+                .needs_reconcile(&self.store.active_workspace_id)
+        {
+            let target_ws = self.store.active_workspace_id.clone();
+            if self.empty_drafts.switch_empty_workspace(
+                &mut self.store,
+                &mut self.confirmed_slash_commands,
+                &target_ws,
+                &target_ws,
+            ) {
+                self.pending_composer_draft_sync = true;
+            }
+        }
+        if self.pending_composer_draft_sync {
+            self.pending_composer_draft_sync = false;
+            cx.spawn_in(window, async move |weak, cx| {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.sync_composer_from_store_draft(window, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -169,22 +448,18 @@ impl WorkbenchShell {
         }
     }
 
+    /// Reveals the in-place directory picker / manual path input inside the permanent sidebar
+    /// workspace tree without switching tabs or popping open the Settings window (`V4-17`).
     pub fn open_projects_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vw = f32::from(window.viewport_size().width);
         self.layout.ensure_sidebar_visible(vw);
-        self.store.set_nav_tab(SidebarNavTab::Projects);
-        self.layout.set_sidebar_nav(SidebarNavTab::Projects);
+        self.store.set_nav_tab(SidebarNavTab::Threads);
+        self.layout.set_sidebar_nav(SidebarNavTab::Threads);
+        self.peer_host_groups.local_collapsed = false;
+        self.inline_workspace_path_open = true;
         self.workspace_path_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
-    }
-
-    pub fn set_sidebar_nav(&mut self, nav: SidebarNavTab, cx: &mut Context<Self>) {
-        if self.store.nav_tab != nav {
-            self.store.set_nav_tab(nav);
-            self.layout.set_sidebar_nav(nav);
-            cx.notify();
-        }
     }
 
     pub fn toggle_inbox_filter(&mut self, cx: &mut Context<Self>) {
@@ -220,18 +495,32 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.composer_menu = None;
+        self.new_thread_menu_open = false;
+        self.workspace_context_menu = None;
+        self.thread_context_menu = None;
         self.flush_pending_draft_save();
         if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
         }
-        self.store.start_new_thread(workspace_id.as_deref());
+        let prev_ws_id = self.store.active_workspace_id.clone();
         let target_ws_id = workspace_id
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.store.active_workspace_id);
-        if let Some(harness) = crate::project_default_harness_for(target_ws_id, cx) {
-            self.store.set_new_thread_harness(harness);
+            .filter(|s| !s.is_empty() && self.store.workspace_by_id(s).is_some())
+            .unwrap_or(&self.store.active_workspace_id)
+            .to_string();
+        if self.empty_drafts.switch_empty_workspace(
+            &mut self.store,
+            &mut self.confirmed_slash_commands,
+            &prev_ws_id,
+            &target_ws_id,
+        ) && self.core_handle.is_some()
+        {
+            let payload = self.store.draft_payload_for(None);
+            self.dispatch_core_command(UiCommand::SaveDraft { payload });
         }
+        let harness = self.resolved_default_harness_for(&target_ws_id, cx);
+        self.store
+            .start_new_thread_with_harness(workspace_id.as_deref(), harness);
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
@@ -253,9 +542,33 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.composer_menu = None;
+        self.new_thread_menu_open = false;
+        self.workspace_context_menu = None;
+        self.thread_context_menu = None;
         self.flush_pending_draft_save();
         if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        let prev_ws_id = self.store.active_workspace_id.clone();
+        let target_ws_id = workspace_id
+            .as_deref()
+            .filter(|s| !s.is_empty() && self.store.workspace_by_id(s).is_some())
+            .unwrap_or(&self.store.active_workspace_id)
+            .to_string();
+        if self.empty_drafts.switch_empty_workspace(
+            &mut self.store,
+            &mut self.confirmed_slash_commands,
+            &prev_ws_id,
+            &target_ws_id,
+        ) && self.core_handle.is_some()
+        {
+            let payload = self.store.draft_payload_for(None);
+            self.dispatch_core_command(UiCommand::SaveDraft { payload });
+        }
+        self.app_recent_harness = Some(harness);
+        if !target_ws_id.is_empty() {
+            self.project_recent_harnesses
+                .insert(target_ws_id, harness);
         }
         self.store
             .start_new_thread_with_harness(workspace_id.as_deref(), harness);
@@ -387,15 +700,48 @@ impl WorkbenchShell {
         }
     }
 
+    pub fn select_workspace_with_window(
+        &mut self,
+        workspace_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_workspace(workspace_id, cx);
+        if self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none() {
+            self.pending_composer_draft_sync = false;
+            self.sync_composer_from_store_draft(window, cx);
+        }
+    }
+
     pub fn select_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        self.new_thread_menu_open = false;
+        self.workspace_context_menu = None;
+        let prev_ws_id = self.store.active_workspace_id.clone();
         let workspace_path = self
             .store
             .workspace_by_id(&workspace_id)
             .map(|w| w.path.clone());
+        let is_empty_state =
+            self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none();
+        if is_empty_state {
+            self.flush_pending_draft_save();
+        }
         if self.store.select_workspace(&workspace_id) {
-            if self.store.active_thread_id.is_none()
-                && let Some(harness) = crate::project_default_harness_for(&workspace_id, cx)
-            {
+            let draft_swapped = self.empty_drafts.switch_empty_workspace(
+                &mut self.store,
+                &mut self.confirmed_slash_commands,
+                &prev_ws_id,
+                &workspace_id,
+            );
+            if is_empty_state {
+                if draft_swapped {
+                    if self.core_handle.is_some() {
+                        let payload = self.store.draft_payload_for(None);
+                        self.dispatch_core_command(UiCommand::SaveDraft { payload });
+                    }
+                    self.pending_composer_draft_sync = true;
+                }
+                let harness = self.resolved_default_harness_for(&workspace_id, cx);
                 self.store.set_new_thread_harness(harness);
             }
             self.sync_right_files_workspace_state(cx);
@@ -447,17 +793,38 @@ impl WorkbenchShell {
         if raw.trim().is_empty() {
             return;
         }
+        let is_empty_state =
+            self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none();
+        if is_empty_state {
+            self.flush_pending_draft_save();
+        }
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::OpenWorkspace { path: raw });
             self.workspace_path_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
+            self.inline_workspace_path_open = false;
             cx.notify();
             return;
         }
-        if self.store.open_local_workspace(&raw).is_some() {
+        let prev_ws_id = self.store.active_workspace_id.clone();
+        if let Some(new_ws_id) = self.store.open_local_workspace(&raw) {
+            if self.empty_drafts.switch_empty_workspace(
+                &mut self.store,
+                &mut self.confirmed_slash_commands,
+                &prev_ws_id,
+                &new_ws_id,
+            ) && is_empty_state
+            {
+                self.sync_composer_from_store_draft(window, cx);
+            }
+            if is_empty_state {
+                let harness = self.resolved_default_harness_for(&new_ws_id, cx);
+                self.store.set_new_thread_harness(harness);
+            }
             self.sync_right_files_workspace_state(cx);
             self.workspace_path_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
+            self.inline_workspace_path_open = false;
             cx.notify();
         }
     }

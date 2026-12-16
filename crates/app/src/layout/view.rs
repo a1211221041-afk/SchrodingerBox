@@ -14,7 +14,8 @@ use crate::composer::{ComposerAgyModeState, DraggedThreadRef};
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
 use crate::sidebar::{
-    SidebarRenderProps, SidebarRowPressTarget, render_sidebar, render_thread_context_menu,
+    SidebarRenderProps, SidebarRowPressTarget, render_new_thread_harness_menu, render_sidebar,
+    render_thread_context_menu, render_workspace_context_menu,
 };
 use crate::theme::{GpuiTheme, toggle_theme_mode};
 use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
@@ -227,6 +228,33 @@ impl WorkbenchShell {
             return;
         }
 
+        if mods.control && !mods.alt && !mods.shift && event.keystroke.key.eq_ignore_ascii_case("n")
+        {
+            cx.stop_propagation();
+            self.start_new_thread(None, window, cx);
+            return;
+        }
+
+        if mods.control && !mods.alt && mods.shift && event.keystroke.key.eq_ignore_ascii_case("n")
+        {
+            cx.stop_propagation();
+            let vw = f32::from(window.viewport_size().width);
+            self.layout.ensure_sidebar_visible(vw);
+            self.new_thread_menu_open = true;
+            self.composer_menu = None;
+            self.thread_context_menu = None;
+            self.workspace_context_menu = None;
+            cx.notify();
+            return;
+        }
+
+        if mods.control && !mods.alt && !mods.shift && event.keystroke.key.eq_ignore_ascii_case("o")
+        {
+            cx.stop_propagation();
+            self.prompt_open_local_workspace(window, cx);
+            return;
+        }
+
         if mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
             let vw = f32::from(window.viewport_size().width);
             self.layout.ensure_sidebar_visible(vw);
@@ -265,6 +293,15 @@ impl WorkbenchShell {
                 return;
             }
             if self.annotation_popover.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.new_thread_menu_open {
+                self.new_thread_menu_open = false;
+                cx.notify();
+                return;
+            }
+            if self.workspace_context_menu.take().is_some() {
                 cx.notify();
                 return;
             }
@@ -398,6 +435,7 @@ impl Render for WorkbenchShell {
         let vw = f32::from(viewport.width);
         let vh = f32::from(viewport.height);
 
+        self.reconcile_empty_draft_workspace_change(window, cx);
         let is_empty_state = self.store.active_display_thread().is_none();
         self.layout.set_empty_state(is_empty_state);
         self.layout.sync_viewport_width(vw);
@@ -588,9 +626,16 @@ impl Render for WorkbenchShell {
         let slash_template_thinking = self.slash_template_thinking;
 
         // Borrow store & shell caches directly without per-frame cloning (`V4-01`).
+        let default_new_thread_harness =
+            self.resolved_default_harness_for(&self.store.active_workspace_id, cx);
+        let new_thread_menu_open = self.new_thread_menu_open;
+        let needs_you_expanded = self.needs_you_expanded;
+        let inline_workspace_path_open = self.inline_workspace_path_open;
+        let stashed_empty_draft_workspaces = self.empty_drafts.stashed_workspace_ids();
         let store = &self.store;
         let draft_image_thumbnails = &self.draft_thumb_cache;
         let collapsed_diff_files = &self.collapsed_diff_files;
+        let collapsed_workspaces = &self.collapsed_workspaces;
         let collapsed_parent_threads = &self.collapsed_parent_threads;
         let peer_host_groups = &self.peer_host_groups;
         let search_input = &self.search_input;
@@ -599,6 +644,7 @@ impl Render for WorkbenchShell {
         let annotation_input = &self.annotation_input;
         let annotation_popover = self.annotation_popover.as_ref();
         let thread_context_menu = self.thread_context_menu.as_ref();
+        let workspace_context_menu = self.workspace_context_menu.as_ref();
         let slash_template_editing_original_name =
             self.slash_template_editing_original_name.as_deref();
         let slash_template_name_input = &self.slash_template_name_input;
@@ -650,6 +696,12 @@ impl Render for WorkbenchShell {
                         width: metrics.sidebar_width,
                         chrome_mode,
                         store,
+                        default_new_thread_harness,
+                        new_thread_menu_open,
+                        needs_you_expanded,
+                        inline_workspace_path_open,
+                        collapsed_workspaces,
+                        stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
                         collapsed_parent_threads,
                         peer_host_groups,
                         search_input,
@@ -784,6 +836,12 @@ impl Render for WorkbenchShell {
                                 width: metrics.sidebar_width,
                                 chrome_mode,
                                 store,
+                                default_new_thread_harness,
+                                new_thread_menu_open,
+                                needs_you_expanded,
+                                inline_workspace_path_open,
+                                collapsed_workspaces,
+                                stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
                                 collapsed_parent_threads,
                                 peer_host_groups,
                                 search_input,
@@ -828,6 +886,25 @@ impl Render for WorkbenchShell {
             // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
             .when_some(thread_context_menu, |root, menu| {
                 root.child(render_thread_context_menu(&theme, menu, vw, vh, cx))
+            })
+            // Root-level floating sidebar workspace context menu (`V4-17`)
+            .when_some(workspace_context_menu, |root, menu| {
+                root.child(render_workspace_context_menu(&theme, menu, vw, vh, cx))
+            })
+            // Root-level floating split new-thread engine menu (`V4-16`)
+            .when(new_thread_menu_open && metrics.sidebar_visible, |root| {
+                let menu_x = metrics.outer_gap + 10.0;
+                let menu_y = metrics.outer_gap + THREAD_HEADER_HEIGHT + 36.0;
+                let menu_w = (metrics.sidebar_width - 20.0).max(180.0);
+                root.child(render_new_thread_harness_menu(
+                    &theme,
+                    menu_x,
+                    menu_y,
+                    menu_w,
+                    default_new_thread_harness,
+                    store.active_remote_thread.is_some(),
+                    cx,
+                ))
             })
             // Floating "添加批注" capsule near active finalized-message selection (`V3-11`)
             .when_some(floating_annotation_selection, |root, sel| {
