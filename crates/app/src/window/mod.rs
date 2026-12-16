@@ -17,10 +17,25 @@ use crate::theme::GpuiTheme;
 
 pub use tray::{TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController};
 
+/// Product display brand name.
+pub const APP_DISPLAY_NAME: &str = "许愿机";
+
+/// Formats the main or secondary window title (e.g. `外观与动效 — 许愿机`).
+#[allow(dead_code)]
+pub fn format_window_title(section: &str) -> String {
+    let trimmed = section.trim();
+    if trimmed.is_empty() {
+        APP_DISPLAY_NAME.to_string()
+    } else {
+        format!("{trimmed} — {APP_DISPLAY_NAME}")
+    }
+}
+
 /// Startup configuration parsed from CLI arguments and environment variables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchConfig {
     pub theme: ThemeMode,
+    pub theme_explicit: bool,
     pub width: f32,
     pub height: f32,
     pub chrome_mode: WindowChromeMode,
@@ -36,6 +51,7 @@ impl Default for LaunchConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            theme_explicit: false,
             width: 1440.0,
             height: 860.0,
             chrome_mode: WindowChromeMode::Custom,
@@ -71,6 +87,7 @@ impl LaunchConfig {
                     if let Some(val) = args.get(i + 1) {
                         if let Some(mode) = ThemeMode::from_cli_str(val) {
                             cfg.theme = mode;
+                            cfg.theme_explicit = true;
                         }
                         i += 1;
                     }
@@ -153,7 +170,7 @@ pub fn build_window_options(config: &LaunchConfig, cx: &App) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(640.), px(480.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("Harness Workbench".into()),
+            title: Some(APP_DISPLAY_NAME.into()),
             appears_transparent,
             traffic_light_position: None,
         }),
@@ -308,5 +325,53 @@ mod tests {
         let bg_cfg = LaunchConfig::parse_args(&bg_args, false);
         assert_eq!(bg_cfg.lifecycle_mode, LifecycleMode::BackgroundHost);
         assert!(bg_cfg.lifecycle_mode_explicit);
+    }
+
+    #[test]
+    fn window_title_formatter_uses_wishing_machine_brand() {
+        assert_eq!(format_window_title(""), "许愿机");
+        assert_eq!(format_window_title("   "), "许愿机");
+        assert_eq!(format_window_title("外观与动效"), "外观与动效 — 许愿机");
+    }
+
+    #[test]
+    fn wishing_machine_ico_contains_all_six_required_dimensions() {
+        const ICO: &[u8] = include_bytes!("../../assets/wishing-machine.ico");
+        assert!(ICO.len() >= 6);
+        assert_eq!(u16::from_le_bytes([ICO[0], ICO[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ICO[2], ICO[3]]), 1);
+        let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
+        assert_eq!(count, 6, ".ico must pack 6 frames (16/20/24/32/48/256)");
+        assert!(ICO.len() >= 6 + count * 16);
+
+        let mut dims = Vec::with_capacity(count);
+        for idx in 0..count {
+            let base = 6 + idx * 16;
+            let w = match ICO[base] {
+                0 => 256u16,
+                n => u16::from(n),
+            };
+            let h = match ICO[base + 1] {
+                0 => 256u16,
+                n => u16::from(n),
+            };
+            assert_eq!(w, h, "icon frame #{idx} must be square");
+            let bytes_in_res = u32::from_le_bytes([
+                ICO[base + 8],
+                ICO[base + 9],
+                ICO[base + 10],
+                ICO[base + 11],
+            ]) as usize;
+            let offset = u32::from_le_bytes([
+                ICO[base + 12],
+                ICO[base + 13],
+                ICO[base + 14],
+                ICO[base + 15],
+            ]) as usize;
+            assert!(bytes_in_res > 0);
+            assert!(offset + bytes_in_res <= ICO.len());
+            dims.push(w);
+        }
+        assert_eq!(dims, vec![16, 20, 24, 32, 48, 256]);
     }
 }

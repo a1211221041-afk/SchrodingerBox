@@ -1,14 +1,19 @@
-//! GPUI visual tokens derived from `workbench_core::theme` (Oryn v0.2.7 D-draft).
+//! GPUI visual tokens derived from `workbench_core::theme` (`shadcn/ui` Zinc Dark & Light).
+
+use std::path::{Path, PathBuf};
 
 use gpui::{
     App, BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global,
     HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, Styled as _, point, px, rems, rgb,
 };
-use gpui_component::text::TextViewStyle;
+use gpui_component::highlighter::HighlightTheme;
+use gpui_component::text::{TextViewMotion, TextViewStyle};
 use workbench_core::theme::{
     ColorPalette, MONO_FONT_STACK, RadiusScale, ThemeMode, ToolCategory, TypographyScale,
     UI_FONT_STACK,
 };
+
+pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
 
 /// Resolved font family names and fallback stacks queried from DirectWrite at startup.
 #[derive(Debug, Clone)]
@@ -86,6 +91,10 @@ pub struct GpuiTheme {
     pub ink: Hsla,
     pub ink_fg: Hsla,
 
+    /// Low-contrast neutral accent surface (inline code / hover rows — never electric cyan).
+    pub accent: Hsla,
+    pub accent_fg: Hsla,
+
     pub brand: Hsla,
     pub brand_fg: Hsla,
     pub accent_soft: Hsla,
@@ -96,6 +105,28 @@ pub struct GpuiTheme {
     pub caution: Hsla,
     pub caution_ink: Hsla,
     pub bad: Hsla,
+    #[allow(dead_code)]
+    pub bad_ink: Hsla,
+
+    pub signal_running: Hsla,
+    #[allow(dead_code)]
+    pub signal_running_ink: Hsla,
+    #[allow(dead_code)]
+    pub signal_pending: Hsla,
+    #[allow(dead_code)]
+    pub signal_pending_ink: Hsla,
+    #[allow(dead_code)]
+    pub signal_error: Hsla,
+    #[allow(dead_code)]
+    pub signal_error_ink: Hsla,
+    #[allow(dead_code)]
+    pub signal_success: Hsla,
+    #[allow(dead_code)]
+    pub signal_success_ink: Hsla,
+    #[allow(dead_code)]
+    pub signal_idle: Hsla,
+    #[allow(dead_code)]
+    pub signal_idle_ink: Hsla,
 
     pub r_xs: Pixels,
     pub r_sm: Pixels,
@@ -188,6 +219,8 @@ impl GpuiTheme {
             text_ghost: Hsla::from(rgb(p.text_ghost)),
             ink: Hsla::from(rgb(p.ink)),
             ink_fg: Hsla::from(rgb(p.ink_fg)),
+            accent: Hsla::from(rgb(p.accent)),
+            accent_fg: Hsla::from(rgb(p.accent_fg)),
             brand: Hsla::from(rgb(p.brand)),
             brand_fg: Hsla::from(rgb(p.brand_fg)),
             accent_soft: Hsla::from(rgb(p.accent_soft)),
@@ -197,6 +230,17 @@ impl GpuiTheme {
             caution: Hsla::from(rgb(p.caution)),
             caution_ink: Hsla::from(rgb(p.caution_ink)),
             bad: Hsla::from(rgb(p.bad)),
+            bad_ink: Hsla::from(rgb(p.bad_ink)),
+            signal_running: Hsla::from(rgb(p.signal_running)),
+            signal_running_ink: Hsla::from(rgb(p.signal_running_ink)),
+            signal_pending: Hsla::from(rgb(p.signal_pending)),
+            signal_pending_ink: Hsla::from(rgb(p.signal_pending_ink)),
+            signal_error: Hsla::from(rgb(p.signal_error)),
+            signal_error_ink: Hsla::from(rgb(p.signal_error_ink)),
+            signal_success: Hsla::from(rgb(p.signal_success)),
+            signal_success_ink: Hsla::from(rgb(p.signal_success_ink)),
+            signal_idle: Hsla::from(rgb(p.signal_idle)),
+            signal_idle_ink: Hsla::from(rgb(p.signal_idle_ink)),
             r_xs: px(r.xs),
             r_sm: px(r.sm),
             r_md: px(r.md),
@@ -302,7 +346,13 @@ impl GpuiTheme {
         }
     }
 
-    /// Builds a consistent Oryn-themed [`TextViewStyle`] for transcript Markdown messages.
+    /// Returns the zero-motion policy for `TextView` (word-by-word stream fade explicitly disabled).
+    #[allow(dead_code)]
+    pub fn text_view_motion(&self) -> TextViewMotion {
+        TextViewMotion::default()
+    }
+
+    /// Builds a consistent Zinc-themed [`TextViewStyle`] for transcript Markdown messages.
     pub fn markdown_text_view_style(&self) -> TextViewStyle {
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
@@ -323,19 +373,19 @@ impl GpuiTheme {
             .code_block(code_block)
             .table(table)
             .inline_code(HighlightStyle {
-                color: Some(self.accent_ink),
-                background_color: Some(self.inset),
+                color: Some(self.accent_fg),
+                background_color: Some(self.accent),
                 ..Default::default()
             });
         style.highlight_theme = match self.mode {
-            ThemeMode::Dark => gpui_component::highlighter::HighlightTheme::default_dark(),
-            ThemeMode::Light => gpui_component::highlighter::HighlightTheme::default_light(),
+            ThemeMode::Dark => HighlightTheme::default_dark(),
+            ThemeMode::Light => HighlightTheme::default_light(),
         };
         style.is_dark = self.mode == ThemeMode::Dark;
         style
     }
 
-    /// Builds a compact Oryn-themed [`TextViewStyle`] for read-only right-panel code previews
+    /// Builds a compact Zinc-themed [`TextViewStyle`] for read-only right-panel code previews
     /// highlighted by `gpui-component`'s lightweight `syntect` backend (`V3-17`).
     pub fn code_preview_text_view_style(&self) -> TextViewStyle {
         let mut code_block = StyleRefinement::default()
@@ -349,59 +399,243 @@ impl GpuiTheme {
 
         let mut style = TextViewStyle::default()
             .paragraph_gap(rems(0.25))
-            .code_block(code_block);
+            .code_block(code_block)
+            .inline_code(HighlightStyle {
+                color: Some(self.accent_fg),
+                background_color: Some(self.accent),
+                ..Default::default()
+            });
         style.highlight_theme = match self.mode {
-            ThemeMode::Dark => gpui_component::highlighter::HighlightTheme::default_dark(),
-            ThemeMode::Light => gpui_component::highlighter::HighlightTheme::default_light(),
+            ThemeMode::Dark => HighlightTheme::default_dark(),
+            ThemeMode::Light => HighlightTheme::default_light(),
         };
         style.is_dark = self.mode == ThemeMode::Dark;
         style
     }
 }
 
-/// Synchronizes the global `GpuiTheme` and `gpui_component::Theme` polarity.
+/// Shared global theme preference state (`App` global) so the main window, secondary windows,
+/// and system-tray window reconstruction always read and persist one authoritative [`ThemeMode`].
+#[derive(Debug, Clone)]
+pub struct ThemePreferenceState {
+    pub mode: ThemeMode,
+    pub persistence_path: Option<PathBuf>,
+    last_persisted: Option<ThemeMode>,
+}
+
+impl Global for ThemePreferenceState {}
+
+/// Resolves the theme preference file path adjacent to the active SQLite database path.
+pub fn theme_preference_path_for_db(db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(THEME_PREFERENCE_FILE),
+        _ => PathBuf::from(THEME_PREFERENCE_FILE),
+    }
+}
+
+/// Reads the persisted [`ThemeMode`] from disk, returning `None` when missing or unreadable.
+pub fn load_persisted_theme_mode(path: Option<&Path>) -> Option<ThemeMode> {
+    let path = path?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    ThemeMode::from_cli_str(&raw)
+}
+
+/// Persists `mode` synchronously to `path` via write-and-rename (creating parent dirs if needed).
+pub fn persist_theme_mode_to_path(path: &Path, mode: ThemeMode) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = match mode {
+        ThemeMode::Dark => "dark\n",
+        ThemeMode::Light => "light\n",
+    };
+    let tmp_path = path.with_extension("tmp");
+    if std::fs::write(&tmp_path, payload).is_ok()
+        && std::fs::rename(&tmp_path, path).is_ok()
+    {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    std::fs::write(path, payload)
+}
+
+/// Initializes the global [`ThemePreferenceState`] at startup without rewriting an unchanged file.
+pub fn init_theme_preference(
+    initial_mode: ThemeMode,
+    persistence_path: Option<PathBuf>,
+    cx: &mut App,
+) {
+    let loaded = load_persisted_theme_mode(persistence_path.as_deref());
+    cx.set_global(ThemePreferenceState {
+        mode: initial_mode,
+        persistence_path,
+        last_persisted: loaded.or(Some(initial_mode)),
+    });
+}
+
+/// Returns the authoritative global [`ThemeMode`] shared across all open and reopened windows.
+pub fn current_theme_mode(cx: &App) -> ThemeMode {
+    cx.try_global::<ThemePreferenceState>()
+        .map(|s| s.mode)
+        .or_else(|| cx.try_global::<GpuiTheme>().map(|t| t.mode))
+        .unwrap_or(ThemeMode::Dark)
+}
+
+/// Updates the shared theme preference, persists it synchronously, and refreshes all windows.
+#[allow(dead_code)]
+pub fn set_theme_mode(mode: ThemeMode, cx: &mut App) {
+    apply_theme_mode(mode, cx);
+}
+
+/// Toggles the shared theme preference, persists it synchronously, and returns the new mode.
+#[allow(dead_code)]
+pub fn toggle_theme_mode(cx: &mut App) -> ThemeMode {
+    let next = current_theme_mode(cx).toggle();
+    set_theme_mode(next, cx);
+    next
+}
+
+fn sync_shared_theme_preference(mode: ThemeMode, cx: &mut App) {
+    if !cx.has_global::<ThemePreferenceState>() {
+        cx.set_global(ThemePreferenceState {
+            mode,
+            persistence_path: None,
+            last_persisted: None,
+        });
+        return;
+    }
+    let write_target = {
+        let state = cx.global_mut::<ThemePreferenceState>();
+        state.mode = mode;
+        if state.last_persisted != Some(mode) {
+            state.persistence_path.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(path) = write_target
+        && persist_theme_mode_to_path(&path, mode).is_ok()
+    {
+        cx.global_mut::<ThemePreferenceState>().last_persisted = Some(mode);
+    }
+}
+
+/// Synchronizes `GpuiTheme`, `ThemePreferenceState`, `gpui_component::Theme` (`colors` + `tokens`),
+/// `gpui_base::Theme` (`Input/Textarea`, scrollbar, popover, resize handles), and v3 `TextView` defaults.
 pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
+    sync_shared_theme_preference(mode, cx);
+
     let fonts = cx
         .try_global::<GpuiTheme>()
         .map(|t| t.fonts.clone())
         .unwrap_or_else(|| FontConfig::detect(cx));
     let gpui_theme = GpuiTheme::new(mode, fonts);
-    let fg = gpui_theme.text;
-    let muted_fg = gpui_theme.text_faint;
-    let muted_bg = gpui_theme.inset;
-    let border = gpui_theme.line;
-    let accent = gpui_theme.accent_soft;
-    let link = gpui_theme.accent_ink;
-    let brand = gpui_theme.brand;
     let selection = match mode {
         ThemeMode::Light => gpui_theme.brand.opacity(0.22),
         ThemeMode::Dark => gpui_theme.brand.opacity(0.32),
     };
-    let ui_font_family = gpui_theme.fonts.ui_font.family.clone();
-    let mono_font_family = gpui_theme.fonts.mono_font.family.clone();
-    let mono_font_size = px(gpui_theme.typo.code_size);
+    let overlay = Hsla::from(rgb(0x000000)).opacity(match mode {
+        ThemeMode::Light => 0.12,
+        ThemeMode::Dark => 0.45,
+    });
+    let highlight_theme = match mode {
+        ThemeMode::Dark => HighlightTheme::default_dark(),
+        ThemeMode::Light => HighlightTheme::default_light(),
+    };
+    let synced_theme = gpui_theme.clone();
     cx.set_global(gpui_theme);
 
     let component_mode = match mode {
         ThemeMode::Dark => gpui_component::ThemeMode::Dark,
         ThemeMode::Light => gpui_component::ThemeMode::Light,
     };
+    // Strictly order `Theme::change` -> `Theme::update` so `tokens`, `gpui_base::Theme`,
+    // `TextViewDefaults`, and all open windows stay synchronized without drift.
     gpui_component::Theme::change(component_mode, None, cx);
+    gpui_component::Theme::update(cx, |comp| {
+        comp.colors.background = synced_theme.bg;
+        comp.colors.foreground = synced_theme.text;
+        comp.colors.popover = synced_theme.floating;
+        comp.colors.popover_foreground = synced_theme.text;
+        comp.colors.overlay = overlay;
+        comp.colors.border = synced_theme.line;
+        comp.colors.input = synced_theme.line;
+        comp.colors.muted = synced_theme.inset;
+        comp.colors.muted_foreground = synced_theme.text_faint;
+        comp.colors.accent = synced_theme.accent;
+        comp.colors.accent_foreground = synced_theme.accent_fg;
 
-    let comp = gpui_component::Theme::global_mut(cx);
-    comp.colors.foreground = fg;
-    comp.colors.muted_foreground = muted_fg;
-    comp.colors.muted = muted_bg;
-    comp.colors.border = border;
-    comp.colors.accent = accent;
-    comp.colors.link = link;
-    comp.colors.link_hover = brand;
-    comp.colors.caret = brand;
-    comp.colors.ring = brand;
-    comp.colors.selection = selection;
-    comp.font_family = ui_font_family;
-    comp.mono_font_family = mono_font_family;
-    comp.mono_font_size = mono_font_size;
+        comp.colors.primary = synced_theme.ink;
+        comp.colors.primary_foreground = synced_theme.ink_fg;
+        comp.colors.primary_hover = synced_theme.ink.opacity(0.90);
+        comp.colors.primary_active = synced_theme.ink.opacity(0.82);
+
+        comp.colors.secondary = synced_theme.hover;
+        comp.colors.secondary_foreground = synced_theme.text;
+        comp.colors.secondary_hover = synced_theme.active;
+        comp.colors.secondary_active = synced_theme.active;
+
+        comp.colors.link = synced_theme.accent_ink;
+        comp.colors.link_hover = synced_theme.brand;
+        comp.colors.link_active = synced_theme.accent_ink;
+        comp.colors.caret = synced_theme.brand;
+        comp.colors.ring = synced_theme.brand;
+        comp.colors.selection = selection;
+        comp.colors.drag_border = synced_theme.brand;
+        comp.colors.drop_target = synced_theme.brand.opacity(0.18);
+
+        comp.colors.list = synced_theme.panel;
+        comp.colors.list_hover = synced_theme.hover;
+        comp.colors.list_active = synced_theme.active;
+        comp.colors.list_active_border = synced_theme.line_strong;
+        comp.colors.list_even = synced_theme.raised;
+        comp.colors.list_head = synced_theme.inset;
+        comp.colors.list_highlight_foreground = synced_theme.accent_ink;
+
+        comp.colors.table = synced_theme.panel;
+        comp.colors.table_head = synced_theme.inset;
+        comp.colors.table_head_foreground = synced_theme.text_muted;
+        comp.colors.table_hover = synced_theme.hover;
+        comp.colors.table_even = synced_theme.raised;
+        comp.colors.table_active = synced_theme.active;
+        comp.colors.table_active_border = synced_theme.line_strong;
+        comp.colors.table_row_border = synced_theme.line;
+
+        comp.colors.tab = gpui::Hsla::transparent_black();
+        comp.colors.tab_active = synced_theme.panel;
+        comp.colors.tab_active_foreground = synced_theme.text;
+        comp.colors.tab_bar = synced_theme.inset;
+        comp.colors.tab_bar_segmented = synced_theme.inset;
+        comp.colors.tab_foreground = synced_theme.text_muted;
+
+        comp.colors.title_bar = synced_theme.bg;
+        comp.colors.title_bar_border = synced_theme.line;
+        comp.colors.status_bar = synced_theme.bg;
+        comp.colors.status_bar_border = synced_theme.line;
+        comp.colors.window_border = synced_theme.line;
+
+        comp.colors.scrollbar = gpui::Hsla::transparent_black();
+        comp.colors.scrollbar_thumb = synced_theme.text_ghost.opacity(0.55);
+        comp.colors.scrollbar_thumb_hover = synced_theme.text_faint.opacity(0.75);
+
+        comp.colors.danger = synced_theme.bad;
+        comp.colors.danger_foreground = synced_theme.ink_fg;
+        comp.colors.success = synced_theme.good;
+        comp.colors.success_foreground = synced_theme.ink_fg;
+        comp.colors.warning = synced_theme.caution;
+        comp.colors.warning_foreground = synced_theme.ink_fg;
+        comp.colors.info = synced_theme.signal_running;
+        comp.colors.info_foreground = synced_theme.brand_fg;
+
+        comp.font_family = synced_theme.fonts.ui_font.family.clone();
+        comp.mono_font_family = synced_theme.fonts.mono_font.family.clone();
+        comp.mono_font_size = px(synced_theme.typo.code_size);
+        comp.radius = synced_theme.r_md;
+        comp.radius_lg = synced_theme.r_lg;
+        comp.highlight_theme = highlight_theme;
+    });
 }
 
 #[cfg(test)]
@@ -423,5 +657,83 @@ mod tests {
 
         let (fallback_only, _) = resolve_stack(UI_FONT_STACK, &[], "Segoe UI");
         assert_eq!(fallback_only.as_ref(), "Segoe UI");
+    }
+
+    #[test]
+    fn gpui_theme_exposes_zinc_tokens_neutral_inline_code_and_zero_stream_fade() {
+        use std::time::Duration;
+
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = GpuiTheme::new(mode, fonts.clone());
+            assert_eq!(theme.mode, mode);
+            assert_ne!(theme.accent, theme.signal_running);
+            assert_eq!(theme.bad_ink, Hsla::from(rgb(theme.palette.bad_ink)));
+            assert_eq!(theme.signal_idle, Hsla::from(rgb(theme.palette.signal_idle)));
+            assert_eq!(theme.text_view_motion().stream_fade(), Duration::ZERO);
+            assert_eq!(
+                theme.text_view_motion().stream_fade_stagger(),
+                Duration::ZERO
+            );
+
+            let md_style = theme.markdown_text_view_style();
+            assert_eq!(md_style.inline_code.background_color, Some(theme.accent));
+            assert_eq!(md_style.inline_code.color, Some(theme.accent_fg));
+            assert_eq!(md_style.is_dark, mode == ThemeMode::Dark);
+
+            let preview_style = theme.code_preview_text_view_style();
+            assert_eq!(
+                preview_style.inline_code.background_color,
+                Some(theme.accent)
+            );
+            assert_eq!(preview_style.is_dark, mode == ThemeMode::Dark);
+        }
+    }
+
+    #[test]
+    fn theme_preference_persists_and_reloads_roundtrip() {
+        let unique = format!(
+            "wishing-machine-theme-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let db_path = temp_dir.join("workbench.db");
+        let pref_path = theme_preference_path_for_db(&db_path);
+        assert!(pref_path.ends_with(THEME_PREFERENCE_FILE));
+        assert_eq!(load_persisted_theme_mode(Some(&pref_path)), None);
+
+        persist_theme_mode_to_path(&pref_path, ThemeMode::Light).expect("persist light");
+        assert_eq!(
+            load_persisted_theme_mode(Some(&pref_path)),
+            Some(ThemeMode::Light)
+        );
+
+        persist_theme_mode_to_path(&pref_path, ThemeMode::Dark).expect("persist dark");
+        assert_eq!(
+            load_persisted_theme_mode(Some(&pref_path)),
+            Some(ThemeMode::Dark)
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -27,7 +27,10 @@ use workbench_core::replay::{
 };
 
 use crate::layout::WorkbenchShell;
-use crate::theme::{FontConfig, GpuiTheme, apply_theme_mode};
+use crate::theme::{
+    FontConfig, GpuiTheme, apply_theme_mode, current_theme_mode, init_theme_preference,
+    load_persisted_theme_mode, theme_preference_path_for_db,
+};
 use crate::window::{
     LaunchConfig, TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController, build_window_options,
 };
@@ -484,7 +487,7 @@ pub fn open_or_focus_main_window(cx: &mut App) {
         host.active_shell = None;
     }
 
-    let (launch_cfg, automation_cfg, shared_core, initial_thread_id, bg_enabled) = {
+    let (mut launch_cfg, automation_cfg, shared_core, initial_thread_id, bg_enabled) = {
         let host = cx.global_mut::<AppHostState>();
         if host.opening_window {
             return;
@@ -498,6 +501,8 @@ pub fn open_or_focus_main_window(cx: &mut App) {
             host.close_policy.is_background_host_mode(),
         )
     };
+    // Always sync recreated window's theme with the shared App global theme preference (`V4-04`).
+    launch_cfg.theme = current_theme_mode(cx);
 
     let options = build_window_options(&launch_cfg, cx);
     cx.spawn(async move |cx| {
@@ -589,8 +594,16 @@ fn toggle_background_host_mode_from_tray(cx: &mut App) {
 }
 
 fn main() {
-    let config = LaunchConfig::from_env_and_args();
+    let mut config = LaunchConfig::from_env_and_args();
     let automation = AutomationConfig::from_args();
+    let resolved_db_path = automation.resolved_db_path();
+    let theme_pref_path = resolved_db_path.as_deref().map(theme_preference_path_for_db);
+    let effective_theme = if config.theme_explicit {
+        config.theme
+    } else {
+        load_persisted_theme_mode(theme_pref_path.as_deref()).unwrap_or(config.theme)
+    };
+    config.theme = effective_theme;
 
     // M4-05: In default DesktopCoupled mode, obey any explicit `--watch-parent-pid` or
     // `WORKBENCH_PARENT_PID` kernel-handle coupling so killing a supervising parent exits immediately.
@@ -630,10 +643,11 @@ fn main() {
     app.run(move |cx| {
         gpui_component::init(cx);
         let fonts = FontConfig::detect(cx);
-        cx.set_global(GpuiTheme::new(config.theme, fonts));
-        apply_theme_mode(config.theme, cx);
+        cx.set_global(GpuiTheme::new(effective_theme, fonts));
+        init_theme_preference(effective_theme, theme_pref_path.clone(), cx);
+        apply_theme_mode(effective_theme, cx);
 
-        let core_handle = automation.resolved_db_path().map(|db_path| {
+        let core_handle = resolved_db_path.map(|db_path| {
             let runtime_cfg = CoreRuntimeConfig::default()
                 .with_codex_auto(automation.codex_path.clone())
                 .with_pi_auto(automation.pi_path.clone())

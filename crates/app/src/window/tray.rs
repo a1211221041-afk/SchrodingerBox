@@ -5,7 +5,7 @@
 //! - Zero tray thread / zero hidden HWND in default `DesktopCoupled` mode.
 //! - Event-driven Win32 `GetMessageW` loop + bounded `flume` command channel (0% idle CPU, zero polling).
 //! - Dynamic tooltip and 3 fixed context-menu items:
-//!   1. 「打开工作台」 (also triggered by left double-click)
+//!   1. 「打开许愿机」 (also triggered by left double-click)
 //!   2. 「关闭后台被控模式」 / 「开启后台被控模式」
 //!   3. 「彻底退出」
 //! - Automatic re-registration on `TaskbarCreated` (Explorer restart).
@@ -133,7 +133,7 @@ pub fn build_tray_menu_items(background_host_mode: bool) -> [TrayMenuItemSpec; 3
     [
         TrayMenuItemSpec {
             id: MENU_ID_OPEN_WORKBENCH,
-            label: "打开工作台",
+            label: "打开许愿机",
             separator_before: false,
         },
         TrayMenuItemSpec {
@@ -175,11 +175,11 @@ pub const fn map_tray_mouse_message(msg: u32) -> Option<TrayMouseAction> {
 /// Formats the dynamic Windows tray hover tooltip (`NOTIFYICONDATAW.szTip`, max 127 UTF-16 code units).
 pub fn build_tray_tooltip(background_host_mode: bool, window_hidden: bool) -> String {
     if !background_host_mode {
-        "GPUI Workbench".to_string()
+        "许愿机".to_string()
     } else if window_hidden {
-        "GPUI Workbench · 后台被控运行中（主窗已隐藏）".to_string()
+        "许愿机 · 后台被控运行中（主窗已隐藏）".to_string()
     } else {
-        "GPUI Workbench · 后台被控运行中".to_string()
+        "许愿机 · 后台被控运行中".to_string()
     }
 }
 
@@ -332,11 +332,12 @@ mod windows_tray {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, HICON, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, UnregisterClassW, WM_APP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+        LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+        SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_NCCREATE, WM_NCDESTROY,
+        WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -579,7 +580,7 @@ mod windows_tray {
         let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
         let class_name = format!("GPUIWorkbenchTrayWindow_{}_{}", std::process::id(), seq);
         let class_wide = encode_utf16_nul(&class_name);
-        let title_wide = encode_utf16_nul("GPUI Harness Workbench Tray");
+        let title_wide = encode_utf16_nul("许愿机 Tray");
 
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
@@ -597,7 +598,7 @@ mod windows_tray {
         let taskbar_created_msg =
             unsafe { RegisterWindowMessageW(PCWSTR::from_raw(taskbar_wide.as_ptr())) };
 
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        let icon = load_tray_icon(hinstance);
 
         let user_data = Box::new(WindowUserData {
             command_tx,
@@ -665,6 +666,28 @@ mod windows_tray {
             }
             let _ = UnregisterClassW(PCWSTR::from_raw(class_wide.as_ptr()), Some(hinstance));
         }
+    }
+
+    fn load_tray_icon(hinstance: HINSTANCE) -> HICON {
+        const APP_ICON_RESOURCE_ID: PCWSTR = PCWSTR(std::ptr::without_provenance::<u16>(1));
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(hinstance),
+                APP_ICON_RESOURCE_ID,
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
+        } && !handle.is_invalid()
+        {
+            return HICON(handle.0);
+        }
+        unsafe { LoadIconW(Some(hinstance), APP_ICON_RESOURCE_ID) }
+            .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
+            .unwrap_or_default()
     }
 
     unsafe extern "system" fn tray_wnd_proc(
@@ -744,7 +767,7 @@ mod tests {
         let enabled_items = build_tray_menu_items(true);
         assert_eq!(enabled_items.len(), 3);
         assert_eq!(enabled_items[0].id, MENU_ID_OPEN_WORKBENCH);
-        assert_eq!(enabled_items[0].label, "打开工作台");
+        assert_eq!(enabled_items[0].label, "打开许愿机");
         assert_eq!(enabled_items[1].id, MENU_ID_TOGGLE_BACKGROUND_MODE);
         assert_eq!(enabled_items[1].label, "关闭后台被控模式");
         assert_eq!(enabled_items[2].id, MENU_ID_QUIT_COMPLETELY);
@@ -796,7 +819,7 @@ mod tests {
         assert_eq!(
             state.sync(true, false),
             TraySyncOp::Register {
-                tooltip: "GPUI Workbench · 后台被控运行中".into(),
+                tooltip: "许愿机 · 后台被控运行中".into(),
             }
         );
         assert!(state.is_registered());
@@ -808,7 +831,7 @@ mod tests {
         assert_eq!(
             state.sync(true, true),
             TraySyncOp::UpdateTooltip {
-                tooltip: "GPUI Workbench · 后台被控运行中（主窗已隐藏）".into(),
+                tooltip: "许愿机 · 后台被控运行中（主窗已隐藏）".into(),
             }
         );
 
@@ -816,7 +839,7 @@ mod tests {
         assert_eq!(
             state.sync(true, false),
             TraySyncOp::UpdateTooltip {
-                tooltip: "GPUI Workbench · 后台被控运行中".into(),
+                tooltip: "许愿机 · 后台被控运行中".into(),
             }
         );
 

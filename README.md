@@ -1,8 +1,8 @@
-# GPUI Harness Workbench
+# 许愿机（GPUI Harness Workbench）
 
-基于 **Rust + GPUI** 的 Windows 原生多 Harness 桌面工作台（核心与 UI 同进程，配合轻量控制台 CLI 与跨平台纯转发 Relay 三件套协作）。支持本地三家 Harness（**Codex / Pi / agy**）共存、子会话委派与跨会话拖拽引用、可选系统托盘后台被控模式，以及 Windows ↔ Windows 对称多主机互委（**Tailscale Tailnet mTLS 直连** + **出站 443 WSS 云端 Relay 零明文穿透**）。
+基于 **Rust + GPUI** 的 Windows 原生多 Harness 桌面工作台「许愿机」（核心与 UI 同进程，配合轻量控制台 CLI `workbench-cli.exe` 与跨平台纯转发 Relay `workbench-relay` 三件套协作）。支持本地三家 Harness（**Codex / Pi / agy**）共存、子会话委派与跨会话拖拽引用、可选系统托盘后台被控模式，以及 Windows ↔ Windows 对称多主机互委（**Tailscale Tailnet mTLS 直连** + **出站 443 WSS 云端 Relay 零明文穿透**）。
 
-视觉与布局以 Oryn v0.2.7 D 稿「晴·手作」（提交 `91bcdba95f875eb13094d94233a499ccc8c605c8`）为对照基线，使用自有产品标识独立实现。
+视觉采用 `shadcn/ui` Zinc 深浅双主题令牌系统（独立电光青 / 琥珀黄 / 警戒红 / 翠绿 / 中性灰信号色板，与中性低对比 `accent` 严格分离）与「许愿机」多尺寸 Windows 原生图标，完全保留既有数据库与控制面兼容协议。
 
 > **当前交付基线（`main @ 5c78bd0`，已完成 v1 M0–M3 + v2 M4–M7 + WO-031~033）**：
 > - 第一版工作报告与真机截图：[docs/v1-delivery-report.md](docs/v1-delivery-report.md)
@@ -10,7 +10,7 @@
 > - 第三版演进规划（M8–M11，`V3-01` ~ `V3-19`）：[docs/v3-plan.md](docs/v3-plan.md)
 > - 第一版原型规格：[docs/prototype-plan.md](docs/prototype-plan.md)
 
-![GPUI Harness Workbench 深色工作台](docs/assets/workbench-dark.png)
+![许愿机深色工作台](docs/assets/workbench-dark.png)
 
 ---
 
@@ -110,8 +110,8 @@
   - **开启方式**：在工作台左下角「后台被控」开关、右栏「信息」生命周期卡片中一键切换（配置持久化到 SQLite），或启动时传入 `--lifecycle-mode background_host`。
   - **关窗行为**：点击关闭按钮仅销毁 GUI 窗口并转入 Windows 系统托盘（`HideToTray`），`CoreRuntime`、持久 Watch、Named Pipe 服务、Tailscale 监听与云端 Relay 注册继续在线；若托盘初始化失败则自动安全回退为彻底退出，防止出现无入口僵尸进程。
   - **系统托盘入口**：
-    - **左键双击托盘图标**或右键点击 **「打开工作台」**：重新打开/激活主窗口并恢复上次查看的活动会话。
-    - 右键菜单固定提供 3 项：**「打开工作台」**、**「关闭后台被控模式 / 开启后台被控模式」**、**「彻底退出」**。
+    - **左键双击托盘图标**或右键点击 **「打开许愿机」**：重新打开/激活主窗口并恢复上次查看的活动会话与最新主题偏好。
+    - 右键菜单固定提供 3 项：**「打开许愿机」**、**「关闭后台被控模式 / 开启后台被控模式」**、**「彻底退出」**。
     - 基于事件驱动 Win32 `GetMessageW` 消息循环（空闲 0% CPU），支持 Explorer 重启后 `TaskbarCreated` 自动重注册；执行「彻底退出」时幂等撤销图标（`NIM_DELETE`）并同步清理全部子进程树。
 
 ---
