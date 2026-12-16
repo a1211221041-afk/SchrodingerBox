@@ -1,0 +1,2331 @@
+use super::super::*;
+use super::wait_event;
+use crate::model::{InteractionResolution, WorkbenchStore};
+
+#[test]
+fn m3_01_agy_acp_full_projection_steer_mode_config_and_session_load_cold_resume() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m3-01-agy-e2e-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-agy-m3-01");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, true);
+
+    let spawned_jobs: Arc<Mutex<Vec<Arc<crate::process::ProcessJob>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let make_agy_factory = |agy_dir: PathBuf,
+                            workspace: PathBuf,
+                            jobs: Arc<Mutex<Vec<Arc<crate::process::ProcessJob>>>>|
+     -> AgyClientFactory {
+        Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir,
+                req.cwd.as_deref().unwrap_or(&workspace),
+                true,
+            );
+            let client = AgyClient::spawn(&cfg)?;
+            if let Some(job) = client.job() {
+                jobs.lock().unwrap().push(job);
+            }
+            Ok(client)
+        })
+    };
+
+    // Session 1: full projection, mode switch, config option update, mid-turn concurrent steer.
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(make_agy_factory(
+            agy_dir.clone(),
+            workspace.clone(),
+            Arc::clone(&spawned_jobs),
+        )),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "FULL_PROJECTION".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-hydrogen".into()),
+            thinking_level: Some(ThinkingLevel::Max),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut native_sid = String::new();
+    let mut saw_models = false;
+    let mut saw_levels = false;
+    let mut saw_title = None;
+    let mut saw_mode = None;
+    let mut saw_reasoning_delta = String::new();
+    let mut saw_text_delta = String::new();
+    let mut saw_confirmed_diff = Vec::new();
+    let mut saw_usage_metrics = TurnMetrics::empty();
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                assert_eq!(thread.harness, HarnessKind::Agy);
+                thread_id = thread.id;
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => {
+                native_sid = sid;
+            }
+            CoreEvent::ModelsLoaded {
+                harness: HarnessKind::Agy,
+                models,
+            } => {
+                if models.iter().any(|m| m.id == "gemini-4-neon")
+                    && models.iter().any(|m| m.id == "gemini-4-hydrogen")
+                {
+                    saw_models = true;
+                }
+            }
+            CoreEvent::ThinkingLevelsLoaded {
+                harness: HarnessKind::Agy,
+                levels,
+            } => {
+                if levels.contains(&ThinkingLevel::High) && levels.contains(&ThinkingLevel::Max)
+                {
+                    saw_levels = true;
+                }
+            }
+            CoreEvent::ThreadTitleUpdated {
+                thread_id: t,
+                title,
+            } if t == thread_id => {
+                saw_title = Some(title);
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id => {
+                saw_mode = Some(mode_id);
+            }
+            CoreEvent::ReasoningDelta {
+                thread_id: t,
+                delta,
+                ..
+            } if t == thread_id => {
+                saw_reasoning_delta.push_str(&delta);
+            }
+            CoreEvent::StreamTextDelta {
+                thread_id: t,
+                delta,
+                ..
+            } if t == thread_id => {
+                saw_text_delta.push_str(&delta);
+            }
+            CoreEvent::TurnChangesUpdated {
+                thread_id: t,
+                changes,
+            } if t == thread_id => {
+                saw_confirmed_diff = changes;
+            }
+            CoreEvent::TurnMetricsUpdated {
+                thread_id: t,
+                turn_metrics,
+            } if t == thread_id => {
+                if turn_metrics.context_used_tokens.is_some() {
+                    saw_usage_metrics = turn_metrics;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+
+    assert!(!thread_id.is_empty());
+    assert!(native_sid.starts_with("agy-sess-"), "got {native_sid}");
+    assert!(saw_models, "agy model catalog must be projected");
+    assert!(saw_levels, "agy thought_level options must be projected");
+    assert_eq!(saw_title.as_deref(), Some("ACP 投影验证会话"));
+    assert_eq!(saw_mode.as_deref(), Some("plan"));
+    assert!(saw_reasoning_delta.contains("Step 1: inspect files."));
+    assert!(
+        saw_text_delta.contains("Hello from agy (gemini-4-hydrogen/xhigh)!"),
+        "got text: {saw_text_delta}"
+    );
+    assert_eq!(saw_confirmed_diff.len(), 1);
+    assert_eq!(saw_confirmed_diff[0].path, "src/main.rs");
+    assert!(saw_confirmed_diff[0].confirmed);
+    assert_eq!(saw_usage_metrics.context_used_tokens, Some(12800));
+    assert_eq!(saw_usage_metrics.context_window_tokens, Some(1_000_000));
+
+    // Switch session mode via `session/set_mode` and config via `UpdateThreadConfig`.
+    handle
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_id.clone(),
+            mode_id: "auto".into(),
+        })
+        .unwrap();
+    let mut switched_auto = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !switched_auto {
+        if let CoreEvent::SessionModeUpdated {
+            thread_id: t,
+            mode_id,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && mode_id == "auto"
+        {
+            switched_auto = true;
+        }
+    }
+    assert!(switched_auto, "session/set_mode must emit SessionModeUpdated");
+
+    handle
+        .try_send(UiCommand::UpdateThreadConfig {
+            thread_id: thread_id.clone(),
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::ThreadConfigUpdated {
+            thread_id: t,
+            model_id,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && model_id.as_deref() == Some("gemini-4-neon")
+        {
+            break;
+        }
+    }
+
+    // Mid-turn concurrent steering (`WAIT_FOR_STEER` + `STEER:focus-now`).
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "WAIT_FOR_STEER".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_initial_partial = false;
+    while Instant::now() < deadline && !saw_initial_partial {
+        if let CoreEvent::StreamTextDelta {
+            thread_id: t,
+            delta,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && delta.contains("Initial partial")
+        {
+            saw_initial_partial = true;
+        }
+    }
+    assert!(saw_initial_partial);
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "STEER:focus-now".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut steered_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    steered_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(
+        steered_reply.contains("[steered:focus-now]"),
+        "concurrent steer must complete in-flight turn, got: {steered_reply}"
+    );
+
+    handle.shutdown();
+
+    // Verify Job Object 1 drained completely to zero surviving PIDs (including grandchild).
+    {
+        let jobs = spawned_jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(
+            jobs[0].alive_pids().unwrap().is_empty(),
+            "first agy Job Object must have 0 survivors after shutdown"
+        );
+    }
+
+    // Session 2: cold restart on the same SQLite DB -> `session/load` with original native_sid.
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(make_agy_factory(
+            agy_dir.clone(),
+            workspace.clone(),
+            Arc::clone(&spawned_jobs),
+        )),
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "冷续原会话校验".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut resumed_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    resumed_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(
+        resumed_reply.contains(&format!("AGY_ECHO({native_sid}): 冷续原会话校验")),
+        "cold resume must load exact original native_session_id, got: {resumed_reply}"
+    );
+
+    handle2.shutdown();
+    {
+        let jobs = spawned_jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs[1].alive_pids().unwrap().is_empty());
+    }
+
+    // Verify wire log recorded `session/new` once and `session/load` once with original sid.
+    let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+    let new_count = wire_log
+        .lines()
+        .filter(|l| l.contains("\"method\":\"session/new\""))
+        .count();
+    let load_count = wire_log
+        .lines()
+        .filter(|l| l.contains("\"method\":\"session/load\"") && l.contains(&native_sid))
+        .count();
+    assert_eq!(new_count, 1, "session/new should run only on initial turn");
+    assert_eq!(
+        load_count, 1,
+        "cold restart must call session/load with original native_session_id"
+    );
+
+    // Verify SQLite persisted title, no duplicated `[replayed history]`, and all distinct items.
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let meta = db
+        .get_thread_metadata(&thread_id, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.title, "ACP 投影验证会话");
+    assert_eq!(meta.native_session_id.as_deref(), Some(native_sid.as_str()));
+    let tail = db.load_transcript_tail(&thread_id, 60).unwrap();
+    let leaked_replay = tail.items.iter().any(|s| match &s.item {
+        TranscriptItem::AssistantMessage { content, .. } => {
+            content.contains("[replayed history]")
+        }
+        _ => false,
+    });
+    assert!(
+        !leaked_replay,
+        "session/load history replay must be drained and never duplicated in SQLite"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_02_agy_permission_elicitation_single_reply_unknown_32601_and_reused_peer_id_cold_restart()
+{
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::InteractionPayload;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m3-02-agy-bidir-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-agy-m3-02");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    let make_agy_factory = |agy_dir: PathBuf, workspace: PathBuf| -> AgyClientFactory {
+        Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir,
+                req.cwd.as_deref().unwrap_or(&workspace),
+                false,
+            );
+            AgyClient::spawn(&cfg)
+        })
+    };
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(make_agy_factory(agy_dir.clone(), workspace.clone())),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "PERMISSION_AND_ELICIT_AND_UNKNOWN".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut saw_unknown_notice = false;
+    let mut first_perm_interaction_id = String::new();
+    let mut resolved_interactions = 0usize;
+    let mut final_reply = String::new();
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::TranscriptItemAppended {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::SystemNotice { content, .. } = item.item
+                    && content.contains("custom/unsupported_probe")
+                    && content.contains("-32601")
+                {
+                    saw_unknown_notice = true;
+                }
+            }
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } if updated_thread.id == thread_id => {
+                assert_eq!(updated_thread.state, ThreadRunState::NeedsAttention);
+                assert_eq!(updated_thread.pending_interactions.len(), 1);
+                if let TranscriptItem::Interaction { card, .. } = item.item {
+                    assert!(
+                        card.id.starts_with("agy-ui-"),
+                        "interaction_id must use globally unique agy-ui prefix, got {}",
+                        card.id
+                    );
+                    match card.payload {
+                        InteractionPayload::Approval(ref detail) => {
+                            assert_eq!(detail.command.as_deref(), Some("cargo check"));
+                            assert!(
+                                detail
+                                    .reason
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .contains("Allow session (allow_session)"),
+                                "permission card must preserve advertised options"
+                            );
+                            first_perm_interaction_id = card.id.clone();
+                            // Intentionally send DUPLICATE approval commands to prove atomic single reply!
+                            handle
+                                .try_send(UiCommand::ResolveApproval {
+                                    thread_id: thread_id.clone(),
+                                    interaction_id: card.id.clone(),
+                                    approved: true,
+                                    note: None,
+                                })
+                                .unwrap();
+                            handle
+                                .try_send(UiCommand::ResolveApproval {
+                                    thread_id: thread_id.clone(),
+                                    interaction_id: card.id,
+                                    approved: true,
+                                    note: None,
+                                })
+                                .unwrap();
+                        }
+                        InteractionPayload::Question(ref detail) => {
+                            if detail.multi_select {
+                                handle
+                                    .try_send(UiCommand::ResolveQuestion {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: card.id,
+                                        selected_options: vec![
+                                            "opt-0".into(),
+                                            "opt-1".into(),
+                                        ],
+                                        free_text: None,
+                                    })
+                                    .unwrap();
+                            } else if !detail.options.is_empty() {
+                                handle
+                                    .try_send(UiCommand::ResolveQuestion {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: card.id,
+                                        selected_options: vec!["opt-1".into()],
+                                        free_text: Some("custom-note".into()),
+                                    })
+                                    .unwrap();
+                            } else {
+                                handle
+                                    .try_send(UiCommand::ResolveQuestion {
+                                        thread_id: thread_id.clone(),
+                                        interaction_id: card.id,
+                                        selected_options: Vec::new(),
+                                        free_text: Some("v1.5.30".into()),
+                                    })
+                                    .unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            CoreEvent::InteractionResolved { updated_thread, .. }
+                if updated_thread.id == thread_id =>
+            {
+                resolved_interactions += 1;
+                assert_eq!(updated_thread.pending_interactions.len(), 0);
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    final_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_unknown_notice, "unknown ACP request must leave transcript notice");
+    assert_eq!(
+        resolved_interactions, 4,
+        "permission + 3 elicitations must each resolve strictly once"
+    );
+    assert!(final_reply.contains("\"unknownCode\":-32601"), "got: {final_reply}");
+    assert!(final_reply.contains("\"optionId\":\"allow-once\""), "got: {final_reply}");
+    assert!(final_reply.contains("\"profile\":\"release\""), "got: {final_reply}");
+    assert!(
+        final_reply.contains("\"profile_other\":\"custom-note\""),
+        "got: {final_reply}"
+    );
+    assert!(
+        final_reply.contains("\"features\":[\"telemetry\",\"cache\"]"),
+        "got: {final_reply}"
+    );
+    assert!(final_reply.contains("\"tag\":\"v1.5.30\""), "got: {final_reply}");
+
+    // Verify wire log proves duplicate ResolveApproval produced strictly 1 reply for peer id 101!
+    let wire_log = std::fs::read_to_string(&log_path).expect("read wire log");
+    let id_101_replies: Vec<&str> = wire_log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"client_reply_count\"") && l.contains("\"id\":101"))
+        .collect();
+    assert_eq!(
+        id_101_replies.len(),
+        1,
+        "peer request id 101 must receive strictly ONE wire reply despite duplicate clicks: {id_101_replies:?}"
+    );
+    assert!(id_101_replies[0].contains("\"count\":1"));
+
+    handle.shutdown();
+
+    // Cold restart on SAME SQLite DB and trigger `REUSED_PEER_ID_PERM` (reuses peer request id 101 & toolCallId call-1!).
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(make_agy_factory(agy_dir, workspace)),
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "REUSED_PEER_ID_PERM".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut second_perm_interaction_id = String::new();
+    let mut reused_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } if updated_thread.id == thread_id => {
+                if let TranscriptItem::Interaction { card, .. } = item.item {
+                    second_perm_interaction_id = card.id.clone();
+                    handle2
+                        .try_send(UiCommand::ResolveApproval {
+                            thread_id: thread_id.clone(),
+                            interaction_id: card.id,
+                            approved: false,
+                            note: Some("deny on restart".into()),
+                        })
+                        .unwrap();
+                }
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    reused_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+
+    assert!(!second_perm_interaction_id.is_empty());
+    assert_ne!(
+        first_perm_interaction_id, second_perm_interaction_id,
+        "cold restart with reused peer request ID 101 must allocate a distinct global interaction_id"
+    );
+    assert!(
+        reused_reply.contains("\"optionId\":\"reject-once\""),
+        "rejected permission must write back reject_once optionId, got: {reused_reply}"
+    );
+
+    handle2.shutdown();
+
+    // Verify ALL 5 interaction cards coexist cleanly in SQLite without UNIQUE conflicts.
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let tail = db.load_transcript_tail(&thread_id, 60).unwrap();
+    let interaction_ids: Vec<&str> = tail
+        .items
+        .iter()
+        .filter_map(|s| match &s.item {
+            TranscriptItem::Interaction { card, .. } => Some(card.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(interaction_ids.len(), 5, "all 5 interaction cards must survive cold restart");
+    assert!(interaction_ids.contains(&first_perm_interaction_id.as_str()));
+    assert!(interaction_ids.contains(&second_perm_interaction_id.as_str()));
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_02_agy_stop_turn_and_crash_auto_settle_pending_ui_with_codex_pi_agy_coexistence() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::harness::pi::test_fixture::create_fake_pi_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m3-coexist-settle-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-three-harness");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let pi_dir = dir.join("pi-state");
+    let agy_dir = dir.join("agy-state");
+    let (_, agy_log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    // Codex mock factory (in-memory std::io::pipe)
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_read);
+            let mut writer = s2c_write;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: serde_json::Value = match serde_json::from_str(line.trim()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        line.clear();
+                        continue;
+                    }
+                };
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let resp = serde_json::json!({"id": id, "result": {"userAgent": "codex-mock"}});
+                        let _ = writeln!(writer, "{resp}");
+                    }
+                    "thread/start" => {
+                        let resp = serde_json::json!({"id": id, "result": {"thread": {"id": "codex-coexist-1"}}});
+                        let _ = writeln!(writer, "{resp}");
+                    }
+                    "turn/start" => {
+                        let resp = serde_json::json!({"id": id, "result": {"turn": {"id": "turn-c1", "status": "inProgress"}}});
+                        let _ = writeln!(writer, "{resp}");
+                        let _ = writeln!(
+                            writer,
+                            "{}",
+                            serde_json::json!({"method": "turn/started", "params": {"threadId": "codex-coexist-1", "turn": {"id": "turn-c1"}}})
+                        );
+                        let _ = writeln!(
+                            writer,
+                            "{}",
+                            serde_json::json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": "codex-coexist-1",
+                                    "turnId": "turn-c1",
+                                    "item": {"id": "msg-c1", "type": "agentMessage", "text": "CODEX_COEXIST_OK"}
+                                }
+                            })
+                        );
+                        let _ = writeln!(
+                            writer,
+                            "{}",
+                            serde_json::json!({"method": "turn/completed", "params": {"threadId": "codex-coexist-1", "turn": {"id": "turn-c1", "status": "completed"}}})
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = writer.flush();
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let pi_dir_c = pi_dir.clone();
+    let ws_pi = workspace.clone();
+    let pi_factory: PiClientFactory = Arc::new(move |req: &PiSessionLaunchRequest| {
+        let (cfg, _) = create_fake_pi_launch_config(
+            &pi_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_pi),
+            req.session_file.as_deref(),
+            false,
+        );
+        PiClient::spawn(&cfg)
+    });
+
+    let agy_dir_c = agy_dir.clone();
+    let ws_agy = workspace.clone();
+    let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_agy),
+            false,
+        );
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        Some(codex_factory),
+        Some(pi_factory),
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Verify Codex + Pi + agy coexistence in one runtime & store!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "codex ping".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut codex_tid = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } if thread.harness == HarnessKind::Codex => {
+                codex_tid = thread.id;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == codex_tid => break,
+            _ => {}
+        }
+    }
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "pi ping".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut pi_tid = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } if thread.harness == HarnessKind::Pi => {
+                pi_tid = thread.id;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == pi_tid => break,
+            _ => {}
+        }
+    }
+
+    // Verify store switches cleanly between all 3 Harnesses and exposes each Harness's model scope.
+    store.set_new_thread_harness(HarnessKind::Agy);
+    assert_eq!(store.active_harness(), HarnessKind::Agy);
+    assert!(
+        store
+            .active_available_models()
+            .iter()
+            .all(|m| m.harness == HarnessKind::Agy)
+    );
+    store.set_new_thread_harness(HarnessKind::Pi);
+    assert_eq!(store.active_harness(), HarnessKind::Pi);
+    store.set_new_thread_harness(HarnessKind::Codex);
+    assert_eq!(store.active_harness(), HarnessKind::Codex);
+
+    // 2. agy `HOLD_PENDING_FOR_CANCEL` -> `StopTurn` must send `session/cancel`, settle card,
+    //    zero inbox count, and allow an immediate follow-up turn to complete cleanly.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "HOLD_PENDING_FOR_CANCEL".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut agy_tid = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } if thread.harness == HarnessKind::Agy => {
+                agy_tid = thread.id;
+            }
+            CoreEvent::InteractionRequested { updated_thread, .. }
+                if updated_thread.id == agy_tid =>
+            {
+                assert_eq!(updated_thread.pending_interactions.len(), 1);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    handle
+        .try_send(UiCommand::StopTurn {
+            thread_id: agy_tid.clone(),
+        })
+        .unwrap();
+    let mut saw_settled_on_stop = false;
+    let mut saw_turn_stopped = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !(saw_settled_on_stop && saw_turn_stopped) {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                resolution,
+                ..
+            } if updated_thread.id == agy_tid => {
+                assert!(matches!(resolution, InteractionResolution::Settled { .. }));
+                assert_eq!(updated_thread.pending_interactions.len(), 0);
+                saw_settled_on_stop = true;
+            }
+            CoreEvent::TurnStopped { updated_thread, .. } if updated_thread.id == agy_tid => {
+                assert_eq!(updated_thread.state, ThreadRunState::Idle);
+                assert_eq!(updated_thread.pending_interactions.len(), 0);
+                saw_turn_stopped = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_settled_on_stop && saw_turn_stopped);
+
+    // Follow-up turn on the same agy thread after StopTurn must succeed cleanly!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(agy_tid.clone()),
+            content: "取消后新回合验证".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut followup_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == agy_tid => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    followup_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == agy_tid => break,
+            _ => {}
+        }
+    }
+    assert!(
+        followup_reply.contains("取消后新回合验证"),
+        "follow-up turn after StopTurn must succeed, got: {followup_reply}"
+    );
+
+    // 3. agy `CRASH_WHILE_PENDING` -> unexpected process exit must auto-settle pending
+    //    permission card, zero inbox count, write audit notice, and leave Codex & Pi untouched!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(agy_tid.clone()),
+            content: "CRASH_WHILE_PENDING".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_crash_pending = false;
+    let mut saw_crash_settled = false;
+    let mut saw_crash_notice = false;
+    let mut saw_crash_idle = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline
+        && !(saw_crash_pending && saw_crash_settled && saw_crash_notice && saw_crash_idle)
+    {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionRequested { updated_thread, .. }
+                if updated_thread.id == agy_tid =>
+            {
+                assert_eq!(updated_thread.pending_interactions.len(), 1);
+                saw_crash_pending = true;
+            }
+            CoreEvent::InteractionResolved {
+                updated_thread,
+                resolution,
+                ..
+            } if updated_thread.id == agy_tid => {
+                assert!(matches!(resolution, InteractionResolution::Settled { .. }));
+                assert_eq!(updated_thread.pending_interactions.len(), 0);
+                saw_crash_settled = true;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Idle,
+                ..
+            } if t == agy_tid && saw_crash_pending => {
+                saw_crash_idle = true;
+            }
+            CoreEvent::TranscriptItemAppended {
+                thread_id: t,
+                item,
+            } if t == agy_tid => {
+                if let TranscriptItem::SystemNotice { content, .. } = item.item
+                    && content.contains("agy ACP 进程已退出")
+                    && content.contains("自动结清")
+                {
+                    saw_crash_notice = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_crash_pending && saw_crash_settled && saw_crash_notice && saw_crash_idle,
+        "crash auto-settle incomplete: pending={saw_crash_pending} settled={saw_crash_settled} notice={saw_crash_notice} idle={saw_crash_idle}"
+    );
+
+    // Prove coexisting Codex and Pi threads remain healthy & unaffected after agy crash!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(pi_tid.clone()),
+            content: "pi still alive after agy crash".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut pi_after_crash_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !pi_after_crash_ok {
+        if let CoreEvent::ThreadStateUpdated {
+            thread_id: t,
+            state: ThreadRunState::Completed,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && t == pi_tid
+        {
+            pi_after_crash_ok = true;
+        }
+    }
+    assert!(
+        pi_after_crash_ok,
+        "coexisting Pi thread must stay alive after agy crash"
+    );
+
+    // Verify `session/cancel` hit wire log during StopTurn.
+    let wire_log = std::fs::read_to_string(&agy_log_path).expect("read agy wire log");
+    assert!(
+        wire_log.contains("\"event\":\"session_cancel\""),
+        "StopTurn must send ACP session/cancel notification on wire"
+    );
+
+    handle.shutdown();
+
+    // Confirm SQLite inbox pending count is strictly 0 across all threads.
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let inbox = db.search_threads("", true, 0, 50, unix_epoch_ms()).unwrap();
+    assert_eq!(
+        inbox.total_matches, 0,
+        "all pending interactions must be settled after StopTurn and agy crash"
+    );
+    let codex_meta = db
+        .get_thread_metadata(&codex_tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(codex_meta.state, ThreadRunState::Completed);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn write_native_agy_summary_status(
+    native_home: &std::path::Path,
+    conversation_id: &str,
+    status: &str,
+    parent_conversation_id: &str,
+) {
+    let reader = FsAgyNativeStateReader::with_home(native_home);
+    let db_path = reader.conversation_summaries_db_path();
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT ''
+        )",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id, status, parent_conversation_id)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(conversation_id) DO UPDATE SET
+            status = excluded.status,
+            parent_conversation_id = excluded.parent_conversation_id",
+        rusqlite::params![conversation_id, status, parent_conversation_id],
+    )
+    .unwrap();
+}
+
+fn append_native_agy_transcript_line(
+    native_home: &std::path::Path,
+    native_sid: &str,
+    entry: &serde_json::Value,
+) {
+    use std::io::Write as _;
+    let reader = FsAgyNativeStateReader::with_home(native_home);
+    let path = reader.transcript_jsonl_path(native_sid);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(f, "{}", serde_json::to_string(entry).unwrap()).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[test]
+fn m3_03_agy_detached_tasks_daemon_cron_exclusion_kill_subagents_and_idempotent_wake_sync() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::process::ProcessJob;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m3-03-bg-wake-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-m3-03");
+    let native_home = dir.join("agy-home");
+    let agy_dir = dir.join("agy-state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&native_home).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let captured_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+    let captured_job_f = Arc::clone(&captured_job);
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            false,
+        );
+        let client = AgyClient::spawn(&cfg)?;
+        *captured_job_f.lock().unwrap() = client.job();
+        Ok(client)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default()
+            .with_agy_native_home(Some(native_home.clone()))
+            .with_agy_idle_reclaim_timeout(None)
+            .with_agy_wake_poll_interval(Duration::from_millis(40))
+            .with_agy_wake_expect_timeout(Duration::from_secs(10)),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Spawn finite run_command (task-1), daemon run_command (task-2, excluded),
+    //    one-shot schedule (task-3), and recurring cron (task-4, excluded).
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut native_sid = String::new();
+    let mut saw_listening_state = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !saw_listening_state {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => {
+                native_sid = sid.clone();
+                store.apply_native_session_updated(&t, Some(sid));
+            }
+            CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } if t == thread_id => {
+                store.apply_agy_background_status_updated(t, status);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state,
+                turn_metrics,
+            } if t == thread_id => {
+                if let ThreadRunState::Running { ref action_summary } = state
+                    && action_summary.starts_with("后台监听中")
+                {
+                    saw_listening_state = true;
+                }
+                store.apply_thread_state_updated(&t, state, turn_metrics);
+            }
+            _ => {}
+        }
+    }
+    assert!(!native_sid.is_empty());
+    assert!(
+        saw_listening_state,
+        "foreground PromptCompleted must keep thread in '后台监听中' while finite detached tasks run"
+    );
+    let bg = store
+        .agy_background_status_for(&thread_id)
+        .expect("agy background status emitted");
+    assert_eq!(
+        bg.detached_task_count, 2,
+        "must track ONLY finite run_command (task-1) + one-shot schedule (task-3), excluding IsDaemon (task-2) and CronExpression (task-4)"
+    );
+    assert!(bg.keepalive_active);
+    let job = captured_job.lock().unwrap().clone().expect("job captured");
+    assert!(
+        !job.alive_pids().unwrap().is_empty(),
+        "agy ACP process must remain alive after foreground prompt finishes with active background tasks"
+    );
+
+    // 2. Write incremental output into `.system_generated/tasks/task-1.log` -> verify ToolOutputDelta streams.
+    let reader = FsAgyNativeStateReader::with_home(&native_home);
+    let log_file = reader.task_log_path(&native_sid, "1");
+    std::fs::create_dir_all(log_file.parent().unwrap()).unwrap();
+    std::fs::write(&log_file, "running integration suite...\n").unwrap();
+
+    let mut saw_log_delta = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_log_delta {
+        if let CoreEvent::ToolOutputDelta {
+            thread_id: t,
+            delta,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && delta.contains("running integration suite")
+        {
+            saw_log_delta = true;
+        }
+    }
+    assert!(saw_log_delta, "task-1.log delta must stream via ToolOutputDelta");
+
+    // 3. Cancel task-3 via `manage_task(Action=kill)` -> detached count drops 2 -> 1.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: format!("KILL_BG_TASK:{native_sid}/task-3"),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_killed_count_1 = false;
+    while Instant::now() < deadline && !saw_killed_count_1 {
+        if let CoreEvent::AgyBackgroundStatusUpdated {
+            thread_id: t,
+            status,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+        {
+            if status.detached_task_count == 1 {
+                saw_killed_count_1 = true;
+            }
+            store.apply_agy_background_status_updated(t, status);
+        }
+    }
+    assert!(
+        saw_killed_count_1,
+        "manage_task(kill) must immediately drop detached_task_count from 2 to 1"
+    );
+
+    // 4. Spawn subagent `sub-audit-1` -> running_subagent_count becomes 1.
+    write_native_agy_summary_status(&native_home, &native_sid, "CASCADE_RUN_STATUS_RUNNING", "");
+    write_native_agy_summary_status(
+        &native_home,
+        "sub-audit-1",
+        "CASCADE_RUN_STATUS_RUNNING",
+        &native_sid,
+    );
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "SPAWN_SUBAGENT:sub-audit-1".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_subagent_tracked = false;
+    while Instant::now() < deadline && !saw_subagent_tracked {
+        if let CoreEvent::AgyBackgroundStatusUpdated {
+            thread_id: t,
+            status,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+        {
+            if status.detached_task_count == 1 && status.running_subagent_count == 1 {
+                saw_subagent_tracked = true;
+            }
+            store.apply_agy_background_status_updated(t, status);
+        }
+    }
+    assert!(
+        saw_subagent_tracked,
+        "invoke_subagent must track running_subagent_count=1 alongside task-1"
+    );
+
+    // 5. Settle subagent `sub-audit-1` to IDLE in native SQLite -> subagent settles and wake_observing arms.
+    write_native_agy_summary_status(
+        &native_home,
+        "sub-audit-1",
+        "CASCADE_RUN_STATUS_IDLE",
+        &native_sid,
+    );
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_subagent_settled = false;
+    while Instant::now() < deadline && !saw_subagent_settled {
+        if let CoreEvent::AgyBackgroundStatusUpdated {
+            thread_id: t,
+            status,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+        {
+            if status.running_subagent_count == 0 && status.wake_observing {
+                saw_subagent_settled = true;
+            }
+            store.apply_agy_background_status_updated(t, status);
+        }
+    }
+    assert!(
+        saw_subagent_settled,
+        "settling native subagent to IDLE must decrement running_subagent_count and arm wake_observing"
+    );
+
+    // 6. Write background task-1 settlement (`SYSTEM_MESSAGE`) + autonomous wake reply (`PLANNER_RESPONSE`)
+    //    to native `transcript.jsonl` and mark parent session `CASCADE_RUN_STATUS_IDLE`.
+    append_native_agy_transcript_line(
+        &native_home,
+        &native_sid,
+        &serde_json::json!({
+            "step_index": 5,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={native_sid}/task-1\nTask id \"{native_sid}/task-1\" finished with result: Command exited with code 0\n24 tests passed\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    append_native_agy_transcript_line(
+        &native_home,
+        &native_sid,
+        &serde_json::json!({
+            "step_index": 6,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "thinking": "Summarize settled background task and subagent results.",
+            "content": "自主唤醒总结：后台任务 task-1 已成功结清（24 tests passed），子代理审计完成。"
+        }),
+    );
+    write_native_agy_summary_status(&native_home, &native_sid, "CASCADE_RUN_STATUS_IDLE", "");
+
+    let mut saw_wake_reply = false;
+    let mut saw_settlement_notice = false;
+    let mut saw_completed_after_wake = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !(saw_wake_reply && saw_settlement_notice && saw_completed_after_wake)
+    {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => match &item.item {
+                TranscriptItem::AssistantMessage { content, .. }
+                    if content.contains("自主唤醒总结：后台任务 task-1 已成功结清") =>
+                {
+                    saw_wake_reply = true;
+                }
+                TranscriptItem::SystemNotice { content, .. }
+                    if content.contains("task-1") && content.contains("finished") =>
+                {
+                    saw_settlement_notice = true;
+                }
+                _ => {}
+            },
+            CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: t,
+                status,
+            } if t == thread_id => {
+                store.apply_agy_background_status_updated(t, status);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => {
+                saw_completed_after_wake = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_settlement_notice, "background task settlement notice must sync to transcript");
+    assert!(saw_wake_reply, "autonomous wake reply must sync to transcript");
+    assert!(
+        saw_completed_after_wake,
+        "thread state must transition from '后台监听中' to Completed after wake settles"
+    );
+    let final_bg = store.agy_background_status_for(&thread_id).unwrap();
+    assert_eq!(final_bg.detached_task_count, 0);
+    assert_eq!(final_bg.running_subagent_count, 0);
+    assert!(!final_bg.wake_observing);
+    assert!(!final_bg.keepalive_active);
+
+    // Wait several extra poll intervals and verify strict idempotency (zero duplicate rows in SQLite).
+    thread::sleep(Duration::from_millis(200));
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let tail = db.load_transcript_tail(&thread_id, 100).unwrap();
+    let wake_count = tail
+        .items
+        .iter()
+        .filter(|s| match &s.item {
+            TranscriptItem::AssistantMessage { content, .. } => {
+                content.contains("自主唤醒总结：后台任务 task-1 已成功结清")
+            }
+            _ => false,
+        })
+        .count();
+    let settle_notice_count = tail
+        .items
+        .iter()
+        .filter(|s| match &s.item {
+            TranscriptItem::SystemNotice { content, .. } => {
+                content.contains("task-1") && content.contains("finished")
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(wake_count, 1, "autonomous wake reply must be persisted strictly once");
+    assert_eq!(
+        settle_notice_count, 1,
+        "background settlement notice must be persisted strictly once"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_04_agy_unknown_and_active_background_block_auto_and_manual_reclaim_then_idle_reclaims_to_zero_and_cold_resumes()
+{
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::process::ProcessJob;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m3-04-keepalive-reclaim-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-m3-04");
+    let native_home = dir.join("agy-home");
+    let agy_dir = dir.join("agy-state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&native_home).unwrap();
+    let db_path = dir.join("workbench.db");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, true);
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_count_f = Arc::clone(&spawn_count);
+    let first_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+    let first_job_f = Arc::clone(&first_job);
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let n = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            n == 1,
+        );
+        let client = AgyClient::spawn(&cfg)?;
+        if n == 1 {
+            let job = client.job().expect("Job Object attached");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            *first_job_f.lock().unwrap() = Some(job);
+        }
+        Ok(client)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default()
+            .with_agy_native_home(Some(native_home.clone()))
+            .with_agy_idle_reclaim_timeout(Some(Duration::from_millis(180)))
+            .with_agy_wake_poll_interval(Duration::from_millis(40))
+            .with_agy_wake_expect_timeout(Duration::from_secs(10)),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Start turn 1 with NO `conversation_summaries.db` -> native status is strictly `Unknown`!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "建立原生会话但无状态库".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut orig_sid = String::new();
+    let mut saw_completed = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !saw_completed {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => {
+                orig_sid = sid.clone();
+                store.apply_native_session_updated(&t, Some(sid));
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                turn_metrics,
+            } if t == thread_id => {
+                store.apply_thread_state_updated(&t, ThreadRunState::Completed, turn_metrics);
+                saw_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_completed && !orig_sid.is_empty());
+    let job1 = first_job.lock().unwrap().clone().expect("job1 captured");
+    assert!(job1.alive_pids().unwrap().len() >= 2);
+
+    // 2. Auto idle reclaim fires -> MUST be hard-blocked by `UnknownBackgroundTasks`!
+    let mut saw_auto_unknown_block = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_auto_unknown_block {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Blocked
+            && report.auto_triggered
+        {
+            let kinds: Vec<ReclaimBlockerKind> =
+                report.blockers.iter().map(|b| b.kind).collect();
+            assert!(
+                kinds.contains(&ReclaimBlockerKind::UnknownBackgroundTasks),
+                "missing DB must trigger UnknownBackgroundTasks keepalive block, got {kinds:?}"
+            );
+            assert!(report.process_running);
+            store.apply_process_reclaim_updated(report);
+            saw_auto_unknown_block = true;
+        }
+    }
+    assert!(saw_auto_unknown_block, "auto idle reclaim must be blocked when native status is Unknown");
+    assert!(
+        job1.alive_pids().unwrap().len() >= 2,
+        "agy process tree MUST stay alive when native status is Unknown"
+    );
+
+    // 3. Manual reclaim with unrecognized DB status `""` -> STILL blocked by `UnknownBackgroundTasks`!
+    write_native_agy_summary_status(&native_home, &orig_sid, "", "");
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_manual_unknown_block = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_manual_unknown_block {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Blocked
+            && !report.auto_triggered
+        {
+            assert!(
+                report
+                    .blockers
+                    .iter()
+                    .any(|b| b.kind == ReclaimBlockerKind::UnknownBackgroundTasks)
+            );
+            saw_manual_unknown_block = true;
+        }
+    }
+    assert!(saw_manual_unknown_block);
+
+    // 4. Native status `RUNNING` -> blocked by `ActiveBackgroundTasks`!
+    write_native_agy_summary_status(&native_home, &orig_sid, "CASCADE_RUN_STATUS_RUNNING", "");
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_running_block = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_running_block {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Blocked
+            && !report.auto_triggered
+        {
+            assert!(
+                report
+                    .blockers
+                    .iter()
+                    .any(|b| b.kind == ReclaimBlockerKind::ActiveBackgroundTasks)
+            );
+            saw_running_block = true;
+        }
+    }
+    assert!(saw_running_block);
+
+    // 5. Detached task + wake observation window BOTH block reclaim even if DB flips to IDLE prematurely!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "SPAWN_BG_AND_DAEMON_AND_CRON".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let CoreEvent::ThreadStateUpdated {
+            thread_id: t,
+            state: ThreadRunState::Running { action_summary },
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && action_summary.starts_with("后台监听中")
+        {
+            break;
+        }
+    }
+    // Kill task-3 so only task-1 remains; flip DB to IDLE -> local detached task-1 STILL blocks!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: format!("KILL_BG_TASK:{orig_sid}/task-3"),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let CoreEvent::AgyBackgroundStatusUpdated {
+            thread_id: t,
+            status,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && status.detached_task_count == 1
+        {
+            break;
+        }
+    }
+    write_native_agy_summary_status(&native_home, &orig_sid, "CASCADE_RUN_STATUS_IDLE", "");
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_detached_block = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_detached_block {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Blocked
+            && !report.auto_triggered
+        {
+            assert!(
+                report
+                    .blockers
+                    .iter()
+                    .any(|b| b.kind == ReclaimBlockerKind::ActiveBackgroundTasks
+                        && b.detail.contains("脱离后台任务"))
+            );
+            saw_detached_block = true;
+        }
+    }
+    assert!(saw_detached_block);
+
+    // Settle task-1 WITHOUT wake reply yet -> wake_observing MUST still block reclaim!
+    append_native_agy_transcript_line(
+        &native_home,
+        &orig_sid,
+        &serde_json::json!({
+            "step_index": 10,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("[Message] sender={orig_sid}/task-1\nTask id \"{orig_sid}/task-1\" finished with result: Command exited with code 0\nok\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::AgyBackgroundStatusUpdated {
+            thread_id: t,
+            status,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && status.detached_task_count == 0
+            && status.wake_observing
+        {
+            break;
+        }
+    }
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_wake_block = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_wake_block {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Blocked
+            && !report.auto_triggered
+        {
+            assert!(
+                report
+                    .blockers
+                    .iter()
+                    .any(|b| b.kind == ReclaimBlockerKind::ActiveBackgroundTasks
+                        && b.detail.contains("自主唤醒"))
+            );
+            saw_wake_block = true;
+        }
+    }
+    assert!(saw_wake_block);
+
+    // 6. Publish wake reply with native IDLE -> wake clears -> auto idle reclaim drains Job Object to 0!
+    append_native_agy_transcript_line(
+        &native_home,
+        &orig_sid,
+        &serde_json::json!({
+            "step_index": 11,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "后台任务结清完毕，现可安全空闲回收。"
+        }),
+    );
+
+    let mut saw_auto_reclaimed = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !saw_auto_reclaimed {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Reclaimed
+        {
+            assert!(report.auto_triggered);
+            assert_eq!(report.alive_child_processes, 0);
+            assert!(!report.process_running);
+            store.apply_process_reclaim_updated(report);
+            saw_auto_reclaimed = true;
+        }
+    }
+    assert!(
+        saw_auto_reclaimed,
+        "once background task + wake window settle and native is IDLE, agy must auto-reclaim"
+    );
+    assert!(
+        job1.alive_pids().unwrap().is_empty(),
+        "Job Object (root + grandchild) MUST drain to 0 survivors after agy idle reclaim"
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+    // 7. Send next prompt -> cold-resumes exact `orig_sid` via `session/load` and records `resume_latency_ms`!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "冷续原会话并核对耗时".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut resumed_sid = None;
+    let mut resume_latency = None;
+    let mut final_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ProcessReclaimUpdated(report)
+                if report.harness == HarnessKind::Agy =>
+            {
+                if report.last_resume_latency_ms.is_some() {
+                    resumed_sid = report.last_resumed_session_id.clone();
+                    resume_latency = report.last_resume_latency_ms;
+                }
+                store.apply_process_reclaim_updated(report);
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    final_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+    assert_eq!(resumed_sid.as_deref(), Some(orig_sid.as_str()));
+    assert!(resume_latency.is_some(), "cold resume must report resume_latency_ms");
+    assert!(
+        final_reply.contains(&format!("AGY_ECHO({orig_sid}): 冷续原会话并核对耗时")),
+        "cold resume reply must come from original native session, got: {final_reply}"
+    );
+    let agy_card = store.process_reclaim_for(HarnessKind::Agy);
+    assert_eq!(agy_card.last_resumed_session_id.as_deref(), Some(orig_sid.as_str()));
+    assert!(agy_card.last_resume_latency_ms.is_some());
+
+    handle.shutdown();
+
+    let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+    assert_eq!(
+        wire_log
+            .lines()
+            .filter(|l| l.contains("\"method\":\"session/new\""))
+            .count(),
+        1
+    );
+    assert_eq!(
+        wire_log
+            .lines()
+            .filter(|l| l.contains("\"method\":\"session/load\"") && l.contains(&orig_sid))
+            .count(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_04_agy_mid_reclaim_prompt_buffers_drains_job_to_zero_session_load_resumes_and_records_latency()
+{
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::process::ProcessJob;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-m3-04-mid-reclaim-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-m3-04-mid");
+    let native_home = dir.join("agy-home");
+    let agy_dir = dir.join("agy-state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&native_home).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_count_f = Arc::clone(&spawn_count);
+    let first_job: Arc<Mutex<Option<Arc<ProcessJob>>>> = Arc::new(Mutex::new(None));
+    let first_job_f = Arc::clone(&first_job);
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let n = spawn_count_f.fetch_add(1, Ordering::SeqCst) + 1;
+        let (mut cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            n == 1,
+        );
+        if n == 1 {
+            cfg.env
+                .push(("FAKE_AGY_EXIT_DELAY_MS".to_string(), "280".to_string()));
+        }
+        let client = AgyClient::spawn(&cfg)?;
+        if n == 1 {
+            let job = client.job().expect("job1");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if job.alive_pids().map(|p| p.len()).unwrap_or(0) >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            *first_job_f.lock().unwrap() = Some(job);
+        }
+        Ok(client)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default()
+            .with_agy_native_home(Some(native_home.clone()))
+            .with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "建立 agy 会话以测回收途中暂存".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut thread_id = String::new();
+    let mut orig_sid = String::new();
+    loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => orig_sid = sid,
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(!orig_sid.is_empty());
+    write_native_agy_summary_status(&native_home, &orig_sid, "CASCADE_RUN_STATUS_IDLE", "");
+    let job1 = first_job.lock().unwrap().clone().expect("job1 captured");
+    assert!(job1.alive_pids().unwrap().len() >= 2);
+
+    // Trigger manual agy reclaim; as soon as `Reclaiming` arrives, send a new prompt!
+    handle
+        .try_send(UiCommand::ReclaimIdleProcess {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    loop {
+        if let CoreEvent::ProcessReclaimUpdated(report) = wait_event(&handle, &mut guard).event
+            && report.harness == HarnessKind::Agy
+            && report.phase == ReclaimPhase::Reclaiming
+        {
+            store.apply_process_reclaim_updated(report);
+            break;
+        }
+    }
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "agy 回收途中暂存消息".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_queued_during_reclaim = false;
+    let mut saw_reclaimed_zero = false;
+    let mut saw_resumed_with_latency = false;
+    let mut final_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ProcessReclaimUpdated(report) if report.harness == HarnessKind::Agy => {
+                if report.phase == ReclaimPhase::Reclaiming && report.queued_prompts == 1 {
+                    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+                    saw_queued_during_reclaim = true;
+                } else if report.phase == ReclaimPhase::Reclaimed {
+                    assert_eq!(report.alive_child_processes, 0);
+                    assert!(job1.alive_pids().unwrap().is_empty());
+                    saw_reclaimed_zero = true;
+                } else if report.phase == ReclaimPhase::Idle
+                    && let Some(latency_ms) = report.last_resume_latency_ms
+                {
+                    assert_eq!(
+                        report.last_resumed_session_id.as_deref(),
+                        Some(orig_sid.as_str())
+                    );
+                    assert!(latency_ms >= 10, "expected measurable wait+cold-resume latency, got {latency_ms}");
+                    saw_resumed_with_latency = true;
+                }
+                store.apply_process_reclaim_updated(report);
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    final_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id && saw_reclaimed_zero => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_queued_during_reclaim, "prompt must queue serially during agy Reclaiming");
+    assert!(saw_reclaimed_zero, "old agy Job Object must drain to 0 survivors");
+    assert!(saw_resumed_with_latency, "cold resume must emit resume_latency_ms");
+    assert!(
+        final_reply.contains(&format!("AGY_ECHO({orig_sid}): agy 回收途中暂存消息")),
+        "queued prompt must run on resumed original session, got: {final_reply}"
+    );
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r014_agy_stop_turn_flushes_in_flight_thought_and_text_to_sqlite() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-r014-stop-flush-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-r014-flush");
+    let agy_dir = dir.join("agy-state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            false,
+        );
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "STREAM_HOLD_FOR_STOP".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut saw_stream_delta = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !saw_stream_delta {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::StreamTextDelta {
+                thread_id: t,
+                delta,
+                ..
+            } if t == thread_id && delta.contains("Partial agy streamed reply before StopTurn") =>
+            {
+                saw_stream_delta = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_stream_delta, "must observe in-flight streamed agy text before StopTurn");
+
+    // Trigger StopTurn while partial text is still purely in-flight (not yet completed).
+    handle
+        .try_send(UiCommand::StopTurn {
+            thread_id: thread_id.clone(),
+        })
+        .unwrap();
+
+    let mut saw_flushed_upsert = false;
+    let mut saw_turn_stopped = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !saw_turn_stopped {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage {
+                    content,
+                    is_streaming,
+                    ..
+                } = item.item
+                    && content.contains("Partial agy streamed reply before StopTurn")
+                    && !is_streaming
+                {
+                    saw_flushed_upsert = true;
+                }
+            }
+            CoreEvent::TurnStopped { updated_thread, .. } if updated_thread.id == thread_id => {
+                saw_turn_stopped = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_flushed_upsert, "StopTurn must flush in-flight agy text before removing active turn");
+    assert!(saw_turn_stopped);
+
+    handle.shutdown();
+
+    // Re-open SQLite directly and assert BOTH thought & partial text survived StopTurn!
+    let db = WorkbenchDb::open(&db_path).unwrap();
+    let tail = db.load_transcript_tail(&thread_id, 40).unwrap();
+    let has_persisted_thought = tail.items.iter().any(|s| match &s.item {
+        TranscriptItem::ToolCall(rec) if rec.tool_name == "reasoning" => {
+            matches!(&rec.payload, ToolPayload::Text { detail } if detail.contains("Inspecting reclaim state before stop."))
+        }
+        _ => false,
+    });
+    let has_persisted_partial_text = tail.items.iter().any(|s| match &s.item {
+        TranscriptItem::AssistantMessage {
+            content,
+            is_streaming,
+            ..
+        } => content.contains("Partial agy streamed reply before StopTurn") && !is_streaming,
+        _ => false,
+    });
+    assert!(
+        has_persisted_thought,
+        "SQLite must preserve agy thought block flushed before StopTurn"
+    );
+    assert!(
+        has_persisted_partial_text,
+        "SQLite must preserve agy partial streamed text flushed before StopTurn"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
