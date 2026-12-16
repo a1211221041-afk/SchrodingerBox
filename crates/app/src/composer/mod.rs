@@ -151,9 +151,15 @@ pub enum ComposerPlacement {
     BottomDock,
 }
 
+/// Fixed width (DIP) shared by `发送` / `发送中…` / `停止` so stage-5 `V4-11` status transitions
+/// never cause horizontal toolbar jitter.
+pub const COMPOSER_PRIMARY_BTN_WIDTH: f32 = 74.0;
+
 /// Which floating picker menu is currently open above the composer dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopupMenu {
+    Plus,
+    Harness,
     Model,
     Thinking,
     AgyMode,
@@ -214,6 +220,7 @@ pub struct ComposerCardProps<'a> {
     pub is_composing: bool,
     pub workspace_name: &'a str,
     pub active_harness: HarnessKind,
+    pub is_remote: bool,
     pub selected_model: Option<&'a ModelOption>,
     pub available_models: &'a [ModelOption],
     pub thinking_level: ThinkingLevel,
@@ -225,7 +232,6 @@ pub struct ComposerCardProps<'a> {
     pub image_thumbnails: &'a BTreeMap<String, Arc<Image>>,
     pub paired_peers: &'a [workbench_core::peer::PairedPeerRecord],
     pub turn_metrics: &'a TurnMetrics,
-    pub compact_toolbar: bool,
     pub status_left: String,
     pub status_right: String,
 }
@@ -236,8 +242,7 @@ pub struct ComposerCardProps<'a> {
 pub fn format_composer_status_strip(
     turn_metrics: &TurnMetrics,
     state_label: Option<&str>,
-    workspace_name: &str,
-    right_panel_auto_collapsed: bool,
+    remote_host_name: Option<&str>,
     is_empty_state: bool,
 ) -> (String, String) {
     let mut left_parts = Vec::new();
@@ -254,15 +259,14 @@ pub fn format_composer_status_strip(
     }
 
     let left = if left_parts.is_empty() {
-        format!("工作区 {workspace_name}")
+        "就绪".to_string()
     } else {
         left_parts.join(" · ")
     };
 
-    let right = if right_panel_auto_collapsed {
-        "窄窗模式 · 右栏已收起".to_string()
-    } else {
-        format!("工作区 {workspace_name}")
+    let right = match remote_host_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(host) => format!("@{host}"),
+        None => "本机".to_string(),
     };
 
     (left, right)
@@ -314,14 +318,12 @@ pub fn render_composer_card(
         .try_global::<ComposerAgyModeState>()
         .cloned()
         .filter(|st| st.visible && props.active_harness == HarnessKind::Agy);
-    let slash_btn_id = match props.placement {
-        ComposerPlacement::CenteredEmpty => "btn-composer-slash-empty",
-        ComposerPlacement::BottomDock => "btn-composer-slash-dock",
+    let is_empty_placement = props.placement == ComposerPlacement::CenteredEmpty;
+    let plus_btn_id = match props.placement {
+        ComposerPlacement::CenteredEmpty => "btn-composer-plus-empty",
+        ComposerPlacement::BottomDock => "btn-composer-plus-dock",
     };
-    let mention_btn_id = match props.placement {
-        ComposerPlacement::CenteredEmpty => "btn-composer-mention-empty",
-        ComposerPlacement::BottomDock => "btn-composer-mention-dock",
-    };
+    let harness_btn_id = "btn-composer-harness-empty";
     let slash_overlay = cx
         .try_global::<slash::SlashMenuOverlayState>()
         .cloned()
@@ -339,18 +341,16 @@ pub fn render_composer_card(
         .selected_model
         .map(|m| m.label.as_str())
         .unwrap_or_else(|| props.active_harness.label());
+    let plus_open = props.open_menu == Some(ComposerPopupMenu::Plus);
+    let harness_open = is_empty_placement && props.open_menu == Some(ComposerPopupMenu::Harness);
     let model_open = props.open_menu == Some(ComposerPopupMenu::Model);
     let thinking_open = props.open_menu == Some(ComposerPopupMenu::Thinking);
     let agy_mode_open =
         agy_mode_state.is_some() && props.open_menu == Some(ComposerPopupMenu::AgyMode);
-    let shortcut_hint = if props.is_submitting {
-        "正在提交，请稍候…"
-    } else if props.is_composing {
-        "输入法组合中 · Enter 上屏"
-    } else {
-        "Enter 发送 · Shift+Enter 换行"
-    };
-    let _ = props.turn_metrics;
+    let model_popover_left = if is_empty_placement { 122.0 } else { 44.0 };
+    let thinking_popover_left = if is_empty_placement { 226.0 } else { 148.0 };
+    let agy_mode_popover_left = if is_empty_placement { 306.0 } else { 228.0 };
+    let _ = (props.workspace_name, props.turn_metrics);
 
     div()
         .relative()
@@ -370,9 +370,16 @@ pub fn render_composer_card(
                 cx,
             ))
         })
+        .when(plus_open, |wrap| {
+            wrap.child(render_plus_popover(theme, props.is_remote, cx))
+        })
+        .when(harness_open, |wrap| {
+            wrap.child(render_harness_popover(theme, props.active_harness, cx))
+        })
         .when(model_open, |wrap| {
             wrap.child(render_model_popover(
                 theme,
+                model_popover_left,
                 props.active_harness,
                 props.available_models,
                 props.selected_model.map(|m| m.id.as_str()),
@@ -382,6 +389,7 @@ pub fn render_composer_card(
         .when(thinking_open, |wrap| {
             wrap.child(render_thinking_popover(
                 theme,
+                thinking_popover_left,
                 props.thinking_level,
                 props.available_thinking_levels,
                 cx,
@@ -389,7 +397,12 @@ pub fn render_composer_card(
         })
         .when(agy_mode_open, |wrap| {
             if let Some(ref mode_state) = agy_mode_state {
-                wrap.child(render_agy_mode_popover(theme, mode_state, cx))
+                wrap.child(render_agy_mode_popover(
+                    theme,
+                    agy_mode_popover_left,
+                    mode_state,
+                    cx,
+                ))
             } else {
                 wrap
             }
@@ -487,404 +500,402 @@ pub fn render_composer_card(
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(6.))
-                                         // Interactive model picker capsule
-                                         .child(
-                                     div()
-                                         .id(model_btn_id)
-                                         .px(px(9.))
-                                         .h(px(26.))
-                                         .rounded(theme.r_control)
-                                         .bg(if model_open {
-                                             theme.active
-                                         } else {
-                                             theme.inset
-                                         })
-                                         .border_1()
-                                         .border_color(if model_open {
-                                             theme.line_strong
-                                         } else {
-                                             theme.line
-                                         })
-                                         .cursor_pointer()
-                                         .hover(|s| s.bg(theme.hover))
-                                         .on_click(cx.listener(|this, _, _, cx| {
-                                             this.toggle_composer_menu(
-                                                 ComposerPopupMenu::Model,
-                                                 cx,
-                                             );
-                                         }))
-                                         .flex()
-                                         .flex_row()
-                                         .items_center()
-                                         .gap(px(5.))
-                                         .flex_shrink_0()
-                                         .child(
-                                             svg()
-                                                 .path(IconName::Sparkles.path())
-                                                 .size(px(12.))
-                                                 .text_color(if model_open {
-                                                     theme.text
-                                                 } else {
-                                                     theme.text_muted
-                                                 }),
-                                         )
-                                         .child(
-                                             div()
-                                                 .text_size(px(theme.typo.caption_size))
-                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                 .text_color(if model_open {
-                                                     theme.text
-                                                 } else {
-                                                     theme.text_muted
-                                                 })
-                                                 .child(model_label.to_string()),
-                                         )
-                                         .child(
-                                             svg()
-                                                 .path(IconName::ChevronDown.path())
-                                                 .size(px(11.))
-                                                 .text_color(theme.text_faint),
-                                         ),
-                                 )
-                                 // Unified `/` command & 3-field template button
-                                 .child(
-                                     div()
-                                         .id(slash_btn_id)
-                                         .px(px(8.))
-                                         .h(px(26.))
-                                         .rounded(theme.r_control)
-                                         .bg(if slash_open {
-                                             theme.active
-                                         } else {
-                                             theme.inset
-                                         })
-                                         .border_1()
-                                         .border_color(if slash_open {
-                                             theme.line_strong
-                                         } else {
-                                             theme.line
-                                         })
-                                         .cursor_pointer()
-                                         .hover(|s| s.bg(theme.hover))
-                                         .on_click(cx.listener(|this, _, window, cx| {
-                                             this.toggle_slash_menu_manual(window, cx);
-                                         }))
-                                         .flex()
-                                         .flex_row()
-                                         .items_center()
-                                         .gap(px(4.))
-                                         .flex_shrink_0()
-                                         .child(
-                                             div()
-                                                 .font(theme.fonts.mono_font.clone())
-                                                 .text_size(px(theme.typo.caption_size))
-                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                 .text_color(if slash_open {
-                                                     theme.text
-                                                 } else {
-                                                     theme.text_muted
-                                                 })
-                                                 .child("/ 指令"),
-                                         ),
-                                 )
-                                 // Interactive thinking-level capsule
-                                 .child(
-                                     div()
-                                         .id(thinking_btn_id)
-                                         .px(px(8.))
-                                         .h(px(26.))
-                                         .rounded(theme.r_control)
-                                         .bg(if thinking_open {
-                                             theme.active
-                                         } else {
-                                             theme.inset
-                                         })
-                                         .border_1()
-                                         .border_color(if thinking_open {
-                                             theme.line_strong
-                                         } else {
-                                             theme.line
-                                         })
-                                         .cursor_pointer()
-                                         .hover(|s| s.bg(theme.hover))
-                                         .on_click(cx.listener(|this, _, _, cx| {
-                                             this.toggle_composer_menu(
-                                                 ComposerPopupMenu::Thinking,
-                                                 cx,
-                                             );
-                                         }))
-                                         .flex()
-                                         .flex_row()
-                                         .items_center()
-                                         .gap(px(4.))
-                                         .flex_shrink_0()
-                                         .child(
-                                             div()
-                                                 .text_size(px(theme.typo.caption_size))
-                                                 .text_color(if thinking_open {
-                                                     theme.text
-                                                 } else {
-                                                     theme.text_muted
-                                                 })
-                                                 .child(format!(
-                                                     "思考 · {}",
-                                                     props.thinking_level.label()
-                                                 )),
-                                         )
-                                         .child(
-                                             svg()
-                                                 .path(IconName::ChevronDown.path())
-                                                 .size(px(11.))
-                                                 .text_color(theme.text_faint),
-                                         ),
-                                 )
-                                 // Local `agy`-only native 4-mode execution picker capsule (`V3-09`)
-                                 // Strictly hidden for remote threads and for Codex / Pi harnesses.
-                                 .when_some(agy_mode_state, |row, mode_state| {
-                                     let (badge_bg, badge_border, badge_fg) = theme
-                                         .agy_mode_badge_colors(
-                                             &mode_state.current_mode_id,
-                                             agy_mode_open,
-                                         );
-                                     let mode_text = if mode_state.pending_mode_id.is_some() {
-                                         format!("模式 · {} (切换中…)", mode_state.current_label())
-                                     } else {
-                                         format!("模式 · {}", mode_state.current_label())
-                                     };
-                                     row.child(
-                                         div()
-                                             .id(agy_mode_btn_id)
-                                             .px(px(8.))
-                                             .h(px(26.))
-                                             .rounded(theme.r_control)
-                                             .bg(badge_bg)
-                                             .border_1()
-                                             .border_color(badge_border)
-                                             .cursor_pointer()
-                                             .hover(|s| s.opacity(0.9))
-                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                 this.toggle_composer_menu(
-                                                     ComposerPopupMenu::AgyMode,
-                                                     cx,
-                                                 );
-                                             }))
-                                             .flex()
-                                             .flex_row()
-                                             .items_center()
-                                             .gap(px(4.))
-                                             .flex_shrink_0()
-                                             .child(
-                                                 div()
-                                                     .text_size(px(theme.typo.caption_size))
-                                                     .font_weight(
-                                                         if AgyModeOption::is_auto_mode_id(
-                                                             &mode_state.current_mode_id,
-                                                         ) || agy_mode_open
-                                                         {
-                                                             gpui::FontWeight::SEMIBOLD
-                                                         } else {
-                                                             gpui::FontWeight::MEDIUM
-                                                         },
-                                                     )
-                                                     .text_color(badge_fg)
-                                                     .child(mode_text),
-                                             )
-                                             .child(
-                                                 svg()
-                                                     .path(IconName::ChevronDown.path())
-                                                     .size(px(11.))
-                                                     .text_color(badge_fg.opacity(0.75)),
-                                             ),
-                                     )
-                                 })
-                                 // Quick `@` mention button (project file path / historical thread / pinned message, `V3-15`)
-                                 .child(
-                                     div()
-                                         .id(mention_btn_id)
-                                         .px(px(8.))
-                                         .h(px(26.))
-                                         .rounded(theme.r_control)
-                                         .bg(if mention_open {
-                                             theme.active
-                                         } else {
-                                             theme.inset
-                                         })
-                                         .border_1()
-                                         .border_color(if mention_open {
-                                             theme.line_strong
-                                         } else {
-                                             theme.line
-                                         })
-                                         .cursor_pointer()
-                                         .hover(|s| s.bg(theme.hover))
-                                         .on_click(cx.listener(|this, _, window, cx| {
-                                             this.toggle_mention_menu_manual(window, cx);
-                                         }))
-                                         .flex()
-                                         .flex_row()
-                                         .items_center()
-                                         .gap(px(4.))
-                                         .flex_shrink_0()
-                                         .child(
-                                             div()
-                                                 .font(theme.fonts.mono_font.clone())
-                                                 .text_size(px(theme.typo.caption_size))
-                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                 .text_color(if mention_open {
-                                                     theme.text
-                                                 } else {
-                                                     theme.text_muted
-                                                 })
-                                                 .child("@ 引用"),
-                                         ),
-                                 )
-                                 // Active workspace pill (shown in centered empty state)
-                                 .when(
-                                     props.placement == ComposerPlacement::CenteredEmpty,
-                                     |row| {
-                                         row.child(
-                                             div()
-                                                 .px(px(8.))
-                                                 .h(px(26.))
-                                                 .rounded(theme.r_control)
-                                                 .bg(theme.raised)
-                                                 .border_1()
-                                                 .border_color(theme.line)
-                                                 .flex()
-                                                 .flex_row()
-                                                 .items_center()
-                                                 .gap(px(5.))
-                                                 .min_w(px(0.))
-                                                 .child(
-                                                     svg()
-                                                         .path(IconName::Folder.path())
-                                                         .size(px(12.))
-                                                         .flex_shrink_0()
-                                                         .text_color(theme.text_faint),
-                                                 )
-                                                 .child(
-                                                     div()
-                                                         .text_size(px(theme.typo.caption_size))
-                                                         .text_color(theme.text_muted)
-                                                         .truncate()
-                                                         .child(props.workspace_name.to_string()),
-                                                 ),
-                                         )
-                                     },
-                                 ),
-                                 )
-                                 // Right-anchored hint (auto-hidden in narrow mode unless composing/submitting) + Send/Stop button
-                                 .child(
-                                     div()
-                                         .flex()
-                                         .flex_row()
-                                         .items_center()
-                                         .gap(px(6.))
-                                         .flex_shrink_0()
-                                         .when(
-                                             !props.compact_toolbar
-                                                 || props.is_composing
-                                                 || props.is_submitting,
-                                             |row| {
-                                                 row.child(
-                                                     div()
-                                                         .text_size(px(theme.typo.caption_size))
-                                                         .text_color(if props.is_composing {
-                                                             theme.signal_running_ink
-                                                         } else {
-                                                             theme.text_faint
-                                                         })
-                                                         .flex_shrink_0()
-                                                         .child(shortcut_hint),
-                                                 )
-                                             },
-                                         )
-                                         // Primary action button: Stop while running, inverted ink Send when idle
-                                         .when(show_stop, |row| {
-                                     row.child(
-                                         div()
-                                             .id("btn-composer-stop-turn")
-                                             .h(px(32.))
-                                             .px(px(10.))
-                                             .rounded(theme.r_control)
-                                             .bg(theme.signal_error.opacity(0.14))
-                                             .border_1()
-                                             .border_color(theme.signal_error.opacity(0.5))
-                                             .cursor_pointer()
-                                             .flex()
-                                             .flex_row()
-                                             .items_center()
-                                             .justify_center()
-                                             .gap(px(5.))
-                                             .flex_shrink_0()
-                                             .hover(|s| s.bg(theme.signal_error.opacity(0.22)))
-                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                 this.stop_active_turn(cx);
-                                             }))
-                                             .child(
-                                                 svg()
-                                                     .path(IconName::Square.path())
-                                                     .size(px(11.))
-                                                     .text_color(theme.signal_error_ink),
-                                             )
-                                             .child(
-                                                 div()
-                                                     .text_size(px(theme.typo.ui_sm_size))
-                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                     .text_color(theme.signal_error_ink)
-                                                     .child("停止"),
-                                             ),
-                                     )
-                                 })
-                                 .when(!show_stop, |row| {
-                                     row.child(
-                                         div()
-                                             .id(send_btn_id)
-                                             .h(px(32.))
-                                             .when(props.is_submitting, |btn| btn.px(px(10.)))
-                                             .when(!props.is_submitting, |btn| btn.w(px(32.)))
-                                             .rounded(theme.r_control)
-                                             .bg(send_bg)
-                                             .border_1()
-                                             .border_color(if send_enabled {
-                                                 theme.ink
-                                             } else {
-                                                 theme.line
-                                             })
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(4.))
-                                            .flex_shrink_0()
-                                            .when(send_enabled, |btn| {
-                                                btn.cursor_pointer()
-                                                    .hover(|s| s.opacity(0.9))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.submit_composer(window, cx);
-                                                        },
-                                                    ))
-                                            })
-                                            .when(props.is_submitting, |btn| {
-                                                btn.child(
+                                        // Unified `[＋]` quick insert & command menu (`/` / `@`)
+                                        .child(
+                                            div()
+                                                .id(plus_btn_id)
+                                                .w(px(26.))
+                                                .h(px(26.))
+                                                .rounded(theme.r_control)
+                                                .bg(if plus_open || slash_open || mention_open {
+                                                    theme.active
+                                                } else {
+                                                    theme.inset
+                                                })
+                                                .border_1()
+                                                .border_color(if plus_open || slash_open || mention_open {
+                                                    theme.line_strong
+                                                } else {
+                                                    theme.line
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_composer_menu(
+                                                        ComposerPopupMenu::Plus,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::Plus.path())
+                                                        .size(px(13.))
+                                                        .text_color(if plus_open {
+                                                            theme.text
+                                                        } else {
+                                                            theme.text_muted
+                                                        }),
+                                                ),
+                                        )
+                                        // Empty-state-only `[引擎 ▾]` capsule (`V4-19`)
+                                        .when(is_empty_placement, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(harness_btn_id)
+                                                    .px(px(8.))
+                                                    .h(px(26.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(if harness_open {
+                                                        theme.active
+                                                    } else {
+                                                        theme.inset
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if harness_open {
+                                                        theme.line_strong
+                                                    } else {
+                                                        theme.line
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_composer_menu(
+                                                            ComposerPopupMenu::Harness,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::Bot.path())
+                                                            .size(px(12.))
+                                                            .text_color(if harness_open {
+                                                                theme.text
+                                                            } else {
+                                                                theme.text_muted
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.caption_size))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if harness_open {
+                                                                theme.text
+                                                            } else {
+                                                                theme.text_muted
+                                                            })
+                                                            .child(props.active_harness.label()),
+                                                    )
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::ChevronDown.path())
+                                                            .size(px(11.))
+                                                            .text_color(theme.text_faint),
+                                                    ),
+                                            )
+                                        })
+                                        // Interactive model picker capsule
+                                        .child(
+                                            div()
+                                                .id(model_btn_id)
+                                                .px(px(9.))
+                                                .h(px(26.))
+                                                .rounded(theme.r_control)
+                                                .bg(if model_open {
+                                                    theme.active
+                                                } else {
+                                                    theme.inset
+                                                })
+                                                .border_1()
+                                                .border_color(if model_open {
+                                                    theme.line_strong
+                                                } else {
+                                                    theme.line
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_composer_menu(
+                                                        ComposerPopupMenu::Model,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::Sparkles.path())
+                                                        .size(px(12.))
+                                                        .text_color(if model_open {
+                                                            theme.text
+                                                        } else {
+                                                            theme.text_muted
+                                                        }),
+                                                )
+                                                .child(
                                                     div()
                                                         .text_size(px(theme.typo.caption_size))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme.text_ghost)
-                                                        .child("发送中…"),
+                                                        .text_color(if model_open {
+                                                            theme.text
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .child(model_label.to_string()),
                                                 )
-                                            })
-                                            .when(!props.is_submitting, |btn| {
-                                                btn.child(
+                                                .child(
                                                     svg()
-                                                        .path(IconName::ArrowUp.path())
-                                                        .size(px(15.))
-                                                        .text_color(send_fg),
+                                                        .path(IconName::ChevronDown.path())
+                                                        .size(px(11.))
+                                                        .text_color(theme.text_faint),
+                                                ),
+                                        )
+                                        // Interactive thinking-level capsule
+                                        .child(
+                                            div()
+                                                .id(thinking_btn_id)
+                                                .px(px(8.))
+                                                .h(px(26.))
+                                                .rounded(theme.r_control)
+                                                .bg(if thinking_open {
+                                                    theme.active
+                                                } else {
+                                                    theme.inset
+                                                })
+                                                .border_1()
+                                                .border_color(if thinking_open {
+                                                    theme.line_strong
+                                                } else {
+                                                    theme.line
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_composer_menu(
+                                                        ComposerPopupMenu::Thinking,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .text_color(if thinking_open {
+                                                            theme.text
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .child(format!(
+                                                            "思考 · {}",
+                                                            props.thinking_level.label()
+                                                        )),
                                                 )
-                                            }),
-                                    )
-                                }),
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::ChevronDown.path())
+                                                        .size(px(11.))
+                                                        .text_color(theme.text_faint),
+                                                ),
+                                        )
+                                        // Local `agy`-only native 4-mode execution picker capsule (`V3-09`)
+                                        // Strictly hidden for remote threads and for Codex / Pi harnesses.
+                                        .when_some(agy_mode_state, |row, mode_state| {
+                                            let (badge_bg, badge_border, badge_fg) = theme
+                                                .agy_mode_badge_colors(
+                                                    &mode_state.current_mode_id,
+                                                    agy_mode_open,
+                                                );
+                                            let mode_text =
+                                                if mode_state.pending_mode_id.is_some() {
+                                                    format!(
+                                                        "模式 · {} (切换中…)",
+                                                        mode_state.current_label()
+                                                    )
+                                                } else {
+                                                    format!("模式 · {}", mode_state.current_label())
+                                                };
+                                            row.child(
+                                                div()
+                                                    .id(agy_mode_btn_id)
+                                                    .px(px(8.))
+                                                    .h(px(26.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(badge_bg)
+                                                    .border_1()
+                                                    .border_color(badge_border)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.9))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_composer_menu(
+                                                            ComposerPopupMenu::AgyMode,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.caption_size))
+                                                            .font_weight(
+                                                                if AgyModeOption::is_auto_mode_id(
+                                                                    &mode_state.current_mode_id,
+                                                                ) || agy_mode_open
+                                                                {
+                                                                    gpui::FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    gpui::FontWeight::MEDIUM
+                                                                },
+                                                            )
+                                                            .text_color(badge_fg)
+                                                            .child(mode_text),
+                                                    )
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::ChevronDown.path())
+                                                            .size(px(11.))
+                                                            .text_color(badge_fg.opacity(0.75)),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                // Right-anchored fixed-width Send / Stop primary action button (V4-19)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .flex_shrink_0()
+                                        .when(props.is_composing && !is_empty_placement, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.signal_running_ink)
+                                                    .flex_shrink_0()
+                                                    .child("输入法组合中 · Enter 上屏"),
+                                            )
+                                        })
+                                        .when(show_stop, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("btn-composer-stop-turn")
+                                                    .w(px(COMPOSER_PRIMARY_BTN_WIDTH))
+                                                    .h(px(32.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(theme.signal_error.opacity(0.14))
+                                                    .border_1()
+                                                    .border_color(theme.signal_error.opacity(0.5))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap(px(5.))
+                                                    .flex_shrink_0()
+                                                    .hover(|s| {
+                                                        s.bg(theme.signal_error.opacity(0.22))
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.stop_active_turn(cx);
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::Square.path())
+                                                            .size(px(11.))
+                                                            .text_color(theme.signal_error_ink),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.ui_sm_size))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.signal_error_ink)
+                                                            .child("停止"),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!show_stop, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(send_btn_id)
+                                                    .w(px(COMPOSER_PRIMARY_BTN_WIDTH))
+                                                    .h(px(32.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(send_bg)
+                                                    .border_1()
+                                                    .border_color(if send_enabled {
+                                                        theme.ink
+                                                    } else {
+                                                        theme.line
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap(px(4.))
+                                                    .flex_shrink_0()
+                                                    .when(send_enabled, |btn| {
+                                                        btn.cursor_pointer()
+                                                            .hover(|s| s.opacity(0.9))
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.submit_composer(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .when(props.is_submitting, |btn| {
+                                                        btn.child(
+                                                            div()
+                                                                .text_size(px(
+                                                                    theme.typo.caption_size,
+                                                                ))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(theme.text_ghost)
+                                                                .child("发送中…"),
+                                                        )
+                                                    })
+                                                    .when(!props.is_submitting, |btn| {
+                                                        btn.child(
+                                                            svg()
+                                                                .path(IconName::ArrowUp.path())
+                                                                .size(px(13.))
+                                                                .text_color(send_fg),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(
+                                                                    theme.typo.ui_sm_size,
+                                                                ))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(send_fg)
+                                                                .child("发送"),
+                                                        )
+                                                    }),
+                                            )
+                                        }),
                                 ),
                         ),
                 )
@@ -910,11 +921,39 @@ pub fn render_composer_card(
                         )
                         .child(
                             div()
-                                .font_features(theme.tabular_nums())
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
                                 .flex_shrink_0()
-                                .child(props.status_right),
+                                .when(props.is_remote, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(theme.signal_idle),
+                                    )
+                                })
+                                .when(!props.is_remote, |el| {
+                                    el.child(
+                                        svg()
+                                            .path(IconName::Laptop.path())
+                                            .size(px(11.))
+                                            .text_color(theme.text_faint),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(if props.is_remote {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_faint
+                                        })
+                                        .child(props.status_right),
+                                ),
                         ),
                 )
         })
@@ -1481,8 +1520,315 @@ pub fn format_reference_chip_title(title: &str) -> String {
     }
 }
 
+fn render_plus_popover(
+    theme: &GpuiTheme,
+    is_remote: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("composer-plus-popover")
+        .absolute()
+        .bottom_full()
+        .left(px(12.))
+        .mb(px(6.))
+        .w(px(244.))
+        .p(px(6.))
+        .rounded(theme.r_shell)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .text_size(px(theme.typo.caption_size))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_faint)
+                .child("插入上下文与指令"),
+        )
+        .child(
+            div()
+                .id("btn-composer-plus-slash")
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_slash_menu_manual(window, cx);
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_muted)
+                                .child("/"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("指令与模板"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(10.5))
+                        .text_color(theme.text_faint)
+                        .child("/"),
+                ),
+        )
+        .child(
+            div()
+                .id("btn-composer-plus-mention")
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_mention_menu_manual(window, cx);
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_muted)
+                                .child("@"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("引用文件 / 会话"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(10.5))
+                        .text_color(theme.text_faint)
+                        .child("@"),
+                ),
+        )
+        .child(
+            div()
+                .id("btn-composer-plus-tpl-mgr")
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_slash_template_manager(window, cx);
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(IconName::SlidersHorizontal.path())
+                                .size(px(10.5))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .text_color(theme.text_muted)
+                        .child("管理本地 / 模板…"),
+                ),
+        )
+        .child(
+            div()
+                .mt(px(2.))
+                .px(px(8.))
+                .pt(px(5.))
+                .pb(px(3.))
+                .border_t_1()
+                .border_color(theme.line)
+                .text_size(px(10.5))
+                .text_color(theme.text_faint)
+                .child(if is_remote {
+                    "远端会话仅支持文字与会话引用"
+                } else {
+                    "提示：支持 Ctrl+V 直接粘贴截图附件"
+                }),
+        )
+}
+
+fn render_harness_popover(
+    theme: &GpuiTheme,
+    active_harness: HarnessKind,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let items = [
+        (HarnessKind::Codex, "Codex App Server"),
+        (HarnessKind::Pi, "Pi RPC"),
+        (HarnessKind::Agy, "agy ACP"),
+    ];
+    div()
+        .id("composer-harness-popover")
+        .absolute()
+        .bottom_full()
+        .left(px(44.))
+        .mb(px(6.))
+        .w(px(224.))
+        .p(px(6.))
+        .rounded(theme.r_shell)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .text_size(px(theme.typo.caption_size))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_faint)
+                .child("选择新会话引擎"),
+        )
+        .children(items.into_iter().map(|(harness, subtitle)| {
+            let is_selected = harness == active_harness;
+            div()
+                .id(SharedString::from(format!(
+                    "btn-composer-harness-opt-{}",
+                    harness.code()
+                )))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .when(is_selected, |row| row.bg(theme.active))
+                .when(!is_selected, |row| row.hover(|s| s.bg(theme.hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_new_thread_harness(harness, cx);
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(IconName::Bot.path())
+                                .size(px(13.))
+                                .text_color(if is_selected {
+                                    theme.text
+                                } else {
+                                    theme.text_muted
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(if is_selected {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(theme.text)
+                                        .child(harness.label()),
+                                )
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(px(10.))
+                                        .text_color(theme.text_faint)
+                                        .child(subtitle),
+                                ),
+                        ),
+                )
+                .when(is_selected, |row| {
+                    row.child(
+                        svg()
+                            .path(IconName::Check.path())
+                            .size(px(13.))
+                            .text_color(theme.text),
+                    )
+                })
+        }))
+}
+
 fn render_model_popover(
     theme: &GpuiTheme,
+    left_px: f32,
     active_harness: HarnessKind,
     models: &[ModelOption],
     selected_id: Option<&str>,
@@ -1493,7 +1839,7 @@ fn render_model_popover(
         .id("composer-model-popover")
         .absolute()
         .bottom_full()
-        .left(px(12.))
+        .left(px(left_px))
         .mb(px(6.))
         .w(px(280.))
         .p(px(6.))
@@ -1610,6 +1956,7 @@ fn render_model_popover(
 
 fn render_thinking_popover(
     theme: &GpuiTheme,
+    left_px: f32,
     active_level: ThinkingLevel,
     available_levels: &[ThinkingLevel],
     cx: &mut Context<WorkbenchShell>,
@@ -1623,7 +1970,7 @@ fn render_thinking_popover(
         .id("composer-thinking-popover")
         .absolute()
         .bottom_full()
-        .left(px(136.))
+        .left(px(left_px))
         .mb(px(6.))
         .w(px(196.))
         .p(px(6.))
@@ -1700,6 +2047,7 @@ fn render_thinking_popover(
 
 fn render_agy_mode_popover(
     theme: &GpuiTheme,
+    left_px: f32,
     state: &ComposerAgyModeState,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -1720,7 +2068,7 @@ fn render_agy_mode_popover(
         .id("composer-agy-mode-popover")
         .absolute()
         .bottom_full()
-        .left(px(232.))
+        .left(px(left_px))
         .mb(px(6.))
         .w(px(286.))
         .p(px(6.))
@@ -1858,26 +2206,25 @@ mod tests {
     fn status_strip_omits_unmeasured_metrics_and_formats_real_values() {
         let empty = TurnMetrics::empty();
         let (left_empty, right_empty) =
-            format_composer_status_strip(&empty, None, "gpui-harness-workbench", false, true);
+            format_composer_status_strip(&empty, None, None, true);
         assert_eq!(left_empty, "新会话草稿");
         assert!(!left_empty.contains("0s"));
         assert!(!left_empty.contains("上下文"));
-        assert_eq!(right_empty, "工作区 gpui-harness-workbench");
+        assert_eq!(right_empty, "本机");
 
         let real = TurnMetrics {
             elapsed_secs: Some(14),
             context_used_tokens: Some(38_400),
             context_window_tokens: Some(200_000),
         };
-        let (left_real, right_narrow) = format_composer_status_strip(
+        let (left_real, right_remote) = format_composer_status_strip(
             &real,
             Some("运行中"),
-            "gpui-harness-workbench",
-            true,
+            Some("办公室主机"),
             false,
         );
         assert_eq!(left_real, "运行中 · 运行 14s · 上下文 38.4k / 200k (19%)");
-        assert_eq!(right_narrow, "窄窗模式 · 右栏已收起");
+        assert_eq!(right_remote, "@办公室主机");
     }
 
     #[test]

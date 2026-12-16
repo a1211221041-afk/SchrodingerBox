@@ -8,6 +8,7 @@ mod compose;
 mod events;
 mod files;
 mod navigation;
+#[allow(dead_code)] // `open_peer_manager_modal` left unreferenced after wo-070/071 moved peer config to Settings
 mod peers;
 #[cfg(test)]
 mod tests;
@@ -221,6 +222,12 @@ pub fn question_input_key(interaction_id: &str, prompt_index: Option<usize>) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceQuickMenuTarget {
+    Header,
+    EmptyState,
+}
+
 pub struct WorkbenchShell {
     theme_mode: ThemeMode,
     layout: LayoutState,
@@ -282,6 +289,7 @@ pub struct WorkbenchShell {
     collapsed_workspaces: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
     remote_sync: RemoteHostSyncTracker,
+    window_is_active: bool,
     pending_remote_focus_interaction: Option<(String, String, String)>,
     _remote_sync_poll_task: Option<Task<()>>,
     submit_guard: SubmitGuardState,
@@ -294,6 +302,8 @@ pub struct WorkbenchShell {
     thread_context_menu: Option<ThreadContextMenuState>,
     workspace_context_menu: Option<WorkspaceContextMenuState>,
     new_thread_menu_open: bool,
+    workspace_quick_menu: Option<WorkspaceQuickMenuTarget>,
+    header_more_menu_open: bool,
     needs_you_expanded: bool,
     inline_workspace_path_open: bool,
     app_recent_harness: Option<HarnessKind>,
@@ -467,7 +477,9 @@ impl WorkbenchShell {
                 },
             ),
             cx.observe_window_activation(window, |this, window, cx| {
-                this.on_window_activation_changed(window.is_window_active(), cx);
+                let active = window.is_window_active();
+                this.window_is_active = active;
+                this.on_window_activation_changed(active, cx);
             }),
             cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -884,6 +896,7 @@ impl WorkbenchShell {
             collapsed_workspaces: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
+            window_is_active: initial_window_active,
             pending_remote_focus_interaction: None,
             _remote_sync_poll_task: remote_sync_poll_task,
             submit_guard: SubmitGuardState::default(),
@@ -896,6 +909,8 @@ impl WorkbenchShell {
             thread_context_menu: None,
             workspace_context_menu: None,
             new_thread_menu_open: false,
+            workspace_quick_menu: None,
+            header_more_menu_open: false,
             needs_you_expanded: false,
             inline_workspace_path_open: false,
             app_recent_harness: None,
@@ -1006,6 +1021,7 @@ impl WorkbenchShell {
 
     /// Toggles optional close-to-tray background host mode (`M5-04`/`M5-05`), persisting to SQLite
     /// when backed by `CoreRuntime`.
+    #[allow(dead_code)]
     pub fn toggle_background_host_mode(&mut self, cx: &mut Context<Self>) {
         self.lifecycle_mode_explicit = false;
         let next = !self.store.background_host_mode;
@@ -1173,6 +1189,8 @@ impl WorkbenchShell {
     pub fn select_new_thread_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         self.composer_menu = None;
         self.new_thread_menu_open = false;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
         if self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none() {
             self.app_recent_harness = Some(harness);
             let active_ws = self.store.active_workspace_id.clone();

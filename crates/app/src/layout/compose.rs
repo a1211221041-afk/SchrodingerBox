@@ -619,6 +619,8 @@ impl WorkbenchShell {
     pub fn toggle_composer_menu(&mut self, menu: ComposerPopupMenu, cx: &mut Context<Self>) {
         self.slash_menu_manual_open = false;
         self.mention_menu_manual_open = false;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
         self.composer_menu = if self.composer_menu == Some(menu) {
             None
         } else {
@@ -774,6 +776,8 @@ impl WorkbenchShell {
             return;
         }
         self.composer_menu = None;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
         self.slash_menu_manual_open = false;
         self.slash_menu_dismissed_text = None;
         self.mention_menu_manual_open = false;
@@ -1103,6 +1107,8 @@ impl WorkbenchShell {
 
     pub fn toggle_slash_menu_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_menu = None;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
         self.mention_menu_manual_open = false;
         if self.slash_menu_manual_open {
             self.slash_menu_manual_open = false;
@@ -1264,6 +1270,8 @@ impl WorkbenchShell {
 
     pub fn toggle_mention_menu_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_menu = None;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
         self.slash_menu_manual_open = false;
         if self.mention_menu_manual_open {
             self.mention_menu_manual_open = false;

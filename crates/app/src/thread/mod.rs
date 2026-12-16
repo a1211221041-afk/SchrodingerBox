@@ -20,7 +20,7 @@ use gpui_component::input::{InputState, TextareaState};
 use gpui_component::text::{TextView, TextViewState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
-    LayoutMetrics, THREAD_HEADER_HEIGHT, WindowChromeMode, WindowControlsSlot,
+    LayoutMetrics, THREAD_HEADER_HEIGHT, WINDOW_CONTROL_SIZE, WindowChromeMode, WindowControlsSlot,
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
@@ -38,7 +38,7 @@ use crate::composer::{
     ComposerCardProps, ComposerPlacement, ComposerPopupMenu, format_composer_status_strip,
     format_reference_chip_title, format_reference_host_tag, render_composer_card,
 };
-use crate::layout::WorkbenchShell;
+use crate::layout::{WorkbenchShell, WorkspaceQuickMenuTarget};
 use crate::theme::GpuiTheme;
 use crate::thread::annotations::{TranscriptTextViewCache, render_anchor_jump_pills};
 use crate::window::{drag_spacer, render_window_controls};
@@ -315,6 +315,8 @@ pub struct ThreadSheetProps<'a> {
     pub is_submitting: bool,
     pub is_composing: bool,
     pub open_composer_menu: Option<ComposerPopupMenu>,
+    pub workspace_quick_menu: Option<WorkspaceQuickMenuTarget>,
+    pub header_more_menu_open: bool,
     pub list_state: ListState,
     pub transcript_focus: FocusHandle,
     pub show_jump_to_bottom: bool,
@@ -399,24 +401,18 @@ pub fn render_thread_sheet(
     } else {
         active_thread.map(|t| t.state.label())
     };
+    let remote_host_name = active_remote.map(|r| r.host_display_name.as_str());
     let (status_left, status_right) = format_composer_status_strip(
         &turn_metrics,
         state_label,
-        workspace_name,
-        metrics.right_panel_auto_collapsed,
+        remote_host_name,
         active_thread.is_none(),
     );
-    let status_right = if let Some(remote) = active_remote {
-        format!("远程 · {} / {}", remote.host_display_name, workspace_name)
-    } else {
-        status_right
-    };
     let status_left = match props.core_error {
         Some(err) => format!("提示：{err}"),
         None => status_left,
     };
     let active_draft_key = store.active_composer_draft_key();
-    let compact_toolbar = metrics.is_drawer_mode || metrics.main_width < 560.0;
 
     div()
         .id("workbench-thread-sheet")
@@ -430,7 +426,7 @@ pub fn render_thread_sheet(
         .border_1()
         .border_color(theme.line)
         .overflow_hidden()
-        // Exact 48 DIP thread header
+        // Exact 48 DIP thread header: `项目名 / 会话名 [Harness] [⋯] [◨]`
         .child(render_thread_header(
             theme,
             metrics,
@@ -438,13 +434,13 @@ pub fn render_thread_sheet(
             workspace_name,
             active_remote,
             active_thread,
-            active_worktree,
             active_harness,
-            active_agy_bg,
+            props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::Header),
+            props.header_more_menu_open,
             window,
             cx,
         ))
-        // V3-07: Lightweight single-line Worktree branch + path strip (zero footprint when absent)
+        // V3-07: Lightweight single-line Worktree branch strip (full path lives in Right Inspector)
         .when_some(active_worktree, |sheet, wt| {
             sheet.child(render_thread_worktree_strip(theme, wt))
         })
@@ -478,7 +474,7 @@ pub fn render_thread_sheet(
                 active_harness,
                 &active_models,
                 &active_thinking_levels,
-                compact_toolbar,
+                props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::EmptyState),
                 status_left.clone(),
                 status_right.clone(),
                 window,
@@ -557,6 +553,7 @@ pub fn render_thread_sheet(
                                         is_composing: props.is_composing,
                                         workspace_name,
                                         active_harness,
+                                        is_remote: active_remote.is_some(),
                                         selected_model: store.selected_model(),
                                         available_models: &active_models,
                                         thinking_level: store.thinking_level,
@@ -571,7 +568,6 @@ pub fn render_thread_sheet(
                                         image_thumbnails: props.draft_image_thumbnails,
                                         paired_peers: &store.paired_peers,
                                         turn_metrics: &turn_metrics,
-                                        compact_toolbar,
                                         status_left: status_left.clone(),
                                         status_right: status_right.clone(),
                                     },
@@ -1040,16 +1036,6 @@ fn render_thread_worktree_strip(
                         .child(branch_label),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .font(theme.fonts.mono_font.clone())
-                .text_size(px(10.5))
-                .text_color(theme.text_faint)
-                .truncate()
-                .child(wt.path.clone()),
-        )
 }
 
 /// Renders the top fork origin bar (`V3-19`): mode pill (`原生分叉` / `摘录新建`), clickable
@@ -1192,9 +1178,9 @@ fn render_thread_header(
     workspace_name: &str,
     active_remote: Option<&ActiveRemoteThreadState>,
     active_thread: Option<&ThreadSummary>,
-    active_worktree: Option<&ThreadWorktreeInfo>,
     active_harness: HarnessKind,
-    active_agy_bg: Option<&AgyBackgroundStatus>,
+    workspace_menu_open: bool,
+    more_menu_open: bool,
     window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -1208,10 +1194,11 @@ fn render_thread_header(
         .unwrap_or_else(|| "新会话".to_string());
     let has_pending = active_thread.is_some_and(ThreadSummary::has_pending_interactions);
     let is_running = active_thread.is_some_and(|t| t.state.is_running());
+    let has_unread_changes = active_thread.is_some_and(|t| t.has_unread_changes);
     let harness_label = active_harness.label();
     let is_compact_header = metrics.is_drawer_mode || metrics.main_width < 480.0;
-    let show_right_toggle_label = !metrics.right_panel_visible && !metrics.is_drawer_mode && metrics.main_width >= 480.0;
-    // Breadcrumb row
+
+    // Exact 48 DIP header: `项目名 / 会话名 [Harness] [⋯] [◨]`
     div()
         .id("workbench-thread-header")
         .h(px(THREAD_HEADER_HEIGHT))
@@ -1228,8 +1215,8 @@ fn render_thread_header(
             header.child(
                 div()
                     .id("btn-reopen-sidebar")
-                    .w(px(32.))
-                    .h(px(32.))
+                    .w(px(WINDOW_CONTROL_SIZE))
+                    .h(px(WINDOW_CONTROL_SIZE))
                     .rounded(theme.r_control)
                     .cursor_pointer()
                     .flex()
@@ -1247,7 +1234,7 @@ fn render_thread_header(
                     ),
             )
         })
-        // Workspace / thread breadcrumb + Remote host badge + Harness badge (with R-003 overflow_hidden protection)
+        // Clickable `项目名` / `会话名` [@主机名] [Harness] (with R-003 overflow_hidden protection)
         .child(
             div()
                 .flex()
@@ -1256,44 +1243,43 @@ fn render_thread_header(
                 .gap(px(6.))
                 .min_w(px(0.))
                 .overflow_hidden()
-                .when_some(active_remote, |row, remote| {
-                    row.child(
-                        div()
-                            .id("thread-header-remote-host-badge")
-                            .px(px(7.))
-                            .h(px(20.))
-                            .rounded(theme.r_chip)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(theme.signal_idle),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text_muted)
-                                    .child(format!("远程 · {}", remote.host_display_name)),
-                            ),
-                    )
-                })
                 .child(
                     div()
-                        .when(is_compact_header, |el| el.max_w(px(110.)).truncate())
+                        .id("btn-thread-header-workspace")
+                        .h(px(26.))
+                        .px(px(7.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .when(workspace_menu_open, |el| el.bg(theme.active))
+                        .when(!workspace_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_workspace_quick_menu(WorkspaceQuickMenuTarget::Header, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(is_compact_header, |el| el.max_w(px(120.)))
                         .when(!is_compact_header, |el| el.flex_shrink_0())
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .text_color(theme.text_faint)
-                        .child(workspace_name.to_string()),
+                        .child(
+                            div()
+                                .when(is_compact_header, |el| el.min_w(px(0.)).truncate())
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if workspace_menu_open {
+                                    theme.text
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(workspace_name.to_string()),
+                        )
+                        .child(
+                            svg()
+                                .path(IconName::ChevronDown.path())
+                                .size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_faint),
+                        ),
                 )
                 .child(
                     div()
@@ -1310,6 +1296,46 @@ fn render_thread_header(
                         .truncate()
                         .child(thread_title),
                 )
+                .when_some(active_remote, |row, remote| {
+                    let remote_dot = match &remote.summary.state {
+                        ThreadRunState::Running { .. } => theme.signal_running,
+                        ThreadRunState::NeedsAttention => theme.signal_pending,
+                        _ => theme.signal_idle,
+                    };
+                    row.child(
+                        div()
+                            .id("thread-header-remote-host-badge")
+                            .px(px(7.))
+                            .h(px(20.))
+                            .max_w(px(136.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(remote_dot)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .truncate()
+                                    .child(format!("@{}", remote.host_display_name)),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("thread-header-harness-badge")
@@ -1344,187 +1370,51 @@ fn render_thread_header(
                                 .text_color(theme.text_muted)
                                 .child(harness_label.to_string()),
                         ),
-                )
-                .when_some(active_worktree, |row, wt| {
-                    row.child(
-                        div()
-                            .id("thread-header-worktree-badge")
-                            .px(px(7.))
-                            .h(px(20.))
-                            .max_w(px(180.))
-                            .rounded(theme.r_chip)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text_muted)
-                                    .truncate()
-                                    .child(format!("wt:{}", wt.branch)),
-                            ),
-                    )
-                })
-                .when_some(
-                    active_agy_bg.filter(|bg| bg.keepalive_active || bg.is_listening()),
-                    |row, bg| {
-                        let pending_sig = theme.signal(SignalPriority::Pending);
-                        let pill_text = if bg.detached_task_count > 0 && bg.running_subagent_count > 0 {
-                            format!(
-                                "后台监听中 · {} 任务 / {} 子代理",
-                                bg.detached_task_count, bg.running_subagent_count
-                            )
-                        } else if bg.detached_task_count > 0 {
-                            format!("后台监听中 · {} 任务", bg.detached_task_count)
-                        } else if bg.running_subagent_count > 0 {
-                            format!("后台监听中 · {} 子代理", bg.running_subagent_count)
-                        } else if bg.wake_observing {
-                            "后台监听中 · 等待唤醒".to_string()
-                        } else if bg.native_status == "running" {
-                            "后台保活 · 原生运行中".to_string()
-                        } else {
-                            "状态未知 · 强制保活".to_string()
-                        };
-                        row.child(
-                            div()
-                                .id("thread-header-agy-keepalive-pill")
-                                .px(px(7.))
-                                .h(px(20.))
-                                .rounded(theme.r_chip)
-                                .bg(pending_sig.bg)
-                                .border_1()
-                                .border_color(pending_sig.border)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.))
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .w(px(6.))
-                                        .h(px(6.))
-                                        .rounded_full()
-                                        .bg(pending_sig.dot),
-                                )
-                                .child(
-                                    div()
-                                        .font_features(theme.tabular_nums())
-                                        .text_size(px(theme.typo.caption_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(pending_sig.ink)
-                                        .child(pill_text),
-                                ),
-                        )
-                    },
                 ),
         )
         .child(drag_spacer(chrome_mode))
-        // V3-19: Fork button in thread header (local threads fork directly; remote threads report explicit boundary)
-        .when_some(active_thread, |header, thread| {
-            let fork_tid = thread.id.clone();
-            let remote_host = active_remote.map(|r| r.host_id.clone());
-            header.child(
-                div()
-                    .id("btn-fork-active-thread")
-                    .h(px(28.))
-                    .px(px(9.))
-                    .rounded(theme.r_control)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.))
-                    .flex_shrink_0()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.fork_thread(fork_tid.clone(), None, remote_host.clone(), window, cx);
-                    }))
-                    .child(
-                        svg()
-                            .path(IconName::GitCompare.path())
-                            .size(px(13.))
-                            .text_color(theme.text_muted),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.caption_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child("分叉"),
-                    ),
-            )
-        })
-        // Close active remote view (immediately unsubscribes & evicts remote cache, M6-05/M6-06)
-        .when(active_remote.is_some(), |header| {
-            header.child(
-                div()
-                    .id("btn-close-remote-thread-view")
-                    .h(px(28.))
-                    .px(px(9.))
-                    .rounded(theme.r_control)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_remote_thread_view(window, cx);
-                    }))
-                    .child(
-                        svg()
-                            .path(IconName::X.path())
-                            .size(px(12.))
-                            .text_color(theme.text_muted),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_muted)
-                            .child("退出远程视图"),
-                    ),
-            )
-        })
-        // Right panel toggle button
+        // `[⋯]` session secondary actions menu trigger (fork, reference, copy ID, inspect, close remote)
         .child(
             div()
-                .id("btn-toggle-right-panel")
-                .h(px(32.))
-                .px(if show_right_toggle_label {
-                    px(10.)
-                } else {
-                    px(0.)
-                })
-                .when(!show_right_toggle_label, |el| el.w(px(32.)))
+                .id("btn-thread-header-more")
+                .w(px(WINDOW_CONTROL_SIZE))
+                .h(px(WINDOW_CONTROL_SIZE))
                 .rounded(theme.r_control)
                 .cursor_pointer()
                 .flex()
-                .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(5.))
                 .flex_shrink_0()
-                .when(!metrics.right_panel_visible, |el| {
-                    el.bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .hover(|s| s.bg(theme.hover))
-                })
-                .when(metrics.right_panel_visible, |el| {
-                    el.hover(|s| s.bg(theme.hover))
-                })
+                .when(more_menu_open, |el| el.bg(theme.active))
+                .when(!more_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_header_more_menu(cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Ellipsis.path())
+                        .size(px(15.))
+                        .text_color(if more_menu_open {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }),
+                ),
+        )
+        // `[◨]` right session inspector toggle with unread-changes indicator dot
+        .child(
+            div()
+                .id("btn-toggle-right-panel")
+                .relative()
+                .w(px(WINDOW_CONTROL_SIZE))
+                .h(px(WINDOW_CONTROL_SIZE))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .hover(|s| s.bg(theme.hover))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_right_panel(window, cx);
                 }))
@@ -1532,15 +1422,23 @@ fn render_thread_header(
                     svg()
                         .path(right_toggle_icon.path())
                         .size(px(15.))
-                        .text_color(theme.text_muted),
+                        .text_color(if metrics.right_panel_visible {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }),
                 )
-                .when(show_right_toggle_label, |el| {
-                    el.child(
+                .when(has_unread_changes, |btn| {
+                    btn.child(
                         div()
-                            .text_size(px(theme.typo.ui_sm_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child("展开右栏"),
+                            .id("thread-header-right-unread-dot")
+                            .absolute()
+                            .top(px(5.))
+                            .right(px(5.))
+                            .w(px(7.))
+                            .h(px(7.))
+                            .rounded_full()
+                            .bg(theme.signal_running),
                     )
                 }),
         )
@@ -1570,19 +1468,27 @@ fn render_empty_state(
     active_harness: HarnessKind,
     active_models: &[workbench_core::model::ModelOption],
     active_thinking_levels: &[workbench_core::model::ThinkingLevel],
-    compact_toolbar: bool,
+    workspace_menu_open: bool,
     status_left: String,
     status_right: String,
     window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let active_ws_path = store
-        .active_workspace()
-        .map(|w| w.path.clone())
-        .unwrap_or_default();
     let viewport = window.viewport_size();
     let is_short = f32::from(viewport.height) < 560.0;
     let is_narrow = f32::from(viewport.width) < 760.0;
+    let workspace_pill_label = if store.workspaces.is_empty() {
+        "选择本地工作区…"
+    } else {
+        workspace_name
+    };
+    let empty_enter_hint = if is_submitting {
+        "正在提交，请稍候…"
+    } else if is_composing {
+        "输入法组合中 · Enter 上屏"
+    } else {
+        "Enter 发送 · Shift+Enter 换行"
+    };
 
     div()
         .id("workbench-empty-state")
@@ -1608,8 +1514,8 @@ fn render_empty_state(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(if is_short { 10. } else { 18. }))
-                // Centered product emblem + title (`✧` + `许愿机`)
+                .gap(px(if is_short { 10. } else { 16. }))
+                // Centered product emblem + title (`✧` + `许愿机` + prompt)
                 .child(
                     div()
                         .flex()
@@ -1647,223 +1553,97 @@ fn render_empty_state(
                                 .child("选择工作区，告诉我你想完成什么。"),
                         ),
                 )
-                // Target Harness segmented pill selector (`Codex` / `Pi` / `agy`, M3-01)
+                // Compact `[本机] [当前工作区 ▾]` quick selection capsules (`V4-19`)
                 .child(
                     div()
-                        .p(px(3.))
-                        .rounded(theme.r_dock)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
+                        .id("empty-workspace-target-row")
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(4.))
-                        .children(
-                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
-                                .into_iter()
-                                .map(|target| {
-                                let selected = active_harness == target;
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "empty-harness-{}",
-                                        target.code()
-                                    )))
-                                    .h(px(28.))
-                                    .px(px(14.))
-                                    .rounded(theme.r_control)
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if selected {
-                                        theme.line_strong
-                                    } else {
-                                        theme.panel.opacity(0.0)
-                                    })
-                                    .when(selected, |el| el.bg(theme.panel))
-                                    .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_new_thread_harness(target, cx);
-                                    }))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(
-                                        svg()
-                                            .path(IconName::Bot.path())
-                                            .size(px(12.))
-                                            .text_color(if selected {
-                                                theme.text
-                                            } else {
-                                                theme.text_faint
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.ui_sm_size))
-                                            .font_weight(if selected {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            })
-                                            .text_color(if selected {
-                                                theme.text
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(target.label()),
-                                    )
-                                }),
-                        ),
-                )
-                // Local workspace selector pills
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
+                        .justify_center()
                         .gap(px(8.))
                         .child(
                             div()
+                                .id("empty-target-local-pill")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(theme.r_control)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
                                 .items_center()
-                                .justify_center()
-                                .gap(px(8.))
-                                .children(store.workspaces.iter().map(|ws| {
-                                    let is_selected = store.active_workspace_id == ws.id;
-                                    let ws_id = ws.id.clone();
+                                .gap(px(5.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Laptop.path())
+                                        .size(px(12.5))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("empty-ws-pick-{}", ws.id)))
-                                        .h(px(32.))
-                                        .px(px(11.))
-                                        .rounded(theme.r_control)
-                                        .cursor_pointer()
-                                        .bg(if is_selected {
-                                            theme.active
-                                        } else {
-                                            theme.raised
-                                        })
-                                        .border_1()
-                                        .border_color(if is_selected {
-                                            theme.line_strong
-                                        } else {
-                                            theme.line
-                                        })
-                                        .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_workspace(ws_id.clone(), cx);
-                                        }))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            svg()
-                                                .path(if is_selected {
-                                                    IconName::FolderOpen.path()
-                                                } else {
-                                                    IconName::Folder.path()
-                                                })
-                                                .size(px(13.))
-                                                .text_color(if is_selected {
-                                                    theme.text
-                                                } else {
-                                                    theme.text_faint
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.ui_sm_size))
-                                                .font_weight(if is_selected {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_selected {
-                                                    theme.text
-                                                } else {
-                                                    theme.text_muted
-                                                })
-                                                .child(ws.name.clone()),
-                                        )
-                                })
-                                .chain(std::iter::once_with(|| {
-                                    div()
-                                        .id("btn-empty-pick-workspace")
-                                        .h(px(32.))
-                                        .px(px(11.))
-                                        .rounded(theme.r_control)
-                                        .cursor_pointer()
-                                        .bg(if store.workspaces.is_empty() {
-                                            theme.panel
-                                        } else {
-                                            theme.inset
-                                        })
-                                        .border_1()
-                                        .border_color(if store.workspaces.is_empty() {
-                                            theme.line_strong
-                                        } else {
-                                            theme.line
-                                        })
-                                        .hover(|s| s.bg(theme.hover))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.prompt_open_local_workspace(window, cx);
-                                        }))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            svg()
-                                                .path(IconName::FolderPlus.path())
-                                                .size(px(13.))
-                                                .text_color(theme.text_muted),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.ui_sm_size))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.text)
-                                                .child(if store.workspaces.is_empty() {
-                                                    "选择本地工作区目录…"
-                                                } else {
-                                                    "打开本地目录…"
-                                                }),
-                                        )
-                                }))),
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("本机"),
+                                ),
                         )
-                        .when(store.workspaces.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .id("btn-empty-open-projects")
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(theme.r_control)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_projects_panel(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(theme.text_faint)
-                                            .child("或点击手动输入目录路径"),
-                                    ),
-                            )
-                        })
-                        .when(!active_ws_path.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.text_faint)
-                                    .child(active_ws_path),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .id("btn-empty-workspace-picker")
+                                .h(px(30.))
+                                .px(px(11.))
+                                .max_w(px(300.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .bg(if workspace_menu_open {
+                                    theme.active
+                                } else {
+                                    theme.raised
+                                })
+                                .border_1()
+                                .border_color(if workspace_menu_open {
+                                    theme.line_strong
+                                } else {
+                                    theme.line
+                                })
+                                .hover(|s| s.bg(theme.hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_workspace_quick_menu(
+                                        WorkspaceQuickMenuTarget::EmptyState,
+                                        cx,
+                                    );
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    svg()
+                                        .path(IconName::FolderOpen.path())
+                                        .size(px(13.))
+                                        .flex_shrink_0()
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(workspace_pill_label.to_string()),
+                                )
+                                .child(
+                                    svg()
+                                        .path(IconName::ChevronDown.path())
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
                 )
                 // Centered composer card (same visual language as the bottom floating dock)
                 .child(render_composer_card(
@@ -1877,6 +1657,7 @@ fn render_empty_state(
                         is_composing,
                         workspace_name,
                         active_harness,
+                        is_remote: false,
                         selected_model: store.selected_model(),
                         available_models: active_models,
                         thinking_level: store.thinking_level,
@@ -1888,13 +1669,599 @@ fn render_empty_state(
                         image_thumbnails: draft_image_thumbnails,
                         paired_peers: &store.paired_peers,
                         turn_metrics,
-                        compact_toolbar,
                         status_left,
                         status_right,
                     },
                     window,
                     cx,
-                )),
+                ))
+                // Bottom `Enter 发送` hint beneath empty-state composer (`V4-19`)
+                .child(
+                    div()
+                        .id("empty-enter-hint")
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(if is_composing {
+                            theme.signal_running_ink
+                        } else {
+                            theme.text_faint
+                        })
+                        .child(empty_enter_hint),
+                ),
+        )
+}
+
+/// Renders the lightweight floating recent-workspaces switcher triggered by clicking the header
+/// workspace name or the empty-state `[当前工作区 ▾]` capsule (`V4-19`).
+pub fn render_workspace_quick_menu(
+    theme: &GpuiTheme,
+    target: WorkspaceQuickMenuTarget,
+    store: &WorkbenchStore,
+    metrics: &LayoutMetrics,
+    viewport_width: f32,
+    viewport_height: f32,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    const MENU_W: f32 = 256.0;
+    let row_count = store.workspaces.len().clamp(1, 7) + 1;
+    let menu_h = 46.0 + row_count as f32 * 34.0;
+    let sidebar_offset = if metrics.sidebar_visible && !metrics.sidebar_is_drawer {
+        metrics.sidebar_width + metrics.outer_gap
+    } else {
+        0.0
+    };
+    let (raw_x, raw_y) = match target {
+        WorkspaceQuickMenuTarget::Header => {
+            let reopen_offset = if !metrics.sidebar_visible { 44.0 } else { 12.0 };
+            (
+                metrics.outer_gap + sidebar_offset + reopen_offset,
+                metrics.outer_gap + THREAD_HEADER_HEIGHT + 4.0,
+            )
+        }
+        WorkspaceQuickMenuTarget::EmptyState => {
+            let main_left = metrics.outer_gap + sidebar_offset;
+            (
+                main_left + (metrics.main_width - MENU_W) * 0.5,
+                (viewport_height * 0.40).max(metrics.outer_gap + THREAD_HEADER_HEIGHT + 12.0),
+            )
+        }
+    };
+    let clamped_x = raw_x.clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
+    let clamped_y = raw_y.clamp(8.0, (viewport_height - menu_h - 8.0).max(8.0));
+
+    let active_ws_id = if store.active_remote_thread.is_none() {
+        store
+            .active_thread_workspace()
+            .map(|w| w.id.as_str())
+            .unwrap_or(store.active_workspace_id.as_str())
+    } else {
+        ""
+    };
+
+    div()
+        .id("workspace-quick-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_workspace_quick_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_workspace_quick_menu(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("workspace-quick-menu-card")
+                .absolute()
+                .left(px(clamped_x))
+                .top(px(clamped_y))
+                .w(px(MENU_W))
+                .p(px(5.))
+                .rounded(theme.r_shell)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_floating.clone())
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_faint)
+                        .child("最近工作区"),
+                )
+                .when(store.workspaces.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .child("暂无已打开的本地工作区"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("workspace-quick-menu-list")
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(store.workspaces.iter().map(|ws| {
+                            let ws_id = ws.id.clone();
+                            let is_selected = ws.id == active_ws_id;
+                            div()
+                                .id(SharedString::from(format!("btn-quick-ws-{}", ws.id)))
+                                .h(px(32.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .when(is_selected, |row| row.bg(theme.active))
+                                .when(!is_selected, |row| row.hover(|s| s.bg(theme.hover)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.switch_workspace_from_quick_menu(
+                                        ws_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            svg()
+                                                .path(if is_selected {
+                                                    IconName::FolderOpen.path()
+                                                } else {
+                                                    IconName::Folder.path()
+                                                })
+                                                .size(px(13.))
+                                                .flex_shrink_0()
+                                                .text_color(if is_selected {
+                                                    theme.text
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .font_weight(if is_selected {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.text)
+                                                .truncate()
+                                                .child(ws.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(theme.text_faint)
+                                                .child(ws.last_active_label.clone()),
+                                        )
+                                        .when(is_selected, |right| {
+                                            right.child(
+                                                svg()
+                                                    .path(IconName::Check.path())
+                                                    .size(px(12.))
+                                                    .text_color(theme.text),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+                .child(div().my(px(2.)).h(px(1.)).bg(theme.line))
+                .child(
+                    div()
+                        .id("btn-quick-ws-open-local")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_workspace_quick_menu(cx);
+                            this.prompt_open_local_workspace(window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::FolderPlus.path())
+                                .size(px(13.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("打开本地目录…"),
+                        ),
+                )
+                .when(store.workspaces.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .id("btn-quick-ws-manual-path")
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_workspace_quick_menu(cx);
+                                this.open_projects_panel(window, cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child("或手动输入目录路径…"),
+                            ),
+                    )
+                }),
+        )
+}
+
+/// Renders the `[⋯]` session secondary-operations popover anchored beneath the thread header (`V4-19`).
+pub fn render_header_more_menu(
+    theme: &GpuiTheme,
+    active_remote: Option<&ActiveRemoteThreadState>,
+    active_thread: Option<&ThreadSummary>,
+    metrics: &LayoutMetrics,
+    viewport_width: f32,
+    viewport_height: f32,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    const MENU_W: f32 = 224.0;
+    const MENU_H: f32 = 196.0;
+    let sidebar_offset = if metrics.sidebar_visible && !metrics.sidebar_is_drawer {
+        metrics.sidebar_width + metrics.outer_gap
+    } else {
+        0.0
+    };
+    let main_right = metrics.outer_gap + sidebar_offset + metrics.main_width;
+    let right_reserve = 44.0
+        + if metrics.controls_slot == WindowControlsSlot::ThreadHeader {
+            112.0
+        } else {
+            0.0
+        };
+    let clamped_x = (main_right - right_reserve - MENU_W).clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
+    let clamped_y = (metrics.outer_gap + THREAD_HEADER_HEIGHT + 4.0)
+        .clamp(8.0, (viewport_height - MENU_H - 8.0).max(8.0));
+
+    div()
+        .id("header-more-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_header_more_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_header_more_menu(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("header-more-menu-card")
+                .absolute()
+                .left(px(clamped_x))
+                .top(px(clamped_y))
+                .w(px(MENU_W))
+                .p(px(5.))
+                .rounded(theme.r_shell)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_floating.clone())
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_faint)
+                        .child(if active_thread.is_some() {
+                            "会话操作"
+                        } else {
+                            "草稿操作"
+                        }),
+                )
+                .when_some(active_thread, |card, thread| {
+                    let fork_tid = thread.id.clone();
+                    let remote_host = active_remote.map(|r| r.host_id.clone());
+                    let attach_ref = match active_remote {
+                        Some(remote) => ThreadReference::remote(
+                            remote.host_id.clone(),
+                            remote.summary.thread_id.clone(),
+                            remote.summary.title.clone(),
+                            remote.summary.harness,
+                        ),
+                        None => thread.to_reference(),
+                    };
+                    let copy_sid = thread.id.clone();
+                    card.child(
+                        div()
+                            .id("btn-header-more-fork")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.fork_thread(
+                                    fork_tid.clone(),
+                                    None,
+                                    remote_host.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::GitCompare.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("从此会话分叉"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-header-more-reference")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.attach_reference_to_active_composer(attach_ref.clone(), cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::Plus.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("引用到当前输入坞"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-header-more-copy-id")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.copy_text_to_clipboard(
+                                    "header-session-id".to_string(),
+                                    copy_sid.clone(),
+                                    cx,
+                                );
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::Copy.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("复制会话 ID"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-header-more-inspect")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.open_right_panel_session_tab(window, cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::PanelRightOpen.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("在右栏查看会话详情"),
+                            ),
+                    )
+                    .when(active_remote.is_some(), |c| {
+                        c.child(div().my(px(2.)).h(px(1.)).bg(theme.line)).child(
+                            div()
+                                .id("btn-header-more-close-remote")
+                                .h(px(30.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_header_more_menu(cx);
+                                    this.close_remote_thread_view(window, cx);
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(13.))
+                                        .text_color(theme.signal_error_ink),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.signal_error_ink)
+                                        .child("退出远程视图"),
+                                ),
+                        )
+                    })
+                })
+                .when(active_thread.is_none(), |card| {
+                    card.child(
+                        div()
+                            .id("btn-header-more-new-thread")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.start_new_thread(None, window, cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::Plus.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("重置新会话草稿"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-header-more-inspect-empty")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.open_right_panel_session_tab(window, cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::PanelRightOpen.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("打开右栏检查器"),
+                            ),
+                    )
+                }),
         )
 }
 

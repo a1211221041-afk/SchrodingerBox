@@ -19,9 +19,11 @@ use crate::sidebar::{
 };
 use crate::theme::{GpuiTheme, toggle_theme_mode};
 use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
-use crate::thread::{ThreadSheetProps, render_thread_sheet};
+use crate::thread::{
+    ThreadSheetProps, render_header_more_menu, render_thread_sheet, render_workspace_quick_menu,
+};
 
-use super::WorkbenchShell;
+use super::{WorkbenchShell, WorkspaceQuickMenuTarget};
 
 const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
 
@@ -53,7 +55,10 @@ impl WorkbenchShell {
     }
 
     pub(super) fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>) {
-        if !self.is_viewing_changes_tab(viewport_width) {
+        if self.store.active_remote_thread.is_some()
+            || !self.window_is_active
+            || !self.is_viewing_changes_tab(viewport_width)
+        {
             return;
         }
         let Some(tid) = self.store.active_thread_id.clone() else {
@@ -62,6 +67,15 @@ impl WorkbenchShell {
         if self.store.mark_thread_changes_read(&tid) {
             self.dispatch_core_command(UiCommand::MarkChangesRead { thread_id: tid });
         }
+    }
+
+    pub(super) fn clear_active_unread_changes_if_viewing_in_window(&mut self, window: &Window) {
+        if self.store.active_remote_thread.is_some() || !window.is_window_active() {
+            return;
+        }
+        self.window_is_active = true;
+        let vw = f32::from(window.viewport_size().width);
+        self.clear_active_unread_changes_if_viewing(Some(vw));
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -73,17 +87,107 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.new_thread_menu_open = false;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
         let vw = f32::from(window.viewport_size().width);
         self.layout.toggle_sidebar(vw);
         cx.notify();
     }
 
     pub fn toggle_right_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
         let vw = f32::from(window.viewport_size().width);
         self.layout.toggle_right_panel(vw);
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
-        self.clear_active_unread_changes_if_viewing(Some(vw));
+        self.clear_active_unread_changes_if_viewing_in_window(window);
         cx.notify();
+    }
+
+    pub fn toggle_workspace_quick_menu(
+        &mut self,
+        target: WorkspaceQuickMenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.header_more_menu_open = false;
+        self.new_thread_menu_open = false;
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.workspace_quick_menu = if self.workspace_quick_menu == Some(target) {
+            None
+        } else {
+            Some(target)
+        };
+        cx.notify();
+    }
+
+    pub fn dismiss_workspace_quick_menu(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_quick_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_header_more_menu(&mut self, cx: &mut Context<Self>) {
+        self.workspace_quick_menu = None;
+        self.new_thread_menu_open = false;
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.header_more_menu_open = !self.header_more_menu_open;
+        cx.notify();
+    }
+
+    pub fn dismiss_header_more_menu(&mut self, cx: &mut Context<Self>) {
+        if self.header_more_menu_open {
+            self.header_more_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn open_right_panel_session_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vw = f32::from(window.viewport_size().width);
+        self.layout.ensure_right_panel_visible(vw);
+        self.select_right_tab(RightPanelViewTab::Session, window, cx);
+    }
+
+    pub fn switch_workspace_from_quick_menu(
+        &mut self,
+        workspace_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_quick_menu = None;
+        let is_empty_state =
+            self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none();
+        if is_empty_state {
+            self.select_workspace_with_window(workspace_id, window, cx);
+            return;
+        }
+        // Historical thread safety: if user picks the same workspace as the active local thread,
+        // keep the thread view undisturbed; switching to another workspace flushes the thread's
+        // own draft and opens the target workspace's empty-state draft via `WorkspaceEmptyDraftCache`.
+        if self.store.active_remote_thread.is_none()
+            && self
+                .store
+                .active_thread_workspace()
+                .is_some_and(|w| w.id == workspace_id)
+        {
+            cx.notify();
+            return;
+        }
+        let target_path = self
+            .store
+            .workspace_by_id(&workspace_id)
+            .map(|w| w.path.clone());
+        self.start_new_thread(Some(workspace_id), window, cx);
+        self.sync_right_files_workspace_state(cx);
+        if self.core_handle.is_some()
+            && let Some(path) = target_path
+        {
+            self.dispatch_core_command(UiCommand::OpenWorkspace { path });
+        }
     }
 
     pub fn close_right_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -171,9 +275,8 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let vw = f32::from(window.viewport_size().width);
         if self.right_panel_tab == tab {
-            self.clear_active_unread_changes_if_viewing(Some(vw));
+            self.clear_active_unread_changes_if_viewing_in_window(window);
             if tab == RightPanelViewTab::Files {
                 self.ensure_right_files_root_loaded(cx);
             }
@@ -189,7 +292,7 @@ impl WorkbenchShell {
             to: tab.index() as f32,
             started_at: Instant::now(),
         });
-        self.clear_active_unread_changes_if_viewing(Some(vw));
+        self.clear_active_unread_changes_if_viewing_in_window(window);
         if tab == RightPanelViewTab::Files {
             self.ensure_right_files_root_loaded(cx);
         }
@@ -241,6 +344,8 @@ impl WorkbenchShell {
             let vw = f32::from(window.viewport_size().width);
             self.layout.ensure_sidebar_visible(vw);
             self.new_thread_menu_open = true;
+            self.workspace_quick_menu = None;
+            self.header_more_menu_open = false;
             self.composer_menu = None;
             self.thread_context_menu = None;
             self.workspace_context_menu = None;
@@ -293,6 +398,15 @@ impl WorkbenchShell {
                 return;
             }
             if self.annotation_popover.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.header_more_menu_open {
+                self.header_more_menu_open = false;
+                cx.notify();
+                return;
+            }
+            if self.workspace_quick_menu.take().is_some() {
                 cx.notify();
                 return;
             }
@@ -519,7 +633,9 @@ impl Render for WorkbenchShell {
         let can_show_floating_annotate = self.annotation_popover.is_none()
             && !self.peer_manager_open
             && !self.slash_template_modal_open
-            && self.thread_context_menu.is_none();
+            && self.thread_context_menu.is_none()
+            && self.workspace_quick_menu.is_none()
+            && !self.header_more_menu_open;
         let transcript_selection = if let Some(thread) = active_display_thread {
             let search_highlight = self
                 .store
@@ -629,6 +745,8 @@ impl Render for WorkbenchShell {
         let default_new_thread_harness =
             self.resolved_default_harness_for(&self.store.active_workspace_id, cx);
         let new_thread_menu_open = self.new_thread_menu_open;
+        let workspace_quick_menu = self.workspace_quick_menu;
+        let header_more_menu_open = self.header_more_menu_open;
         let needs_you_expanded = self.needs_you_expanded;
         let inline_workspace_path_open = self.inline_workspace_path_open;
         let stashed_empty_draft_workspaces = self.empty_drafts.stashed_workspace_ids();
@@ -725,6 +843,8 @@ impl Render for WorkbenchShell {
                     is_submitting,
                     is_composing,
                     open_composer_menu,
+                    workspace_quick_menu,
+                    header_more_menu_open,
                     list_state,
                     transcript_focus,
                     show_jump_to_bottom,
@@ -903,6 +1023,30 @@ impl Render for WorkbenchShell {
                     menu_w,
                     default_new_thread_harness,
                     store.active_remote_thread.is_some(),
+                    cx,
+                ))
+            })
+            // Root-level floating recent-workspaces quick switcher (`V4-19`)
+            .when_some(workspace_quick_menu, |root, target| {
+                root.child(render_workspace_quick_menu(
+                    &theme,
+                    target,
+                    store,
+                    &metrics,
+                    vw,
+                    vh,
+                    cx,
+                ))
+            })
+            // Root-level floating header `[⋯]` session operations menu (`V4-19`)
+            .when(header_more_menu_open, |root| {
+                root.child(render_header_more_menu(
+                    &theme,
+                    store.active_remote_thread(),
+                    store.active_display_thread(),
+                    &metrics,
+                    vw,
+                    vh,
                     cx,
                 ))
             })

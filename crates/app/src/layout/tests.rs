@@ -3153,3 +3153,121 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
     assert_eq!(remote_host_pending_truth_label(&store, &revoked_peer), None);
 }
 
+#[test]
+fn v4_19_header_composer_status_workspace_switch_and_review_followup_guards() {
+    use crate::composer::{COMPOSER_PRIMARY_BTN_WIDTH, format_composer_status_strip};
+    use workbench_core::layout::{RightPanelTab, should_auto_mark_changes_read};
+    use workbench_core::model::{TurnMetrics, WorkspaceProject};
+
+    // 1. Composer status strip (`V4-19`): left shows running state + real context without fabrication,
+    //    right clearly distinguishes `本机` vs `@远端主机`.
+    let empty_metrics = TurnMetrics::empty();
+    let (l_empty, r_local) = format_composer_status_strip(&empty_metrics, None, None, true);
+    assert_eq!(l_empty, "新会话草稿");
+    assert_eq!(r_local, "本机");
+
+    let measured = TurnMetrics {
+        elapsed_secs: Some(9),
+        context_used_tokens: Some(40_000),
+        context_window_tokens: Some(200_000),
+    };
+    let (l_remote, r_remote) =
+        format_composer_status_strip(&measured, Some("远端运行中"), Some("办公室"), false);
+    assert_eq!(l_remote, "远端运行中 · 运行 9s · 上下文 40.0k / 200k (20%)");
+    assert_eq!(r_remote, "@办公室");
+    assert_eq!(COMPOSER_PRIMARY_BTN_WIDTH, 74.0);
+
+    // 2. Empty-state workspace switch preserves drafts via `WorkspaceEmptyDraftCache`, while a
+    //    historical thread keeps its original `workspace_id` & `harness` when starting a new thread
+    //    in another workspace.
+    let mut store = WorkbenchStore::with_demo_data();
+    store.workspaces.push(WorkspaceProject::from_local_path(
+        "ws-second-072",
+        r"D:\Projects\second-072",
+    ));
+    let hist_id = store.threads[0].id.clone();
+    let hist_ws = store.threads[0].workspace_id.clone();
+    let hist_harness = store.threads[0].harness;
+    assert!(store.select_thread(&hist_id, None));
+
+    let mut cache = WorkspaceEmptyDraftCache::default();
+    let mut slashes = BTreeMap::new();
+    cache.switch_empty_workspace(&mut store, &mut slashes, &hist_ws, "ws-second-072");
+    store.start_new_thread_with_harness(Some("ws-second-072"), HarnessKind::Pi);
+    assert_eq!(store.active_thread_id, None);
+    assert_eq!(store.active_workspace_id, "ws-second-072");
+    assert_eq!(
+        store.threads.iter().find(|t| t.id == hist_id).map(|t| (&t.workspace_id, t.harness)),
+        Some((&hist_ws, hist_harness)),
+        "header workspace switch must never mutate historical thread workspace or engine"
+    );
+
+    // 3. `R-071 N1`: remote thread view and inactive window never auto-mark local changes read.
+    assert!(!should_auto_mark_changes_read(
+        true,
+        true,
+        RightPanelTab::Changes,
+        true
+    ));
+    assert!(!should_auto_mark_changes_read(
+        false,
+        true,
+        RightPanelTab::Changes,
+        false
+    ));
+    assert!(should_auto_mark_changes_read(
+        true,
+        true,
+        RightPanelTab::Changes,
+        false
+    ));
+
+    let view_src = include_str!("view.rs");
+    let clear_fn = view_src
+        .split("fn clear_active_unread_changes_if_viewing(")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn toggle_theme(").next())
+        .expect("clear_active_unread_changes_if_viewing block");
+    assert!(clear_fn.contains("active_remote_thread.is_some()"));
+    assert!(clear_fn.contains("window_is_active"));
+    assert!(clear_fn.contains("window.is_window_active()"));
+
+    // 4. `R-070 N6`: `toggle_sidebar` resets `new_thread_menu_open = false`.
+    let toggle_sidebar_fn = view_src
+        .split("pub fn toggle_sidebar(")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn toggle_right_panel(").next())
+        .expect("toggle_sidebar block");
+    assert!(toggle_sidebar_fn.contains("self.new_thread_menu_open = false"));
+
+    // 5. V4-19 UI & V3 regression-protection invariants across `thread/mod.rs` and `composer/mod.rs`.
+    let thread_src = include_str!("../thread/mod.rs");
+    assert!(thread_src.contains("btn-thread-header-workspace"));
+    assert!(thread_src.contains("btn-thread-header-more"));
+    assert!(thread_src.contains("btn-toggle-right-panel"));
+    assert!(thread_src.contains("thread-header-right-unread-dot"));
+    assert!(thread_src.contains("thread-header-remote-host-badge"));
+    assert!(thread_src.contains("empty-target-local-pill"));
+    assert!(thread_src.contains("btn-empty-workspace-picker"));
+    assert!(thread_src.contains("empty-enter-hint"));
+    assert!(thread_src.contains("render_empty_corner_crosshair"));
+    assert!(thread_src.contains("render_agy_plan_strip"));
+    assert!(thread_src.contains("render_thread_fork_strip"));
+    assert!(!thread_src.contains("btn-fork-active-thread"));
+    assert!(!thread_src.contains("empty-harness-"));
+    assert!(!thread_src.contains("empty-ws-pick-"));
+
+    let composer_src = include_str!("../composer/mod.rs");
+    assert!(composer_src.contains("btn-composer-plus-"));
+    assert!(composer_src.contains("btn-composer-harness-empty"));
+    assert!(composer_src.contains("COMPOSER_PRIMARY_BTN_WIDTH"));
+    assert!(composer_src.contains("composer-reference-chips-slot"));
+    assert!(composer_src.contains("composer-annotations-slot"));
+    assert!(composer_src.contains("composer-image-chips-slot"));
+    assert!(composer_src.contains("composer-confirmed-slash-slot"));
+    assert!(composer_src.contains("props.is_composing"));
+    let compose_src = include_str!("compose.rs");
+    assert!(compose_src.contains("is_composing()"));
+    assert!(compose_src.contains("paste_clipboard_item_into_composer"));
+}
+
