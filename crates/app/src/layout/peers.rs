@@ -123,12 +123,19 @@ impl WorkbenchShell {
     }
 
     fn sync_expanded_remote_hosts_silent(&mut self) {
-        let expanded_hosts = self.peer_host_groups.expanded_remote_host_ids();
-        if expanded_hosts.is_empty() {
+        let mut target_hosts = self.peer_host_groups.expanded_remote_host_ids();
+        if self.store.filter.inbox_only {
+            for peer in &self.store.paired_peers {
+                if !peer.revoked && !target_hosts.iter().any(|h| h == &peer.host_id) {
+                    target_hosts.push(peer.host_id.clone());
+                }
+            }
+        }
+        if target_hosts.is_empty() {
             return;
         }
         let due_hosts = self.remote_sync.collect_due_hosts(
-            &expanded_hosts,
+            &target_hosts,
             &self.store.paired_peers,
             Instant::now(),
             REMOTE_SYNC_IN_FLIGHT_TIMEOUT,
@@ -141,6 +148,41 @@ impl WorkbenchShell {
         for host_id in due_hosts {
             // Silent refresh: intentionally NEVER calls `mark_remote_host_loading` to prevent
             // sidebar loading flicker during focus-regain or periodic polling.
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
+                    host_id: host_id.clone(),
+                    shared_workspace_id: None,
+                    search: search.clone(),
+                    cursor: None,
+                    limit: 20,
+                })
+                .is_err()
+            {
+                self.remote_sync.mark_finished(&host_id);
+            }
+        }
+    }
+
+    /// Triggers an on-demand silent refresh of paired remote hosts when opening the Inbox so
+    /// remote pending approvals & questions sync into the unified Inbox immediately (`V3-06`).
+    pub(super) fn sync_paired_remote_hosts_for_inbox(&mut self) {
+        if self.core_handle.is_none() {
+            return;
+        }
+        let hosts: Vec<String> = self
+            .store
+            .paired_peers
+            .iter()
+            .filter(|p| !p.revoked)
+            .map(|p| p.host_id.clone())
+            .collect();
+        if hosts.is_empty() {
+            return;
+        }
+        let query = self.store.filter.search_query.trim().to_string();
+        let search = (!query.is_empty()).then_some(query);
+        for host_id in hosts {
+            self.remote_sync.mark_started(&host_id, Instant::now());
             if self
                 .try_dispatch_core_command(UiCommand::LoadRemoteHostThreads {
                     host_id: host_id.clone(),
@@ -237,18 +279,50 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_remote_thread_at_interaction(
+            host_id,
+            thread_id,
+            shared_workspace_id,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens a remote thread and optionally focuses/scrolls directly to `focus_interaction_id`
+    /// when jumped from the unified sidebar Inbox (`V3-06`).
+    pub fn open_remote_thread_at_interaction(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        focus_interaction_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .store
             .active_remote_thread
             .as_ref()
             .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
         {
+            if let Some(target_id) = focus_interaction_id {
+                self.store.focused_interaction_id = Some(target_id.clone());
+                if let Some(view) = self.store.active_remote_thread() {
+                    self.transcript
+                        .focus_interaction_in_active_thread(&view.thread, &target_id);
+                }
+                cx.notify();
+            }
             return;
         }
         self.composer_menu = None;
         self.thread_context_menu = None;
         self.flush_pending_draft_save();
         self.pending_history_anchor = None;
+        self.pending_remote_focus_interaction = focus_interaction_id
+            .clone()
+            .map(|iid| (host_id.clone(), thread_id.clone(), iid));
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::OpenRemoteThread {
                 host_id,
@@ -275,7 +349,9 @@ impl WorkbenchShell {
             };
             self.store
                 .apply_remote_thread_opened(host_id, summary, empty_page, 1);
-            self.reset_transcript_for_thread_switch(None, window, cx);
+            self.store.focused_interaction_id = focus_interaction_id.clone();
+            self.reset_transcript_for_thread_switch(focus_interaction_id.as_deref(), window, cx);
+            self.ensure_question_inputs_for_active_thread(window, cx);
             self.sync_composer_from_store_draft(window, cx);
         }
         cx.notify();

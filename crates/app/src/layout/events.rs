@@ -2,6 +2,7 @@ use gpui::{Context, Window};
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::TranscriptItem;
+use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::sidebar::PeerModalFeedback;
 
@@ -545,17 +546,36 @@ impl WorkbenchShell {
                 self.store.apply_remote_host_threads_loaded(page);
                 true
             }
+            CoreEvent::RemoteHostPendingInteractionsSynced {
+                host_id,
+                is_append,
+                pending_interactions,
+            } => {
+                self.store.apply_remote_host_pending_interactions_synced(
+                    &host_id,
+                    is_append,
+                    pending_interactions,
+                );
+                true
+            }
             CoreEvent::RemoteThreadOpened {
                 host_id,
                 thread,
                 snapshot,
                 subscription_id,
             } => {
+                let opened_tid = thread.thread_id.clone();
+                let focus_id = self
+                    .pending_remote_focus_interaction
+                    .take()
+                    .and_then(|(h, t, iid)| (h == host_id && t == opened_tid).then_some(iid));
                 self.store
                     .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
+                self.store.focused_interaction_id = focus_id.clone();
                 self.question_inputs.clear();
                 self.question_textareas.clear();
-                self.reset_transcript_for_thread_switch(None, window, cx);
+                self.reset_transcript_for_thread_switch(focus_id.as_deref(), window, cx);
+                self.ensure_question_inputs_for_active_thread(window, cx);
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -565,11 +585,25 @@ impl WorkbenchShell {
                 update,
                 ..
             } => {
+                if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } = &update
+                {
+                    self.question_inputs.remove(interaction_id);
+                    self.question_textareas.remove(interaction_id);
+                }
+                let needs_question_inputs = matches!(
+                    update,
+                    RemoteThreadViewUpdate::InteractionRequested { .. }
+                        | RemoteThreadViewUpdate::TranscriptItemAppended { .. }
+                        | RemoteThreadViewUpdate::TranscriptItemUpserted { .. }
+                );
                 if let Some(res) =
                     self.store
                         .apply_remote_thread_updated(&host_id, &thread_id, &update)
                 {
                     self.transcript.apply_tail_stream_update(res);
+                }
+                if needs_question_inputs {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 true
             }
@@ -584,7 +618,9 @@ impl WorkbenchShell {
                     .store
                     .apply_remote_thread_resynced(&host_id, &thread_id, items, reason)
                 {
-                    self.reset_transcript_for_thread_switch(None, window, cx);
+                    let focused_id = self.store.focused_interaction_id.clone();
+                    self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
+                    self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 true
             }
@@ -592,6 +628,29 @@ impl WorkbenchShell {
                 if self.store.apply_remote_thread_closed(&host_id, &thread_id) {
                     self.reset_transcript_for_thread_switch(None, window, cx);
                     self.sync_composer_from_store_draft(window, cx);
+                }
+                true
+            }
+            CoreEvent::RemoteInteractionResolved {
+                host_id,
+                thread_id,
+                interaction_id,
+                resolution,
+                state,
+                pending_interactions,
+                ..
+            } => {
+                self.question_inputs.remove(&interaction_id);
+                self.question_textareas.remove(&interaction_id);
+                if let Some(row_idx) = self.store.apply_remote_interaction_resolved(
+                    &host_id,
+                    &thread_id,
+                    &interaction_id,
+                    resolution,
+                    state,
+                    pending_interactions,
+                ) {
+                    self.transcript.remeasure_item(row_idx);
                 }
                 true
             }

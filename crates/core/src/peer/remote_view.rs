@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use super::rpc::{
     PeerPushEvent, RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewResponse,
 };
-use crate::model::{SequencedTranscriptItem, ToolPayload, TranscriptItem, TranscriptPage};
+use crate::model::{
+    PendingInteractionRef, SequencedTranscriptItem, ToolPayload, TranscriptItem, TranscriptPage,
+};
 use crate::store::truncate_utf8_bytes;
 
 /// Cached single page of remote host threads fetched on demand (`M6-05`).
@@ -52,6 +54,7 @@ pub struct ActiveRemoteThreadView {
     pub shared_workspace_id: String,
     pub subscription_id: u64,
     pub summary: RemoteThreadSummary,
+    pub pending_interactions: Vec<PendingInteractionRef>,
     items_by_seq: BTreeMap<i64, SequencedTranscriptItem>,
     pub total_items: usize,
     pub has_more: bool,
@@ -63,12 +66,21 @@ impl ActiveRemoteThreadView {
         merge_transcript_items_by_seq(&mut items_by_seq, resp.snapshot.items);
         let total_items = resp.snapshot.total_items.max(items_by_seq.len());
         let has_more = resp.snapshot.has_more;
+        let pending_interactions = if !resp.pending_interactions.is_empty() {
+            resp.pending_interactions
+        } else {
+            collect_pending_refs_from_items(&items_by_seq)
+        };
+        let mut summary = resp.thread;
+        summary.pending_interaction_count =
+            summary.pending_interaction_count.max(pending_interactions.len());
         Self {
             host_id: resp.host_id,
-            thread_id: resp.thread.thread_id.clone(),
-            shared_workspace_id: resp.thread.shared_workspace_id.clone(),
+            thread_id: summary.thread_id.clone(),
+            shared_workspace_id: summary.shared_workspace_id.clone(),
             subscription_id: resp.subscription_id,
-            summary: resp.thread,
+            summary,
+            pending_interactions,
             items_by_seq,
             total_items,
             has_more,
@@ -129,6 +141,8 @@ impl ActiveRemoteThreadView {
         self.total_items = page.total_items.max(self.items_by_seq.len());
         self.has_more = page.has_more;
         self.summary.total_transcript_items = self.total_items;
+        self.pending_interactions = collect_pending_refs_from_items(&self.items_by_seq);
+        self.summary.pending_interaction_count = self.pending_interactions.len();
     }
 
     /// Applies an incremental live view update pushed by the remote host.
@@ -196,8 +210,56 @@ impl ActiveRemoteThreadView {
                 self.summary.title = title.clone();
             }
             RemoteThreadViewUpdate::TurnMetricsUpdated { .. } => {}
+            RemoteThreadViewUpdate::InteractionRequested {
+                item,
+                state,
+                pending_interactions,
+            } => {
+                self.items_by_seq.insert(item.item_seq, (**item).clone());
+                self.total_items = self.total_items.max(self.items_by_seq.len());
+                self.summary.total_transcript_items = self.total_items;
+                self.summary.state = state.clone();
+                self.pending_interactions = pending_interactions.clone();
+                self.summary.pending_interaction_count = self.pending_interactions.len();
+            }
+            RemoteThreadViewUpdate::InteractionResolved {
+                interaction_id,
+                resolution,
+                state,
+                pending_interactions,
+            } => {
+                for entry in self.items_by_seq.values_mut().rev() {
+                    if let TranscriptItem::Interaction { card, .. } = &mut entry.item
+                        && card.id == *interaction_id
+                    {
+                        card.resolution = Some(resolution.clone());
+                        break;
+                    }
+                }
+                self.summary.state = state.clone();
+                self.pending_interactions = pending_interactions.clone();
+                self.summary.pending_interaction_count = self.pending_interactions.len();
+            }
         }
     }
+}
+
+fn collect_pending_refs_from_items(
+    items_by_seq: &BTreeMap<i64, SequencedTranscriptItem>,
+) -> Vec<PendingInteractionRef> {
+    items_by_seq
+        .values()
+        .filter_map(|entry| match &entry.item {
+            TranscriptItem::Interaction { card, .. } if card.is_pending() => {
+                Some(PendingInteractionRef {
+                    id: card.id.clone(),
+                    kind: card.kind(),
+                    summary: card.title.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Identifies a remote thread view subscription that must be unsubscribed on the remote peer.
@@ -260,6 +322,20 @@ impl RemoteHostViewManager {
 
     pub fn active_view(&self) -> Option<&ActiveRemoteThreadView> {
         self.active_view.as_ref()
+    }
+
+    pub fn apply_direct_update(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        update: &RemoteThreadViewUpdate,
+    ) {
+        if let Some(view) = self.active_view.as_mut()
+            && view.host_id == host_id
+            && view.thread_id == thread_id
+        {
+            view.apply_update(update);
+        }
     }
 
     /// Total transcript items currently resident across all remote thread views (0 when closed).
@@ -424,6 +500,7 @@ mod tests {
                 has_more: false,
                 payload_blobs: Vec::new(),
             },
+            pending_interactions: Vec::new(),
         }
     }
 

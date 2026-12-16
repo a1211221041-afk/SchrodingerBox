@@ -189,6 +189,9 @@ impl WorkbenchShell {
         self.store.toggle_inbox_filter();
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.dispatch_search_now(0);
+        if self.store.filter.inbox_only {
+            self.sync_paired_remote_hosts_for_inbox();
+        }
         cx.notify();
     }
 

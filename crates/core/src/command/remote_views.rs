@@ -1,6 +1,9 @@
 //! On-demand remote host thread listing, remote prompt sending, reference excerpt extraction, and view streaming.
 
 use super::*;
+use crate::peer::{
+    RemoteInteractionAction, RemoteResolveInteractionParams, RemoteThreadViewUpdate,
+};
 
 impl CoreWorker {
     pub(super) fn dispatch_load_remote_host_threads(
@@ -47,6 +50,9 @@ impl CoreWorker {
                 client.list_threads(&params).await
             }
             .await;
+            let pending_sync = result.as_ref().ok().map(|resp| {
+                (resp.host_id.clone(), resp.pending_interactions.clone())
+            });
             let _ = tx.send(WorkerAsyncResult::RemoteHostThreadsLoaded {
                 host_id: host,
                 shared_workspace_id: sw_clone,
@@ -54,6 +60,15 @@ impl CoreWorker {
                 is_append,
                 result,
             });
+            if let Some((resp_host_id, pending_interactions)) = pending_sync {
+                let _ = tx.send(WorkerAsyncResult::RemoteViewStream(
+                    RemoteViewStreamSignal::HostPendingInteractionsSynced {
+                        host_id: resp_host_id,
+                        is_append,
+                        pending_interactions,
+                    },
+                ));
+            }
         });
     }
 
@@ -125,6 +140,60 @@ impl CoreWorker {
                 draft_version,
                 result,
             });
+        });
+    }
+
+    pub(super) fn dispatch_resolve_remote_interaction(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        shared_workspace_id: Option<String>,
+        interaction_id: &str,
+        action: RemoteInteractionAction,
+    ) {
+        let host = host_id.trim().to_string();
+        let tid = thread_id.trim().to_string();
+        let iid = interaction_id.trim().to_string();
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: format!("ResolveRemoteInteraction({host}/{tid})"),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        let params = RemoteResolveInteractionParams {
+            shared_workspace_id,
+            thread_id: tid.clone(),
+            interaction_id: iid.clone(),
+            action,
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
+                client.resolve_interaction(&params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteViewStream(
+                RemoteViewStreamSignal::InteractionResolved {
+                    host_id: host,
+                    thread_id: tid,
+                    interaction_id: iid,
+                    result,
+                },
+            ));
         });
     }
 
@@ -524,6 +593,55 @@ impl CoreWorker {
                     message,
                 });
             }
+            RemoteViewStreamSignal::HostPendingInteractionsSynced {
+                host_id,
+                is_append,
+                pending_interactions,
+            } => {
+                self.emit(CoreEvent::RemoteHostPendingInteractionsSynced {
+                    host_id,
+                    is_append,
+                    pending_interactions,
+                });
+            }
+            RemoteViewStreamSignal::InteractionResolved {
+                host_id,
+                thread_id,
+                interaction_id: _,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    if let Some(ref resolution) = resp.resolution {
+                        let update = RemoteThreadViewUpdate::InteractionResolved {
+                            interaction_id: resp.interaction_id.clone(),
+                            resolution: resolution.clone(),
+                            state: resp.state.clone(),
+                            pending_interactions: resp.pending_interactions.clone(),
+                        };
+                        self.remote_views.apply_direct_update(
+                            &resp.host_id,
+                            &resp.thread_id,
+                            &update,
+                        );
+                    }
+                    self.emit(CoreEvent::RemoteInteractionResolved {
+                        host_id: resp.host_id,
+                        thread_id: resp.thread_id,
+                        interaction_id: resp.interaction_id,
+                        resolved: resp.resolved,
+                        already_resolved: resp.already_resolved,
+                        resolution: resp.resolution,
+                        state: resp.state,
+                        pending_interactions: resp.pending_interactions,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("ResolveRemoteInteraction({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
         }
     }
 }

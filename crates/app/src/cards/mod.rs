@@ -620,11 +620,13 @@ fn render_tool_expanded_body(
 /// - Structured question cards with single/multi-select options, optional free-text input,
 ///   and "提交" / "取消" actions
 /// - Strict single-resolution audit trail preserved directly on the card once handled
+#[allow(clippy::too_many_arguments)]
 pub fn render_interaction_card(
     theme: &GpuiTheme,
     thread_id: &str,
     card: &InteractionCard,
     is_focused: bool,
+    remote_host_label: Option<&str>,
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
     shell: WeakEntity<WorkbenchShell>,
@@ -732,6 +734,26 @@ pub fn render_interaction_card(
                                         .text_color(icon_color)
                                         .child(badge_label),
                                 )
+                                .when_some(remote_host_label, |row, host_label| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.))
+                                            .h(px(16.))
+                                            .rounded(theme.r_xs)
+                                            .bg(theme.caution.opacity(0.16))
+                                            .border_1()
+                                            .border_color(theme.caution.opacity(0.45))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.caution_ink)
+                                                    .child(format!("@{host_label}")),
+                                            ),
+                                    )
+                                })
                                 .when(!resolved && is_focused, |row| {
                                     row.child(
                                         div()

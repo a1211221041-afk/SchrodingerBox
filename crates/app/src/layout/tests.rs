@@ -915,3 +915,254 @@ fn v3_11_store_draft_annotations_share_draft_version_and_evict_with_inactive_thr
             .is_some_and(|t| t.transcript.is_empty() && !t.transcript_loaded)
     );
 }
+
+#[test]
+fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
+    use workbench_core::model::{
+        ApprovalDetail, ApprovalTargetKind, InteractionCard, InteractionResolution,
+        PendingInteractionKind, PendingInteractionRef, QuestionDetail, QuestionOption,
+        ThreadRunState, TranscriptPage,
+    };
+    use workbench_core::peer::{
+        PairedPeerRecord, RemoteHostThreadsPage, RemotePendingInteraction, RemoteThreadSummary,
+        RemoteThreadViewUpdate,
+    };
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let local_pending_before = store.pending_interaction_count();
+
+    let mut peer = PairedPeerRecord {
+        host_id: "wb-office-09".into(),
+        display_name: "Office-PC".into(),
+        cert_sha256: "e".repeat(64),
+        endpoints: vec!["100.64.9.9:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: false,
+        updated_at_ms: 1000,
+    };
+    store.set_paired_peers(vec![peer.clone()]);
+
+    let remote_summary = RemoteThreadSummary {
+        host_id: "wb-office-09".into(),
+        shared_workspace_id: "sws-office".into(),
+        thread_id: "rthr-99".into(),
+        title: "远端发布构建".into(),
+        harness: HarnessKind::Codex,
+        state: ThreadRunState::NeedsAttention,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 9000,
+        total_transcript_items: 2,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 2,
+    };
+
+    store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+        host_id: "wb-office-09".into(),
+        shared_workspace_id: None,
+        search: String::new(),
+        threads: vec![remote_summary.clone()],
+        next_cursor: None,
+        has_more: false,
+        is_append: false,
+    });
+    store.apply_remote_host_pending_interactions_synced(
+        "wb-office-09",
+        false,
+        vec![
+            RemotePendingInteraction {
+                host_id: "wb-office-09".into(),
+                shared_workspace_id: "sws-office".into(),
+                thread_id: "rthr-99".into(),
+                thread_title: "远端发布构建".into(),
+                harness: HarnessKind::Codex,
+                interaction_id: "r-appr-1".into(),
+                kind: PendingInteractionKind::Approval,
+                summary: "执行 cargo test --release".into(),
+                updated_at_ms: 9000,
+            },
+            RemotePendingInteraction {
+                host_id: "wb-office-09".into(),
+                shared_workspace_id: "sws-office".into(),
+                thread_id: "rthr-99".into(),
+                thread_title: "远端发布构建".into(),
+                harness: HarnessKind::Codex,
+                interaction_id: "r-q-1".into(),
+                kind: PendingInteractionKind::Question,
+                summary: "选择部署环境".into(),
+                updated_at_ms: 8900,
+            },
+        ],
+    );
+
+    assert_eq!(store.remote_pending_interaction_count(), 2);
+    assert_eq!(store.pending_interaction_count(), local_pending_before + 2);
+
+    // Search by `@Office-PC` matches remote inbox items with `@主机名`.
+    store.set_search_query("@Office-PC");
+    let matched = store.remote_inbox_items();
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].1, "Office-PC");
+    assert_eq!(matched[0].0.interaction_id, "r-appr-1");
+    store.set_search_query("");
+
+    // Open remote thread with both inline cards in snapshot.
+    let appr_card = InteractionCard {
+        id: "r-appr-1".into(),
+        related_tool_id: None,
+        title: "执行 cargo test --release".into(),
+        summary: "执行 cargo test --release".into(),
+        payload: InteractionPayload::Approval(ApprovalDetail {
+            target: ApprovalTargetKind::Command,
+            command: Some("cargo test --release".into()),
+            cwd: None,
+            diff_files: Vec::new(),
+            reason: Some("发布前回归测试".into()),
+        }),
+        resolution: None,
+    };
+    let q_card = InteractionCard {
+        id: "r-q-1".into(),
+        related_tool_id: None,
+        title: "选择部署环境".into(),
+        summary: "选择部署环境".into(),
+        payload: InteractionPayload::Question(QuestionDetail {
+            prompt: "目标环境？".into(),
+            multi_select: false,
+            options: vec![
+                QuestionOption {
+                    id: "opt-staging".into(),
+                    label: "staging".into(),
+                    description: None,
+                },
+                QuestionOption {
+                    id: "opt-prod".into(),
+                    label: "prod".into(),
+                    description: None,
+                },
+            ],
+            allow_free_text: true,
+            multiline: false,
+            free_text_placeholder: None,
+            draft_selected: Vec::new(),
+            draft_free_text: String::new(),
+        }),
+        resolution: None,
+    };
+    store.apply_remote_thread_opened(
+        "wb-office-09".into(),
+        remote_summary,
+        TranscriptPage {
+            thread_id: "rthr-99".into(),
+            items: vec![
+                SequencedTranscriptItem {
+                    item_seq: 1,
+                    item: TranscriptItem::Interaction {
+                        item_id: "item-r-appr-1".into(),
+                        card: appr_card,
+                    },
+                },
+                SequencedTranscriptItem {
+                    item_seq: 2,
+                    item: TranscriptItem::Interaction {
+                        item_id: "item-r-q-1".into(),
+                        card: q_card,
+                    },
+                },
+            ],
+            earliest_seq: Some(1),
+            latest_seq: Some(2),
+            total_items: 2,
+            has_more: false,
+            payload_blobs: Vec::new(),
+        },
+        42,
+    );
+
+    // Inline question card option toggle + free text draft works on the active remote thread.
+    assert_eq!(
+        store.toggle_question_option("rthr-99", "r-q-1", "opt-staging"),
+        Some(1)
+    );
+    assert_eq!(
+        store.set_question_free_text("rthr-99", "r-q-1", "灰度放量".into()),
+        Some(1)
+    );
+
+    // Resolve approval via receipt, then apply duplicate live push idempotently.
+    let remaining_after_appr = vec![PendingInteractionRef {
+        id: "r-q-1".into(),
+        kind: PendingInteractionKind::Question,
+        summary: "选择部署环境".into(),
+    }];
+    let idx = store.apply_remote_interaction_resolved(
+        "wb-office-09",
+        "rthr-99",
+        "r-appr-1",
+        Some(InteractionResolution::Approved { note: None }),
+        ThreadRunState::NeedsAttention,
+        remaining_after_appr.clone(),
+    );
+    assert_eq!(idx, Some(0));
+    assert_eq!(store.remote_pending_interaction_count(), 1);
+    assert_eq!(store.pending_interaction_count(), local_pending_before + 1);
+
+    let _ = store.apply_remote_thread_updated(
+        "wb-office-09",
+        "rthr-99",
+        &RemoteThreadViewUpdate::InteractionResolved {
+            interaction_id: "r-appr-1".into(),
+            resolution: InteractionResolution::Approved { note: None },
+            state: ThreadRunState::NeedsAttention,
+            pending_interactions: remaining_after_appr,
+        },
+    );
+    assert_eq!(store.remote_pending_interaction_count(), 1);
+
+    // Resolve question -> remote pending count returns to 0 and inbox clears cleanly.
+    let q_idx = store.apply_remote_interaction_resolved(
+        "wb-office-09",
+        "rthr-99",
+        "r-q-1",
+        Some(InteractionResolution::Submitted {
+            selected_options: vec!["opt-staging".into()],
+            free_text: Some("灰度放量".into()),
+        }),
+        ThreadRunState::Running {
+            action_summary: "继续执行…".into(),
+        },
+        Vec::new(),
+    );
+    assert_eq!(q_idx, Some(1));
+    assert_eq!(store.remote_pending_interaction_count(), 0);
+    assert!(store.remote_inbox_items().is_empty());
+    assert_eq!(store.pending_interaction_count(), local_pending_before);
+    assert_eq!(
+        store.remote_host_states["wb-office-09"].threads[0].pending_interaction_count,
+        0
+    );
+
+    // Revoking peer clears any pending remote inbox entries immediately.
+    store.apply_remote_host_pending_interactions_synced(
+        "wb-office-09",
+        false,
+        vec![RemotePendingInteraction {
+            host_id: "wb-office-09".into(),
+            shared_workspace_id: "sws-office".into(),
+            thread_id: "rthr-99".into(),
+            thread_title: "远端发布构建".into(),
+            harness: HarnessKind::Codex,
+            interaction_id: "r-appr-revoked".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "待吊销测试".into(),
+            updated_at_ms: 9100,
+        }],
+    );
+    assert_eq!(store.remote_pending_interaction_count(), 1);
+    peer.revoked = true;
+    store.set_paired_peers(vec![peer]);
+    assert_eq!(store.remote_pending_interaction_count(), 0);
+    assert!(store.remote_inbox_items().is_empty());
+}

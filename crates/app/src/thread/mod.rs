@@ -1388,11 +1388,16 @@ fn render_thread_transcript_body(
                     let question_textarea = item
                         .interaction_id()
                         .and_then(|id| shell_ref.question_textarea_for(id));
+                    let remote_host_label = shell_ref
+                        .store()
+                        .active_remote_thread()
+                        .map(|r| r.host_display_name.clone());
                     (
                         active_thread.id.clone(),
                         item.clone(),
                         shell_ref.store().paired_peers.clone(),
                         shell_ref.store().focused_interaction_id.clone(),
+                        remote_host_label,
                         shell_ref.copied_feedback_key().map(str::to_string),
                         anchor_annotations,
                         question_input,
@@ -1407,6 +1412,7 @@ fn render_thread_transcript_body(
                     item,
                     paired_peers,
                     focused_interaction_id,
+                    remote_host_label,
                     copied_key,
                     anchor_annotations,
                     question_input,
@@ -1453,6 +1459,7 @@ fn render_thread_transcript_body(
                     &item,
                     &paired_peers,
                     focused_interaction_id.as_deref(),
+                    remote_host_label.as_deref(),
                     copied_key.as_deref(),
                     text_view_state,
                     &anchor_annotations,
@@ -1592,6 +1599,7 @@ fn render_virtual_transcript_row(
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
+    remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
     anchor_annotations: &[DraftAnnotation],
@@ -1622,6 +1630,7 @@ fn render_virtual_transcript_row(
                     item,
                     paired_peers,
                     focused_interaction_id,
+                    remote_host_label,
                     copied_key,
                     text_view_state,
                     anchor_annotations,
@@ -1641,6 +1650,7 @@ fn render_transcript_item(
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
+    remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
     anchor_annotations: &[DraftAnnotation],
@@ -1698,6 +1708,7 @@ fn render_transcript_item(
                 thread_id,
                 card,
                 is_focused,
+                remote_host_label,
                 question_input,
                 question_textarea,
                 shell,

@@ -1884,3 +1884,923 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
         host_b.exec_count.load(Ordering::SeqCst) == 1
     });
 }
+
+/// Deterministic mock Codex server emitting real bidirectional approval & question requests,
+/// recording every reply written back by `CoreWorker` (for verifying single-reply idempotency).
+fn mock_codex_interactive_factory(
+    replies_received: Arc<Mutex<Vec<Value>>>,
+) -> CodexClientFactory {
+    Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let replies_log = Arc::clone(&replies_received);
+
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            let mut thread_seq = 0usize;
+            let mut turn_seq = 0usize;
+            let mut active_ntid = String::new();
+            let mut active_turn_id = String::new();
+
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                if msg.get("method").is_none() && msg.get("id").is_some() {
+                    replies_log.lock().unwrap().push(msg.clone());
+                    let id_num = msg["id"].as_i64().unwrap_or(0);
+                    if id_num == 301 {
+                        // After Approval #1 is resolved, issue a structured Question (302).
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "id": 302,
+                                "method": "item/tool/requestUserInput",
+                                "params": {
+                                    "threadId": active_ntid,
+                                    "turnId": active_turn_id,
+                                    "itemId": "q-remote-1",
+                                    "isBlocking": true,
+                                    "questions": [{
+                                        "id": "deploy_env",
+                                        "header": "选择目标环境",
+                                        "question": "请选择部署环境",
+                                        "isOther": true,
+                                        "isSecret": false,
+                                        "options": [
+                                            { "label": "staging", "description": "预发环境" },
+                                            { "label": "prod", "description": "生产环境" }
+                                        ]
+                                    }]
+                                }
+                            }),
+                        );
+                    } else if id_num == 302 {
+                        // After Question #1 is resolved, issue Question #2 for cancel verification (303).
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "id": 303,
+                                "method": "item/tool/requestUserInput",
+                                "params": {
+                                    "threadId": active_ntid,
+                                    "turnId": active_turn_id,
+                                    "itemId": "q-remote-cancel",
+                                    "isBlocking": true,
+                                    "questions": [{
+                                        "id": "extra_note",
+                                        "header": "补充说明",
+                                        "question": "是否需要补充备注？",
+                                        "isOther": true,
+                                        "isSecret": false,
+                                        "options": null
+                                    }]
+                                }
+                            }),
+                        );
+                    } else if id_num == 303 {
+                        // After Question #2 is cancelled, complete the turn cleanly.
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": active_ntid,
+                                    "turnId": active_turn_id,
+                                    "item": {
+                                        "type": "agentMessage",
+                                        "id": "msg-remote-done",
+                                        "text": "所有远端审批与提问已结清，任务完成。"
+                                    }
+                                }
+                            }),
+                        );
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": active_ntid,
+                                    "turn": { "id": active_turn_id, "status": "completed" }
+                                }
+                            }),
+                        );
+                    }
+                    continue;
+                }
+
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("initialize") => write_json_line(
+                        &mut s2c_write,
+                        json!({
+                            "id": msg["id"],
+                            "result": { "userAgent": "mock-codex/v3-06", "codexHome": "C:\\mock" }
+                        }),
+                    ),
+                    Some("initialized") => {}
+                    Some("thread/start") => {
+                        thread_seq += 1;
+                        let ntid = format!("nat-v306-thr-{thread_seq}");
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "id": msg["id"],
+                                "result": { "thread": { "id": ntid }, "model": "gpt-6" }
+                            }),
+                        );
+                    }
+                    Some("turn/start") => {
+                        turn_seq += 1;
+                        active_ntid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                        active_turn_id = format!("turn-v306-{turn_seq}");
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "id": msg["id"],
+                                "result": { "turn": { "id": active_turn_id, "status": "inProgress" } }
+                            }),
+                        );
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "method": "turn/started",
+                                "params": { "threadId": active_ntid, "turn": { "id": active_turn_id, "status": "inProgress" } }
+                            }),
+                        );
+                        // First turn triggers approval id=301 -> question id=302 -> cancel question id=303;
+                        // second turn triggers denied approval id=304.
+                        let req_id = if turn_seq == 1 { 301 } else { 304 };
+                        let item_id = if turn_seq == 1 {
+                            "cmd-appr-remote-1"
+                        } else {
+                            "cmd-appr-remote-deny"
+                        };
+                        write_json_line(
+                            &mut s2c_write,
+                            json!({
+                                "id": req_id,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": {
+                                    "threadId": active_ntid,
+                                    "turnId": active_turn_id,
+                                    "itemId": item_id,
+                                    "command": "cargo test --release",
+                                    "cwd": "D:\\WorkSpace\\shared-repo",
+                                    "reason": "需要远端人工确认执行发布前测试"
+                                }
+                            }),
+                        );
+                    }
+                    _ => {
+                        if let Some(id) = msg.get("id") {
+                            write_json_line(&mut s2c_write, json!({ "id": id, "result": {} }));
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    })
+}
+
+#[test]
+fn v3_06_remote_resolve_interaction_e2e_sync_idempotency_and_zero_pending() {
+    use workbench_core::model::{
+        InteractionPayload, InteractionResolution, PendingInteractionKind, SubmitOrigin,
+        ThreadRunState,
+    };
+    use workbench_core::peer::RemoteInteractionAction;
+
+    let dir_a = temp_test_dir("v306-a");
+    let dir_b = temp_test_dir("v306-b");
+    let replies_b = Arc::new(Mutex::new(Vec::<Value>::new()));
+
+    let cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_peer_listen_addr(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            true,
+        );
+    let host_a = CoreRuntime::spawn_file(dir_a.join("a.sqlite"), cfg.clone());
+    let host_b = CoreRuntime::spawn_file_with_codex_factory(
+        dir_b.join("b.sqlite"),
+        cfg,
+        mock_codex_interactive_factory(Arc::clone(&replies_b)),
+    );
+
+    let (host_a_id, listen_a) = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } => Some((host_id, listen_addr)),
+        _ => None,
+    });
+    let (host_b_id, listen_b) = recv_matching(&host_b, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } => Some((host_id, listen_addr)),
+        _ => None,
+    });
+    assert_ne!(host_a_id, host_b_id);
+
+    // Pair Host A <-> Host B mutually.
+    host_a
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Local-A".into(),
+            endpoints: vec![listen_a],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_a = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(issued) => Some(issued.code),
+        _ => None,
+    });
+    host_b
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Remote-B".into(),
+            endpoints: vec![listen_b],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_b = recv_matching(&host_b, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PairingCodeGenerated(issued) => Some(issued.code),
+        _ => None,
+    });
+    host_a
+        .try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    recv_matching(&host_a, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::PeerPaired { .. }).then_some(())
+    });
+    host_b
+        .try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    recv_matching(&host_b, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::PeerPaired { .. }).then_some(())
+    });
+
+    // Enable shared workspace on Host B and start a Codex turn that raises a pending Approval.
+    host_b
+        .try_send(UiCommand::OpenWorkspace {
+            path: dir_b.join("shared-ws").to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let shared_proj_b = recv_matching(&host_b, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::WorkspaceOpened { project, .. } => Some(project),
+        _ => None,
+    });
+    host_b
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: shared_proj_b.id.clone(),
+            shared_workspace_id: Some("sws-v306".into()),
+            enabled: true,
+        })
+        .unwrap();
+    recv_matching(&host_b, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::SharedWorkspaceUpdated { .. }).then_some(())
+    });
+
+    host_b
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: shared_proj_b.id.clone(),
+            thread_id: None,
+            content: "执行远端交互验收流程".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 1),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let (remote_tid, appr_id) = recv_matching(&host_b, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::InteractionRequested {
+            updated_thread,
+            item,
+        } => {
+            assert_eq!(updated_thread.pending_interactions.len(), 1);
+            Some((updated_thread.id, item.item.interaction_id()?.to_string()))
+        }
+        _ => None,
+    });
+
+    // 1. Host A loads remote host threads -> receives both thread summary (pending_count=1)
+    //    AND `RemoteHostPendingInteractionsSynced` containing the approval for local Inbox.
+    host_a
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_b_id.clone(),
+            shared_workspace_id: None,
+            search: None,
+            cursor: None,
+            limit: 20,
+        })
+        .unwrap();
+    let mut saw_threads_page = false;
+    let mut synced_pending = Vec::new();
+    while !saw_threads_page || synced_pending.is_empty() {
+        match host_a
+            .receiver()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host_a sync event")
+            .event
+        {
+            CoreEvent::RemoteHostThreadsLoaded(page) => {
+                let row = page
+                    .threads
+                    .iter()
+                    .find(|t| t.thread_id == remote_tid)
+                    .expect("remote thread present");
+                assert_eq!(row.pending_interaction_count, 1);
+                saw_threads_page = true;
+            }
+            CoreEvent::RemoteHostPendingInteractionsSynced {
+                host_id,
+                pending_interactions,
+                ..
+            } => {
+                assert_eq!(host_id, host_b_id);
+                synced_pending = pending_interactions;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(synced_pending.len(), 1);
+    assert_eq!(synced_pending[0].interaction_id, appr_id);
+    assert_eq!(synced_pending[0].kind, PendingInteractionKind::Approval);
+    assert_eq!(synced_pending[0].shared_workspace_id, "sws-v306");
+
+    // 2. Host A opens the remote thread -> snapshot includes inline pending approval card.
+    host_a
+        .try_send(UiCommand::OpenRemoteThread {
+            host_id: host_b_id.clone(),
+            thread_id: remote_tid.clone(),
+            shared_workspace_id: Some("sws-v306".into()),
+            tail_limit: 40,
+            stream_queue_capacity: None,
+        })
+        .unwrap();
+    let opened_snapshot = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadOpened {
+            host_id, snapshot, ..
+        } if host_id == host_b_id => Some(snapshot),
+        _ => None,
+    });
+    assert!(opened_snapshot.items.iter().any(|entry| {
+        matches!(
+            &entry.item,
+            TranscriptItem::Interaction { card, .. }
+                if card.id == appr_id && card.is_pending()
+        )
+    }));
+
+    // 3. Host A resolves the remote Approval via manual UI `ResolveRemoteInteraction`.
+    host_a
+        .try_send(UiCommand::ResolveRemoteInteraction {
+            host_id: host_b_id.clone(),
+            thread_id: remote_tid.clone(),
+            shared_workspace_id: Some("sws-v306".into()),
+            interaction_id: appr_id.clone(),
+            action: RemoteInteractionAction::Approval {
+                approved: true,
+                note: Some("桌面端一键批准".into()),
+            },
+        })
+        .unwrap();
+
+    let mut saw_resolved_receipt = false;
+    let mut saw_resolved_push = false;
+    let mut question_1_id: Option<String> = None;
+    let mut question_1_opt_id: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline
+        && !(saw_resolved_receipt && saw_resolved_push && question_1_id.is_some())
+    {
+        if let Some(seq) = host_a.receiver().recv_timeout(Duration::from_millis(120)) {
+            match seq.event {
+                CoreEvent::RemoteInteractionResolved {
+                    interaction_id,
+                    resolved,
+                    already_resolved,
+                    resolution,
+                    ..
+                } if interaction_id == appr_id => {
+                    assert!(resolved);
+                    assert!(!already_resolved);
+                    assert_eq!(
+                        resolution,
+                        Some(InteractionResolution::Approved {
+                            note: Some("桌面端一键批准".into()),
+                        })
+                    );
+                    saw_resolved_receipt = true;
+                }
+                CoreEvent::RemoteThreadUpdated {
+                    update:
+                        RemoteThreadViewUpdate::InteractionResolved {
+                            interaction_id,
+                            resolution,
+                            ..
+                        },
+                    ..
+                } if interaction_id == appr_id => {
+                    assert!(matches!(resolution, InteractionResolution::Approved { .. }));
+                    saw_resolved_push = true;
+                }
+                CoreEvent::RemoteThreadUpdated {
+                    update: RemoteThreadViewUpdate::InteractionRequested { item, .. },
+                    ..
+                } => {
+                    if let TranscriptItem::Interaction { card, .. } = &item.item
+                        && let InteractionPayload::Question(detail) = &card.payload
+                    {
+                        question_1_id = Some(card.id.clone());
+                        question_1_opt_id = detail.options.first().map(|o| o.id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_resolved_receipt, "expected RemoteInteractionResolved receipt");
+    assert!(saw_resolved_push, "expected live InteractionResolved push");
+    let q1_id = question_1_id.expect("expected live InteractionRequested for Question #1");
+    let q1_opt = question_1_opt_id.expect("expected Question #1 option id");
+    assert_eq!(replies_b.lock().unwrap().len(), 1);
+
+    // 4. Duplicate ResolveRemoteInteraction for the SAME approval interaction_id MUST be
+    //    idempotent (returns already_resolved=true, resolved=false, zero duplicate Codex replies).
+    host_a
+        .try_send(UiCommand::ResolveRemoteInteraction {
+            host_id: host_b_id.clone(),
+            thread_id: remote_tid.clone(),
+            shared_workspace_id: Some("sws-v306".into()),
+            interaction_id: appr_id.clone(),
+            action: RemoteInteractionAction::Approval {
+                approved: false,
+                note: Some("重复提交不应覆盖".into()),
+            },
+        })
+        .unwrap();
+    recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteInteractionResolved {
+            interaction_id,
+            resolved,
+            already_resolved,
+            resolution,
+            ..
+        } if interaction_id == appr_id => {
+            assert!(!resolved);
+            assert!(already_resolved);
+            assert_eq!(
+                resolution,
+                Some(InteractionResolution::Approved {
+                    note: Some("桌面端一键批准".into()),
+                })
+            );
+            Some(())
+        }
+        _ => None,
+    });
+    assert_eq!(
+        replies_b.lock().unwrap().len(),
+        1,
+        "idempotent duplicate resolve must NEVER write back a second Codex reply"
+    );
+
+    // 5. Submit Question #1 via ResolveRemoteInteraction (selected_options + free_text),
+    //    then wait for Question #2 and cancel it (`cancel: true`).
+    host_a
+        .try_send(UiCommand::ResolveRemoteInteraction {
+            host_id: host_b_id.clone(),
+            thread_id: remote_tid.clone(),
+            shared_workspace_id: Some("sws-v306".into()),
+            interaction_id: q1_id.clone(),
+            action: RemoteInteractionAction::Question {
+                selected_options: vec![q1_opt.clone()],
+                free_text: Some("使用预发环境验证".into()),
+                cancel: false,
+            },
+        })
+        .unwrap();
+
+    let mut q1_resolved = false;
+    let mut q2_id: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !(q1_resolved && q2_id.is_some()) {
+        if let Some(seq) = host_a.receiver().recv_timeout(Duration::from_millis(120)) {
+            match seq.event {
+                CoreEvent::RemoteInteractionResolved {
+                    interaction_id,
+                    resolved,
+                    already_resolved,
+                    resolution,
+                    ..
+                } if interaction_id == q1_id => {
+                    assert!(resolved);
+                    assert!(!already_resolved);
+                    assert_eq!(
+                        resolution,
+                        Some(InteractionResolution::Submitted {
+                            selected_options: vec![q1_opt.clone()],
+                            free_text: Some("使用预发环境验证".into()),
+                        })
+                    );
+                    q1_resolved = true;
+                }
+                CoreEvent::RemoteThreadUpdated {
+                    update: RemoteThreadViewUpdate::InteractionRequested { item, .. },
+                    ..
+                } => {
+                    if let Some(id) = item.item.interaction_id()
+                        && id != q1_id
+                    {
+                        q2_id = Some(id.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(q1_resolved);
+    let q2_id = q2_id.expect("expected live InteractionRequested for Question #2");
+
+    // Cancel Question #2 via ResolveRemoteInteraction (`cancel: true`).
+    host_a
+        .try_send(UiCommand::ResolveRemoteInteraction {
+            host_id: host_b_id.clone(),
+            thread_id: remote_tid.clone(),
+            shared_workspace_id: Some("sws-v306".into()),
+            interaction_id: q2_id.clone(),
+            action: RemoteInteractionAction::Question {
+                selected_options: Vec::new(),
+                free_text: None,
+                cancel: true,
+            },
+        })
+        .unwrap();
+    recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteInteractionResolved {
+            interaction_id,
+            resolved,
+            already_resolved,
+            resolution,
+            pending_interactions,
+            ..
+        } if interaction_id == q2_id => {
+            assert!(resolved);
+            assert!(!already_resolved);
+            assert_eq!(resolution, Some(InteractionResolution::Cancelled));
+            assert!(pending_interactions.is_empty());
+            Some(())
+        }
+        _ => None,
+    });
+
+    // Wait for remote turn completion and verify BOTH sides report 0 pending interactions.
+    recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadUpdated {
+            update:
+                RemoteThreadViewUpdate::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                },
+            ..
+        } => Some(()),
+        _ => None,
+    });
+    assert_eq!(replies_b.lock().unwrap().len(), 3);
+
+    host_a
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_b_id.clone(),
+            shared_workspace_id: None,
+            search: None,
+            cursor: None,
+            limit: 20,
+        })
+        .unwrap();
+    let mut final_threads_zero = false;
+    let mut final_inbox_zero = false;
+    while !(final_threads_zero && final_inbox_zero) {
+        match host_a
+            .receiver()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("final sync event")
+            .event
+        {
+            CoreEvent::RemoteHostThreadsLoaded(page) => {
+                let row = page
+                    .threads
+                    .iter()
+                    .find(|t| t.thread_id == remote_tid)
+                    .expect("final remote thread");
+                assert_eq!(row.pending_interaction_count, 0);
+                final_threads_zero = true;
+            }
+            CoreEvent::RemoteHostPendingInteractionsSynced {
+                pending_interactions, ..
+            } => {
+                assert!(
+                    pending_interactions.is_empty(),
+                    "both ends must have 0 pending interactions after resolution"
+                );
+                final_inbox_zero = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 6. Verify Approval denied (`approved: false`) works cleanly on a second turn.
+    let _ = host_b.receiver().drain_ready();
+    host_b
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: shared_proj_b.id.clone(),
+            thread_id: Some(remote_tid.clone()),
+            content: "触发拒绝审批测试".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::user(Some(&remote_tid), 2),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deny_id = recv_matching(&host_b, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::InteractionRequested { item, .. } => item
+            .item
+            .interaction_id()
+            .filter(|id| *id != appr_id && *id != q1_id && *id != q2_id)
+            .map(str::to_string),
+        _ => None,
+    });
+    host_a
+        .try_send(UiCommand::ResolveRemoteInteraction {
+            host_id: host_b_id.clone(),
+            thread_id: remote_tid.clone(),
+            shared_workspace_id: Some("sws-v306".into()),
+            interaction_id: deny_id.clone(),
+            action: RemoteInteractionAction::Approval {
+                approved: false,
+                note: Some("暂不执行".into()),
+            },
+        })
+        .unwrap();
+    recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteInteractionResolved {
+            interaction_id,
+            resolved,
+            resolution,
+            pending_interactions,
+            ..
+        } if interaction_id == deny_id => {
+            assert!(resolved);
+            assert_eq!(
+                resolution,
+                Some(InteractionResolution::Rejected {
+                    note: Some("暂不执行".into()),
+                })
+            );
+            assert!(pending_interactions.is_empty());
+            Some(())
+        }
+        _ => None,
+    });
+
+    host_a.shutdown_sync();
+    host_b.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn v3_06_resolve_interaction_security_boundary_forbids_ai_cli_and_unshared_workspace() {
+    use workbench_core::delegation::{VerifiedToolCaller, execute_dynamic_tool_call};
+    use workbench_core::harness::codex::{
+        CodexDynamicToolOutputItem, default_workbench_dynamic_tools,
+    };
+    use workbench_core::model::{
+        ApprovalDetail, ApprovalTargetKind, InteractionCard, InteractionPayload,
+    };
+    use workbench_core::peer::{
+        METHOD_RESOLVE_INTERACTION, RemoteInteractionAction, RemoteResolveInteractionParams,
+    };
+    use workbench_core::store::WorkbenchDb;
+
+    // 1. Codex `dynamicTools` MUST NEVER expose `resolve_interaction` or any approval/resolve tool.
+    let dynamic_tools = default_workbench_dynamic_tools();
+    for spec in &dynamic_tools {
+        let name = spec.name.to_ascii_lowercase();
+        assert_ne!(
+            name, METHOD_RESOLVE_INTERACTION,
+            "resolve_interaction MUST NOT appear in Codex dynamicTools"
+        );
+        assert!(
+            !name.contains("resolve") && !name.contains("approve"),
+            "AI dynamic tool '{}' must not provide approval/interaction resolution",
+            spec.name
+        );
+    }
+
+    // 2. Direct invocation of `resolve_interaction` through `delegation::execute_dynamic_tool_call`
+    //    MUST fail with 404 unknown_tool.
+    let mut mem_db = WorkbenchDb::open_in_memory().expect("in-memory db");
+    let caller = VerifiedToolCaller::for_session("thr-caller", "ws-1", "codex:thr-caller");
+    let ai_reply = execute_dynamic_tool_call(
+        &mut mem_db,
+        &caller,
+        METHOD_RESOLVE_INTERACTION,
+        &json!({
+            "thread_id": "thr-target",
+            "interaction_id": "req-1",
+            "action": { "kind": "approval", "approved": true }
+        }),
+        1_750_000_000_000,
+    );
+    assert!(
+        !ai_reply.success,
+        "AI dynamic tool dispatch must reject resolve_interaction"
+    );
+    let body_text = match ai_reply.content_items.first() {
+        Some(CodexDynamicToolOutputItem::InputText { text }) => text.as_str(),
+        None => "",
+    };
+    let body_json: Value = serde_json::from_str(body_text).expect("valid error JSON");
+    assert_eq!(body_json["status_code"], json!(404));
+    assert_eq!(body_json["error"], json!("unknown_tool"));
+
+    // 3. Peer RPC server MUST reject `resolve_interaction` on unshared workspace threads with 403,
+    //    reject unknown fields with 400, and reject forbidden privilege fields with 403.
+    let host_a = spawn_host_fixture("sec-a", "sws-sec-a", Duration::ZERO);
+    let host_b = spawn_host_fixture("sec-b", "sws-sec-b", Duration::ZERO);
+    mutually_pair_hosts(&host_a, &host_b);
+
+    // Create a pending approval card inside Host B's PRIVATE (unshared) project.
+    host_b
+        .handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: host_b.private_project_id.clone(),
+            title: "未共享私有线程".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let private_tid = recv_matching(&host_b.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadCreated { thread, .. } => Some(thread.id),
+        _ => None,
+    });
+    let card = InteractionCard {
+        id: "priv-appr-1".into(),
+        related_tool_id: None,
+        title: "私有命令审批".into(),
+        summary: "私有命令审批".into(),
+        payload: InteractionPayload::Approval(ApprovalDetail {
+            target: ApprovalTargetKind::Command,
+            command: Some("rm -rf /tmp/private".into()),
+            cwd: None,
+            diff_files: Vec::new(),
+            reason: Some("仅本机私有项目可见".into()),
+        }),
+        resolution: None,
+    };
+    host_b
+        .handle
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: private_tid.clone(),
+            item: Box::new(TranscriptItem::Interaction {
+                item_id: "item-priv-appr-1".into(),
+                card,
+            }),
+        })
+        .unwrap();
+    recv_matching(&host_b.handle, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::TranscriptItemAppended { .. }).then_some(())
+    });
+
+    // Also create a shared thread on Host B to verify unknown_field (400) & forbidden_field (403).
+    host_b
+        .handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: host_b.shared_project_id.clone(),
+            title: "共享线程参数边界测试".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let shared_tid = recv_matching(&host_b.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadCreated { thread, .. } => Some(thread.id),
+        _ => None,
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let connector = host_a.handle.peer_mtls_connector().expect("connector A");
+        let client = PeerRpcClient::connect_tcp(
+            &connector,
+            &host_b.host_id,
+            &host_b.listen_addr.to_string(),
+        )
+        .await
+        .expect("mTLS connect A -> B");
+
+        // (a) Unshared workspace thread -> 403 workspace_not_shared.
+        let unshared_err = client
+            .resolve_interaction(&RemoteResolveInteractionParams {
+                shared_workspace_id: None,
+                thread_id: private_tid.clone(),
+                interaction_id: "priv-appr-1".into(),
+                action: RemoteInteractionAction::Approval {
+                    approved: true,
+                    note: None,
+                },
+            })
+            .await
+            .expect_err("unshared workspace thread MUST be rejected with 403");
+        assert_eq!(unshared_err.status_code, 403);
+        assert_eq!(unshared_err.code, "workspace_not_shared");
+
+        // (b) Unknown extra field -> 400 unknown_field (`#[serde(deny_unknown_fields)]`).
+        let unknown_err = client
+            .call_raw(
+                METHOD_RESOLVE_INTERACTION,
+                json!({
+                    "thread_id": shared_tid,
+                    "interaction_id": "req-x",
+                    "action": { "kind": "approval", "approved": true },
+                    "unexpected_extra_field": true
+                }),
+            )
+            .await
+            .expect_err("unknown extra field must be rejected");
+        assert_eq!(unknown_err.status_code, 400);
+        assert_eq!(unknown_err.code, "unknown_field");
+
+        // (c) Forbidden escalation field -> 403 forbidden_field.
+        let forbidden_err = client
+            .call_raw(
+                METHOD_RESOLVE_INTERACTION,
+                json!({
+                    "thread_id": shared_tid,
+                    "interaction_id": "req-x",
+                    "action": { "kind": "approval", "approved": true },
+                    "approval_policy": "never"
+                }),
+            )
+            .await
+            .expect_err("forbidden field must be rejected with 403");
+        assert_eq!(forbidden_err.status_code, 403);
+        assert_eq!(forbidden_err.code, "forbidden_field");
+
+        // (d) Revoking Host A on Host B breaks subsequent mTLS attempts immediately.
+        host_b
+            .handle
+            .try_send(UiCommand::SetPairedPeerRevoked {
+                host_id: host_a.host_id.clone(),
+                revoked: true,
+            })
+            .unwrap();
+        recv_matching(&host_b.handle, Duration::from_secs(5), |ev| {
+            matches!(ev, CoreEvent::PairedPeerRevocationUpdated { revoked: true, .. }).then_some(())
+        });
+        let revoked_outcome = match PeerRpcClient::connect_tcp(
+            &connector,
+            &host_b.host_id,
+            &host_b.listen_addr.to_string(),
+        )
+        .await
+        {
+            Err(_) => Err(()),
+            Ok(revoked_client) => revoked_client
+                .resolve_interaction(&RemoteResolveInteractionParams {
+                    shared_workspace_id: Some("sws-sec-b".into()),
+                    thread_id: shared_tid.clone(),
+                    interaction_id: "req-revoked".into(),
+                    action: RemoteInteractionAction::Approval {
+                        approved: true,
+                        note: None,
+                    },
+                })
+                .await
+                .map(|_| ())
+                .map_err(|_| ()),
+        };
+        assert!(
+            revoked_outcome.is_err(),
+            "revoked peer must be rejected during mTLS handshake or first RPC"
+        );
+    });
+}
