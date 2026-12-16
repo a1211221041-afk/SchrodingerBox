@@ -7,11 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params, types::Value};
 
+use crate::model::search::{
+    SearchMatchTier, TermMatchKind, TermMatchOutcome, evaluate_text_terms,
+    summarize_thread_term_outcomes,
+};
 use crate::model::{
     DEFAULT_SEARCH_SNIPPET_MAX_CHARS, SearchMatchRole, SequencedTranscriptItem, ThreadSearchPage,
     ThreadSearchResult, ThreadSummary, TranscriptItem, TranscriptPage, TranscriptSearchHit,
     build_match_snippet, extract_indexable_transcript_content, find_highlight_spans,
-    split_search_terms, text_matches_all_terms,
+    split_search_terms,
 };
 
 use super::{StoreError, WorkbenchDb, parse_thread_summary_row};
@@ -20,6 +24,10 @@ use super::{StoreError, WorkbenchDb, parse_thread_summary_row};
 /// back to a bounded centered window (protects memory on 2000-item stress threads).
 const MAX_CONTINUOUS_JUMP_TAIL_ITEMS: usize = 200;
 const JUMP_CONTEXT_BEFORE_ITEMS: usize = 8;
+
+/// Upper bounds for the bounded fuzzy & cross-message fallback scan so large workspaces stay snappy.
+const MAX_FUZZY_TITLE_SCAN_THREADS: usize = 2_000;
+const MAX_FUZZY_FTS_SCAN_ROWS: usize = 4_000;
 
 /// Escapes `%`, `_`, and `\` for SQLite `LIKE ... ESCAPE '\'` clauses.
 ///
@@ -204,16 +212,40 @@ const THREAD_SUMMARY_SELECT_COLUMNS: &str = "
      LIMIT 1)
 ";
 
+struct FuzzyBodyCandidate {
+    item_seq: i64,
+    item_id: String,
+    role: SearchMatchRole,
+    content: String,
+    rank: (usize, TermMatchKind, u32, i64),
+}
+
+struct FuzzyThreadAccumulator {
+    updated_at_ms: i64,
+    term_outcomes: Vec<Option<TermMatchOutcome>>,
+    body_match_count: usize,
+    best_body: Option<FuzzyBodyCandidate>,
+}
+
+struct RankedSearchCandidate {
+    thread_id: String,
+    tier: SearchMatchTier,
+    matched_count: usize,
+    quality_score: u32,
+    updated_at_ms: i64,
+    fuzzy_body: Option<FuzzyBodyCandidate>,
+    fuzzy_body_match_count: usize,
+}
+
 impl WorkbenchDb {
     /// Performs paginated SQLite thread & FTS5 full-text body search returning lightweight
-    /// [`ThreadSummary`] rows together with per-thread title/snippet highlight metadata (`V3-16`).
+    /// [`ThreadSummary`] rows together with per-thread title/snippet highlight metadata (`V3-16`),
+    /// ranked by exact-first + fuzzy-fallback tiers:
+    /// `Exact (FTS5/LIKE) > MultiTermFull > Typo (Damerau-Levenshtein) > Subsequence > Partial`.
     ///
     /// - Empty query: fast index-only pagination on `threads` (zero transcript reads).
     /// - Non-empty query: matches `threads.title` OR indexed `transcript_fts` (`user` and finalized
     ///   `assistant` messages only; `payload_blobs` and tool logs are never indexed).
-    /// - Automatically uses FTS5 `trigram` `MATCH` for `>= 3`-char terms (Chinese substrings & code
-    ///   identifiers like `ERR_AUTH_403` / `snake_case_fn`) and safe `LIKE ... ESCAPE '\'` fallback
-    ///   for `< 3`-char short terms (such as 1–2 char Chinese words).
     pub fn search_threads(
         &self,
         query: &str,
@@ -242,75 +274,260 @@ impl WorkbenchDb {
             }
         }
 
-        // 1. Query matching thread IDs from `transcript_fts` once and keep the SQL clean & fast.
+        // 1. Exact SQLite pass (FTS5 trigram + <3-char LIKE on `transcript_fts` + title LIKE).
         let mut fts_params: Vec<Value> = Vec::new();
         let fts_where = build_fts_where_clause(&fts_terms, &short_terms, &mut fts_params);
 
-        let mut count_params = fts_params.clone();
-        let title_where_count = build_title_where_clause(&terms, &mut count_params);
+        let mut exact_params = fts_params.clone();
+        let title_where_exact = build_title_where_clause(&terms, &mut exact_params);
         let inbox_pred = if inbox_only {
             "t.pending_count > 0 AND "
         } else {
             ""
         };
-        let count_sql = format!(
-            "SELECT COUNT(*)
+        let exact_sql = format!(
+            "SELECT t.id, t.updated_at_ms
              FROM threads t
              WHERE {inbox_pred}(
-                 {title_where_count}
+                 {title_where_exact}
                  OR t.id IN (SELECT DISTINCT thread_id FROM transcript_fts WHERE {fts_where})
              )"
         );
-        let total_matches: usize = self.conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(count_params.iter()),
-            |r| Ok(r.get::<_, i64>(0)? as usize),
-        )?;
 
-        let mut list_params = fts_params.clone();
-        let title_where_list = build_title_where_clause(&terms, &mut list_params);
-        let limit_idx = list_params.len() + 1;
-        list_params.push(Value::Integer(limit));
-        let offset_idx = list_params.len() + 1;
-        list_params.push(Value::Integer(offset));
-
-        let list_sql = format!(
-            "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}
-             FROM threads t
-             WHERE {inbox_pred}(
-                 {title_where_list}
-                 OR t.id IN (SELECT DISTINCT thread_id FROM transcript_fts WHERE {fts_where})
-             )
-             ORDER BY t.updated_at_ms DESC, t.id ASC
-             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
-        );
-
-        let mut threads: Vec<ThreadSummary> = Vec::new();
+        let mut exact_ids = BTreeSet::new();
+        let mut candidates: Vec<RankedSearchCandidate> = Vec::new();
         {
-            let mut stmt = self.conn.prepare(&list_sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(list_params.iter()), |row| {
-                parse_thread_summary_row(row, now_ms)
+            let mut stmt = self.conn.prepare(&exact_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(exact_params.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
             for row in rows {
-                threads.push(row?);
+                let (thread_id, updated_at_ms) = row?;
+                exact_ids.insert(thread_id.clone());
+                candidates.push(RankedSearchCandidate {
+                    thread_id,
+                    tier: SearchMatchTier::Exact,
+                    matched_count: terms.len(),
+                    quality_score: 0,
+                    updated_at_ms,
+                    fuzzy_body: None,
+                    fuzzy_body_match_count: 0,
+                });
             }
         }
 
-        // 2. For only the threads on this page, fetch best body match snippet & per-thread hit count.
-        let mut results = Vec::with_capacity(threads.len());
-        if !threads.is_empty() {
-            let page_hits = self.load_page_body_hits(&threads, &fts_where, &fts_params, &terms)?;
-            for thread in &threads {
-                let title_matched = text_matches_all_terms(&thread.title, &terms);
-                let title_highlights = if title_matched {
-                    find_highlight_spans(&thread.title, &terms)
-                } else {
-                    Vec::new()
+        // 2. Bounded fuzzy & cross-message multi-term pass over `threads.title` + `transcript_fts`.
+        let mut fuzzy_acc: BTreeMap<String, FuzzyThreadAccumulator> = BTreeMap::new();
+        let inbox_where = if inbox_only {
+            "WHERE t.pending_count > 0"
+        } else {
+            ""
+        };
+        {
+            let title_sql = format!(
+                "SELECT t.id, t.title, t.updated_at_ms
+                 FROM threads t
+                 {inbox_where}
+                 ORDER BY t.updated_at_ms DESC, t.id ASC
+                 LIMIT ?1"
+            );
+            let mut stmt = self.conn.prepare(&title_sql)?;
+            let rows = stmt.query_map(params![MAX_FUZZY_TITLE_SCAN_THREADS as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (thread_id, title, updated_at_ms) = row?;
+                if exact_ids.contains(&thread_id) {
+                    continue;
+                }
+                let outcomes = evaluate_text_terms(&title, &terms);
+                if outcomes.iter().any(|o| o.is_some()) {
+                    fuzzy_acc.insert(
+                        thread_id,
+                        FuzzyThreadAccumulator {
+                            updated_at_ms,
+                            term_outcomes: outcomes,
+                            body_match_count: 0,
+                            best_body: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        {
+            let fts_scan_sql = format!(
+                "SELECT f.thread_id, f.item_seq, f.item_id, f.role, f.content, t.updated_at_ms
+                 FROM transcript_fts f
+                 INNER JOIN threads t ON t.id = f.thread_id
+                 {inbox_where}
+                 ORDER BY t.updated_at_ms DESC, f.item_seq DESC
+                 LIMIT ?1"
+            );
+            let mut stmt = self.conn.prepare(&fts_scan_sql)?;
+            let rows = stmt.query_map(params![MAX_FUZZY_FTS_SCAN_ROWS as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (thread_id, item_seq, item_id, role_code, content, updated_at_ms) = row?;
+                if exact_ids.contains(&thread_id) {
+                    continue;
+                }
+                let outcomes = evaluate_text_terms(&content, &terms);
+                let msg_matched = outcomes.iter().filter(|o| o.is_some()).count();
+                if msg_matched == 0 {
+                    continue;
+                }
+
+                let acc = fuzzy_acc.entry(thread_id).or_insert_with(|| FuzzyThreadAccumulator {
+                    updated_at_ms,
+                    term_outcomes: vec![None; terms.len()],
+                    body_match_count: 0,
+                    best_body: None,
+                });
+                acc.body_match_count += 1;
+                for (slot, cand) in acc.term_outcomes.iter_mut().zip(outcomes.iter()) {
+                    if let Some(c) = cand {
+                        let replace = match slot {
+                            None => true,
+                            Some(prev) => (c.kind, c.score) > (prev.kind, prev.score),
+                        };
+                        if replace {
+                            *slot = Some(*c);
+                        }
+                    }
+                }
+
+                let mut msg_min_kind = TermMatchKind::Exact;
+                let mut msg_score = 0u32;
+                for o in outcomes.iter().flatten() {
+                    msg_min_kind = msg_min_kind.min(o.kind);
+                    msg_score = msg_score.saturating_add(o.score);
+                }
+                let rank = (msg_matched, msg_min_kind, msg_score, item_seq);
+                let replace_best = match acc.best_body {
+                    None => true,
+                    Some(ref prev) => rank > prev.rank,
                 };
-                let (body_hit, body_match_count) = page_hits
-                    .get(&thread.id)
-                    .cloned()
-                    .unwrap_or((None, 0));
+                if replace_best {
+                    let role = SearchMatchRole::from_code(&role_code)
+                        .unwrap_or(SearchMatchRole::Assistant);
+                    acc.best_body = Some(FuzzyBodyCandidate {
+                        item_seq,
+                        item_id,
+                        role,
+                        content,
+                        rank,
+                    });
+                }
+            }
+        }
+
+        for (thread_id, acc) in fuzzy_acc {
+            if let Some((tier, matched_count, quality_score)) =
+                summarize_thread_term_outcomes(&acc.term_outcomes, &terms, false)
+            {
+                candidates.push(RankedSearchCandidate {
+                    thread_id,
+                    tier,
+                    matched_count,
+                    quality_score,
+                    updated_at_ms: acc.updated_at_ms,
+                    fuzzy_body: acc.best_body,
+                    fuzzy_body_match_count: acc.body_match_count,
+                });
+            }
+        }
+
+        // 3. Deterministic relevance sort + pagination slice.
+        candidates.sort_by(|a, b| {
+            b.tier
+                .cmp(&a.tier)
+                .then_with(|| b.matched_count.cmp(&a.matched_count))
+                .then_with(|| b.quality_score.cmp(&a.quality_score))
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+
+        let total_matches = candidates.len();
+        let start = page.saturating_mul(page_size).min(total_matches);
+        let end = start.saturating_add(page_size).min(total_matches);
+        let page_candidates = &candidates[start..end];
+
+        // 4. Hydrate `ThreadSummary` and highlight metadata only for the current page.
+        let mut threads = Vec::with_capacity(page_candidates.len());
+        let mut results = Vec::with_capacity(page_candidates.len());
+        if !page_candidates.is_empty() {
+            let summaries_by_id = self.load_thread_summaries_by_ids(
+                &page_candidates
+                    .iter()
+                    .map(|c| c.thread_id.as_str())
+                    .collect::<Vec<_>>(),
+                now_ms,
+            )?;
+            let mut exact_page_threads = Vec::new();
+            for cand in page_candidates {
+                if let Some(summary) = summaries_by_id.get(&cand.thread_id) {
+                    if cand.tier == SearchMatchTier::Exact {
+                        exact_page_threads.push(summary.clone());
+                    }
+                    threads.push(summary.clone());
+                }
+            }
+
+            let exact_page_hits = if exact_page_threads.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.load_page_body_hits(&exact_page_threads, &fts_where, &fts_params, &terms)?
+            };
+
+            let cand_by_id: BTreeMap<&str, &RankedSearchCandidate> = page_candidates
+                .iter()
+                .map(|c| (c.thread_id.as_str(), c))
+                .collect();
+
+            for thread in &threads {
+                let title_highlights = find_highlight_spans(&thread.title, &terms);
+                let title_matched = !title_highlights.is_empty();
+                let cand = cand_by_id.get(thread.id.as_str()).copied();
+
+                let (body_hit, body_match_count) = match cand {
+                    Some(c) if c.tier == SearchMatchTier::Exact => exact_page_hits
+                        .get(&thread.id)
+                        .cloned()
+                        .unwrap_or((None, 0)),
+                    Some(c) => {
+                        let hit = c.fuzzy_body.as_ref().map(|fb| {
+                            let (snippet, snippet_highlights, source_highlight) = build_match_snippet(
+                                &fb.content,
+                                &terms,
+                                DEFAULT_SEARCH_SNIPPET_MAX_CHARS,
+                            );
+                            TranscriptSearchHit {
+                                item_seq: fb.item_seq,
+                                item_id: fb.item_id.clone(),
+                                role: fb.role,
+                                snippet,
+                                snippet_highlights,
+                                source_highlight,
+                            }
+                        });
+                        (hit, c.fuzzy_body_match_count)
+                    }
+                    None => (None, 0),
+                };
+
                 results.push(ThreadSearchResult {
                     thread_id: thread.id.clone(),
                     title_matched,
@@ -336,6 +553,38 @@ impl WorkbenchDb {
             threads,
             results,
         })
+    }
+
+    fn load_thread_summaries_by_ids(
+        &self,
+        thread_ids: &[&str],
+        now_ms: i64,
+    ) -> Result<BTreeMap<String, ThreadSummary>, StoreError> {
+        let mut by_id = BTreeMap::new();
+        if thread_ids.is_empty() {
+            return Ok(by_id);
+        }
+        let mut params_vec: Vec<Value> = Vec::with_capacity(thread_ids.len());
+        let mut placeholders = Vec::with_capacity(thread_ids.len());
+        for (i, tid) in thread_ids.iter().enumerate() {
+            params_vec.push(Value::Text((*tid).to_string()));
+            placeholders.push(format!("?{}", i + 1));
+        }
+        let sql = format!(
+            "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}
+             FROM threads t
+             WHERE t.id IN ({})",
+            placeholders.join(", ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
+            parse_thread_summary_row(row, now_ms)
+        })?;
+        for row in rows {
+            let summary = row?;
+            by_id.insert(summary.id.clone(), summary);
+        }
+        Ok(by_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1069,6 +1318,198 @@ mod tests {
                 .total_matches,
             0
         );
+    }
+
+    #[test]
+    fn fuzzy_search_ranking_subsequence_typo_multiword_utf8_and_exclusions() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_767_400_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\WorkSpace\fuzzy-demo", t0)
+            .unwrap();
+
+        // Older thread has exact match (`t0 + 10`) — must still rank ABOVE newer fuzzy threads!
+        let thr_exact = db
+            .create_thread(&ws.id, "worktree 策略检查", HarnessKind::Codex, None, None, None, t0 + 10)
+            .unwrap();
+        db.append_transcript_item(
+            &thr_exact.id,
+            &TranscriptItem::user("ex-u1", "开启 worktree 禁用模式", "刚刚"),
+            t0 + 11,
+        )
+        .unwrap();
+
+        // Cross-field multi-term full match (`t0 + 20`): `worktree` in title, `禁用` in body.
+        let thr_multi = db
+            .create_thread(&ws.id, "worktree 配置说明", HarnessKind::Codex, None, None, None, t0 + 20)
+            .unwrap();
+        db.append_transcript_item(
+            &thr_multi.id,
+            &TranscriptItem::assistant("mf-a1", "这里讨论是否开启禁用开关", "刚刚", false),
+            t0 + 21,
+        )
+        .unwrap();
+
+        // Newer thread with typo/transposition (`t0 + 30`): `wokrtree` (not exact `worktree`).
+        let thr_typo = db
+            .create_thread(&ws.id, "拼写误触记录", HarnessKind::Agy, None, None, None, t0 + 30)
+            .unwrap();
+        db.append_transcript_item(
+            &thr_typo.id,
+            &TranscriptItem::assistant(
+                "ty-a1",
+                "🚀 这里记录了 wokrtree 禁用与 annotaton 相关的边界情况",
+                "刚刚",
+                false,
+            ),
+            t0 + 31,
+        )
+        .unwrap();
+
+        // Newest thread with discrete Chinese/mixed/identifier subsequences (`t0 + 40`).
+        let thr_subseq = db
+            .create_thread(&ws.id, "🎉 公会争霸活动复盘", HarnessKind::Codex, None, None, None, t0 + 40)
+            .unwrap();
+        db.append_transcript_item(
+            &thr_subseq.id,
+            &TranscriptItem::user(
+                "sub-u1",
+                format_prompt_with_annotations(
+                    "调用 fts5_jump 验证 w_t 禁用与 annotation 处理",
+                    &[DraftAnnotation::new(
+                        "ann-fuzzy",
+                        "sub-a2",
+                        0..4,
+                        "BLOB_QUOTE_SECRET_Z",
+                        "BLOB_NOTE_SECRET_Z",
+                    )],
+                ),
+                "刚刚",
+            ),
+            t0 + 41,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &thr_subseq.id,
+            &TranscriptItem::assistant("sub-a-stream", "流式草稿 STREAMING_FUZZY_999", "刚刚", true),
+            t0 + 42,
+        )
+        .unwrap();
+        let big_tool_out = format!(
+            "{}MASSIVE_BLOB_FUZZY_SECRET_999\nTOOL_STDERR_FUZZY_999\n",
+            "y".repeat(INLINE_PAYLOAD_PREVIEW_BYTES + 1024)
+        );
+        db.append_transcript_item(
+            &thr_subseq.id,
+            &sample_command_tool("sub-tool-1", "cargo test", big_tool_out, ToolStatus::Succeeded),
+            t0 + 43,
+        )
+        .unwrap();
+
+        // 1. Exact vs MultiTermFull vs Typo vs Partial ranking for `"worktree 禁用"`:
+        //    - `thr_exact` (single msg has both `worktree` & `禁用`) -> Exact (4)
+        //    - `thr_multi` (`worktree` in title + `禁用` in body) -> MultiTermFull (3)
+        //    - `thr_typo` (`wokrtree` typo + `禁用` exact) -> Typo (2)
+        //    - `thr_subseq` (only `禁用` exact, `w_t` != `worktree`) -> Partial (0)
+        let ranked = db
+            .search_threads("worktree 禁用", false, 0, 20, t0 + 100)
+            .unwrap();
+        let ranked_ids: Vec<&str> = ranked.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ranked_ids,
+            vec![
+                thr_exact.id.as_str(),
+                thr_multi.id.as_str(),
+                thr_typo.id.as_str(),
+                thr_subseq.id.as_str()
+            ],
+            "exact > multi-term full > typo > partial even when fuzzy threads are newer"
+        );
+
+        // Pagination across mixed exact + fuzzy results works cleanly.
+        let p0 = db.search_threads("worktree 禁用", false, 0, 2, t0 + 100).unwrap();
+        let p1 = db.search_threads("worktree 禁用", false, 1, 2, t0 + 100).unwrap();
+        assert_eq!(p0.total_matches, 4);
+        assert!(p0.has_more);
+        assert_eq!(p0.threads.len(), 2);
+        assert_eq!(p1.threads.len(), 2);
+        assert!(!p1.has_more);
+        assert_eq!(p0.threads[0].id, thr_exact.id);
+        assert_eq!(p1.threads[1].id, thr_subseq.id);
+
+        // 2. Chinese discrete subsequence in title (`公争` -> `公会争霸`) with UTF-8 highlights.
+        let zh_sub = db.search_threads("公争", false, 0, 20, t0 + 100).unwrap();
+        assert_eq!(zh_sub.total_matches, 1);
+        assert_eq!(zh_sub.threads[0].id, thr_subseq.id);
+        assert!(zh_sub.results[0].title_matched);
+        assert_eq!(zh_sub.results[0].title_highlights.len(), 2);
+        for span in &zh_sub.results[0].title_highlights {
+            assert!(zh_sub.threads[0].title.is_char_boundary(span.start));
+            assert!(zh_sub.threads[0].title.is_char_boundary(span.end));
+        }
+
+        // 3. Identifier subsequence (`ftsjmp` -> `fts5_jump`) + jump window + UTF-8 source highlight.
+        let fts_sub = db.search_threads("ftsjmp", false, 0, 20, t0 + 100).unwrap();
+        assert_eq!(fts_sub.total_matches, 1);
+        assert_eq!(fts_sub.threads[0].id, thr_subseq.id);
+        let fts_hit = fts_sub.results[0].body_hit.as_ref().expect("ftsjmp body hit");
+        assert_eq!(fts_hit.item_id, "sub-u1");
+        assert!(!fts_hit.snippet_highlights.is_empty());
+        for span in &fts_hit.snippet_highlights {
+            assert!(fts_hit.snippet.is_char_boundary(span.start));
+            assert!(fts_hit.snippet.is_char_boundary(span.end));
+        }
+        assert!(fts_hit.source_highlight.is_some());
+
+        // 4. Mixed subsequence (`wt禁用` -> `w_t 禁用` & `worktree 禁用`); tighter `w_t 禁用` ranks first.
+        let wt_sub = db.search_threads("wt禁用", false, 0, 20, t0 + 100).unwrap();
+        assert!(wt_sub.total_matches >= 2);
+        assert_eq!(wt_sub.threads[0].id, thr_subseq.id);
+        assert!(wt_sub.threads.iter().any(|t| t.id == thr_exact.id));
+        let wt_hit = wt_sub.results[0].body_hit.as_ref().expect("wt禁用 body hit");
+        assert!(!wt_hit.snippet_highlights.is_empty());
+
+        // 5. Typo queries (`worktre` prefix, `worktere` transposition, `annotaton` deletion):
+        //    literal exact `"annotaton"` (`thr_typo`) beats typo `"annotation"` (`thr_subseq`).
+        let ann_page = db.search_threads("annotaton", false, 0, 20, t0 + 100).unwrap();
+        assert_eq!(ann_page.total_matches, 2);
+        assert_eq!(ann_page.threads[0].id, thr_typo.id);
+        assert_eq!(ann_page.threads[1].id, thr_subseq.id);
+        let wt_typo = db.search_threads("worktere", false, 0, 20, t0 + 100).unwrap();
+        assert!(wt_typo.threads.iter().any(|t| t.id == thr_exact.id));
+        assert!(wt_typo.threads.iter().any(|t| t.id == thr_multi.id));
+
+        // 6. Reversed word order & partial keyword recall.
+        let rev = db
+            .search_threads("禁用 worktree", false, 0, 20, t0 + 100)
+            .unwrap();
+        assert_eq!(rev.threads[0].id, thr_exact.id);
+        let partial = db
+            .search_threads("公会争霸 ftsjmp 忘记了的词", false, 0, 20, t0 + 100)
+            .unwrap();
+        assert_eq!(partial.total_matches, 1);
+        assert_eq!(partial.threads[0].id, thr_subseq.id);
+
+        // 7. Strict exclusions must hold even for fuzzy/typo queries.
+        for forbidden in [
+            "MASSIVE_BLOB_FUZZY_SECRET_999",
+            "MASSIVE_BLOB_FUZZY_SECRE",
+            "TOOL_STDERR_FUZZY_999",
+            "TOOL_STDERR_FUZZY",
+            "STREAMING_FUZZY_999",
+            "STREAMING_FUZZY",
+            "BLOB_QUOTE_SECRET_Z",
+            "BLOB_QUOTE_SECRET",
+            "BLOB_NOTE_SECRET_Z",
+            "user_annotations",
+            "quoted_excerpt",
+        ] {
+            let res = db.search_threads(forbidden, false, 0, 20, t0 + 100).unwrap();
+            assert_eq!(
+                res.total_matches, 0,
+                "excluded content '{forbidden}' must not leak via fuzzy search"
+            );
+        }
     }
 }
 
