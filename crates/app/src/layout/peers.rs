@@ -371,27 +371,17 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub fn open_peer_manager_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_peer_manager_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.composer_menu = None;
         self.thread_context_menu = None;
-        self.peer_manager_open = true;
-        if self.core_handle.is_some() {
-            if self.store.local_host_identity.is_none() {
-                self.dispatch_core_command(UiCommand::GetLocalHostIdentity);
-            }
-            self.dispatch_core_command(UiCommand::ListPairedPeers {
-                include_revoked: true,
-            });
-            self.dispatch_core_command(UiCommand::ListSharedWorkspaces {
-                only_enabled: false,
-            });
-        }
-        self.ensure_peer_countdown_task(cx);
-        let _ = window;
-        cx.notify();
+        self.peer_manager_open = false;
+        self.peer_countdown_task = None;
+        let _ = self.peer_modal_feedback.take();
+        self.open_settings(Some(crate::settings::SettingsSection::Peers), cx);
     }
 
     pub fn close_peer_manager_modal(&mut self, cx: &mut Context<Self>) {
+        let _ = self.peer_modal_feedback.take();
         if self.peer_manager_open {
             self.peer_manager_open = false;
             self.peer_countdown_task = None;
@@ -594,21 +584,16 @@ impl WorkbenchShell {
     }
 }
 
+#[allow(dead_code)]
+fn _legacy_peer_modal_reexport_anchor(
+    theme: &crate::theme::GpuiTheme,
+    props: crate::sidebar::PeerManagerModalProps<'_>,
+    window: &gpui::Window,
+    cx: &mut Context<WorkbenchShell>,
+) {
+    let _ = crate::sidebar::render_peer_manager_modal(theme, props, window, cx);
+}
+
 pub(super) fn extract_remote_error_host_id(operation: &str) -> Option<String> {
-    for prefix in [
-        "LoadRemoteHostThreads(",
-        "OpenRemoteThread(",
-        "RemoteThreadStream(",
-        "SendRemoteThreadPrompt(",
-    ] {
-        if let Some(rest) = operation.strip_prefix(prefix)
-            && let Some(inner) = rest.strip_suffix(')')
-        {
-            let host = inner.split('/').next().unwrap_or(inner).trim();
-            if !host.is_empty() {
-                return Some(host.to_string());
-            }
-        }
-    }
-    None
+    crate::settings::state::extract_remote_error_host_id(operation)
 }

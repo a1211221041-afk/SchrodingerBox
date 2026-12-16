@@ -225,6 +225,13 @@ impl WorkbenchShell {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
         }
         self.store.start_new_thread(workspace_id.as_deref());
+        let target_ws_id = workspace_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.store.active_workspace_id);
+        if let Some(harness) = crate::project_default_harness_for(target_ws_id, cx) {
+            self.store.set_new_thread_harness(harness);
+        }
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
@@ -386,6 +393,11 @@ impl WorkbenchShell {
             .workspace_by_id(&workspace_id)
             .map(|w| w.path.clone());
         if self.store.select_workspace(&workspace_id) {
+            if self.store.active_thread_id.is_none()
+                && let Some(harness) = crate::project_default_harness_for(&workspace_id, cx)
+            {
+                self.store.set_new_thread_harness(harness);
+            }
             self.sync_right_files_workspace_state(cx);
             if self.core_handle.is_some()
                 && let Some(path) = workspace_path

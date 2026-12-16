@@ -132,6 +132,7 @@ pub enum PeerModalFeedback {
     Error(String),
 }
 
+#[allow(dead_code)]
 pub struct PeerManagerModalProps<'a> {
     pub store: &'a WorkbenchStore,
     pub pairing_code_input: &'a Entity<InputState>,
@@ -144,6 +145,7 @@ pub struct PeerManagerModalProps<'a> {
 
 /// Renders the compact Oryn-styled L2 modal for multi-host pairing, peer revocation/removal,
 /// and local shared workspace ID whitelist management (`M6-06`).
+#[allow(dead_code)]
 pub fn render_peer_manager_modal(
     theme: &GpuiTheme,
     props: PeerManagerModalProps<'_>,
@@ -328,6 +330,7 @@ pub fn render_peer_manager_modal(
         )
 }
 
+#[allow(dead_code)]
 fn render_local_identity_card(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
@@ -599,6 +602,7 @@ fn render_local_identity_card(
         })
 }
 
+#[allow(dead_code)]
 fn render_relay_config_card(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
@@ -737,6 +741,7 @@ fn render_relay_config_card(
         )
 }
 
+#[allow(dead_code)]
 fn render_consume_pairing_card(
     theme: &GpuiTheme,
     pairing_code_input: &Entity<InputState>,
@@ -832,6 +837,7 @@ fn render_consume_pairing_card(
         )
 }
 
+#[allow(dead_code)]
 fn render_paired_peers_card(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
@@ -1017,6 +1023,7 @@ fn render_paired_peers_card(
         }))
 }
 
+#[allow(dead_code)]
 fn render_shared_workspaces_card(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
@@ -1260,7 +1267,7 @@ pub fn render_transport_badge(theme: &GpuiTheme, transport: PeerTransportKind) -
         )
 }
 
-fn small_copy_button(
+pub fn small_copy_button(
     id: impl Into<SharedString>,
     copied: bool,
     theme: &GpuiTheme,

@@ -9,14 +9,12 @@ use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, THREAD_HEADER_HEIGHT};
 use workbench_core::model::SidebarNavTab;
-use workbench_core::store::unix_epoch_ms;
 
 use crate::composer::{ComposerAgyModeState, DraggedThreadRef};
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
 use crate::sidebar::{
-    PeerManagerModalProps, SidebarRenderProps, SidebarRowPressTarget, render_peer_manager_modal,
-    render_sidebar, render_thread_context_menu,
+    SidebarRenderProps, SidebarRowPressTarget, render_sidebar, render_thread_context_menu,
 };
 use crate::theme::{GpuiTheme, toggle_theme_mode};
 use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
@@ -585,11 +583,9 @@ impl Render for WorkbenchShell {
             .as_deref()
             .is_some_and(|tid| self.expanded_agy_plan_threads.contains(tid));
         let agy_background_expanded = self.agy_background_card_expanded;
-        let peer_manager_open = self.peer_manager_open;
         let slash_template_modal_open = self.slash_template_modal_open;
         let slash_template_harness = self.slash_template_harness;
         let slash_template_thinking = self.slash_template_thinking;
-        let copied_key = self.transcript.copied_feedback_key();
 
         // Borrow store & shell caches directly without per-frame cloning (`V4-01`).
         let store = &self.store;
@@ -599,14 +595,10 @@ impl Render for WorkbenchShell {
         let peer_host_groups = &self.peer_host_groups;
         let search_input = &self.search_input;
         let workspace_path_input = &self.workspace_path_input;
-        let pairing_code_input = &self.pairing_code_input;
-        let relay_url_input = &self.relay_url_input;
         let composer_textarea = &self.composer_textarea;
         let annotation_input = &self.annotation_input;
         let annotation_popover = self.annotation_popover.as_ref();
         let thread_context_menu = self.thread_context_menu.as_ref();
-        let issued_pairing_code = self.issued_pairing_code.as_ref();
-        let peer_modal_feedback = self.peer_modal_feedback.as_ref();
         let slash_template_editing_original_name =
             self.slash_template_editing_original_name.as_deref();
         let slash_template_name_input = &self.slash_template_name_input;
@@ -849,23 +841,6 @@ impl Render for WorkbenchShell {
                     annotation_input,
                     vw,
                     vh,
-                    cx,
-                ))
-            })
-            // Root-level multi-host pairing & shared workspace management modal (`M6-06`)
-            .when(peer_manager_open, |root| {
-                root.child(render_peer_manager_modal(
-                    &theme,
-                    PeerManagerModalProps {
-                        store,
-                        pairing_code_input,
-                        relay_url_input,
-                        issued_pairing_code,
-                        now_ms: unix_epoch_ms(),
-                        feedback: peer_modal_feedback,
-                        copied_key,
-                    },
-                    window,
                     cx,
                 ))
             })
