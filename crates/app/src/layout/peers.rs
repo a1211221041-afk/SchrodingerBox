@@ -525,6 +525,36 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    /// Safely exits any active remote thread view and evicts cached remote state on the main
+    /// window when the secondary Settings window unpairs `peer_id` (`V4-24`).
+    pub fn on_peer_unpaired_cleanup(
+        &mut self,
+        peer_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_viewing = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|v| v.host_id == peer_id);
+        self.remote_sync.mark_finished(peer_id);
+        self.peer_host_groups.remove_remote_host(peer_id);
+        let remaining = self
+            .store
+            .paired_peers
+            .iter()
+            .filter(|p| p.host_id != peer_id)
+            .cloned()
+            .collect();
+        self.store.apply_paired_peer_removed(peer_id, remaining);
+        if was_viewing {
+            self.reset_transcript_for_thread_switch(None, window, cx);
+            self.sync_composer_from_store_draft(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn set_shared_workspace_enabled(
         &mut self,
         project_id: String,

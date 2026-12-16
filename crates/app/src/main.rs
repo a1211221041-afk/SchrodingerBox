@@ -4,6 +4,7 @@ mod cards;
 mod composer;
 mod layout;
 mod right_panel;
+mod settings;
 mod sidebar;
 mod theme;
 mod thread;
@@ -25,14 +26,20 @@ use workbench_core::replay::{
     DEFAULT_BENCH_TOKEN_COUNT, DEFAULT_REPLAY_TOKENS_PER_SEC, DEFAULT_STRESS_ITEMS_PER_THREAD,
     DEFAULT_STRESS_THREAD_COUNT, ReplayScenario, generate_stress_sqlite_db,
 };
+use workbench_core::theme::ThemeMode;
 
 use crate::layout::WorkbenchShell;
+use crate::settings::{
+    DualWindowCloseTarget, SettingsEvent, SettingsOpenAction, SettingsSection, SettingsSnapshot,
+    SettingsWindow, plan_dual_window_close, plan_settings_open,
+};
 use crate::theme::{
-    FontConfig, GpuiTheme, apply_theme_mode, current_theme_mode, init_theme_preference,
-    load_persisted_theme_mode, theme_preference_path_for_db,
+    FontConfig, GpuiTheme, apply_theme_mode, apply_theme_mode_ephemeral, current_theme_mode,
+    init_theme_preference, load_persisted_theme_mode, set_theme_mode, theme_preference_path_for_db,
 };
 use crate::window::{
-    LaunchConfig, TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController, build_window_options,
+    LaunchConfig, TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController,
+    build_settings_window_options, build_window_options,
 };
 
 /// CLI options controlling SQLite persistence (`--db-path`), deterministic M0 replay scenarios
@@ -276,6 +283,7 @@ icon_assets!(
         CircleX,
         Code,
         Copy,
+        Cpu,
         FileDiff,
         FileText,
         Folder,
@@ -286,9 +294,11 @@ icon_assets!(
         Hand,
         Inbox,
         Info,
+        Layers,
         MemoryStick,
         MessageSquare,
         Moon,
+        Palette,
         PanelLeftClose,
         PanelLeftOpen,
         PanelRightClose,
@@ -297,6 +307,8 @@ icon_assets!(
         Plus,
         RotateCcw,
         Search,
+        Server,
+        Settings,
         ShieldAlert,
         ShieldCheck,
         ShieldX,
@@ -325,6 +337,10 @@ pub struct AppHostState {
     main_window: Option<WindowHandle<Root>>,
     opening_window: bool,
     active_shell: Option<WeakEntity<WorkbenchShell>>,
+    settings_window: Option<WindowHandle<Root>>,
+    opening_settings: bool,
+    settings_view: Option<WeakEntity<SettingsWindow>>,
+    last_settings_section: SettingsSection,
     last_active_thread_id: Option<String>,
     explicit_exit_requested: bool,
     shutdown_completed: bool,
@@ -391,24 +407,305 @@ fn shutdown_host_resources(cx: &mut App) {
     }
 }
 
+/// Flushes any pending 250ms debounced composer draft from the main window shell to `CoreRuntime`.
+fn flush_main_window_pending_draft(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let active_shell = cx.global::<AppHostState>().active_shell.clone();
+    if let Some(weak_shell) = active_shell
+        && let Some(shell) = weak_shell.upgrade()
+    {
+        shell.update(cx, |this, _| {
+            let _ = this.flush_pending_draft_sync();
+        });
+    }
+}
+
+/// Closes any open secondary Settings window safely via `cx.defer`, leaving zero orphans.
+fn close_open_settings_window_deferred(cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let settings_handle = {
+        let host = cx.global_mut::<AppHostState>();
+        host.opening_settings = false;
+        host.settings_view = None;
+        host.settings_window.take()
+    };
+    if let Some(handle) = settings_handle {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        });
+    }
+}
+
+/// Records the last viewed section inside the secondary Settings window (`V4-22`).
+pub fn remember_last_settings_section(section: SettingsSection, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    cx.global_mut::<AppHostState>().last_settings_section = section;
+}
+
+/// Forwards a targeted lightweight [`SettingsEvent`] to the secondary Settings window if open
+/// (`V4-24`, P0 Red Line 7: never forwards `StreamTextDelta` or transcript stream items).
+pub fn push_settings_event(event: SettingsEvent, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let (settings_handle, settings_view) = {
+        let host = cx.global::<AppHostState>();
+        (host.settings_window, host.settings_view.clone())
+    };
+    if let (Some(handle), Some(weak_view)) = (settings_handle, settings_view) {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = weak_view.update(cx, |view, cx| {
+                    view.apply_settings_event(event, window, cx);
+                });
+            });
+        });
+    }
+}
+
+/// Applies a shared theme change from Settings, persists it, and synchronizes all windows.
+pub fn set_theme_and_sync_windows(mode: ThemeMode, cx: &mut App) {
+    set_theme_mode(mode, cx);
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let active_shell = cx.global::<AppHostState>().active_shell.clone();
+    if let Some(weak_shell) = active_shell {
+        cx.defer(move |cx| {
+            let _ = weak_shell.update(cx, |shell, cx| {
+                shell.sync_theme_mode_from_global(mode, cx);
+            });
+        });
+    }
+}
+
+/// Toggles `background_host_mode` from the secondary Settings window (`V4-22`/`V4-23`).
+pub fn set_background_host_mode_from_settings(enabled: bool, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    clear_cli_lifecycle_override(cx);
+    let (core, active_shell) = {
+        let host = cx.global::<AppHostState>();
+        (host.core_handle.clone(), host.active_shell.clone())
+    };
+    if let Some(core) = core {
+        let _ = core.try_send(UiCommand::SetBackgroundHostMode { enabled });
+        return;
+    }
+    if let Some(weak_shell) = active_shell {
+        cx.defer(move |cx| {
+            let _ = weak_shell.update(cx, |shell, cx| {
+                shell.apply_background_host_mode_local(enabled, cx);
+            });
+            push_settings_event(SettingsEvent::BackgroundHostModeChanged { enabled }, cx);
+        });
+    } else {
+        sync_app_background_host_mode(cx, enabled);
+        push_settings_event(SettingsEvent::BackgroundHostModeChanged { enabled }, cx);
+    }
+}
+
+/// Dispatches a `UiCommand` on behalf of the secondary Settings window using the single shared
+/// `CoreHandle` (`AppHostState`). Returns `false` when running in zero-process demo/replay mode.
+pub fn dispatch_settings_command(cmd: UiCommand, cx: &mut App) -> bool {
+    if !cx.has_global::<AppHostState>() {
+        return false;
+    }
+    let Some(core) = cx.global::<AppHostState>().core_handle.clone() else {
+        return false;
+    };
+    core.try_send(cmd).is_ok()
+}
+
+/// Notifies the main window (`WorkbenchShell`) in its own window context to cleanly exit any active
+/// remote view and evict host caches when the Settings window unpairs `peer_id` (`V4-24`).
+pub fn notify_main_window_peer_unpaired(peer_id: String, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+    let (main_handle, active_shell) = {
+        let host = cx.global::<AppHostState>();
+        (host.main_window, host.active_shell.clone())
+    };
+    if let (Some(handle), Some(weak_shell)) = (main_handle, active_shell) {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.on_peer_unpaired_cleanup(&peer_id, window, cx);
+                });
+            });
+        });
+    }
+}
+
+/// Opens, focuses, or switches the singleton non-modal Settings window (`V4-22`, P0 Red Line 5).
+///
+/// Coalesces rapid repeated invocations (`opening_settings`) so 20 consecutive triggers produce
+/// at most 1 secondary window positioned at the last requested [`SettingsSection`].
+pub fn open_or_focus_settings(section: Option<SettingsSection>, cx: &mut App) {
+    if !cx.has_global::<AppHostState>() {
+        return;
+    }
+
+    let (action, existing_handle, existing_view) = {
+        let host = cx.global_mut::<AppHostState>();
+        let action = plan_settings_open(
+            host.settings_window.is_some(),
+            &mut host.opening_settings,
+            &mut host.last_settings_section,
+            section,
+        );
+        (action, host.settings_window, host.settings_view.clone())
+    };
+
+    let target_section = match action {
+        SettingsOpenAction::CoalescedInFlight(_) => return,
+        SettingsOpenAction::FocusAndSwitch(target) => {
+            if let Some(handle) = existing_handle {
+                let focus_ok = handle.update(cx, |_, window, cx| {
+                    if let Some(ref weak_view) = existing_view {
+                        let _ = weak_view.update(cx, |view, cx| {
+                            view.select_section(target, window, cx);
+                        });
+                    }
+                    window.activate_window();
+                    cx.activate(true);
+                });
+                if focus_ok.is_ok() {
+                    return;
+                }
+            }
+            let host = cx.global_mut::<AppHostState>();
+            host.settings_window = None;
+            host.settings_view = None;
+            if host.opening_settings {
+                return;
+            }
+            host.opening_settings = true;
+            target
+        }
+        SettingsOpenAction::SpawnWindow(target) => target,
+    };
+
+    let initial_snapshot = {
+        let active_shell = cx.global::<AppHostState>().active_shell.clone();
+        active_shell
+            .and_then(|weak| weak.upgrade())
+            .map(|shell| shell.read(cx).build_settings_snapshot(cx))
+            .unwrap_or_else(|| SettingsSnapshot::from_theme(current_theme_mode(cx)))
+    };
+
+    let options = build_settings_window_options(target_section.label(), cx);
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .open_window(options, move |window, cx| {
+                let view = cx.new(|cx| {
+                    SettingsWindow::new(target_section, initial_snapshot, window, cx)
+                });
+                if cx.has_global::<AppHostState>() {
+                    cx.global_mut::<AppHostState>().settings_view = Some(view.downgrade());
+                }
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .await;
+
+        cx.update(|cx| {
+            if !cx.has_global::<AppHostState>() {
+                return;
+            }
+            let (final_section, main_alive, active_shell, weak_view) = {
+                let host = cx.global_mut::<AppHostState>();
+                host.opening_settings = false;
+                let alive = host.main_window.is_some() && !host.explicit_exit_requested;
+                (
+                    host.last_settings_section,
+                    alive,
+                    host.active_shell.clone(),
+                    host.settings_view.clone(),
+                )
+            };
+            let latest_snapshot = active_shell
+                .and_then(|weak| weak.upgrade())
+                .map(|shell| shell.read(cx).build_settings_snapshot(cx));
+
+            if let Ok(window_handle) = opened {
+                if !main_alive {
+                    cx.global_mut::<AppHostState>().settings_view = None;
+                    cx.defer(move |cx| {
+                        let _ = window_handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    });
+                    return;
+                }
+                cx.global_mut::<AppHostState>().settings_window = Some(window_handle);
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    if let Some(ref weak_view) = weak_view {
+                        let _ = weak_view.update(cx, |view, cx| {
+                            if let Some(snap) = latest_snapshot {
+                                view.replace_snapshot(snap, window, cx);
+                            }
+                            view.select_section(final_section, window, cx);
+                        });
+                    }
+                    window.activate_window();
+                    cx.activate(true);
+                });
+            } else {
+                cx.global_mut::<AppHostState>().settings_view = None;
+            }
+        });
+    })
+    .detach();
+}
+
+/// Convenience entry point opening or focusing the Settings window directly at `section`.
+#[allow(dead_code)]
+pub fn open_settings_section(section: SettingsSection, cx: &mut App) {
+    open_or_focus_settings(Some(section), cx);
+}
+
 /// Executes an explicit full exit (from system tray 「彻底退出」 or in-window exit action),
-/// unconditionally tearing down the tray icon, `CoreRuntime`, and all child processes (`M5-04`/`M5-05`).
+/// unconditionally flushing pending drafts, tearing down both windows, the tray icon,
+/// `CoreRuntime`, and all child processes (`M5-04`/`M5-05`/`V4-23`).
 pub fn request_explicit_app_exit(cx: &mut App) {
     if !cx.has_global::<AppHostState>() {
         cx.quit();
         return;
     }
-    let (decision, open_window) = {
+    flush_main_window_pending_draft(cx);
+    let (decision, open_window, open_settings) = {
         let host = cx.global_mut::<AppHostState>();
         let decision = host.close_policy.decide(CloseRequest::ExplicitExit);
         host.explicit_exit_requested = true;
-        (decision, host.main_window.take())
+        host.opening_settings = false;
+        host.active_shell = None;
+        host.settings_view = None;
+        (
+            decision,
+            host.main_window.take(),
+            host.settings_window.take(),
+        )
     };
     debug_assert_eq!(decision, CloseDecision::ShutdownAndExit);
 
     cx.set_quit_mode(QuitMode::LastWindowClosed);
     shutdown_host_resources(cx);
 
+    if let Some(settings_handle) = open_settings {
+        let _ = settings_handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
     if let Some(handle) = open_window {
         let _ = handle.update(cx, |_, window, _| {
             window.remove_window();
@@ -422,6 +719,8 @@ fn handle_main_window_should_close(cx: &mut App) -> bool {
     if !cx.has_global::<AppHostState>() {
         return true;
     }
+    flush_main_window_pending_draft(cx);
+
     let (explicit_exit, decision) = {
         let host = cx.global::<AppHostState>();
         (
@@ -430,19 +729,21 @@ fn handle_main_window_should_close(cx: &mut App) -> bool {
         )
     };
     if explicit_exit {
+        close_open_settings_window_deferred(cx);
         return true;
     }
 
     match decision {
         CloseDecision::ShutdownAndExit => {
-            // Default DesktopCoupled mode: tear down immediately with zero orphan processes.
+            // Default DesktopCoupled mode: close settings window & tear down immediately with zero orphan processes.
+            close_open_settings_window_deferred(cx);
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             shutdown_host_resources(cx);
             cx.quit();
             true
         }
         CloseDecision::HideToTray => {
-            // BackgroundHost mode: close only the GUI window; CoreRuntime, Watch, Named Pipe &
+            // BackgroundHost mode: close only the GUI windows; CoreRuntime, Watch, Named Pipe &
             // tray icon stay alive until reopened or explicitly exited from tray.
             let tray_ready = {
                 let host = cx.global_mut::<AppHostState>();
@@ -450,9 +751,11 @@ fn handle_main_window_should_close(cx: &mut App) -> bool {
             };
             if tray_ready {
                 cx.set_quit_mode(QuitMode::Explicit);
+                close_open_settings_window_deferred(cx);
                 true
             } else {
                 // Safety fallback: never hide into an unreachable headless state without a tray icon.
+                close_open_settings_window_deferred(cx);
                 cx.set_quit_mode(QuitMode::LastWindowClosed);
                 shutdown_host_resources(cx);
                 cx.quit();
@@ -645,7 +948,11 @@ fn main() {
         let fonts = FontConfig::detect(cx);
         cx.set_global(GpuiTheme::new(effective_theme, fonts));
         init_theme_preference(effective_theme, theme_pref_path.clone(), cx);
-        apply_theme_mode(effective_theme, cx);
+        if config.theme_explicit {
+            apply_theme_mode_ephemeral(effective_theme, cx);
+        } else {
+            apply_theme_mode(effective_theme, cx);
+        }
 
         let core_handle = resolved_db_path.map(|db_path| {
             let runtime_cfg = CoreRuntimeConfig::default()
@@ -678,6 +985,10 @@ fn main() {
             main_window: None,
             opening_window: false,
             active_shell: None,
+            settings_window: None,
+            opening_settings: false,
+            settings_view: None,
+            last_settings_section: SettingsSection::default(),
             last_active_thread_id: None,
             explicit_exit_requested: false,
             shutdown_completed: false,
@@ -690,27 +1001,69 @@ fn main() {
         })
         .detach();
 
-        // Track window closure cleanly so reopening from tray knows when to construct a new window.
+        // Track dual-window closure strictly by WindowId (`V4-23`, P0 Red Line 6).
         cx.on_window_closed(|cx, closed_id| {
             if !cx.has_global::<AppHostState>() {
                 return;
             }
-            let (update_tray, bg_mode) = {
-                let host = cx.global_mut::<AppHostState>();
-                if host.main_window.is_some_and(|w| w.window_id() == closed_id) {
-                    host.main_window = None;
-                    host.active_shell = None;
-                    (
-                        !host.explicit_exit_requested,
-                        host.close_policy.is_background_host_mode(),
-                    )
+            let (plan, main_matches, settings_matches) = {
+                let host = cx.global::<AppHostState>();
+                let is_main = host.main_window.is_some_and(|w| w.window_id() == closed_id);
+                let is_settings = host.settings_window.is_some_and(|w| w.window_id() == closed_id);
+                let main_slot = host.main_window.map(|_| 1u64);
+                let settings_slot = host.settings_window.map(|_| 2u64);
+                let closed_slot = if is_settings {
+                    2u64
+                } else if is_main {
+                    1u64
                 } else {
-                    (false, false)
-                }
+                    0u64
+                };
+                (
+                    plan_dual_window_close(
+                        main_slot,
+                        settings_slot,
+                        closed_slot,
+                        host.close_policy.is_background_host_mode(),
+                        host.explicit_exit_requested,
+                    ),
+                    is_main,
+                    is_settings,
+                )
             };
-            if update_tray && bg_mode {
-                let host = cx.global_mut::<AppHostState>();
-                let _ = host.tray.sync(true, true);
+
+            match plan.target {
+                DualWindowCloseTarget::SettingsWindow if settings_matches => {
+                    let host = cx.global_mut::<AppHostState>();
+                    host.settings_window = None;
+                    host.settings_view = None;
+                    host.opening_settings = false;
+                }
+                DualWindowCloseTarget::MainWindow if main_matches => {
+                    if plan.flush_main_draft {
+                        flush_main_window_pending_draft(cx);
+                    }
+                    let settings_to_close = {
+                        let host = cx.global_mut::<AppHostState>();
+                        host.main_window = None;
+                        host.active_shell = None;
+                        host.opening_settings = false;
+                        host.settings_view = None;
+                        host.settings_window.take()
+                    };
+                    if plan.update_tray_hidden {
+                        let host = cx.global_mut::<AppHostState>();
+                        let _ = host.tray.sync(true, true);
+                    }
+                    if let Some(settings_handle) = settings_to_close {
+                        cx.defer(move |cx| {
+                            let _ = settings_handle.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                        });
+                    }
+                }
+                _ => {}
             }
         })
         .detach();

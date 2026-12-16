@@ -18,7 +18,7 @@ use crate::sidebar::{
     PeerManagerModalProps, SidebarRenderProps, SidebarRowPressTarget, render_peer_manager_modal,
     render_sidebar, render_thread_context_menu,
 };
-use crate::theme::{GpuiTheme, apply_theme_mode};
+use crate::theme::{GpuiTheme, toggle_theme_mode};
 use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
 use crate::thread::{ThreadSheetProps, render_thread_sheet};
 
@@ -66,8 +66,9 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_mode.toggle();
-        apply_theme_mode(self.theme_mode, cx);
+        let next = toggle_theme_mode(cx);
+        self.theme_mode = next;
+        crate::push_settings_event(crate::settings::SettingsEvent::ThemeModeChanged(next), cx);
         window.refresh();
         cx.notify();
     }
@@ -217,6 +218,16 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let mods = &event.keystroke.modifiers;
+
+        if mods.control
+            && !mods.alt
+            && !mods.shift
+            && (event.keystroke.key == "," || event.keystroke.key.eq_ignore_ascii_case("comma"))
+        {
+            cx.stop_propagation();
+            self.open_settings(None, cx);
+            return;
+        }
 
         if mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
             let vw = f32::from(window.viewport_size().width);

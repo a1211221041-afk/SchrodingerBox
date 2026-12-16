@@ -355,9 +355,18 @@ impl WorkbenchShell {
     }
 
     pub(super) fn flush_pending_draft_save(&mut self) {
+        let _ = self.flush_pending_draft_sync();
+    }
+
+    /// Synchronously flushes any debounced 250ms composer draft to `CoreRuntime` before closing
+    /// the main window or switching threads (`V4-23`, P0 Red Line 6).
+    pub fn flush_pending_draft_sync(&mut self) -> bool {
         self.draft_save_task = None;
         if let Some(payload) = self.pending_draft_flush.take() {
             self.dispatch_core_command(UiCommand::SaveDraft { payload });
+            true
+        } else {
+            false
         }
     }
 

@@ -539,20 +539,33 @@ pub fn current_theme_mode(cx: &App) -> ThemeMode {
 }
 
 /// Updates the shared theme preference, persists it synchronously, and refreshes all windows.
-#[allow(dead_code)]
 pub fn set_theme_mode(mode: ThemeMode, cx: &mut App) {
     apply_theme_mode(mode, cx);
 }
 
 /// Toggles the shared theme preference, persists it synchronously, and returns the new mode.
-#[allow(dead_code)]
 pub fn toggle_theme_mode(cx: &mut App) -> ThemeMode {
     let next = current_theme_mode(cx).toggle();
     set_theme_mode(next, cx);
     next
 }
 
-fn sync_shared_theme_preference(mode: ThemeMode, cx: &mut App) {
+pub(crate) fn apply_theme_preference_update(
+    state: &mut ThemePreferenceState,
+    mode: ThemeMode,
+    persist: bool,
+) {
+    state.mode = mode;
+    if persist
+        && state.last_persisted != Some(mode)
+        && let Some(path) = state.persistence_path.clone()
+        && persist_theme_mode_to_path(&path, mode).is_ok()
+    {
+        state.last_persisted = Some(mode);
+    }
+}
+
+fn sync_shared_theme_preference(mode: ThemeMode, persist: bool, cx: &mut App) {
     if !cx.has_global::<ThemePreferenceState>() {
         cx.set_global(ThemePreferenceState {
             mode,
@@ -561,26 +574,24 @@ fn sync_shared_theme_preference(mode: ThemeMode, cx: &mut App) {
         });
         return;
     }
-    let write_target = {
-        let state = cx.global_mut::<ThemePreferenceState>();
-        state.mode = mode;
-        if state.last_persisted != Some(mode) {
-            state.persistence_path.clone()
-        } else {
-            None
-        }
-    };
-    if let Some(path) = write_target
-        && persist_theme_mode_to_path(&path, mode).is_ok()
-    {
-        cx.global_mut::<ThemePreferenceState>().last_persisted = Some(mode);
-    }
+    let state = cx.global_mut::<ThemePreferenceState>();
+    apply_theme_preference_update(state, mode, persist);
+}
+
+/// Applies `mode` in-memory without overwriting the persisted disk preference (used when `--theme`
+/// is passed explicitly on the CLI so a one-off launch override never clobbers user preference).
+pub fn apply_theme_mode_ephemeral(mode: ThemeMode, cx: &mut App) {
+    apply_theme_mode_inner(mode, false, cx);
 }
 
 /// Synchronizes `GpuiTheme`, `ThemePreferenceState`, `gpui_component::Theme` (`colors` + `tokens`),
 /// `gpui_base::Theme` (`Input/Textarea`, scrollbar, popover, resize handles), and v3 `TextView` defaults.
 pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
-    sync_shared_theme_preference(mode, cx);
+    apply_theme_mode_inner(mode, true, cx);
+}
+
+fn apply_theme_mode_inner(mode: ThemeMode, persist: bool, cx: &mut App) {
+    sync_shared_theme_preference(mode, persist, cx);
 
     let fonts = cx
         .try_global::<GpuiTheme>()
@@ -697,6 +708,7 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
         comp.radius_lg = synced_theme.r_shell;
         comp.highlight_theme = highlight_theme;
     });
+    cx.refresh_windows();
 }
 
 #[cfg(test)]
@@ -793,6 +805,45 @@ mod tests {
         assert_eq!(
             load_persisted_theme_mode(Some(&pref_path)),
             Some(ThemeMode::Dark)
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn ephemeral_cli_theme_override_does_not_overwrite_persisted_preference() {
+        let unique = format!(
+            "wishing-machine-theme-ephemeral-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let pref_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        persist_theme_mode_to_path(&pref_path, ThemeMode::Dark).expect("seed dark preference");
+
+        let mut state = ThemePreferenceState {
+            mode: ThemeMode::Light,
+            persistence_path: Some(pref_path.clone()),
+            last_persisted: load_persisted_theme_mode(Some(&pref_path)),
+        };
+
+        // Simulating `--theme light` at startup (`persist = false`): in-memory mode becomes Light,
+        // while the persisted file on disk stays Dark.
+        apply_theme_preference_update(&mut state, ThemeMode::Light, false);
+        assert_eq!(state.mode, ThemeMode::Light);
+        assert_eq!(
+            load_persisted_theme_mode(Some(&pref_path)),
+            Some(ThemeMode::Dark)
+        );
+
+        // Runtime user toggle (`persist = true`) updates disk preference.
+        apply_theme_preference_update(&mut state, ThemeMode::Light, true);
+        assert_eq!(
+            load_persisted_theme_mode(Some(&pref_path)),
+            Some(ThemeMode::Light)
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);

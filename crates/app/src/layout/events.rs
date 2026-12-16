@@ -35,6 +35,71 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        enum SettingsPostSync {
+            None,
+            Event(crate::settings::SettingsEvent),
+            RefreshSnapshot,
+            RefreshWorkspaces,
+            RefreshMemory,
+        }
+
+        let post_sync = match &event {
+            CoreEvent::InitialStateLoaded(_) => SettingsPostSync::RefreshSnapshot,
+            CoreEvent::WorkspaceOpened { .. } | CoreEvent::ProjectWorktreePolicyUpdated { .. } => {
+                SettingsPostSync::RefreshWorkspaces
+            }
+            CoreEvent::MemoryTelemetryUpdated(_) => SettingsPostSync::RefreshMemory,
+            _ => match crate::settings::filter_core_event_for_settings(
+                &event,
+                &self.store,
+                self.theme_mode,
+            ) {
+                Some(ev) => SettingsPostSync::Event(ev),
+                None => SettingsPostSync::None,
+            },
+        };
+
+        let changed = self.apply_core_event_inner(event, window, cx);
+
+        match post_sync {
+            SettingsPostSync::None => {}
+            SettingsPostSync::Event(ev) => crate::push_settings_event(ev, cx),
+            SettingsPostSync::RefreshSnapshot => {
+                let snap = self.build_settings_snapshot(cx);
+                crate::push_settings_event(
+                    crate::settings::SettingsEvent::SnapshotReplaced(Box::new(snap)),
+                    cx,
+                );
+            }
+            SettingsPostSync::RefreshWorkspaces => {
+                crate::push_settings_event(
+                    crate::settings::SettingsEvent::WorkspacesUpdated {
+                        projects: self.store.workspaces.clone(),
+                        active_workspace_id: (!self.store.active_workspace_id.is_empty())
+                            .then(|| self.store.active_workspace_id.clone()),
+                    },
+                    cx,
+                );
+            }
+            SettingsPostSync::RefreshMemory => {
+                crate::push_settings_event(
+                    crate::settings::SettingsEvent::MemoryTelemetryUpdated(
+                        self.store.memory_readings.clone(),
+                    ),
+                    cx,
+                );
+            }
+        }
+
+        changed
+    }
+
+    fn apply_core_event_inner(
+        &mut self,
+        event: CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match event {
             CoreEvent::InitialStateLoaded(snapshot) => {
                 let explicit_override = self

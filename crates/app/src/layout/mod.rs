@@ -909,6 +909,42 @@ impl WorkbenchShell {
         crate::request_explicit_app_exit(cx);
     }
 
+    pub fn build_settings_snapshot(&self, cx: &gpui::App) -> crate::settings::SettingsSnapshot {
+        crate::settings::SettingsSnapshot::from_store(
+            &self.store,
+            crate::theme::current_theme_mode(cx),
+        )
+    }
+
+    pub fn sync_theme_mode_from_global(
+        &mut self,
+        mode: ThemeMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn open_settings(
+        &mut self,
+        section: Option<crate::settings::SettingsSection>,
+        cx: &mut Context<Self>,
+    ) {
+        crate::open_or_focus_settings(section, cx);
+    }
+
+    #[allow(dead_code)]
+    pub fn open_settings_section(
+        &mut self,
+        section: crate::settings::SettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        crate::open_settings_section(section, cx);
+    }
+
     #[allow(dead_code)]
     pub fn memory_telemetry_live_enabled(&self) -> bool {
         self.memory_telemetry_live_enabled
@@ -1042,5 +1078,11 @@ impl WorkbenchShell {
             self.store.clear_disconnect_banner(&thread_id);
         }
         cx.notify();
+    }
+}
+
+impl Drop for WorkbenchShell {
+    fn drop(&mut self) {
+        self.flush_pending_draft_sync();
     }
 }

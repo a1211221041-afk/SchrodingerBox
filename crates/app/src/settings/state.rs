@@ -1,0 +1,1024 @@
+use std::collections::BTreeMap;
+
+use gpui_kit_assets::IconName;
+use workbench_core::command::CoreEvent;
+use workbench_core::lifecycle::ProcessReclaimReport;
+use workbench_core::model::{
+    HarnessKind, MemoryReadings, SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
+};
+use workbench_core::peer::{
+    HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
+};
+use workbench_core::theme::ThemeMode;
+
+use crate::window::format_window_title;
+
+/// Top-level navigation groups in the secondary Settings window (`V4-22`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsGroup {
+    Preferences,
+    Management,
+    Diagnostics,
+}
+
+impl SettingsGroup {
+    pub const ALL: [Self; 3] = [Self::Preferences, Self::Management, Self::Diagnostics];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Preferences => "偏好设置",
+            Self::Management => "管理",
+            Self::Diagnostics => "诊断",
+        }
+    }
+
+    pub const fn sections(self) -> &'static [SettingsSection] {
+        match self {
+            Self::Preferences => &[
+                SettingsSection::Appearance,
+                SettingsSection::Engines,
+                SettingsSection::Background,
+            ],
+            Self::Management => &[SettingsSection::Workspaces, SettingsSection::Peers],
+            Self::Diagnostics => &[SettingsSection::Monitor],
+        }
+    }
+}
+
+/// All 6 sections across 3 groups inside the independent Settings window (`V4-22`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Engines,
+    Background,
+    Workspaces,
+    Peers,
+    Monitor,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Engines,
+        Self::Background,
+        Self::Workspaces,
+        Self::Peers,
+        Self::Monitor,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Engines => "engines",
+            Self::Background => "background",
+            Self::Workspaces => "workspaces",
+            Self::Peers => "peers",
+            Self::Monitor => "monitor",
+        }
+    }
+
+    pub const fn nav_element_id(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-nav-appearance",
+            Self::Engines => "settings-nav-engines",
+            Self::Background => "settings-nav-background",
+            Self::Workspaces => "settings-nav-workspaces",
+            Self::Peers => "settings-nav-peers",
+            Self::Monitor => "settings-nav-monitor",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "appearance" => Some(Self::Appearance),
+            "engines" => Some(Self::Engines),
+            "background" => Some(Self::Background),
+            "workspaces" => Some(Self::Workspaces),
+            "peers" => Some(Self::Peers),
+            "monitor" => Some(Self::Monitor),
+            _ => None,
+        }
+    }
+
+    pub const fn group(self) -> SettingsGroup {
+        match self {
+            Self::Appearance | Self::Engines | Self::Background => SettingsGroup::Preferences,
+            Self::Workspaces | Self::Peers => SettingsGroup::Management,
+            Self::Monitor => SettingsGroup::Diagnostics,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观与动效",
+            Self::Engines => "引擎与模板",
+            Self::Background => "后台与托盘",
+            Self::Workspaces => "工作区",
+            Self::Peers => "多主机与中继",
+            Self::Monitor => "运行监控",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "主题模式、字体栈与低干扰动效偏好",
+            Self::Engines => "Codex / Pi / agy 引擎状态与 `/` 提示词模板",
+            Self::Background => "关闭主窗策略、后台驻留与系统托盘行为",
+            Self::Workspaces => "本地项目目录与 Git Worktree 隔离策略",
+            Self::Peers => "本机身份、配对主机、共享工作区与云端 Relay",
+            Self::Monitor => "进程内存遥测、Job Object 子进程与空闲回收状态",
+        }
+    }
+
+    pub fn window_title(self) -> String {
+        format_window_title(self.label())
+    }
+
+    pub const fn icon(self) -> IconName {
+        match self {
+            Self::Appearance => IconName::Palette,
+            Self::Engines => IconName::Cpu,
+            Self::Background => IconName::Layers,
+            Self::Workspaces => IconName::Folder,
+            Self::Peers => IconName::Server,
+            Self::Monitor => IconName::Activity,
+        }
+    }
+}
+
+/// Outcome of applying an async confirmation or external update to [`DraftFieldGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftSyncOutcome {
+    /// Draft matched the confirmed value; dirty flag cleared cleanly.
+    ConfirmedMatchesDraft,
+    /// User edited the draft further while an older submit was in flight; local draft preserved.
+    PreservedLocalEdits,
+}
+
+/// Guards an editable Settings input field against async save acknowledgements or external
+/// snapshot refreshes overwriting newer local user edits (`V4-24`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftFieldGuard<T> {
+    confirmed: T,
+    draft: T,
+    dirty: bool,
+    pending_submit: Option<T>,
+}
+
+impl<T: Clone + PartialEq> DraftFieldGuard<T> {
+    pub fn new(initial: T) -> Self {
+        Self {
+            confirmed: initial.clone(),
+            draft: initial,
+            dirty: false,
+            pending_submit: None,
+        }
+    }
+
+    pub fn draft(&self) -> &T {
+        &self.draft
+    }
+
+    #[cfg(test)]
+    pub fn confirmed(&self) -> &T {
+        &self.confirmed
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn has_pending_submit(&self) -> bool {
+        self.pending_submit.is_some()
+    }
+
+    /// Records a local edit made by the user in the Settings window.
+    pub fn on_user_edit(&mut self, next_draft: T) {
+        self.draft = next_draft;
+        self.dirty = self.draft != self.confirmed || self.pending_submit.is_some();
+    }
+
+    /// Marks the current local draft as submitted to `CoreRuntime` awaiting async receipt.
+    pub fn begin_submit(&mut self) -> T {
+        let submitted = self.draft.clone();
+        self.pending_submit = Some(submitted.clone());
+        submitted
+    }
+
+    /// Marks an explicit `submitted` value as in-flight while preserving any newer local draft.
+    #[allow(dead_code)]
+    pub fn mark_submitted(&mut self, submitted: T) {
+        self.pending_submit = Some(submitted);
+        self.dirty = self.draft != self.confirmed || self.pending_submit.is_some();
+    }
+
+    /// Clears the in-flight marker on error while keeping the user's draft intact for retry.
+    pub fn on_submit_failed(&mut self) {
+        self.pending_submit = None;
+        self.dirty = self.draft != self.confirmed;
+    }
+
+    /// Applies an authoritative async save receipt (`ack_value`).
+    ///
+    /// Strictly verifies whether `draft` still equals `ack_value`; if the user continued typing
+    /// after submitting, `draft` is NEVER overwritten.
+    pub fn on_async_confirmed(&mut self, ack_value: &T) -> DraftSyncOutcome {
+        self.confirmed = ack_value.clone();
+        if self.pending_submit.as_ref() == Some(ack_value) {
+            self.pending_submit = None;
+        }
+        if self.draft == *ack_value && self.pending_submit.is_none() {
+            self.dirty = false;
+            DraftSyncOutcome::ConfirmedMatchesDraft
+        } else {
+            self.dirty = self.draft != self.confirmed || self.pending_submit.is_some();
+            DraftSyncOutcome::PreservedLocalEdits
+        }
+    }
+
+    /// Applies an external snapshot/event update. Returns `Some(&T)` ONLY when safe to push into
+    /// the UI `InputState` without clobbering active edits or in-flight submissions.
+    pub fn on_external_update(&mut self, server_value: T) -> Option<&T> {
+        if self.pending_submit.as_ref() == Some(&server_value) {
+            let _ = self.on_async_confirmed(&server_value);
+            return None;
+        }
+        self.confirmed = server_value.clone();
+        if !self.dirty && self.pending_submit.is_none() {
+            if self.draft != server_value {
+                self.draft = server_value;
+                return Some(&self.draft);
+            }
+            return None;
+        }
+        None
+    }
+}
+
+/// Lightweight initial/synced snapshot displayed by the secondary Settings window (`V4-24`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub theme_mode: ThemeMode,
+    pub background_host_mode: bool,
+    pub workspaces: Vec<WorkspaceProject>,
+    pub active_workspace_id: Option<String>,
+    pub local_host_identity: Option<HostIdentitySummary>,
+    pub paired_peers: Vec<PairedPeerRecord>,
+    pub peer_relay_url: Option<String>,
+    pub peer_relay_connected: bool,
+    pub peer_relay_status_message: Option<String>,
+    pub peer_server_listen_addr: Option<String>,
+    pub shared_workspaces: Vec<SharedWorkspaceRecord>,
+    pub slash_templates: Vec<SlashPromptTemplate>,
+    pub active_harness: HarnessKind,
+    pub memory_readings: MemoryReadings,
+    pub process_reclaim: BTreeMap<HarnessKind, ProcessReclaimReport>,
+}
+
+impl SettingsSnapshot {
+    pub fn from_theme(theme_mode: ThemeMode) -> Self {
+        Self {
+            theme_mode,
+            background_host_mode: false,
+            workspaces: Vec::new(),
+            active_workspace_id: None,
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            peer_relay_url: None,
+            peer_relay_connected: false,
+            peer_relay_status_message: None,
+            peer_server_listen_addr: None,
+            shared_workspaces: Vec::new(),
+            slash_templates: Vec::new(),
+            active_harness: HarnessKind::Codex,
+            memory_readings: MemoryReadings::unmeasured(),
+            process_reclaim: BTreeMap::new(),
+        }
+    }
+
+    pub fn from_store(store: &WorkbenchStore, theme_mode: ThemeMode) -> Self {
+        let mut process_reclaim = store.harness_reclaim_reports.clone();
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            process_reclaim
+                .entry(harness)
+                .or_insert_with(|| store.process_reclaim_for(harness));
+        }
+        Self {
+            theme_mode,
+            background_host_mode: store.background_host_mode,
+            workspaces: store.workspaces.clone(),
+            active_workspace_id: (!store.active_workspace_id.is_empty())
+                .then(|| store.active_workspace_id.clone()),
+            local_host_identity: store.local_host_identity.clone(),
+            paired_peers: store.paired_peers.clone(),
+            peer_relay_url: store.peer_relay_url.clone(),
+            peer_relay_connected: store.peer_relay_connected,
+            peer_relay_status_message: store.peer_relay_status_message.clone(),
+            peer_server_listen_addr: store.peer_server_listen_addr.clone(),
+            shared_workspaces: store.shared_workspaces.clone(),
+            slash_templates: store.slash_templates.clone(),
+            active_harness: store.active_harness(),
+            memory_readings: store.memory_readings.clone(),
+            process_reclaim,
+        }
+    }
+
+    /// Applies one targeted [`SettingsEvent`], returning an optional relay URL payload when
+    /// `PeerRelayConfigUpdated` arrived (to be checked against `DraftFieldGuard`).
+    pub fn apply_event(&mut self, event: SettingsEvent) -> SettingsEventApplyResult {
+        let mut out = SettingsEventApplyResult::default();
+        match event {
+            SettingsEvent::SnapshotReplaced(snapshot) => {
+                let relay = snapshot.peer_relay_url.clone();
+                *self = *snapshot;
+                out.relay_url_update = Some(relay.unwrap_or_default());
+                out.changed = true;
+            }
+            SettingsEvent::ThemeModeChanged(mode) => {
+                if self.theme_mode != mode {
+                    self.theme_mode = mode;
+                    out.changed = true;
+                }
+            }
+            SettingsEvent::BackgroundHostModeChanged { enabled } => {
+                if self.background_host_mode != enabled {
+                    self.background_host_mode = enabled;
+                    out.changed = true;
+                }
+            }
+            SettingsEvent::WorkspacesUpdated {
+                projects,
+                active_workspace_id,
+            } => {
+                self.workspaces = projects;
+                self.active_workspace_id = active_workspace_id;
+                out.changed = true;
+            }
+            SettingsEvent::LocalHostIdentityLoaded(identity) => {
+                self.local_host_identity = Some(identity);
+                out.changed = true;
+            }
+            SettingsEvent::PairingCodeGenerated(issued) => {
+                out.issued_pairing_code = Some(issued);
+                out.feedback = Some((
+                    false,
+                    "已生成一次性配对码（10 分钟有效，单次消费防重放）".to_string(),
+                ));
+                out.changed = true;
+            }
+            SettingsEvent::PairedPeersUpdated(peers) => {
+                self.paired_peers = peers;
+                out.changed = true;
+            }
+            SettingsEvent::PeerServerStarted { listen_addr } => {
+                self.peer_server_listen_addr = Some(listen_addr);
+                out.changed = true;
+            }
+            SettingsEvent::PeerRelayConfigUpdated { relay_url } => {
+                self.peer_relay_url = relay_url.clone();
+                let next_text = relay_url.clone().unwrap_or_default();
+                out.relay_url_update = Some(next_text);
+                out.feedback = Some((
+                    false,
+                    match relay_url {
+                        Some(url) => format!("已保存 Relay 地址：{url}"),
+                        None => "已关闭云端 Relay 穿透配置".to_string(),
+                    },
+                ));
+                out.changed = true;
+            }
+            SettingsEvent::PeerRelayStatusUpdated {
+                relay_url,
+                connected,
+                message,
+            } => {
+                self.peer_relay_url = relay_url;
+                self.peer_relay_connected = connected;
+                self.peer_relay_status_message = Some(message);
+                out.changed = true;
+            }
+            SettingsEvent::SharedWorkspacesUpdated(workspaces) => {
+                self.shared_workspaces = workspaces;
+                out.changed = true;
+            }
+            SettingsEvent::SlashTemplatesUpdated(templates) => {
+                self.slash_templates = templates;
+                out.changed = true;
+            }
+            SettingsEvent::MemoryTelemetryUpdated(readings) => {
+                if self.memory_readings != readings {
+                    self.memory_readings = readings;
+                    out.changed = true;
+                }
+            }
+            SettingsEvent::ProcessReclaimUpdated(report) => {
+                self.process_reclaim.insert(report.harness, report);
+                out.changed = true;
+            }
+            SettingsEvent::OperationError { operation, message } => {
+                out.failed_relay_submit = operation == "SetPeerRelayUrl";
+                out.feedback = Some((true, format!("{operation}: {message}")));
+                out.changed = true;
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SettingsEventApplyResult {
+    pub changed: bool,
+    pub relay_url_update: Option<String>,
+    pub issued_pairing_code: Option<IssuedPairingCode>,
+    pub failed_relay_submit: bool,
+    pub feedback: Option<(bool, String)>,
+}
+
+/// Targeted lightweight events forwarded from the main window's sole `CoreEvent` subscriber
+/// to [`crate::settings::SettingsWindow`]. High-frequency streaming events (`StreamTextDelta`,
+/// transcript updates, tool output deltas) are strictly excluded (`V4-24`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsEvent {
+    SnapshotReplaced(Box<SettingsSnapshot>),
+    ThemeModeChanged(ThemeMode),
+    BackgroundHostModeChanged {
+        enabled: bool,
+    },
+    WorkspacesUpdated {
+        projects: Vec<WorkspaceProject>,
+        active_workspace_id: Option<String>,
+    },
+    LocalHostIdentityLoaded(HostIdentitySummary),
+    PairingCodeGenerated(IssuedPairingCode),
+    PairedPeersUpdated(Vec<PairedPeerRecord>),
+    PeerServerStarted {
+        listen_addr: String,
+    },
+    PeerRelayConfigUpdated {
+        relay_url: Option<String>,
+    },
+    PeerRelayStatusUpdated {
+        relay_url: Option<String>,
+        connected: bool,
+        message: String,
+    },
+    SharedWorkspacesUpdated(Vec<SharedWorkspaceRecord>),
+    SlashTemplatesUpdated(Vec<SlashPromptTemplate>),
+    MemoryTelemetryUpdated(MemoryReadings),
+    ProcessReclaimUpdated(ProcessReclaimReport),
+    OperationError {
+        operation: String,
+        message: String,
+    },
+}
+
+/// Returns `true` ONLY for Core events relevant to Settings pages.
+///
+/// Explicitly rejects `StreamTextDelta`, `ReasoningDelta`, `ToolOutputDelta`, transcript updates,
+/// search results, and turn-level streaming traffic (`V4-24`, P0 Red Line 7).
+pub fn should_forward_core_event(event: &CoreEvent) -> bool {
+    match event {
+        CoreEvent::InitialStateLoaded(_)
+        | CoreEvent::WorkspaceOpened { .. }
+        | CoreEvent::ProjectWorktreePolicyUpdated { .. }
+        | CoreEvent::MemoryTelemetryUpdated(_)
+        | CoreEvent::ProcessReclaimUpdated(_)
+        | CoreEvent::SlashTemplatesUpdated { .. }
+        | CoreEvent::BackgroundHostModeChanged { .. }
+        | CoreEvent::LocalHostIdentityLoaded(_)
+        | CoreEvent::PairingCodeGenerated(_)
+        | CoreEvent::PeerPaired { .. }
+        | CoreEvent::PairedPeersLoaded(_)
+        | CoreEvent::PairedPeerRevocationUpdated { .. }
+        | CoreEvent::PairedPeerRemoved { .. }
+        | CoreEvent::SharedWorkspaceUpdated { .. }
+        | CoreEvent::SharedWorkspacesLoaded(_)
+        | CoreEvent::PeerServerStarted { .. }
+        | CoreEvent::PeerRelayConfigUpdated { .. }
+        | CoreEvent::PeerRelayStatusUpdated { .. } => true,
+        CoreEvent::Error { operation, .. } => matches!(
+            operation.as_str(),
+            "OpenWorkspace"
+                | "SetProjectWorktreePolicy"
+                | "SetBackgroundHostMode"
+                | "GeneratePairingCode"
+                | "ConsumePairingCode"
+                | "SetPairedPeerRevoked"
+                | "RemovePairedPeer"
+                | "SetSharedWorkspaceEnabled"
+                | "SetPeerRelayUrl"
+                | "UpsertSlashTemplate"
+                | "DeleteSlashTemplate"
+                | "ReclaimIdleProcess"
+        ),
+        _ => false,
+    }
+}
+
+/// Maps an accepted `CoreEvent` to a targeted [`SettingsEvent`]; returns `None` for all
+/// high-frequency streaming and transcript events (including `CoreEvent::StreamTextDelta`).
+pub fn filter_core_event_for_settings(
+    event: &CoreEvent,
+    store: &WorkbenchStore,
+    theme_mode: ThemeMode,
+) -> Option<SettingsEvent> {
+    if !should_forward_core_event(event) {
+        return None;
+    }
+    match event {
+        CoreEvent::InitialStateLoaded(_) => Some(SettingsEvent::SnapshotReplaced(Box::new(
+            SettingsSnapshot::from_store(store, theme_mode),
+        ))),
+        CoreEvent::WorkspaceOpened { projects, .. }
+        | CoreEvent::ProjectWorktreePolicyUpdated { projects, .. } => {
+            Some(SettingsEvent::WorkspacesUpdated {
+                projects: projects.clone(),
+                active_workspace_id: (!store.active_workspace_id.is_empty())
+                    .then(|| store.active_workspace_id.clone()),
+            })
+        }
+        CoreEvent::MemoryTelemetryUpdated(_) => Some(SettingsEvent::MemoryTelemetryUpdated(
+            store.memory_readings.clone(),
+        )),
+        CoreEvent::ProcessReclaimUpdated(report) => {
+            Some(SettingsEvent::ProcessReclaimUpdated(report.clone()))
+        }
+        CoreEvent::SlashTemplatesUpdated { templates } => {
+            Some(SettingsEvent::SlashTemplatesUpdated(templates.clone()))
+        }
+        CoreEvent::BackgroundHostModeChanged { enabled } => {
+            Some(SettingsEvent::BackgroundHostModeChanged { enabled: *enabled })
+        }
+        CoreEvent::LocalHostIdentityLoaded(identity) => {
+            Some(SettingsEvent::LocalHostIdentityLoaded(identity.clone()))
+        }
+        CoreEvent::PairingCodeGenerated(issued) => {
+            Some(SettingsEvent::PairingCodeGenerated(issued.clone()))
+        }
+        CoreEvent::PeerPaired { peers, .. }
+        | CoreEvent::PairedPeersLoaded(peers)
+        | CoreEvent::PairedPeerRevocationUpdated { peers, .. }
+        | CoreEvent::PairedPeerRemoved { peers, .. } => {
+            Some(SettingsEvent::PairedPeersUpdated(peers.clone()))
+        }
+        CoreEvent::SharedWorkspaceUpdated { workspaces, .. }
+        | CoreEvent::SharedWorkspacesLoaded(workspaces) => {
+            Some(SettingsEvent::SharedWorkspacesUpdated(workspaces.clone()))
+        }
+        CoreEvent::PeerServerStarted { listen_addr, .. } => {
+            Some(SettingsEvent::PeerServerStarted {
+                listen_addr: listen_addr.clone(),
+            })
+        }
+        CoreEvent::PeerRelayConfigUpdated { relay_url } => {
+            Some(SettingsEvent::PeerRelayConfigUpdated {
+                relay_url: relay_url.clone(),
+            })
+        }
+        CoreEvent::PeerRelayStatusUpdated {
+            relay_url,
+            connected,
+            message,
+        } => Some(SettingsEvent::PeerRelayStatusUpdated {
+            relay_url: relay_url.clone(),
+            connected: *connected,
+            message: message.clone(),
+        }),
+        CoreEvent::Error { operation, message } => Some(SettingsEvent::OperationError {
+            operation: operation.clone(),
+            message: message.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Action returned by [`SettingsOpenCoordinator::request_open`] to coalesce rapid clicks into
+/// at most one secondary Settings window (`V4-22`, P0 Red Line 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsOpenAction {
+    FocusAndSwitch(SettingsSection),
+    CoalescedInFlight(SettingsSection),
+    SpawnWindow(SettingsSection),
+}
+
+/// Evaluates one `open_or_focus_settings` request against `AppHostState`'s window/opening flags,
+/// updating `opening` and `last_section` atomically so 20 rapid calls spawn at most 1 window.
+pub fn plan_settings_open(
+    has_window: bool,
+    opening: &mut bool,
+    last_section: &mut SettingsSection,
+    requested: Option<SettingsSection>,
+) -> SettingsOpenAction {
+    let target = requested.unwrap_or(*last_section);
+    *last_section = target;
+    if has_window {
+        SettingsOpenAction::FocusAndSwitch(target)
+    } else if *opening {
+        SettingsOpenAction::CoalescedInFlight(target)
+    } else {
+        *opening = true;
+        SettingsOpenAction::SpawnWindow(target)
+    }
+}
+
+/// Deterministic state machine ensuring rapid repeated `open_or_focus_settings` calls create
+/// exactly 1 Settings window and land on the last requested section.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SettingsOpenCoordinator {
+    pub has_window: bool,
+    pub opening: bool,
+    pub target_section: SettingsSection,
+}
+
+#[cfg(test)]
+impl SettingsOpenCoordinator {
+    pub fn request_open(&mut self, section: Option<SettingsSection>) -> SettingsOpenAction {
+        plan_settings_open(
+            self.has_window,
+            &mut self.opening,
+            &mut self.target_section,
+            section,
+        )
+    }
+
+    pub fn finish_open(&mut self, succeeded: bool, main_window_alive: bool) -> Option<SettingsSection> {
+        self.opening = false;
+        if succeeded && main_window_alive {
+            self.has_window = true;
+            Some(self.target_section)
+        } else {
+            self.has_window = false;
+            None
+        }
+    }
+
+    pub fn on_closed(&mut self) {
+        self.has_window = false;
+        self.opening = false;
+    }
+}
+
+/// Pure routing decision for `on_window_closed` across the main and settings windows (`V4-23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualWindowCloseTarget {
+    MainWindow,
+    SettingsWindow,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualWindowClosePlan {
+    pub target: DualWindowCloseTarget,
+    pub flush_main_draft: bool,
+    pub close_settings_window: bool,
+    pub update_tray_hidden: bool,
+    pub quit_app: bool,
+    pub auto_reopen_settings_on_restore: bool,
+}
+
+/// Evaluates the dual-window close state machine strictly by `WindowId` (`V4-23`, P0 Red Line 6).
+pub const fn plan_dual_window_close(
+    main_window_id: Option<u64>,
+    settings_window_id: Option<u64>,
+    closed_id: u64,
+    background_host_mode: bool,
+    explicit_exit_requested: bool,
+) -> DualWindowClosePlan {
+    if let Some(sid) = settings_window_id
+        && sid == closed_id
+    {
+        return DualWindowClosePlan {
+            target: DualWindowCloseTarget::SettingsWindow,
+            flush_main_draft: false,
+            close_settings_window: false,
+            update_tray_hidden: false,
+            quit_app: false,
+            auto_reopen_settings_on_restore: false,
+        };
+    }
+
+    if let Some(mid) = main_window_id
+        && mid == closed_id
+    {
+        let should_quit = explicit_exit_requested || !background_host_mode;
+        return DualWindowClosePlan {
+            target: DualWindowCloseTarget::MainWindow,
+            flush_main_draft: true,
+            close_settings_window: settings_window_id.is_some(),
+            update_tray_hidden: background_host_mode && !explicit_exit_requested,
+            quit_app: should_quit,
+            auto_reopen_settings_on_restore: false,
+        };
+    }
+
+    DualWindowClosePlan {
+        target: DualWindowCloseTarget::Unknown,
+        flush_main_draft: false,
+        close_settings_window: false,
+        update_tray_hidden: false,
+        quit_app: false,
+        auto_reopen_settings_on_restore: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::lifecycle::ReclaimPhase;
+    use workbench_core::model::SequencedTranscriptItem;
+    use workbench_core::model::TranscriptItem;
+    use workbench_core::process::ProcessTreeTelemetry;
+
+    #[test]
+    fn settings_section_routing_groups_labels_and_titles() {
+        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(SettingsGroup::ALL.len(), 3);
+
+        assert_eq!(
+            SettingsGroup::Preferences.sections(),
+            &[
+                SettingsSection::Appearance,
+                SettingsSection::Engines,
+                SettingsSection::Background,
+            ]
+        );
+        assert_eq!(
+            SettingsGroup::Management.sections(),
+            &[SettingsSection::Workspaces, SettingsSection::Peers]
+        );
+        assert_eq!(
+            SettingsGroup::Diagnostics.sections(),
+            &[SettingsSection::Monitor]
+        );
+
+        assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 许愿机");
+        assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 许愿机");
+        assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 许愿机");
+        assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 许愿机");
+        assert_eq!(SettingsSection::Peers.window_title(), "多主机与中继 — 许愿机");
+        assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 许愿机");
+
+        for section in SettingsSection::ALL {
+            assert_eq!(SettingsSection::from_key(section.key()), Some(section));
+            assert!(!section.subtitle().is_empty());
+        }
+        assert_eq!(SettingsSection::from_key("unknown"), None);
+    }
+
+    #[test]
+    fn open_coordinator_coalesces_20_rapid_clicks_into_one_window_at_last_section() {
+        let mut coord = SettingsOpenCoordinator::default();
+        let sections = SettingsSection::ALL;
+        let mut spawn_count = 0usize;
+
+        for i in 0..20 {
+            let req = sections[i % sections.len()];
+            match coord.request_open(Some(req)) {
+                SettingsOpenAction::SpawnWindow(_) => spawn_count += 1,
+                SettingsOpenAction::CoalescedInFlight(_) => {}
+                SettingsOpenAction::FocusAndSwitch(_) => {
+                    panic!("cannot focus before initial async open completes")
+                }
+            }
+        }
+
+        assert_eq!(spawn_count, 1, "20 rapid calls must only spawn 1 settings window");
+        let last_requested = sections[19 % sections.len()];
+        assert_eq!(coord.target_section, last_requested);
+        assert_eq!(
+            coord.finish_open(true, true),
+            Some(last_requested),
+            "completed window must switch to the last requested section"
+        );
+        assert!(coord.has_window);
+        assert!(!coord.opening);
+
+        // Subsequent calls focus & switch the single existing window instead of spawning another.
+        assert_eq!(
+            coord.request_open(Some(SettingsSection::Monitor)),
+            SettingsOpenAction::FocusAndSwitch(SettingsSection::Monitor)
+        );
+        assert_eq!(
+            coord.request_open(None),
+            SettingsOpenAction::FocusAndSwitch(SettingsSection::Monitor)
+        );
+
+        // If main window closed while open was in flight, finish_open rejects orphan creation.
+        coord.on_closed();
+        assert_eq!(
+            coord.request_open(Some(SettingsSection::Peers)),
+            SettingsOpenAction::SpawnWindow(SettingsSection::Peers)
+        );
+        assert_eq!(coord.finish_open(true, false), None);
+        assert!(!coord.has_window);
+    }
+
+    #[test]
+    fn settings_event_filter_strictly_blocks_stream_deltas_and_forwards_settings_events() {
+        let store = WorkbenchStore::with_demo_data();
+
+        // High-frequency streaming / transcript events MUST be dropped.
+        let blocked = [
+            CoreEvent::StreamTextDelta {
+                thread_id: "thr-1".into(),
+                item_id: "item-1".into(),
+                delta: "hello".into(),
+            },
+            CoreEvent::ReasoningDelta {
+                thread_id: "thr-1".into(),
+                item_id: "item-2".into(),
+                delta: "thinking".into(),
+                is_summary: true,
+            },
+            CoreEvent::ToolOutputDelta {
+                thread_id: "thr-1".into(),
+                item_id: "item-3".into(),
+                delta: "stdout".into(),
+            },
+            CoreEvent::TranscriptItemAppended {
+                thread_id: "thr-1".into(),
+                item: SequencedTranscriptItem {
+                    item_seq: 1,
+                    item: TranscriptItem::user("u1", "hi", "刚刚"),
+                },
+            },
+            CoreEvent::DraftSaved {
+                draft_key: "thr-1".into(),
+                version: 1,
+                saved_len: 2,
+                applied: true,
+            },
+        ];
+        for ev in &blocked {
+            assert!(
+                !should_forward_core_event(ev),
+                "should_forward_core_event must reject {ev:?}"
+            );
+            assert_eq!(
+                filter_core_event_for_settings(ev, &store, ThemeMode::Dark),
+                None,
+                "filter_core_event_for_settings must return None for {ev:?}"
+            );
+        }
+
+        // Targeted settings/monitor/peer events MUST be forwarded.
+        let bg_ev = CoreEvent::BackgroundHostModeChanged { enabled: true };
+        assert_eq!(
+            filter_core_event_for_settings(&bg_ev, &store, ThemeMode::Dark),
+            Some(SettingsEvent::BackgroundHostModeChanged { enabled: true })
+        );
+
+        let relay_ev = CoreEvent::PeerRelayConfigUpdated {
+            relay_url: Some("wss://relay.example.com".into()),
+        };
+        assert_eq!(
+            filter_core_event_for_settings(&relay_ev, &store, ThemeMode::Dark),
+            Some(SettingsEvent::PeerRelayConfigUpdated {
+                relay_url: Some("wss://relay.example.com".into())
+            })
+        );
+
+        let mem_ev = CoreEvent::MemoryTelemetryUpdated(ProcessTreeTelemetry {
+            app_pid: 1234,
+            app_private_ws_bytes: 64 * 1024 * 1024,
+            codex_pid: None,
+            codex_private_ws_bytes: 0,
+            other_children_private_ws_bytes: 0,
+            total_private_ws_bytes: 64 * 1024 * 1024,
+            peak_total_private_ws_bytes: 64 * 1024 * 1024,
+            alive_child_processes: 0,
+            alive_child_pids: Vec::new(),
+            skipped_pids: 0,
+        });
+        assert!(matches!(
+            filter_core_event_for_settings(&mem_ev, &store, ThemeMode::Dark),
+            Some(SettingsEvent::MemoryTelemetryUpdated(_))
+        ));
+
+        let reclaim_ev = CoreEvent::ProcessReclaimUpdated(ProcessReclaimReport {
+            harness: HarnessKind::Codex,
+            thread_id: None,
+            phase: ReclaimPhase::Idle,
+            process_running: false,
+            alive_child_processes: 0,
+            blockers: Vec::new(),
+            message: "idle".into(),
+            last_resume_latency_ms: None,
+            last_resumed_session_id: None,
+            queued_prompts: 0,
+            auto_triggered: false,
+        });
+        assert!(matches!(
+            filter_core_event_for_settings(&reclaim_ev, &store, ThemeMode::Dark),
+            Some(SettingsEvent::ProcessReclaimUpdated(_))
+        ));
+    }
+
+    #[test]
+    fn draft_field_guard_prevents_async_receipts_from_overwriting_active_edits() {
+        let mut guard = DraftFieldGuard::new("wss://old.example.com".to_string());
+        assert!(!guard.is_dirty());
+
+        // 1. User starts typing and submits v1 (`wss://v1.example.com`).
+        guard.on_user_edit("wss://v1.example.com".to_string());
+        assert!(guard.is_dirty());
+        let submitted_v1 = guard.begin_submit();
+        assert_eq!(submitted_v1, "wss://v1.example.com");
+        assert!(guard.has_pending_submit());
+
+        // 2. While v1 save is in-flight, user keeps typing v2 (`wss://v2-typing.example.com`).
+        guard.on_user_edit("wss://v2-typing.example.com".to_string());
+
+        // 3. Stale async receipt for v1 arrives -> MUST NOT overwrite v2-typing!
+        let outcome = guard.on_async_confirmed(&submitted_v1);
+        assert_eq!(outcome, DraftSyncOutcome::PreservedLocalEdits);
+        assert_eq!(guard.confirmed(), "wss://v1.example.com");
+        assert_eq!(guard.draft(), "wss://v2-typing.example.com");
+        assert!(guard.is_dirty());
+        assert!(!guard.has_pending_submit());
+
+        // 4. Unrelated external update while user still has dirty local edits -> ignored for input!
+        assert_eq!(
+            guard.on_external_update("wss://remote.example.com".to_string()),
+            None
+        );
+        assert_eq!(guard.draft(), "wss://v2-typing.example.com");
+
+        // 5. User submits v2 and receipt matches current draft -> dirty clears cleanly.
+        let submitted_v2 = guard.begin_submit();
+        assert_eq!(
+            guard.on_async_confirmed(&submitted_v2),
+            DraftSyncOutcome::ConfirmedMatchesDraft
+        );
+        assert!(!guard.is_dirty());
+        assert_eq!(guard.confirmed(), "wss://v2-typing.example.com");
+
+        // 6. Now idle -> external update propagates cleanly to input.
+        assert_eq!(
+            guard.on_external_update("wss://synced.example.com".to_string()),
+            Some(&"wss://synced.example.com".to_string())
+        );
+        assert_eq!(guard.draft(), "wss://synced.example.com");
+        assert!(!guard.is_dirty());
+
+        // 7. End-to-end with SettingsSnapshot::apply_event(PeerRelayConfigUpdated) while dirty.
+        let mut snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        guard.on_user_edit("wss://editing-in-progress.example.com".to_string());
+        let res = snap.apply_event(SettingsEvent::PeerRelayConfigUpdated {
+            relay_url: Some("wss://stale-server.example.com".to_string()),
+        });
+        assert_eq!(
+            res.relay_url_update.as_deref(),
+            Some("wss://stale-server.example.com")
+        );
+        assert_eq!(
+            guard.on_external_update(res.relay_url_update.unwrap()),
+            None,
+            "snapshot relay event must not overwrite active user typing"
+        );
+        assert_eq!(guard.draft(), "wss://editing-in-progress.example.com");
+    }
+
+    #[test]
+    fn dual_window_close_state_machine_enforces_p0_redline_6() {
+        let main_id = Some(100u64);
+        let settings_id = Some(200u64);
+
+        // 1. Closing settings window never quits, never alters tray, never flushes main draft.
+        for bg in [false, true] {
+            let plan = plan_dual_window_close(main_id, settings_id, 200, bg, false);
+            assert_eq!(plan.target, DualWindowCloseTarget::SettingsWindow);
+            assert!(!plan.flush_main_draft);
+            assert!(!plan.close_settings_window);
+            assert!(!plan.update_tray_hidden);
+            assert!(!plan.quit_app);
+        }
+
+        // 2. Closing main window in DesktopCoupled mode: flush draft + close settings + quit.
+        let desktop_plan = plan_dual_window_close(main_id, settings_id, 100, false, false);
+        assert_eq!(desktop_plan.target, DualWindowCloseTarget::MainWindow);
+        assert!(desktop_plan.flush_main_draft);
+        assert!(desktop_plan.close_settings_window);
+        assert!(!desktop_plan.update_tray_hidden);
+        assert!(desktop_plan.quit_app);
+
+        // 3. Closing main window in BackgroundHost mode: flush draft + close settings (no orphan!) + hide to tray, do not quit, do not reopen settings on restore.
+        let bg_plan = plan_dual_window_close(main_id, settings_id, 100, true, false);
+        assert_eq!(bg_plan.target, DualWindowCloseTarget::MainWindow);
+        assert!(bg_plan.flush_main_draft);
+        assert!(bg_plan.close_settings_window);
+        assert!(bg_plan.update_tray_hidden);
+        assert!(!bg_plan.quit_app);
+        assert!(!bg_plan.auto_reopen_settings_on_restore);
+
+        // 4. Explicit exit in BackgroundHost mode quits and closes both windows.
+        let explicit_plan = plan_dual_window_close(main_id, settings_id, 100, true, true);
+        assert!(explicit_plan.flush_main_draft);
+        assert!(explicit_plan.close_settings_window);
+        assert!(!explicit_plan.update_tray_hidden);
+        assert!(explicit_plan.quit_app);
+    }
+}

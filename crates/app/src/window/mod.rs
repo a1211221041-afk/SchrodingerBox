@@ -5,8 +5,8 @@ pub mod tray;
 
 use gpui::{
     App, Bounds, InteractiveElement, IntoElement, ParentElement, Styled, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, div, prelude::FluentBuilder as _, px, size,
-    svg,
+    WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, prelude::FluentBuilder as _,
+    px, size, svg,
 };
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{RightPanelTab, WINDOW_CONTROL_SIZE, WindowChromeMode};
@@ -19,9 +19,12 @@ pub use tray::{TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController};
 
 /// Product display brand name.
 pub const APP_DISPLAY_NAME: &str = "许愿机";
+pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 780.0;
+pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 560.0;
+pub const SETTINGS_WINDOW_MIN_WIDTH: f32 = 640.0;
+pub const SETTINGS_WINDOW_MIN_HEIGHT: f32 = 460.0;
 
 /// Formats the main or secondary window title (e.g. `外观与动效 — 许愿机`).
-#[allow(dead_code)]
 pub fn format_window_title(section: &str) -> String {
     let trimmed = section.trim();
     if trimmed.is_empty() {
@@ -170,14 +173,54 @@ pub fn build_window_options(config: &LaunchConfig, cx: &App) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(640.), px(480.))),
         titlebar: Some(TitlebarOptions {
-            title: Some(APP_DISPLAY_NAME.into()),
+            title: Some(format_window_title("").into()),
             appears_transparent,
             traffic_light_position: None,
         }),
+        kind: WindowKind::Normal,
         focus: true,
         show: true,
         ..Default::default()
     }
+}
+
+/// Pure template for the secondary Settings window (`WindowKind::Normal` + native titlebar),
+/// separated from display centering so unit tests can verify P0 Red Line 5 invariants without
+/// requiring a live Win32 display context.
+pub(crate) fn settings_window_options_template(section_title: &str) -> WindowOptions {
+    WindowOptions {
+        window_bounds: None,
+        window_min_size: Some(size(
+            px(SETTINGS_WINDOW_MIN_WIDTH),
+            px(SETTINGS_WINDOW_MIN_HEIGHT),
+        )),
+        titlebar: Some(TitlebarOptions {
+            title: Some(format_window_title(section_title).into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        kind: WindowKind::Normal,
+        is_resizable: true,
+        focus: true,
+        show: true,
+        ..Default::default()
+    }
+}
+
+/// Builds non-modal `WindowKind::Normal` options with native OS titlebar for the secondary
+/// Settings window (`V4-22`, P0 Red Line 5: never `Dialog` or `PopUp`).
+pub fn build_settings_window_options(section_title: &str, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(
+        None,
+        size(
+            px(SETTINGS_WINDOW_DEFAULT_WIDTH),
+            px(SETTINGS_WINDOW_DEFAULT_HEIGHT),
+        ),
+        cx,
+    );
+    let mut options = settings_window_options_template(section_title);
+    options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options
 }
 
 /// Empty flexible spacer inside top bars that acts as a Windows `HTCAPTION` drag / double-click
@@ -332,6 +375,25 @@ mod tests {
         assert_eq!(format_window_title(""), "许愿机");
         assert_eq!(format_window_title("   "), "许愿机");
         assert_eq!(format_window_title("外观与动效"), "外观与动效 — 许愿机");
+    }
+
+    #[test]
+    fn settings_window_template_enforces_normal_non_modal_native_titlebar() {
+        let opts = settings_window_options_template("外观与动效");
+        assert_eq!(opts.kind, WindowKind::Normal);
+        assert!(opts.is_resizable);
+        assert!(opts.focus);
+        assert!(opts.show);
+        assert_eq!(
+            opts.window_min_size,
+            Some(size(px(640.0), px(460.0)))
+        );
+        let titlebar = opts.titlebar.expect("native titlebar");
+        assert!(!titlebar.appears_transparent);
+        assert_eq!(
+            titlebar.title.as_ref().map(|s| s.as_ref()),
+            Some("外观与动效 — 许愿机")
+        );
     }
 
     #[test]
