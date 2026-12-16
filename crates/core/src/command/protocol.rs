@@ -23,11 +23,11 @@ use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, DraftAnnotation,
     DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption,
     PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind,
-    PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate,
-    StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt,
-    ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, TranscriptItem,
-    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    PendingInteractionRef, PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem,
+    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
+    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary,
+    ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
+    WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -383,6 +383,11 @@ pub enum UiCommand {
         selected_options: Vec<String>,
         free_text: Option<String>,
     },
+    ResolveMultiQuestion {
+        thread_id: String,
+        interaction_id: String,
+        answers: Vec<QuestionPromptAnswer>,
+    },
     CancelQuestion {
         thread_id: String,
         interaction_id: String,
@@ -612,6 +617,7 @@ impl UiCommand {
             Self::StopTurn { .. } => "StopTurn",
             Self::ResolveApproval { .. } => "ResolveApproval",
             Self::ResolveQuestion { .. } => "ResolveQuestion",
+            Self::ResolveMultiQuestion { .. } => "ResolveMultiQuestion",
             Self::CancelQuestion { .. } => "CancelQuestion",
             Self::AppendTranscriptItem { .. } => "AppendTranscriptItem",
             Self::PutPayloadBlob { .. } => "PutPayloadBlob",

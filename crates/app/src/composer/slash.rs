@@ -5,14 +5,14 @@
 //! identically in both `CenteredEmpty` and `BottomDock` placements.
 
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     AgyCommandsSource, AgySlashCommand, HarnessKind, SlashMenuProjection, SlashPromptTemplate,
-    ThinkingLevel,
+    SlashTriggerMatch, ThinkingLevel,
 };
 
 use crate::layout::WorkbenchShell;
@@ -25,9 +25,100 @@ pub struct SlashMenuOverlayState {
     pub open: bool,
     pub projection: SlashMenuProjection,
     pub selected_index: usize,
+    pub scroll_handle: ScrollHandle,
+    pub scroll_to_selected: bool,
 }
 
 impl gpui::Global for SlashMenuOverlayState {}
+
+/// Kind of confirmed `/` command chip rendered inside the composer (`WO-063`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmedSlashKind {
+    AgyCommand,
+    LocalTemplate {
+        body: String,
+        config_summary: Option<String>,
+    },
+}
+
+/// Confirmed `/` command selected from the autocomplete popover (never populated by raw typing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedSlashCommand {
+    pub name: String,
+    pub kind: ConfirmedSlashKind,
+}
+
+impl ConfirmedSlashCommand {
+    pub fn display_command(&self) -> String {
+        format!("/{}", self.name)
+    }
+
+    pub fn kind_badge(&self) -> &str {
+        match &self.kind {
+            ConfirmedSlashKind::AgyCommand => "agy 指令",
+            ConfirmedSlashKind::LocalTemplate { .. } => "模板",
+        }
+    }
+
+    pub fn config_summary(&self) -> Option<&str> {
+        match &self.kind {
+            ConfirmedSlashKind::AgyCommand => None,
+            ConfirmedSlashKind::LocalTemplate { config_summary, .. } => config_summary.as_deref(),
+        }
+    }
+
+    /// Combines the confirmed command/template with the remaining composer textarea text on submit.
+    pub fn compose_submit_text(&self, body_text: &str) -> String {
+        match &self.kind {
+            ConfirmedSlashKind::AgyCommand => {
+                if body_text.trim().is_empty() {
+                    format!("/{}", self.name)
+                } else {
+                    format!("/{} {}", self.name, body_text.trim_start())
+                }
+            }
+            ConfirmedSlashKind::LocalTemplate { body, .. } => {
+                if body_text.trim().is_empty() {
+                    body.clone()
+                } else {
+                    format!("{}\n\n{}", body.trim_end(), body_text.trim())
+                }
+            }
+        }
+    }
+}
+
+/// Per-render snapshot of the active confirmed `/` command chip synced by `WorkbenchShell::render`.
+#[derive(Debug, Clone, Default)]
+pub struct ConfirmedSlashCommandState {
+    pub active: Option<ConfirmedSlashCommand>,
+}
+
+impl gpui::Global for ConfirmedSlashCommandState {}
+
+/// Removes the triggering `/query` span when confirming a `/` command chip, preserving any other
+/// arguments/text around it cleanly.
+pub fn strip_slash_trigger_for_chip(
+    current_text: &str,
+    trigger: Option<&SlashTriggerMatch>,
+) -> String {
+    let Some(tr) = trigger else {
+        return current_text.to_string();
+    };
+    let start = tr.start_byte.min(current_text.len());
+    let end = tr.end_byte.min(current_text.len()).max(start);
+    let before = &current_text[..start];
+    let after = &current_text[end..];
+    if before.is_empty() {
+        after.strip_prefix(' ').unwrap_or(after).to_string()
+    } else if after.is_empty() {
+        before.strip_suffix(' ').unwrap_or(before).to_string()
+    } else if before.ends_with(char::is_whitespace) && after.starts_with(' ') {
+        format!("{before}{}", &after[1..])
+    } else {
+        format!("{before}{after}")
+    }
+}
 
 /// Props for the root-level local `/` 3-field prompt template manager modal.
 pub struct SlashTemplateModalProps<'a> {
@@ -95,6 +186,41 @@ pub fn render_slash_autocomplete_popover(
     let folded_auto_expanded = proj.folded_visible && !query.is_empty();
     let agy_badge_label = proj.agy_source.badge_label();
     let agy_badge_live = proj.agy_source == AgyCommandsSource::LiveSession;
+
+    let mut selected_child_ix = None;
+    let mut child_ix = 0usize;
+    if !template_rows.is_empty() {
+        child_ix += 1; // section_header
+        for (idx, _) in &template_rows {
+            if *idx == state.selected_index {
+                selected_child_ix = Some(child_ix);
+            }
+            child_ix += 1;
+        }
+    }
+    if !regular_rows.is_empty() {
+        child_ix += 1; // section_header
+        for (idx, _) in &regular_rows {
+            if *idx == state.selected_index {
+                selected_child_ix = Some(child_ix);
+            }
+            child_ix += 1;
+        }
+    }
+    if folded_count > 0 {
+        child_ix += 1; // toggle button
+        for (idx, _) in &folded_rows {
+            if *idx == state.selected_index {
+                selected_child_ix = Some(child_ix);
+            }
+            child_ix += 1;
+        }
+    }
+    if state.scroll_to_selected
+        && let Some(target_ix) = selected_child_ix
+    {
+        state.scroll_handle.scroll_to_item(target_ix);
+    }
 
     div()
         .id("composer-slash-popover")
@@ -182,6 +308,7 @@ pub fn render_slash_autocomplete_popover(
                 .id("composer-slash-popover-scroll")
                 .max_h(px(300.))
                 .overflow_y_scroll()
+                .track_scroll(&state.scroll_handle)
                 .p(px(6.))
                 .flex()
                 .flex_col()

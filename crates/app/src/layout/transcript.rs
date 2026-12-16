@@ -7,9 +7,9 @@ use gpui_component::text::TextViewState;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, InteractionResolution,
-    PayloadSliceRange, StreamBatchFlush, ThreadRunState, TranscriptItem, WorkbenchStore,
-    find_highlight_spans, parse_file_preview_annotation_target, resolve_assistant_annotation_context,
-    split_search_terms,
+    PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush, ThreadRunState, TranscriptItem,
+    WorkbenchStore, find_highlight_spans, parse_file_preview_annotation_target,
+    resolve_assistant_annotation_context, split_search_terms,
 };
 use workbench_core::peer::RemoteInteractionAction;
 
@@ -27,7 +27,7 @@ pub(crate) fn resolve_transcript_tool_item_index(
 
 use crate::thread::annotations::{AnnotatableSelection, PendingAnnotationPopover};
 
-use super::WorkbenchShell;
+use super::{WorkbenchShell, question_input_key};
 
 const INITIAL_PAYLOAD_CHUNK_BYTES: usize = 32 * 1024;
 
@@ -41,44 +41,78 @@ impl WorkbenchShell {
             return;
         };
         let thread_id = thread.id.clone();
-        let pending_questions: Vec<(String, String, String, bool)> = thread
-            .transcript
-            .iter()
-            .filter_map(|item| {
-                if let TranscriptItem::Interaction { card, .. } = item
-                    && card.is_pending()
-                    && !self.question_inputs.contains_key(&card.id)
-                    && !self.question_textareas.contains_key(&card.id)
-                    && let InteractionPayload::Question(detail) = &card.payload
-                    && detail.allow_free_text
-                {
-                    let placeholder = detail
+        struct PendingQuestionFieldSpec {
+            key: String,
+            interaction_id: String,
+            prompt_index: Option<usize>,
+            placeholder: String,
+            initial_text: String,
+            multiline: bool,
+        }
+        let mut pending_fields: Vec<PendingQuestionFieldSpec> = Vec::new();
+        for item in &thread.transcript {
+            let TranscriptItem::Interaction { card, .. } = item else {
+                continue;
+            };
+            if !card.is_pending() {
+                continue;
+            }
+            let InteractionPayload::Question(detail) = &card.payload else {
+                continue;
+            };
+            if detail.has_structured_prompts() {
+                for (pi, prompt) in detail.prompts.iter().enumerate() {
+                    if !prompt.allow_free_text {
+                        continue;
+                    }
+                    let key = question_input_key(&card.id, Some(pi));
+                    if self.question_inputs.contains_key(&key)
+                        || self.question_textareas.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    pending_fields.push(PendingQuestionFieldSpec {
+                        key,
+                        interaction_id: card.id.clone(),
+                        prompt_index: Some(pi),
+                        placeholder: prompt
+                            .free_text_placeholder
+                            .clone()
+                            .unwrap_or_else(|| "输入补充说明（可选）…".into()),
+                        initial_text: prompt.draft_free_text.clone(),
+                        multiline: prompt.multiline,
+                    });
+                }
+            } else if detail.allow_free_text
+                && !self.question_inputs.contains_key(&card.id)
+                && !self.question_textareas.contains_key(&card.id)
+            {
+                pending_fields.push(PendingQuestionFieldSpec {
+                    key: card.id.clone(),
+                    interaction_id: card.id.clone(),
+                    prompt_index: None,
+                    placeholder: detail
                         .free_text_placeholder
                         .clone()
-                        .unwrap_or_else(|| "输入补充说明（可选）…".into());
-                    Some((
-                        card.id.clone(),
-                        placeholder,
-                        detail.draft_free_text.clone(),
-                        detail.multiline,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
+                        .unwrap_or_else(|| "输入补充说明（可选）…".into()),
+                    initial_text: detail.draft_free_text.clone(),
+                    multiline: detail.multiline,
+                });
+            }
+        }
 
-        for (interaction_id, placeholder, initial_text, multiline) in pending_questions {
+        for spec in pending_fields {
             let tid = thread_id.clone();
-            let iid = interaction_id.clone();
-            if multiline {
+            let iid = spec.interaction_id;
+            let prompt_index = spec.prompt_index;
+            if spec.multiline {
                 let textarea_entity = cx.new(|cx| {
                     let mut state = TextareaState::new(window, cx)
-                        .placeholder(placeholder)
+                        .placeholder(spec.placeholder)
                         .auto_grow(3, 8)
                         .submit_on_enter(false);
-                    if !initial_text.is_empty() {
-                        state.set_value(initial_text, window, cx);
+                    if !spec.initial_text.is_empty() {
+                        state.set_value(spec.initial_text, window, cx);
                     }
                     state
                 });
@@ -88,20 +122,24 @@ impl WorkbenchShell {
                     move |this, state, event: &InputEvent, _, cx| {
                         if matches!(event, InputEvent::Change) {
                             let text = state.read(cx).value().to_string();
-                            this.store.set_question_free_text(&tid, &iid, text);
+                            if let Some(pi) = prompt_index {
+                                this.store
+                                    .set_question_prompt_free_text(&tid, &iid, pi, text);
+                            } else {
+                                this.store.set_question_free_text(&tid, &iid, text);
+                            }
                             cx.notify();
                         }
                     },
                 ));
-                self.question_textareas
-                    .insert(interaction_id, textarea_entity);
+                self.question_textareas.insert(spec.key, textarea_entity);
             } else {
                 let input_entity = cx.new(|cx| {
                     let mut state = InputState::new(window, cx)
-                        .placeholder(placeholder)
+                        .placeholder(spec.placeholder)
                         .clean_on_escape();
-                    if !initial_text.is_empty() {
-                        state.set_value(initial_text, window, cx);
+                    if !spec.initial_text.is_empty() {
+                        state.set_value(spec.initial_text, window, cx);
                     }
                     state
                 });
@@ -111,7 +149,12 @@ impl WorkbenchShell {
                     move |this, state, event: &InputEvent, _, cx| match event {
                         InputEvent::Change => {
                             let text = state.read(cx).value().to_string();
-                            this.store.set_question_free_text(&tid, &iid, text);
+                            if let Some(pi) = prompt_index {
+                                this.store
+                                    .set_question_prompt_free_text(&tid, &iid, pi, text);
+                            } else {
+                                this.store.set_question_free_text(&tid, &iid, text);
+                            }
                             cx.notify();
                         }
                         InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
@@ -120,7 +163,7 @@ impl WorkbenchShell {
                         _ => {}
                     },
                 ));
-                self.question_inputs.insert(interaction_id, input_entity);
+                self.question_inputs.insert(spec.key, input_entity);
             }
         }
     }
@@ -912,17 +955,13 @@ impl WorkbenchShell {
                 .map(|t| &t.transcript)
         };
 
-        let Some((row_idx, selected_options, draft_text)) = transcript_source.and_then(|items| {
+        let Some((row_idx, detail)) = transcript_source.and_then(|items| {
             items.iter().enumerate().find_map(|(idx, item)| {
                 if let TranscriptItem::Interaction { card, .. } = item
                     && card.id == interaction_id
                     && let InteractionPayload::Question(detail) = &card.payload
                 {
-                    Some((
-                        idx,
-                        detail.draft_selected.clone(),
-                        detail.draft_free_text.clone(),
-                    ))
+                    Some((idx, detail.clone()))
                 } else {
                     None
                 }
@@ -930,6 +969,123 @@ impl WorkbenchShell {
         }) else {
             return;
         };
+
+        if detail.has_structured_prompts() {
+            let answers: Vec<QuestionPromptAnswer> = detail
+                .prompts
+                .iter()
+                .enumerate()
+                .map(|(pi, prompt)| {
+                    let key = question_input_key(&interaction_id, Some(pi));
+                    let raw_text = self
+                        .question_textareas
+                        .get(&key)
+                        .map(|ta| ta.read(cx).value().to_string())
+                        .or_else(|| {
+                            self.question_inputs
+                                .get(&key)
+                                .map(|inp| inp.read(cx).value().to_string())
+                        })
+                        .unwrap_or_else(|| prompt.draft_free_text.clone());
+                    let free_text = if prompt.allow_free_text && !raw_text.trim().is_empty() {
+                        Some(if prompt.multiline {
+                            raw_text
+                        } else {
+                            raw_text.trim().to_string()
+                        })
+                    } else {
+                        None
+                    };
+                    QuestionPromptAnswer {
+                        prompt_id: prompt.id.clone(),
+                        selected_options: prompt.selected_option_ids.clone(),
+                        free_text,
+                    }
+                })
+                .collect();
+            let mut preview = detail.clone();
+            let Some(normalized_answers) = preview.validate_and_apply_multi_answers(&answers)
+            else {
+                return;
+            };
+
+            if let Some((host_id, sw_id)) = remote_target {
+                if self.core_handle.is_some() {
+                    self.dispatch_core_command(UiCommand::ResolveRemoteInteraction {
+                        host_id,
+                        thread_id,
+                        shared_workspace_id: Some(sw_id),
+                        interaction_id,
+                        action: RemoteInteractionAction::MultiQuestion {
+                            answers: normalized_answers,
+                            cancel: false,
+                        },
+                    });
+                    cx.notify();
+                    return;
+                }
+                let remaining = self
+                    .store
+                    .active_remote_thread()
+                    .map(|r| {
+                        r.thread
+                            .pending_interactions
+                            .iter()
+                            .filter(|p| p.id != interaction_id)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let next_state = if remaining.is_empty() {
+                    ThreadRunState::Running {
+                        action_summary: "已提交远端回答，继续执行…".into(),
+                    }
+                } else {
+                    ThreadRunState::NeedsAttention
+                };
+                let res = InteractionResolution::SubmittedMulti {
+                    answers: normalized_answers,
+                };
+                self.remove_question_inputs_for_card(&interaction_id);
+                if let Some(idx) = self.store.apply_remote_interaction_resolved(
+                    &host_id,
+                    &thread_id,
+                    &interaction_id,
+                    Some(res),
+                    next_state,
+                    remaining,
+                ) {
+                    self.transcript.remeasure_item(idx);
+                }
+                cx.notify();
+                return;
+            }
+
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::ResolveMultiQuestion {
+                    thread_id,
+                    interaction_id,
+                    answers: normalized_answers,
+                });
+                cx.notify();
+                return;
+            }
+
+            if self
+                .store
+                .resolve_multi_question(&thread_id, &interaction_id, normalized_answers)
+            {
+                self.remove_question_inputs_for_card(&interaction_id);
+                if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                    self.transcript.remeasure_item(row_idx);
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        let selected_options = detail.draft_selected;
+        let draft_text = detail.draft_free_text;
 
         let free_text = self
             .question_textareas
@@ -982,8 +1138,7 @@ impl WorkbenchShell {
                 selected_options,
                 free_text: normalized,
             };
-            self.question_inputs.remove(&interaction_id);
-            self.question_textareas.remove(&interaction_id);
+            self.remove_question_inputs_for_card(&interaction_id);
             if let Some(idx) = self.store.apply_remote_interaction_resolved(
                 &host_id,
                 &thread_id,
@@ -1013,8 +1168,7 @@ impl WorkbenchShell {
             .store
             .resolve_question(&thread_id, &interaction_id, selected_options, Some(free_text))
         {
-            self.question_inputs.remove(&interaction_id);
-            self.question_textareas.remove(&interaction_id);
+            self.remove_question_inputs_for_card(&interaction_id);
             if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
                 self.transcript.remeasure_item(row_idx);
             }
@@ -1060,8 +1214,7 @@ impl WorkbenchShell {
             } else {
                 ThreadRunState::NeedsAttention
             };
-            self.question_inputs.remove(&interaction_id);
-            self.question_textareas.remove(&interaction_id);
+            self.remove_question_inputs_for_card(&interaction_id);
             if let Some(idx) = self.store.apply_remote_interaction_resolved(
                 &host_id,
                 &thread_id,
@@ -1090,8 +1243,7 @@ impl WorkbenchShell {
             .find(|t| t.id == thread_id)
             .and_then(|t| t.find_interaction_index(&interaction_id));
         if self.store.cancel_question(&thread_id, &interaction_id) {
-            self.question_inputs.remove(&interaction_id);
-            self.question_textareas.remove(&interaction_id);
+            self.remove_question_inputs_for_card(&interaction_id);
             if let Some(idx) = row_idx
                 && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
             {

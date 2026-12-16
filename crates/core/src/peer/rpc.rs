@@ -408,6 +408,12 @@ pub enum RemoteInteractionAction {
         #[serde(default)]
         cancel: bool,
     },
+    MultiQuestion {
+        #[serde(default)]
+        answers: Vec<crate::model::QuestionPromptAnswer>,
+        #[serde(default)]
+        cancel: bool,
+    },
 }
 
 /// Strict request parameters for Peer RPC `resolve_interaction` (`V3-06`).

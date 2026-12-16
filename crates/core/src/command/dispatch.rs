@@ -784,6 +784,20 @@ impl CoreWorker {
                 );
                 return;
             }
+            UiCommand::ResolveMultiQuestion {
+                thread_id,
+                interaction_id,
+                answers,
+            } => {
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::MultiQuestion { answers },
+                    now,
+                );
+                return;
+            }
             UiCommand::CancelQuestion {
                 thread_id,
                 interaction_id,
@@ -1701,6 +1715,7 @@ impl CoreWorker {
             | UiCommand::StopTurn { .. }
             | UiCommand::ResolveApproval { .. }
             | UiCommand::ResolveQuestion { .. }
+            | UiCommand::ResolveMultiQuestion { .. }
             | UiCommand::CancelQuestion { .. }
             | UiCommand::MarkChangesRead { .. }
             | UiCommand::RefreshModels { .. }

@@ -225,6 +225,10 @@ impl WorkbenchShell {
                         self.transcript.on_user_message_appended(idx);
                     }
                     self.layout.set_sidebar_nav(self.store.nav_tab);
+                    if outcome.cleared_matching_draft {
+                        self.confirmed_slash_commands
+                            .remove(&Some(target_thread_id.clone()));
+                    }
                     // Only clear composer when we did not already clear it during 0ms optimistic
                     // new-thread creation, and only when draft_version still matches.
                     if optimistic_temp_id.is_none()
@@ -281,8 +285,7 @@ impl WorkbenchShell {
                 resolution,
             } => {
                 let tid = updated_thread.id.clone();
-                self.question_inputs.remove(&interaction_id);
-                self.question_textareas.remove(&interaction_id);
+                self.remove_question_inputs_for_card(&interaction_id);
                 if let Some(row_idx) = self.store.apply_interaction_resolved(
                     updated_thread,
                     &interaction_id,
@@ -652,8 +655,7 @@ impl WorkbenchShell {
             } => {
                 if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } = &update
                 {
-                    self.question_inputs.remove(interaction_id);
-                    self.question_textareas.remove(interaction_id);
+                    self.remove_question_inputs_for_card(interaction_id);
                 }
                 let needs_question_inputs = matches!(
                     update,
@@ -705,8 +707,7 @@ impl WorkbenchShell {
                 pending_interactions,
                 ..
             } => {
-                self.question_inputs.remove(&interaction_id);
-                self.question_textareas.remove(&interaction_id);
+                self.remove_question_inputs_for_card(&interaction_id);
                 if let Some(row_idx) = self.store.apply_remote_interaction_resolved(
                     &host_id,
                     &thread_id,
@@ -731,6 +732,10 @@ impl WorkbenchShell {
                 let cleared = self
                     .store
                     .clear_draft_if_version_matches(Some(&draft_key), draft_version);
+                if cleared {
+                    self.confirmed_slash_commands
+                        .remove(&Some(draft_key.clone()));
+                }
                 let active_key = self.store.active_composer_draft_key();
                 if cleared
                     && active_key.as_deref() == Some(draft_key.as_str())
@@ -764,17 +769,8 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::Error { operation, message } => {
-                if let Some((temp_thread_id, saved_text, saved_references, saved_images)) =
-                    self.submit_guard.on_core_error(&operation)
-                {
-                    self.rollback_optimistic_new_thread_ui(
-                        &temp_thread_id,
-                        saved_text,
-                        saved_references,
-                        saved_images,
-                        window,
-                        cx,
-                    );
+                if let Some(payload) = self.submit_guard.on_core_error(&operation) {
+                    self.rollback_optimistic_new_thread_ui(payload, window, cx);
                 }
                 self.clear_submit_guard_timeout();
                 if let Some(host_id) = extract_remote_error_host_id(&operation) {

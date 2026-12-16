@@ -29,8 +29,8 @@ use crate::harness::{
 use crate::model::{
     ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
     InteractionResolution, ModelOption, PendingInteractionKind, PendingInteractionRef,
-    QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
-    UnifiedDiffFile,
+    QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
+    TranscriptItem, UnifiedDiffFile,
 };
 use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_codex_binary};
 use crate::theme::ToolCategory;
@@ -1266,7 +1266,7 @@ impl CodexServerRequest {
             CodexServerRequestKind::ToolRequestUserInput {
                 item_id, questions, ..
             } => {
-                let (title, prompt, multi_select, options, allow_free_text) =
+                let (title, prompt, multi_select, options, allow_free_text, prompts) =
                     if let [single] = questions.as_slice() {
                         let title = if single.header.trim().is_empty() {
                             "需要你回答问题".to_string()
@@ -1285,7 +1285,14 @@ impl CodexServerRequest {
                             })
                             .collect();
                         let allow_free_text = single.is_other || options.is_empty();
-                        (title, single.question.clone(), false, options, allow_free_text)
+                        (
+                            title,
+                            single.question.clone(),
+                            false,
+                            options,
+                            allow_free_text,
+                            Vec::new(),
+                        )
                     } else {
                         let title = questions
                             .first()
@@ -1298,21 +1305,41 @@ impl CodexServerRequest {
                             .map(|(qi, q)| format!("{}. [{}] {}", qi + 1, q.header, q.question))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        let mut options = Vec::new();
-                        for (qi, q) in questions.iter().enumerate() {
-                            for (oi, opt) in q.options.iter().enumerate() {
-                                options.push(QuestionOption {
-                                    id: format!("q{qi}-opt-{oi}"),
-                                    label: format!("[{}] {}", q.header, opt.label),
-                                    description: (!opt.description.trim().is_empty())
-                                        .then(|| opt.description.clone()),
-                                });
-                            }
-                        }
-                        let allow_free_text =
-                            questions.iter().any(|q| q.is_other || q.options.is_empty())
-                                || options.is_empty();
-                        (title, prompt, true, options, allow_free_text)
+                        let prompts: Vec<QuestionPromptItem> = questions
+                            .iter()
+                            .enumerate()
+                            .map(|(qi, q)| {
+                                let opts: Vec<QuestionOption> = q
+                                    .options
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(oi, opt)| QuestionOption {
+                                        id: format!("q{qi}-opt-{oi}"),
+                                        label: opt.label.clone(),
+                                        description: (!opt.description.trim().is_empty())
+                                            .then(|| opt.description.clone()),
+                                    })
+                                    .collect();
+                                let allow_free_text = q.is_other || opts.is_empty();
+                                QuestionPromptItem {
+                                    id: q.id.clone(),
+                                    header: q.header.clone(),
+                                    question: q.question.clone(),
+                                    is_multi_select: false,
+                                    options: opts,
+                                    allow_free_text,
+                                    multiline: false,
+                                    free_text_placeholder: Some(if q.is_secret {
+                                        "输入补充回答…".to_string()
+                                    } else {
+                                        "输入自定义回答或补充说明…".to_string()
+                                    }),
+                                    selected_option_ids: Vec::new(),
+                                    draft_free_text: String::new(),
+                                }
+                            })
+                            .collect();
+                        (title, prompt, false, Vec::new(), false, prompts)
                     };
 
                 let summary = if prompt.trim().is_empty() {
@@ -1338,6 +1365,7 @@ impl CodexServerRequest {
                         }),
                         draft_selected: Vec::new(),
                         draft_free_text: String::new(),
+                        prompts,
                     }),
                     resolution: None,
                 };
@@ -1469,7 +1497,8 @@ impl CodexServerRequest {
                         }
                         InteractionResolution::Cancelled
                         | InteractionResolution::Settled { .. }
-                        | InteractionResolution::Submitted { .. } => {
+                        | InteractionResolution::Submitted { .. }
+                        | InteractionResolution::SubmittedMulti { .. } => {
                             ServerRequestResponse::Result(json!({ "decision": "abort" }))
                         }
                     }
@@ -1479,7 +1508,8 @@ impl CodexServerRequest {
                         InteractionResolution::Rejected { .. } => "decline",
                         InteractionResolution::Cancelled
                         | InteractionResolution::Settled { .. }
-                        | InteractionResolution::Submitted { .. } => "cancel",
+                        | InteractionResolution::Submitted { .. }
+                        | InteractionResolution::SubmittedMulti { .. } => "cancel",
                     };
                     ServerRequestResponse::Result(json!({ "decision": decision }))
                 }
@@ -1501,7 +1531,8 @@ impl CodexServerRequest {
                         }
                         InteractionResolution::Cancelled
                         | InteractionResolution::Settled { .. }
-                        | InteractionResolution::Submitted { .. } => {
+                        | InteractionResolution::Submitted { .. }
+                        | InteractionResolution::SubmittedMulti { .. } => {
                             ServerRequestResponse::Result(json!({ "decision": "abort" }))
                         }
                     }
@@ -1511,7 +1542,8 @@ impl CodexServerRequest {
                         InteractionResolution::Rejected { .. } => "decline",
                         InteractionResolution::Cancelled
                         | InteractionResolution::Settled { .. }
-                        | InteractionResolution::Submitted { .. } => "cancel",
+                        | InteractionResolution::Submitted { .. }
+                        | InteractionResolution::SubmittedMulti { .. } => "cancel",
                     };
                     ServerRequestResponse::Result(json!({ "decision": decision }))
                 }
@@ -1572,6 +1604,42 @@ impl CodexServerRequest {
 
                     ServerRequestResponse::Result(json!({ "answers": answers_map }))
                 }
+                InteractionResolution::SubmittedMulti { answers } => {
+                    let mut answers_map = serde_json::Map::new();
+                    for (qi, q) in questions.iter().enumerate() {
+                        let mut values: Vec<String> = Vec::new();
+                        if let Some(ans) = answers
+                            .iter()
+                            .find(|a| a.prompt_id == q.id)
+                            .or_else(|| answers.get(qi))
+                        {
+                            for opt_id in &ans.selected_options {
+                                let label = opt_id
+                                    .split_once("-opt-")
+                                    .and_then(|(_, o_part)| o_part.parse::<usize>().ok())
+                                    .or_else(|| {
+                                        opt_id
+                                            .strip_prefix("opt-")
+                                            .and_then(|n| n.parse::<usize>().ok())
+                                    })
+                                    .and_then(|oi| q.options.get(oi))
+                                    .map(|o| o.label.clone())
+                                    .unwrap_or_else(|| opt_id.clone());
+                                values.push(label);
+                            }
+                            if let Some(text) = ans
+                                .free_text
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                values.push(text.to_string());
+                            }
+                        }
+                        answers_map.insert(q.id.clone(), json!({ "answers": values }));
+                    }
+                    ServerRequestResponse::Result(json!({ "answers": answers_map }))
+                }
                 InteractionResolution::Cancelled
                 | InteractionResolution::Settled { .. }
                 | InteractionResolution::Rejected { .. }
@@ -1601,7 +1669,8 @@ impl CodexServerRequest {
                 }
                 InteractionResolution::Cancelled
                 | InteractionResolution::Settled { .. }
-                | InteractionResolution::Submitted { .. } => {
+                | InteractionResolution::Submitted { .. }
+                | InteractionResolution::SubmittedMulti { .. } => {
                     ServerRequestResponse::Result(json!({ "action": "cancel" }))
                 }
             },
@@ -1620,7 +1689,8 @@ impl CodexServerRequest {
                 InteractionResolution::Rejected { .. }
                 | InteractionResolution::Cancelled
                 | InteractionResolution::Settled { .. }
-                | InteractionResolution::Submitted { .. } => ServerRequestResponse::Result(json!({
+                | InteractionResolution::Submitted { .. }
+                | InteractionResolution::SubmittedMulti { .. } => ServerRequestResponse::Result(json!({
                     "permissions": {},
                     "scope": "turn",
                 })),
@@ -5503,5 +5573,170 @@ mod tests {
 
         let _ = client.shutdown(Duration::from_secs(2));
         let _ = srv.join();
+    }
+
+    #[test]
+    fn wo_063_codex_multi_question_splits_prompts_isolates_state_and_replies_by_question_id() {
+        use crate::model::QuestionPromptAnswer;
+        use crate::store::{InteractionResolveAction, WorkbenchDb};
+
+        let params = json!({
+            "threadId": "codex-thr-multi",
+            "turnId": "turn-multi-1",
+            "itemId": "item-ask-multi-1",
+            "isBlocking": true,
+            "questions": [
+                {
+                    "id": "q_target_env",
+                    "header": "部署环境",
+                    "question": "选择目标发布环境：",
+                    "isOther": false,
+                    "isSecret": false,
+                    "options": [
+                        { "label": "staging", "description": "预发验证" },
+                        { "label": "prod", "description": "生产发布" }
+                    ]
+                },
+                {
+                    "id": "q_rollout_mode",
+                    "header": "灰度策略",
+                    "question": "选择灰度比例或填写自定义方案：",
+                    "isOther": true,
+                    "isSecret": false,
+                    "options": [
+                        { "label": "10%", "description": "小流量" },
+                        { "label": "50%", "description": "半量" }
+                    ]
+                },
+                {
+                    "id": "q_release_note",
+                    "header": "变更备注",
+                    "question": "输入本次发布的说明：",
+                    "isOther": false,
+                    "isSecret": false,
+                    "options": []
+                }
+            ]
+        });
+
+        let dispatch = classify_codex_server_request(
+            &json!(901),
+            "item/tool/requestUserInput",
+            &params,
+        );
+        let CodexServerRequestDispatch::Interactive(req) = dispatch else {
+            panic!("expected interactive request");
+        };
+        let (mut card, _) = req.to_interaction_card("i:901".into(), Vec::new());
+
+        // 1. Multi-question card stores 3 isolated prompts instead of flattening into detail.options.
+        let InteractionPayload::Question(ref detail) = card.payload else {
+            panic!("expected question payload");
+        };
+        assert_eq!(detail.prompts.len(), 3);
+        assert!(detail.options.is_empty());
+        assert_eq!(detail.prompts[0].id, "q_target_env");
+        assert!(!detail.prompts[0].is_multi_select);
+        assert!(!detail.prompts[0].allow_free_text);
+        assert_eq!(detail.prompts[1].id, "q_rollout_mode");
+        assert!(detail.prompts[1].allow_free_text);
+        assert_eq!(detail.prompts[2].id, "q_release_note");
+        assert!(detail.prompts[2].options.is_empty());
+        assert!(detail.prompts[2].allow_free_text);
+
+        // 2. Toggling & typing in each prompt never clobbers the other prompts.
+        assert!(!card.can_submit_question());
+        assert!(card.toggle_option("q0-opt-1"));
+        assert!(card.toggle_option("q1-opt-0"));
+        assert!(card.set_prompt_free_text(1, "优先华东机房".into()));
+        assert!(!card.can_submit_question(), "Q3 is still empty");
+        assert!(card.set_prompt_free_text(2, "WO-063 回归验证".into()));
+        assert!(card.can_submit_question());
+
+        let InteractionPayload::Question(ref detail_after) = card.payload else {
+            unreachable!();
+        };
+        assert_eq!(detail_after.prompts[0].selected_option_ids, vec!["q0-opt-1"]);
+        assert_eq!(detail_after.prompts[1].selected_option_ids, vec!["q1-opt-0"]);
+        assert_eq!(detail_after.prompts[1].draft_free_text, "优先华东机房");
+        assert_eq!(detail_after.prompts[2].draft_free_text, "WO-063 回归验证");
+
+        let answers = detail_after.collect_prompt_answers();
+        assert_eq!(answers.len(), 3);
+
+        // 3. Persist through SQLite `WorkbenchDb::resolve_interaction` and serialize back to Codex.
+        let mut db = WorkbenchDb::open_in_memory().expect("in-memory db");
+        let ws = db
+            .open_or_create_project("D:\\repo\\wo-063-test", 100)
+            .expect("workspace");
+        let meta = db
+            .create_thread(
+                &ws.id,
+                "多问题测试",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                101,
+            )
+            .expect("thread");
+        db.append_transcript_item(
+            &meta.id,
+            &TranscriptItem::Interaction {
+                item_id: "item-ask-multi-1".into(),
+                card: card.clone(),
+            },
+            102,
+        )
+        .expect("append interaction");
+
+        let (_updated, resolution) = db
+            .resolve_interaction(
+                &meta.id,
+                "i:901",
+                InteractionResolveAction::MultiQuestion {
+                    answers: answers.clone(),
+                },
+                103,
+            )
+            .expect("resolve db")
+            .expect("resolved tuple");
+
+        assert!(matches!(
+            resolution,
+            InteractionResolution::SubmittedMulti { ref answers } if answers.len() == 3
+        ));
+
+        let reply = req.build_response(&resolution);
+        let ServerRequestResponse::Result(payload) = reply else {
+            panic!("expected JSON result");
+        };
+        assert_eq!(
+            payload["answers"]["q_target_env"]["answers"],
+            json!(["prod"])
+        );
+        assert_eq!(
+            payload["answers"]["q_rollout_mode"]["answers"],
+            json!(["10%", "优先华东机房"])
+        );
+        assert_eq!(
+            payload["answers"]["q_release_note"]["answers"],
+            json!(["WO-063 回归验证"])
+        );
+
+        // 4. Backward compatibility: legacy single-question JSON without `prompts` still deserializes.
+        let legacy_json = json!({
+            "prompt": "单题确认？",
+            "multi_select": false,
+            "options": [{ "id": "opt-0", "label": "是", "description": null }],
+            "allow_free_text": true,
+            "free_text_placeholder": null,
+            "draft_selected": ["opt-0"],
+            "draft_free_text": ""
+        });
+        let legacy: QuestionDetail = serde_json::from_value(legacy_json).expect("legacy json");
+        assert!(!legacy.has_structured_prompts());
+        assert!(legacy.has_submit_content());
+        let _: Vec<QuestionPromptAnswer> = answers;
     }
 }

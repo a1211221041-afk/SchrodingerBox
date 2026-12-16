@@ -52,9 +52,9 @@ pub use attachments::{
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
     InteractionPayload, InteractionResolution, MemoryReadings, PayloadBlobKind, PayloadBlobMeta,
-    PayloadSlice, PayloadSliceRange, QuestionDetail, QuestionOption, ToolCallRecord, ToolPayload,
-    ToolStatus, UnifiedDiffFile, aggregate_confirmed_file_changes, merge_confirmed_diff_files,
-    sanitize_single_line_summary,
+    PayloadSlice, PayloadSliceRange, QuestionDetail, QuestionOption, QuestionPromptAnswer,
+    QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    aggregate_confirmed_file_changes, merge_confirmed_diff_files, sanitize_single_line_summary,
 };
 pub use composer::{
     ComposerEnterAction, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, MAX_MANUAL_EXCERPT_BYTES,
@@ -2228,6 +2228,7 @@ impl WorkbenchStore {
                                 free_text_placeholder: Some("补充说明（可选），例如特定多屏缩放场景…".into()),
                                 draft_selected: vec!["opt-custom-default".into()],
                                 draft_free_text: String::new(),
+                                ..Default::default()
                             }),
                             resolution: None,
                         },
@@ -5844,6 +5845,49 @@ impl WorkbenchStore {
         None
     }
 
+    /// Updates draft custom text on one specific prompt of a pending multi-question card (`WO-063`).
+    pub fn set_question_prompt_free_text(
+        &mut self,
+        thread_id: &str,
+        interaction_id: &str,
+        prompt_index: usize,
+        text: String,
+    ) -> Option<usize> {
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.thread.id == thread_id
+        {
+            for entry in view.items_by_seq.values_mut() {
+                if let TranscriptItem::Interaction { card, .. } = &mut entry.item
+                    && card.id == interaction_id
+                {
+                    let _ = card.set_prompt_free_text(prompt_index, text.clone());
+                    break;
+                }
+            }
+            for (idx, item) in view.thread.transcript.iter_mut().enumerate() {
+                if let TranscriptItem::Interaction { card, .. } = item
+                    && card.id == interaction_id
+                {
+                    return card
+                        .set_prompt_free_text(prompt_index, text)
+                        .then_some(idx);
+                }
+            }
+            return None;
+        }
+        let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
+        for (idx, item) in thread.transcript.iter_mut().enumerate() {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+            {
+                return card
+                    .set_prompt_free_text(prompt_index, text)
+                    .then_some(idx);
+            }
+        }
+        None
+    }
+
     /// Resolves a pending approval card strictly once (subsequent calls return `false` idempotently).
     ///
     /// Records the final decision directly on the card, decrements sidebar inbox pending count by 1,
@@ -5979,6 +6023,58 @@ impl WorkbenchStore {
             .retain(|pending| pending.id != interaction_id);
         thread.updated_label = "刚刚".into();
 
+        if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
+        {
+            thread.state = ThreadRunState::Running {
+                action_summary: summary_for_state.unwrap_or_else(|| "已提交回答，继续执行…".into()),
+            };
+        }
+        if self.focused_interaction_id.as_deref() == Some(interaction_id) {
+            self.focused_interaction_id = None;
+        }
+        true
+    }
+
+    /// Resolves a pending multi-question structured card strictly once (`WO-063`).
+    pub fn resolve_multi_question(
+        &mut self,
+        thread_id: &str,
+        interaction_id: &str,
+        answers: Vec<QuestionPromptAnswer>,
+    ) -> bool {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let mut summary_for_state = None;
+        let mut resolved = false;
+        for item in &mut thread.transcript {
+            if let TranscriptItem::Interaction { card, .. } = item
+                && card.id == interaction_id
+            {
+                if card.is_resolved() {
+                    return false;
+                }
+                let InteractionPayload::Question(detail) = &mut card.payload else {
+                    return false;
+                };
+                let Some(normalized) = detail.validate_and_apply_multi_answers(&answers) else {
+                    return false;
+                };
+                card.resolution = Some(InteractionResolution::SubmittedMulti {
+                    answers: normalized,
+                });
+                summary_for_state = card.resolution_summary();
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            return false;
+        }
+        thread
+            .pending_interactions
+            .retain(|pending| pending.id != interaction_id);
+        thread.updated_label = "刚刚".into();
         if thread.pending_interactions.is_empty() && thread.state == ThreadRunState::NeedsAttention
         {
             thread.state = ThreadRunState::Running {
@@ -6604,6 +6700,7 @@ mod tests {
                 free_text_placeholder: None,
                 draft_selected: Vec::new(),
                 draft_free_text: String::new(),
+                ..Default::default()
             }),
             resolution: None,
         };

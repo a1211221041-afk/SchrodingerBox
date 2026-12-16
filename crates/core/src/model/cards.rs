@@ -728,8 +728,80 @@ pub struct QuestionOption {
     pub description: Option<String>,
 }
 
+/// One independent question prompt inside a structured [`QuestionDetail`] card (`WO-063`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QuestionPromptItem {
+    pub id: String,
+    #[serde(default)]
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub is_multi_select: bool,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub allow_free_text: bool,
+    #[serde(default)]
+    pub multiline: bool,
+    #[serde(default)]
+    pub free_text_placeholder: Option<String>,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub draft_free_text: String,
+}
+
+impl QuestionPromptItem {
+    pub fn option_label(&self, option_id: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|opt| opt.id == option_id)
+            .map(|opt| opt.label.as_str())
+    }
+
+    pub fn has_submit_content(&self) -> bool {
+        if self.options.is_empty() && !self.allow_free_text {
+            return true;
+        }
+        !self.selected_option_ids.is_empty() || !self.draft_free_text.trim().is_empty()
+    }
+
+    pub fn toggle_option(&mut self, option_id: &str) -> bool {
+        if !self.options.iter().any(|o| o.id == option_id) {
+            return false;
+        }
+        if self.is_multi_select {
+            if let Some(pos) = self
+                .selected_option_ids
+                .iter()
+                .position(|id| id == option_id)
+            {
+                self.selected_option_ids.remove(pos);
+            } else {
+                self.selected_option_ids.push(option_id.to_string());
+            }
+        } else if self.selected_option_ids.as_slice() == [option_id] {
+            self.selected_option_ids.clear();
+        } else {
+            self.selected_option_ids.clear();
+            self.selected_option_ids.push(option_id.to_string());
+        }
+        true
+    }
+}
+
+/// Submitted answer for one prompt inside a multi-question interaction card (`WO-063`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QuestionPromptAnswer {
+    pub prompt_id: String,
+    #[serde(default)]
+    pub selected_options: Vec<String>,
+    #[serde(default)]
+    pub free_text: Option<String>,
+}
+
 /// Structured question fields (single-select or multi-select + optional custom text input).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct QuestionDetail {
     pub prompt: String,
     pub multi_select: bool,
@@ -740,18 +812,112 @@ pub struct QuestionDetail {
     pub free_text_placeholder: Option<String>,
     pub draft_selected: Vec<String>,
     pub draft_free_text: String,
+    /// Structured per-question prompts for multi-question interactions (`WO-063`).
+    /// Empty for legacy / single-question cards to preserve 100% SQLite & RPC compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<QuestionPromptItem>,
 }
 
 impl QuestionDetail {
+    pub fn has_structured_prompts(&self) -> bool {
+        !self.prompts.is_empty()
+    }
+
     pub fn option_label(&self, option_id: &str) -> Option<&str> {
         self.options
             .iter()
             .find(|opt| opt.id == option_id)
             .map(|opt| opt.label.as_str())
+            .or_else(|| {
+                self.prompts
+                    .iter()
+                    .find_map(|p| p.option_label(option_id))
+            })
     }
 
     pub fn has_submit_content(&self) -> bool {
+        if !self.prompts.is_empty() {
+            return self.prompts.iter().all(QuestionPromptItem::has_submit_content);
+        }
         !self.draft_selected.is_empty() || !self.draft_free_text.trim().is_empty()
+    }
+
+    /// Collects current draft selections and free-text entries per structured prompt.
+    pub fn collect_prompt_answers(&self) -> Vec<QuestionPromptAnswer> {
+        self.prompts
+            .iter()
+            .map(|p| {
+                let free_text = if p.allow_free_text && !p.draft_free_text.trim().is_empty() {
+                    Some(if p.multiline {
+                        p.draft_free_text.clone()
+                    } else {
+                        p.draft_free_text.trim().to_string()
+                    })
+                } else {
+                    None
+                };
+                QuestionPromptAnswer {
+                    prompt_id: p.id.clone(),
+                    selected_options: p.selected_option_ids.clone(),
+                    free_text,
+                }
+            })
+            .collect()
+    }
+
+    /// Atomically validates `answers` against every item in `self.prompts` and writes the
+    /// normalized answers back into `self.prompts` on success.
+    pub fn validate_and_apply_multi_answers(
+        &mut self,
+        answers: &[QuestionPromptAnswer],
+    ) -> Option<Vec<QuestionPromptAnswer>> {
+        if self.prompts.is_empty() {
+            return None;
+        }
+        let mut normalized = Vec::with_capacity(self.prompts.len());
+        for prompt in &self.prompts {
+            let input = answers.iter().find(|a| a.prompt_id == prompt.id);
+            let mut valid_selected = Vec::new();
+            if let Some(ans) = input {
+                for opt_id in &ans.selected_options {
+                    if prompt.options.iter().any(|o| o.id == *opt_id)
+                        && !valid_selected.contains(opt_id)
+                    {
+                        valid_selected.push(opt_id.clone());
+                        if !prompt.is_multi_select {
+                            break;
+                        }
+                    }
+                }
+            }
+            let final_text = if prompt.allow_free_text {
+                input.and_then(|a| a.free_text.as_ref()).and_then(|s| {
+                    if s.trim().is_empty() {
+                        None
+                    } else if prompt.multiline {
+                        Some(s.clone())
+                    } else {
+                        Some(s.trim().to_string())
+                    }
+                })
+            } else {
+                None
+            };
+            let needs_answer = !prompt.options.is_empty() || prompt.allow_free_text;
+            if needs_answer && valid_selected.is_empty() && final_text.is_none() {
+                return None;
+            }
+            normalized.push(QuestionPromptAnswer {
+                prompt_id: prompt.id.clone(),
+                selected_options: valid_selected,
+                free_text: final_text,
+            });
+        }
+        for (prompt, ans) in self.prompts.iter_mut().zip(&normalized) {
+            prompt.selected_option_ids = ans.selected_options.clone();
+            prompt.draft_free_text = ans.free_text.clone().unwrap_or_default();
+        }
+        Some(normalized)
     }
 }
 
@@ -775,6 +941,9 @@ pub enum InteractionResolution {
         selected_options: Vec<String>,
         free_text: Option<String>,
     },
+    SubmittedMulti {
+        answers: Vec<QuestionPromptAnswer>,
+    },
     Cancelled,
     /// Automatically settled due to turn cancellation, server resolution, or transport disconnect.
     Settled {
@@ -787,14 +956,17 @@ impl InteractionResolution {
         match self {
             Self::Approved { .. } => "已批准",
             Self::Rejected { .. } => "已拒绝",
-            Self::Submitted { .. } => "已提交",
+            Self::Submitted { .. } | Self::SubmittedMulti { .. } => "已提交",
             Self::Cancelled => "已取消",
             Self::Settled { .. } => "已结清",
         }
     }
 
     pub const fn is_positive(&self) -> bool {
-        matches!(self, Self::Approved { .. } | Self::Submitted { .. })
+        matches!(
+            self,
+            Self::Approved { .. } | Self::Submitted { .. } | Self::SubmittedMulti { .. }
+        )
     }
 
     /// Produces a concise human-readable audit record written on the card itself.
@@ -846,6 +1018,51 @@ impl InteractionResolution {
                     format!("已提交：{}", parts.join("；"))
                 }
             }
+            Self::SubmittedMulti { answers } => {
+                let mut item_summaries = Vec::new();
+                for (idx, ans) in answers.iter().enumerate() {
+                    let prompt = match payload {
+                        InteractionPayload::Question(q) => q
+                            .prompts
+                            .iter()
+                            .find(|p| p.id == ans.prompt_id)
+                            .or_else(|| q.prompts.get(idx)),
+                        InteractionPayload::Approval(_) => None,
+                    };
+                    let mut parts = Vec::new();
+                    if !ans.selected_options.is_empty() {
+                        let labels: Vec<String> = ans
+                            .selected_options
+                            .iter()
+                            .map(|opt_id| {
+                                prompt
+                                    .and_then(|p| p.option_label(opt_id))
+                                    .unwrap_or(opt_id)
+                                    .to_string()
+                            })
+                            .collect();
+                        parts.push(labels.join("、"));
+                    }
+                    if let Some(text) = ans.free_text.as_deref()
+                        && !text.trim().is_empty()
+                    {
+                        parts.push(format!("补充：{}", text.trim()));
+                    }
+                    if !parts.is_empty() {
+                        let prefix = prompt
+                            .map(|p| p.header.trim())
+                            .filter(|h| !h.is_empty())
+                            .map(|h| format!("[{h}] "))
+                            .unwrap_or_default();
+                        item_summaries.push(format!("{prefix}{}", parts.join("；")));
+                    }
+                }
+                if item_summaries.is_empty() {
+                    "已提交".to_string()
+                } else {
+                    format!("已提交：{}", item_summaries.join(" | "))
+                }
+            }
         }
     }
 }
@@ -886,6 +1103,12 @@ impl InteractionCard {
         let InteractionPayload::Question(detail) = &mut self.payload else {
             return false;
         };
+        if !detail.prompts.is_empty() {
+            return detail
+                .prompts
+                .iter_mut()
+                .any(|prompt| prompt.toggle_option(option_id));
+        }
         if !detail.options.iter().any(|o| o.id == option_id) {
             return false;
         }
@@ -917,6 +1140,24 @@ impl InteractionCard {
             return false;
         }
         detail.draft_free_text = text;
+        true
+    }
+
+    /// Updates draft custom text on one specific prompt of a multi-question card (`WO-063`).
+    pub fn set_prompt_free_text(&mut self, prompt_index: usize, text: String) -> bool {
+        if self.is_resolved() {
+            return false;
+        }
+        let InteractionPayload::Question(detail) = &mut self.payload else {
+            return false;
+        };
+        let Some(prompt) = detail.prompts.get_mut(prompt_index) else {
+            return false;
+        };
+        if !prompt.allow_free_text {
+            return false;
+        }
+        prompt.draft_free_text = text;
         true
     }
 

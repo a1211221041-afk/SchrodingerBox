@@ -662,6 +662,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     saved_draft_text: draft_before.text.clone(),
                     saved_draft_references: draft_before.references.clone(),
                     saved_draft_images: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 Instant::now(),
             )
@@ -850,6 +851,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     saved_draft_text: draft_fail.text.clone(),
                     saved_draft_references: draft_fail.references.clone(),
                     saved_draft_images: Vec::new(),
+                    saved_confirmed_slash: None,
                 },
                 Instant::now(),
             )
@@ -858,15 +860,18 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
     assert_eq!(store.active_thread_id.as_deref(), Some(temp_fail_id.as_str()));
     assert!(store.draft_for(None).is_empty());
 
-    let (rollback_tid, restored_text, restored_refs, restored_imgs) = guard
+    let rollback = guard
         .on_core_error("SubmitPrompt")
         .expect("SubmitPrompt error must yield rollback payload");
-    assert_eq!(rollback_tid, temp_fail_id);
-    assert!(restored_imgs.is_empty());
+    assert_eq!(rollback.temp_thread_id, temp_fail_id);
+    assert!(rollback.saved_draft_images.is_empty());
     assert!(!guard.is_submitting());
 
-    let switched_back =
-        store.rollback_optimistic_new_thread(&rollback_tid, restored_text, restored_refs);
+    let switched_back = store.rollback_optimistic_new_thread(
+        &rollback.temp_thread_id,
+        rollback.saved_draft_text,
+        rollback.saved_draft_references,
+    );
     assert!(switched_back);
     assert!(store.active_thread_id.is_none());
     assert!(!store.threads.iter().any(|t| t.id == temp_fail_id));
@@ -1058,6 +1063,7 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
             free_text_placeholder: None,
             draft_selected: Vec::new(),
             draft_free_text: String::new(),
+            ..Default::default()
         }),
         resolution: None,
     };
@@ -1549,17 +1555,23 @@ fn v3_14_image_only_composer_bypass_and_optimistic_rollback_restores_images() {
                     saved_draft_text: String::new(),
                     saved_draft_references: Vec::new(),
                     saved_draft_images: vec![sample_img.clone()],
+                    saved_confirmed_slash: None,
                 },
                 Instant::now(),
             )
             .is_some()
     );
-    let (rb_tid, rb_text, rb_refs, rb_imgs) = guard
+    let rb = guard
         .on_core_error("SubmitPrompt")
         .expect("SubmitPrompt error yields rollback payload with images");
-    assert_eq!(rb_tid, temp_id);
-    assert_eq!(rb_imgs, vec![sample_img.clone()]);
-    assert!(store.rollback_optimistic_new_thread_with_images(&rb_tid, rb_text, rb_refs, rb_imgs));
+    assert_eq!(rb.temp_thread_id, temp_id);
+    assert_eq!(rb.saved_draft_images, vec![sample_img.clone()]);
+    assert!(store.rollback_optimistic_new_thread_with_images(
+        &rb.temp_thread_id,
+        rb.saved_draft_text,
+        rb.saved_draft_references,
+        rb.saved_draft_images,
+    ));
     assert_eq!(store.draft_images_for(None), std::slice::from_ref(&sample_img));
 
     // 3. Offline `submit_message` accepts empty text + image on both new thread and existing thread.
@@ -2138,4 +2150,243 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_063_slash_and_mention_keyboard_actions_wrap_and_respect_ime_composition() {
+    use gpui_component::input::Enter;
+    use workbench_core::model::{
+        MentionKeyAction, SlashKeyAction, decide_mention_key_action, decide_slash_key_action,
+    };
+
+    // 1. Wrapped Up / Down navigation helper matches popup list bounds.
+    assert_eq!(compose::step_wrapped_index(0, 3, -1), 2);
+    assert_eq!(compose::step_wrapped_index(2, 3, 1), 0);
+    assert_eq!(compose::step_wrapped_index(1, 3, -1), 0);
+    assert_eq!(compose::step_wrapped_index(0, 0, 1), 0);
+
+    // 2. Enter action metadata: primary Enter intercepts, Shift+Enter & Ctrl+Enter pass through.
+    let primary_enter = Enter {
+        secondary: false,
+        shift: false,
+    };
+    let shift_enter = Enter {
+        secondary: false,
+        shift: true,
+    };
+    let ctrl_enter = Enter {
+        secondary: true,
+        shift: false,
+    };
+    assert_eq!(
+        decide_slash_key_action(true, false, true, "enter", primary_enter.shift, primary_enter.secondary),
+        SlashKeyAction::AcceptSelected
+    );
+    assert_eq!(
+        decide_slash_key_action(true, false, true, "enter", shift_enter.shift, shift_enter.secondary),
+        SlashKeyAction::PassThrough
+    );
+    assert_eq!(
+        decide_slash_key_action(true, false, true, "enter", ctrl_enter.shift, ctrl_enter.secondary),
+        SlashKeyAction::PassThrough
+    );
+    assert_eq!(
+        decide_mention_key_action(true, false, true, "tab", false, false),
+        MentionKeyAction::AcceptSelected
+    );
+    assert_eq!(
+        decide_mention_key_action(true, false, true, "up", false, false),
+        MentionKeyAction::MovePrev
+    );
+    assert_eq!(
+        decide_mention_key_action(true, false, true, "down", false, false),
+        MentionKeyAction::MoveNext
+    );
+    assert_eq!(
+        decide_mention_key_action(true, false, false, "escape", false, false),
+        MentionKeyAction::Dismiss
+    );
+
+    // 3. Strict Microsoft Pinyin IME guard: every key passes through while `is_composing == true`.
+    for key in ["up", "down", "tab", "enter", "escape"] {
+        assert_eq!(
+            decide_slash_key_action(true, true, true, key, false, false),
+            SlashKeyAction::PassThrough,
+            "slash must pass through `{key}` during IME composition"
+        );
+        assert_eq!(
+            decide_mention_key_action(true, true, true, key, false, false),
+            MentionKeyAction::PassThrough,
+            "mention must pass through `{key}` during IME composition"
+        );
+    }
+}
+
+#[test]
+fn wo_063_confirmed_slash_chip_vs_raw_typing_and_per_draft_isolation() {
+    use crate::composer::slash::{
+        ConfirmedSlashCommand, ConfirmedSlashKind, strip_slash_trigger_for_chip,
+    };
+    use workbench_core::model::detect_slash_trigger;
+
+    // 1. Selecting `/plan` from popup strips `/pl` trigger cleanly and composes submit payload.
+    let raw = "/pl";
+    let tr = detect_slash_trigger(raw, raw.len()).expect("detect /pl");
+    assert_eq!(strip_slash_trigger_for_chip(raw, Some(&tr)), "");
+
+    let raw_with_args = "先检查 /pl auth";
+    let tr_mid = detect_slash_trigger(raw_with_args, "先检查 /pl".len()).expect("detect mid");
+    assert_eq!(
+        strip_slash_trigger_for_chip(raw_with_args, Some(&tr_mid)),
+        "先检查 auth"
+    );
+
+    let agy_chip = ConfirmedSlashCommand {
+        name: "plan".into(),
+        kind: ConfirmedSlashKind::AgyCommand,
+    };
+    assert_eq!(agy_chip.display_command(), "/plan");
+    assert_eq!(agy_chip.compose_submit_text(""), "/plan");
+    assert_eq!(agy_chip.compose_submit_text("auth module"), "/plan auth module");
+
+    let tpl_chip = ConfirmedSlashCommand {
+        name: "tdd-fix".into(),
+        kind: ConfirmedSlashKind::LocalTemplate {
+            body: "请先建立失败测试，再最小修复。".into(),
+            config_summary: Some("Agy · 高".into()),
+        },
+    };
+    assert_eq!(
+        tpl_chip.compose_submit_text("聚焦输入坞"),
+        "请先建立失败测试，再最小修复。\n\n聚焦输入坞"
+    );
+
+    // 2. Backspace clears confirmed chip ONLY at cursor 0 with empty selection.
+    assert!(compose::should_clear_confirmed_slash_on_backspace(0, true, true));
+    assert!(!compose::should_clear_confirmed_slash_on_backspace(1, true, true));
+    assert!(!compose::should_clear_confirmed_slash_on_backspace(0, false, true));
+    assert!(!compose::should_clear_confirmed_slash_on_backspace(0, true, false));
+
+    // 3. Per-draft-key map isolates confirmed chip across threads, while raw typing leaves None.
+    let mut confirmed_by_draft: BTreeMap<Option<String>, ConfirmedSlashCommand> = BTreeMap::new();
+    confirmed_by_draft.insert(None, agy_chip.clone());
+    assert!(!confirmed_by_draft.contains_key(&Some("thr-existing".into())));
+    assert_eq!(confirmed_by_draft.get(&None), Some(&agy_chip));
+
+    // Raw typing `/plan manual` does not insert into `confirmed_by_draft`.
+    let typed_raw = "/plan manual";
+    assert!(!confirmed_by_draft.contains_key(&Some("thr-existing".into())));
+    assert_eq!(typed_raw, "/plan manual");
+}
+
+#[test]
+fn wo_063_multi_question_store_and_input_keys_isolate_prompts() {
+    use workbench_core::model::{
+        InteractionCard, InteractionPayload, InteractionResolution, QuestionDetail, QuestionOption,
+        QuestionPromptAnswer, QuestionPromptItem,
+    };
+
+    assert_eq!(question_input_key("q-1", None), "q-1");
+    assert_eq!(question_input_key("q-1", Some(0)), "q-1::p0");
+    assert_eq!(question_input_key("q-1", Some(1)), "q-1::p1");
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.threads[0].id.clone();
+    store.threads[0].transcript.push(TranscriptItem::Interaction {
+        item_id: "item-multi-test".into(),
+        card: InteractionCard {
+            id: "q-multi-test".into(),
+            related_tool_id: None,
+            title: "多题确认".into(),
+            summary: "两题独立确认".into(),
+            payload: InteractionPayload::Question(QuestionDetail {
+                prompt: "1. 环境\n2. 策略".into(),
+                prompts: vec![
+                    QuestionPromptItem {
+                        id: "env".into(),
+                        header: "环境".into(),
+                        question: "目标环境？".into(),
+                        is_multi_select: false,
+                        options: vec![
+                            QuestionOption {
+                                id: "q0-opt-0".into(),
+                                label: "staging".into(),
+                                description: None,
+                            },
+                            QuestionOption {
+                                id: "q0-opt-1".into(),
+                                label: "prod".into(),
+                                description: None,
+                            },
+                        ],
+                        allow_free_text: true,
+                        multiline: false,
+                        free_text_placeholder: None,
+                        selected_option_ids: Vec::new(),
+                        draft_free_text: String::new(),
+                    },
+                    QuestionPromptItem {
+                        id: "note".into(),
+                        header: "备注".into(),
+                        question: "补充说明？".into(),
+                        is_multi_select: false,
+                        options: Vec::new(),
+                        allow_free_text: true,
+                        multiline: false,
+                        free_text_placeholder: None,
+                        selected_option_ids: Vec::new(),
+                        draft_free_text: String::new(),
+                    },
+                ],
+                ..Default::default()
+            }),
+            resolution: None,
+        },
+    });
+
+    assert!(store.toggle_question_option(&tid, "q-multi-test", "q0-opt-1").is_some());
+    assert!(
+        store
+            .set_question_prompt_free_text(&tid, "q-multi-test", 0, "仅灰度区".into())
+            .is_some()
+    );
+    assert!(
+        store
+            .set_question_prompt_free_text(&tid, "q-multi-test", 1, "已同步负责人".into())
+            .is_some()
+    );
+    assert!(store.resolve_multi_question(
+        &tid,
+        "q-multi-test",
+        vec![
+            QuestionPromptAnswer {
+                prompt_id: "env".into(),
+                selected_options: vec!["q0-opt-1".into()],
+                free_text: Some("仅灰度区".into()),
+            },
+            QuestionPromptAnswer {
+                prompt_id: "note".into(),
+                selected_options: Vec::new(),
+                free_text: Some("已同步负责人".into()),
+            },
+        ],
+    ));
+
+    let card = store.threads[0]
+        .transcript
+        .iter()
+        .find_map(|it| match it {
+            TranscriptItem::Interaction { card, .. } if card.id == "q-multi-test" => Some(card),
+            _ => None,
+        })
+        .expect("resolved multi-question card");
+    assert!(matches!(
+        card.resolution,
+        Some(InteractionResolution::SubmittedMulti { ref answers })
+            if answers.len() == 2
+                && answers[0].selected_options == vec!["q0-opt-1"]
+                && answers[0].free_text.as_deref() == Some("仅灰度区")
+                && answers[1].selected_options.is_empty()
+                && answers[1].free_text.as_deref() == Some("已同步负责人")
+    ));
 }

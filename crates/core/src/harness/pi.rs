@@ -898,6 +898,7 @@ impl PiExtensionUiRequest {
                         free_text_placeholder: None,
                         draft_selected: Vec::new(),
                         draft_free_text: String::new(),
+                        ..Default::default()
                     }),
                     resolution: None,
                 };
@@ -931,6 +932,7 @@ impl PiExtensionUiRequest {
                             .or_else(|| Some("输入回复内容…".to_string())),
                         draft_selected: Vec::new(),
                         draft_free_text: String::new(),
+                        ..Default::default()
                     }),
                     resolution: None,
                 };
@@ -961,6 +963,7 @@ impl PiExtensionUiRequest {
                         free_text_placeholder: Some("编辑多行文本内容…".to_string()),
                         draft_selected: Vec::new(),
                         draft_free_text: prefill.clone().unwrap_or_default(),
+                        ..Default::default()
                     }),
                     resolution: None,
                 };
@@ -989,7 +992,8 @@ impl PiExtensionUiRequest {
                 },
                 InteractionResolution::Cancelled
                 | InteractionResolution::Settled { .. }
-                | InteractionResolution::Submitted { .. } => {
+                | InteractionResolution::Submitted { .. }
+                | InteractionResolution::SubmittedMulti { .. } => {
                     PiExtensionUiResponse::Cancelled { id: self.id.clone() }
                 }
             },
@@ -1025,6 +1029,7 @@ impl PiExtensionUiRequest {
                 }
                 InteractionResolution::Cancelled
                 | InteractionResolution::Settled { .. }
+                | InteractionResolution::SubmittedMulti { .. }
                 | InteractionResolution::Approved { .. }
                 | InteractionResolution::Rejected { .. } => {
                     PiExtensionUiResponse::Cancelled { id: self.id.clone() }

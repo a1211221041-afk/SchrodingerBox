@@ -1374,7 +1374,32 @@ impl CoreWorker {
                             free_text,
                         }
                     }
-                    (InteractionPayload::Approval(_), RemoteInteractionAction::Question { .. }) => {
+                    (
+                        InteractionPayload::Question(_),
+                        RemoteInteractionAction::MultiQuestion { cancel: true, .. },
+                    ) => InteractionResolveAction::CancelQuestion,
+                    (
+                        InteractionPayload::Question(detail),
+                        RemoteInteractionAction::MultiQuestion {
+                            answers,
+                            cancel: false,
+                        },
+                    ) => {
+                        let mut preview = detail.clone();
+                        if preview.validate_and_apply_multi_answers(&answers).is_none() {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                "multi-question resolution requires valid answers for every question or cancel=true",
+                            );
+                        }
+                        InteractionResolveAction::MultiQuestion { answers }
+                    }
+                    (
+                        InteractionPayload::Approval(_),
+                        RemoteInteractionAction::Question { .. }
+                        | RemoteInteractionAction::MultiQuestion { .. },
+                    ) => {
                         return PeerRpcControlReply::err(
                             400,
                             "invalid_payload",

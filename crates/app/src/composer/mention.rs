@@ -8,7 +8,7 @@
 //! 3. Pinned messages (`item_seq` anchors aligned with `V3-05` targeted `thread_read(at_seq=...)`).
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_kit_assets::IconName;
@@ -27,6 +27,8 @@ pub struct MentionMenuOverlayState {
     pub open: bool,
     pub projection: MentionMenuProjection,
     pub selected_index: usize,
+    pub scroll_handle: ScrollHandle,
+    pub scroll_to_selected: bool,
 }
 
 impl gpui::Global for MentionMenuOverlayState {}
@@ -84,6 +86,45 @@ pub fn render_mention_autocomplete_popover(
     } else {
         "仅插相对路径"
     };
+
+    let mut selected_child_ix = None;
+    let mut child_ix = 0usize;
+    if !file_rows.is_empty() || proj.is_scanning_files {
+        child_ix += 1; // section_header
+        if file_rows.is_empty() && proj.is_scanning_files {
+            child_ix += 1;
+        } else {
+            for (idx, _) in &file_rows {
+                if *idx == state.selected_index {
+                    selected_child_ix = Some(child_ix);
+                }
+                child_ix += 1;
+            }
+        }
+    }
+    if !thread_rows.is_empty() {
+        child_ix += 1; // section_header
+        for (idx, _) in &thread_rows {
+            if *idx == state.selected_index {
+                selected_child_ix = Some(child_ix);
+            }
+            child_ix += 1;
+        }
+    }
+    if !pinned_rows.is_empty() {
+        child_ix += 1; // section_header
+        for (idx, _) in &pinned_rows {
+            if *idx == state.selected_index {
+                selected_child_ix = Some(child_ix);
+            }
+            child_ix += 1;
+        }
+    }
+    if state.scroll_to_selected
+        && let Some(target_ix) = selected_child_ix
+    {
+        state.scroll_handle.scroll_to_item(target_ix);
+    }
 
     div()
         .id("composer-mention-popover")
@@ -156,6 +197,7 @@ pub fn render_mention_autocomplete_popover(
                 .id("composer-mention-popover-scroll")
                 .max_h(px(320.))
                 .overflow_y_scroll()
+                .track_scroll(&state.scroll_handle)
                 .p(px(6.))
                 .flex()
                 .flex_col()
