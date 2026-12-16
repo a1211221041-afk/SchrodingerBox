@@ -1,0 +1,2116 @@
+//! agy client lifecycle, catalog/config overrides, prompt dispatch, disconnect handling, event stream processing, and background/wake observation.
+
+use super::*;
+
+impl CoreWorker {
+    pub(super) fn touch_agy_activity(&mut self, local_tid: &str) {
+        if self.agy_clients.contains_key(local_tid) {
+            self.agy_last_activity_at
+                .insert(local_tid.to_string(), Instant::now());
+        }
+        self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
+    }
+
+    pub(super) fn compute_agy_background_status(
+        &self,
+        local_tid: &str,
+        native_status_override: Option<AgyNativeStatus>,
+    ) -> AgyBackgroundStatus {
+        let detached_task_count = self
+            .agy_background_trackers
+            .get(local_tid)
+            .map_or(0, AgyBackgroundTracker::active_task_count);
+        let running_subagent_count = self
+            .agy_background_trackers
+            .get(local_tid)
+            .map_or(0, AgyBackgroundTracker::running_subagent_count);
+        let wake_observing = self
+            .agy_wake_observers
+            .get(local_tid)
+            .is_some_and(AgyWakeObserver::is_observing);
+        let native_status = native_status_override.unwrap_or_else(|| {
+            self.agy_wake_observers
+                .get(local_tid)
+                .map_or(AgyNativeStatus::Unknown, AgyWakeObserver::last_native_status)
+        });
+        let (gate_state, _) = evaluate_agy_background_gate(
+            detached_task_count,
+            running_subagent_count,
+            wake_observing,
+            native_status,
+        );
+        let keepalive_active = !gate_state.is_explicitly_zero();
+        let summary = format_agy_background_summary(
+            detached_task_count,
+            running_subagent_count,
+            wake_observing,
+            native_status,
+        );
+        AgyBackgroundStatus {
+            detached_task_count,
+            running_subagent_count,
+            wake_observing,
+            native_status: native_status.code().to_string(),
+            keepalive_active,
+            summary,
+        }
+    }
+
+    pub(super) fn emit_agy_background_status(
+        &mut self,
+        local_tid: &str,
+        native_status_override: Option<AgyNativeStatus>,
+    ) -> AgyBackgroundStatus {
+        if let Some(status) = native_status_override
+            && let Some(obs) = self.agy_wake_observers.get_mut(local_tid)
+        {
+            obs.set_last_native_status(status);
+        }
+        let status = self.compute_agy_background_status(local_tid, native_status_override);
+        if self.agy_last_emitted_bg_status.get(local_tid) != Some(&status) {
+            self.agy_last_emitted_bg_status
+                .insert(local_tid.to_string(), status.clone());
+            self.emit(CoreEvent::AgyBackgroundStatusUpdated {
+                thread_id: local_tid.to_string(),
+                status: status.clone(),
+            });
+        }
+        status
+    }
+
+    pub(super) fn shutdown_all_agy(&mut self) {
+        self.session_credentials
+            .revoke_for_harness(HarnessKind::Agy);
+        let rxs = std::mem::take(&mut self.agy_reclaim_done_rxs);
+        for (_, rx) in rxs {
+            let _ = rx.recv_timeout(Duration::from_secs(4));
+        }
+        let workers = std::mem::take(&mut self.agy_reclaim_workers);
+        for (_, handle) in workers {
+            let _ = handle.join();
+        }
+        let clients = std::mem::take(&mut self.agy_clients);
+        for (_, mut client) in clients {
+            let _ = client.shutdown(Duration::from_secs(3));
+        }
+        for queue in self.agy_lifecycles.values_mut() {
+            queue.finish_reclaim();
+            queue.mark_stopped();
+        }
+        self.agy_lifecycles.clear();
+        self.agy_last_activity_at.clear();
+        self.agy_auto_reclaim_blocked_kinds.clear();
+        self.agy_session_ids.clear();
+        self.agy_config_options.clear();
+        self.agy_available_models.clear();
+        self.agy_current_modes.clear();
+        self.active_agy_turns.clear();
+        self.agy_aborted_prompt_ids.clear();
+        self.pending_agy_interactions.clear();
+        self.agy_background_trackers.clear();
+        self.agy_wake_observers.clear();
+        self.agy_last_emitted_bg_status.clear();
+    }
+
+    pub(super) fn emit_agy_catalog(
+        &self,
+        config_options: &[AgyConfigOption],
+        available_models: &[AgyAvailableModel],
+        fallback_current_model: Option<&str>,
+    ) -> (Option<String>, Option<ThinkingLevel>) {
+        let (models, levels, current_model, current_thinking) =
+            project_agy_config_options(config_options, available_models, fallback_current_model);
+        if !models.is_empty() {
+            self.emit(CoreEvent::ModelsLoaded {
+                harness: HarnessKind::Agy,
+                models,
+            });
+        }
+        if !levels.is_empty() {
+            self.emit(CoreEvent::ThinkingLevelsLoaded {
+                harness: HarnessKind::Agy,
+                levels,
+            });
+        }
+        (current_model, current_thinking)
+    }
+
+    pub(super) fn sync_agy_thread_config_from_options(
+        &mut self,
+        local_tid: &str,
+        current_model: Option<String>,
+        current_thinking: Option<ThinkingLevel>,
+        now: i64,
+    ) {
+        let Some(meta) = self.db.get_thread_metadata(local_tid, now).ok().flatten() else {
+            return;
+        };
+        let next_model = current_model.or_else(|| meta.model_id.clone());
+        let next_thinking = current_thinking.or(meta.thinking_level);
+        if (next_model != meta.model_id || next_thinking != meta.thinking_level)
+            && self
+                .db
+                .update_thread_config(local_tid, next_model.as_deref(), next_thinking, now)
+                .unwrap_or(false)
+        {
+            self.emit(CoreEvent::ThreadConfigUpdated {
+                thread_id: local_tid.to_string(),
+                model_id: next_model,
+                thinking_level: next_thinking,
+            });
+        }
+    }
+
+    pub(super) fn ensure_agy_client_for_thread(
+        &mut self,
+        local_tid: &str,
+        workspace_id: &str,
+        submitted_at: Option<Instant>,
+        now: i64,
+    ) -> Result<AgyEnsureOutcome, HarnessError> {
+        if self
+            .agy_lifecycles
+            .get(local_tid)
+            .is_some_and(ProcessLifecycleQueue::is_reclaiming)
+        {
+            return Err(HarnessError::new(
+                "agy 空闲回收正在进行中，等待旧进程完全退出后再操作",
+            ));
+        }
+        if self.agy_clients.contains_key(local_tid)
+            && let Some(sid) = self.agy_session_ids.get(local_tid).cloned()
+        {
+            self.touch_agy_activity(local_tid);
+            return Ok(AgyEnsureOutcome {
+                session_id: sid,
+                cold_resumed: false,
+                resume_latency_ms: None,
+            });
+        }
+        let Some(ref factory) = self.agy_factory else {
+            return Err(HarnessError::new("agy ACP 适配器未启用"));
+        };
+        let saved_meta = self.db.get_thread_metadata(local_tid, now).ok().flatten();
+        let saved_native_session_id = saved_meta
+            .as_ref()
+            .and_then(|m| m.native_session_id.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let cwd_str = self
+            .db
+            .get_project_path(workspace_id)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| ".".to_string())
+            });
+
+        let session_env = self.build_session_control_env(local_tid, HarnessKind::Agy);
+        let req = AgySessionLaunchRequest {
+            local_thread_id: local_tid.to_string(),
+            cwd: Some(PathBuf::from(&cwd_str)),
+            env: session_env,
+        };
+        let mut client = match factory(&req) {
+            Ok(client) => client,
+            Err(err) => {
+                self.session_credentials
+                    .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                return Err(err);
+            }
+        };
+        if let Err(err) = client.initialize() {
+            let _ = client.shutdown(Duration::from_secs(2));
+            self.session_credentials
+                .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+            return Err(err);
+        }
+
+        let is_cold_resume = saved_native_session_id.is_some();
+        let workbench_instructions = Some(workbench_cli_system_instructions());
+        let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
+            match client.session_load_with_system_prompt(
+                saved_sid,
+                &cwd_str,
+                &[],
+                workbench_instructions,
+            ) {
+                Ok(res) => {
+                    if res.session_id.trim() != saved_sid {
+                        let got = res.session_id.clone();
+                        let _ = client.shutdown(Duration::from_secs(2));
+                        self.session_credentials
+                            .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                        return Err(HarnessError::new(format!(
+                            "agy session/load 冷续返回的 sessionId 不匹配（期望 '{saved_sid}'，实际 '{got}'）"
+                        )));
+                    }
+                    res
+                }
+                Err(err) => {
+                    let _ = client.shutdown(Duration::from_secs(2));
+                    self.session_credentials
+                        .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                    return Err(err);
+                }
+            }
+        } else {
+            match client.session_new_with_system_prompt(&cwd_str, &[], workbench_instructions) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = client.shutdown(Duration::from_secs(2));
+                    self.session_credentials
+                        .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+                    return Err(err);
+                }
+            }
+        };
+
+        let mut replayed_title: Option<String> = None;
+        let mut replayed_usage: Option<(u64, u64)> = None;
+        if is_cold_resume {
+            // Drain historical `session/update` frames replayed by ACP `session/load` before
+            // entering the live event loop so SQLite never duplicates prior transcript rows.
+            while let Ok(ev) = client.event_receiver().try_recv() {
+                if let AgyEvent::SessionUpdate { update, .. } = ev {
+                    match update {
+                        AgySessionUpdate::ConfigUpdate { config_options }
+                            if !config_options.is_empty() =>
+                        {
+                            open_res.config_options = config_options;
+                        }
+                        AgySessionUpdate::ModeUpdate { current_mode_id } => {
+                            if let Some(ref mut modes) = open_res.modes {
+                                modes.current_mode_id = Some(current_mode_id);
+                            } else {
+                                open_res.modes = Some(AgyModesState {
+                                    current_mode_id: Some(current_mode_id),
+                                    available_modes: Vec::new(),
+                                });
+                            }
+                        }
+                        AgySessionUpdate::SessionInfo { title } => {
+                            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                                replayed_title = Some(t);
+                            }
+                        }
+                        AgySessionUpdate::UsageContext { used, size } => {
+                            replayed_usage = Some((used, size));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let sid = open_res.session_id.trim().to_string();
+        if sid.is_empty() {
+            let _ = client.shutdown(Duration::from_secs(2));
+            return Err(HarnessError::new("agy ACP 返回了空的 sessionId"));
+        }
+
+        let resume_latency_ms = if is_cold_resume {
+            Some(submitted_at.map_or(0, |t| t.elapsed().as_millis() as u64))
+        } else {
+            None
+        };
+
+        let _ = self
+            .db
+            .update_thread_native_session(local_tid, Some(&sid), now);
+        let _ = self.db.append_journal_event(
+            Some(local_tid),
+            "agy.session.bound",
+            &serde_json::json!({
+                "native_session_id": sid,
+                "cold_resumed": is_cold_resume,
+                "resume_latency_ms": resume_latency_ms,
+            })
+            .to_string(),
+            now,
+        );
+        self.emit(CoreEvent::NativeSessionUpdated {
+            thread_id: local_tid.to_string(),
+            native_session_id: Some(sid.clone()),
+        });
+
+        let (current_model, current_thinking) = self.emit_agy_catalog(
+            &open_res.config_options,
+            &open_res.available_models,
+            open_res.current_model_id.as_deref(),
+        );
+        if saved_meta
+            .as_ref()
+            .is_some_and(|m| m.model_id.is_none() && m.thinking_level.is_none())
+        {
+            self.sync_agy_thread_config_from_options(
+                local_tid,
+                current_model,
+                current_thinking,
+                now,
+            );
+        }
+
+        if let Some(ref modes) = open_res.modes
+            && let Some(ref mode_id) = modes.current_mode_id
+            && !mode_id.trim().is_empty()
+        {
+            self.agy_current_modes
+                .insert(local_tid.to_string(), mode_id.clone());
+            self.emit(CoreEvent::SessionModeUpdated {
+                thread_id: local_tid.to_string(),
+                mode_id: mode_id.clone(),
+            });
+        }
+        if let Some(title) = replayed_title
+            && self
+                .db
+                .update_thread_title(local_tid, &title, now)
+                .unwrap_or(false)
+        {
+            self.emit(CoreEvent::ThreadTitleUpdated {
+                thread_id: local_tid.to_string(),
+                title,
+            });
+        }
+        if let Some((used, size)) = replayed_usage {
+            let mut metrics = self
+                .db
+                .get_thread_metadata(local_tid, now)
+                .ok()
+                .flatten()
+                .map(|m| m.turn_metrics)
+                .unwrap_or_else(TurnMetrics::empty);
+            metrics.context_used_tokens = Some(used);
+            if size > 0 {
+                metrics.context_window_tokens = Some(size);
+            }
+            let _ = self.db.update_thread_turn_metrics(local_tid, &metrics, now);
+            self.emit(CoreEvent::TurnMetricsUpdated {
+                thread_id: local_tid.to_string(),
+                turn_metrics: metrics,
+            });
+        }
+
+        self.agy_config_options
+            .insert(local_tid.to_string(), open_res.config_options);
+        self.agy_available_models
+            .insert(local_tid.to_string(), open_res.available_models);
+        self.agy_session_ids
+            .insert(local_tid.to_string(), sid.clone());
+        self.agy_clients.insert(local_tid.to_string(), client);
+        self.agy_lifecycles
+            .entry(local_tid.to_string())
+            .or_default()
+            .mark_active();
+        self.touch_agy_activity(local_tid);
+
+        self.agy_background_trackers
+            .entry(local_tid.to_string())
+            .or_default();
+        let mut observer = AgyWakeObserver::new();
+        let initial_native_status = self.agy_native_reader.read_conversation_status(&sid);
+        if is_cold_resume {
+            observer.seed_baseline(self.agy_native_reader.as_ref(), &sid);
+        } else {
+            observer.set_last_native_status(initial_native_status);
+        }
+        self.agy_wake_observers
+            .insert(local_tid.to_string(), observer);
+        self.emit_agy_background_status(local_tid, Some(initial_native_status));
+
+        if let Some(latency_ms) = resume_latency_ms {
+            self.last_agy_resume_latency_ms = Some(latency_ms);
+            self.last_agy_resumed_session_id = Some(sid.clone());
+            self.emit_agy_reclaim_report(
+                Some(local_tid),
+                ReclaimPhase::Idle,
+                Vec::new(),
+                format!("已通过 session/load 冷续 agy 原会话 {sid}（耗时 {latency_ms} ms）"),
+                false,
+            );
+        }
+
+        self.sample_and_emit_memory();
+        Ok(AgyEnsureOutcome {
+            session_id: sid,
+            cold_resumed: is_cold_resume,
+            resume_latency_ms,
+        })
+    }
+
+    pub(super) fn apply_agy_config_overrides(
+        &mut self,
+        local_tid: &str,
+        sid: &str,
+        desired_model: Option<&str>,
+        desired_thinking: Option<ThinkingLevel>,
+    ) -> Result<(), HarnessError> {
+        if let Some(mid) = desired_model {
+            let current_opts = self
+                .agy_config_options
+                .get(local_tid)
+                .cloned()
+                .unwrap_or_default();
+            if let Some((cfg_id, target_val)) = resolve_agy_model_config_target(&current_opts, mid)
+            {
+                let already_selected = current_opts
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .is_some_and(|o| o.current_value == target_val);
+                if !already_selected
+                    && let Some(client) = self.agy_clients.get(local_tid)
+                {
+                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                    if !updated.is_empty() {
+                        let avail = self
+                            .agy_available_models
+                            .get(local_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.agy_config_options
+                            .insert(local_tid.to_string(), updated.clone());
+                        let _ = self.emit_agy_catalog(&updated, &avail, Some(&target_val));
+                    }
+                }
+            }
+        }
+        if let Some(level) = desired_thinking {
+            let current_opts = self
+                .agy_config_options
+                .get(local_tid)
+                .cloned()
+                .unwrap_or_default();
+            if let Some((cfg_id, target_val)) =
+                resolve_agy_thought_level_target(&current_opts, level)
+            {
+                let already_selected = current_opts
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
+                if !already_selected
+                    && let Some(client) = self.agy_clients.get(local_tid)
+                {
+                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                    if !updated.is_empty() {
+                        let avail = self
+                            .agy_available_models
+                            .get(local_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.agy_config_options
+                            .insert(local_tid.to_string(), updated.clone());
+                        let _ = self.emit_agy_catalog(&updated, &avail, None);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn dispatch_agy_prompt(
+        &mut self,
+        thread: &ThreadSummary,
+        content: &str,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        submitted_at: Instant,
+    ) {
+        if self.agy_factory.is_none() {
+            return;
+        }
+        let now = unix_epoch_ms();
+        self.touch_agy_activity(&thread.id);
+        if let Some(observer) = self.agy_wake_observers.get_mut(&thread.id) {
+            observer.cancel_expected_wake();
+        }
+
+        // Mid-turn concurrent steering (`M3-01`): ACP supports issuing another `session/prompt`
+        // while an earlier prompt is still active on the same session.
+        if self.active_agy_turns.contains_key(&thread.id)
+            && let (Some(client), Some(sid)) = (
+                self.agy_clients.get(&thread.id),
+                self.agy_session_ids.get(&thread.id).cloned(),
+            )
+        {
+            match client.session_prompt_async(&sid, content) {
+                Ok(req_id) => {
+                    if let Some(turn) = self.active_agy_turns.get_mut(&thread.id) {
+                        turn.in_flight_prompt_ids.insert(req_id);
+                    }
+                    let _ = self.db.append_journal_event(
+                        Some(&thread.id),
+                        "agy.turn.steered",
+                        &serde_json::json!({
+                            "session_id": sid,
+                            "request_id": req_id,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    self.update_agy_running_action_summary(
+                        &thread.id,
+                        "已向 agy 运行中回合注入并发引导…".to_string(),
+                        now,
+                    );
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: "AgySteer".into(),
+                        message: err.message,
+                    });
+                }
+            }
+            return;
+        }
+
+        let setup_res: Result<(String, i64), (HarnessError, bool)> = (|| {
+            let ensure = self
+                .ensure_agy_client_for_thread(
+                    &thread.id,
+                    &thread.workspace_id,
+                    Some(submitted_at),
+                    now,
+                )
+                .map_err(|err| (err, false))?;
+            let sid = ensure.session_id;
+            let _ = (ensure.cold_resumed, ensure.resume_latency_ms);
+            let refreshed_meta = self
+                .db
+                .get_thread_metadata(&thread.id, now)
+                .ok()
+                .flatten();
+            let effective_model = model_id
+                .clone()
+                .or_else(|| refreshed_meta.as_ref().and_then(|m| m.model_id.clone()))
+                .or_else(|| thread.model_id.clone());
+            let effective_thinking = thinking_level
+                .or_else(|| refreshed_meta.as_ref().and_then(|m| m.thinking_level))
+                .or(thread.thinking_level);
+
+            self.apply_agy_config_overrides(
+                &thread.id,
+                &sid,
+                effective_model.as_deref(),
+                effective_thinking,
+            )
+            .map_err(|err| (err, false))?;
+
+            let client = self
+                .agy_clients
+                .get(&thread.id)
+                .ok_or_else(|| (HarnessError::new("agy ACP 会话进程未就绪"), false))?;
+            if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
+                wake.dispatch_attempted = true;
+            }
+            let req_id = client
+                .session_prompt_async(&sid, content)
+                .map_err(|err| (err, true))?;
+            Ok((sid, req_id))
+        })();
+
+        match setup_res {
+            Ok((sid, req_id)) => {
+                let mut in_flight_prompt_ids = HashSet::new();
+                in_flight_prompt_ids.insert(req_id);
+                let metrics = TurnMetrics {
+                    elapsed_secs: Some(0),
+                    context_used_tokens: thread.turn_metrics.context_used_tokens,
+                    context_window_tokens: thread.turn_metrics.context_window_tokens,
+                };
+                let initial_summary = "agy 正在思考与执行…".to_string();
+                self.active_agy_turns.insert(
+                    thread.id.clone(),
+                    ActiveAgyTurn {
+                        in_flight_prompt_ids,
+                        started_at: Instant::now(),
+                        last_elapsed_secs: 0,
+                        last_action_summary: initial_summary.clone(),
+                        turn_metrics: metrics.clone(),
+                        active_text_item_id: None,
+                        in_flight_text: String::new(),
+                        active_thought_item_id: None,
+                        in_flight_thought: String::new(),
+                        tools_by_wire_id: HashMap::new(),
+                        confirmed_file_changes: Vec::new(),
+                    },
+                );
+                let running = ThreadRunState::Running {
+                    action_summary: initial_summary,
+                };
+                let _ = self
+                    .db
+                    .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
+                let acceptance = NativeAcceptanceEvidence::Agy {
+                    session_id: sid,
+                    prompt_rpc_id: req_id,
+                };
+                self.complete_in_flight_watch_wake_delivered(&thread.id, &acceptance, now);
+                self.record_delegation_accepted_for_child(&thread.id, acceptance, now);
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread.id.clone(),
+                    state: running,
+                    turn_metrics: metrics,
+                });
+            }
+            Err((err, attempted)) => {
+                let idle = ThreadRunState::Idle;
+                let _ = self.db.update_thread_state_and_metrics(
+                    &thread.id,
+                    &idle,
+                    &thread.turn_metrics,
+                    now,
+                );
+                if attempted && is_unknown_acceptance_transport_error(&err) {
+                    self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
+                } else {
+                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now);
+                }
+                self.record_delegation_terminal_for_child(
+                    &thread.id,
+                    DelegationPhase::Failed,
+                    Some(&err.message),
+                    now,
+                );
+                self.on_target_thread_terminal(
+                    &thread.id,
+                    WatchTerminalOutcome::Failed,
+                    Some(&err.message),
+                    now,
+                );
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread.id.clone(),
+                    state: idle,
+                    turn_metrics: thread.turn_metrics.clone(),
+                });
+                self.persist_and_emit_notice(
+                    &thread.id,
+                    "agy-err",
+                    format!("agy 启动/派发失败：{}", err.message),
+                    now,
+                );
+                self.emit(CoreEvent::Error {
+                    operation: "AgySubmitPrompt".into(),
+                    message: err.message,
+                });
+            }
+        }
+    }
+
+    pub(super) fn update_agy_running_action_summary(&mut self, local_tid: &str, summary: String, now: i64) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .pending_agy_interactions
+            .values()
+            .any(|p| p.local_thread_id == local_tid)
+        {
+            return;
+        }
+        let metrics = if let Some(turn) = self.active_agy_turns.get_mut(local_tid) {
+            if turn.last_action_summary == trimmed {
+                return;
+            }
+            turn.last_action_summary = trimmed.to_string();
+            turn.turn_metrics.clone()
+        } else {
+            self.db
+                .get_thread_metadata(local_tid, now)
+                .ok()
+                .flatten()
+                .map(|m| m.turn_metrics)
+                .unwrap_or_else(TurnMetrics::empty)
+        };
+        let state = ThreadRunState::Running {
+            action_summary: trimmed.to_string(),
+        };
+        let _ = self
+            .db
+            .update_thread_state_and_metrics(local_tid, &state, &metrics, now);
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: local_tid.to_string(),
+            state,
+            turn_metrics: metrics,
+        });
+    }
+
+    pub(super) fn flush_agy_thought_block(&mut self, local_tid: &str, now: i64) {
+        let pending = self.active_agy_turns.get_mut(local_tid).and_then(|turn| {
+            let item_id = turn.active_thought_item_id.take()?;
+            let text = std::mem::take(&mut turn.in_flight_thought);
+            (!text.trim().is_empty()).then_some((item_id, text))
+        });
+        if let Some((item_id, text)) = pending {
+            let rec = ToolCallRecord {
+                id: item_id,
+                category: ToolCategory::Agent,
+                tool_name: "reasoning".to_string(),
+                summary: "agy 思考过程".to_string(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(text.lines().count()),
+                duration_ms: None,
+                payload: ToolPayload::Text { detail: text },
+                expanded: false,
+            };
+            let item = TranscriptItem::tool_call(rec);
+            if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now)
+            {
+                if let Some(meta) = blob_meta {
+                    self.emit(CoreEvent::PayloadBlobStored { meta });
+                }
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_string(),
+                    item: seq_item,
+                });
+            }
+        }
+    }
+
+    pub(super) fn flush_agy_text_block(&mut self, local_tid: &str, now: i64) {
+        let pending = self.active_agy_turns.get_mut(local_tid).and_then(|turn| {
+            let item_id = turn.active_text_item_id.take()?;
+            let text = std::mem::take(&mut turn.in_flight_text);
+            (!text.is_empty()).then_some((item_id, text))
+        });
+        if let Some((item_id, text)) = pending {
+            let item = TranscriptItem::assistant(item_id, text, "刚刚", false);
+            if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+                self.emit(CoreEvent::TranscriptItemUpserted {
+                    thread_id: local_tid.to_string(),
+                    item: seq_item,
+                });
+            }
+        }
+    }
+
+    pub(super) fn is_stale_agy_stream_event(&self, local_tid: &str) -> bool {
+        !self.active_agy_turns.contains_key(local_tid)
+            && self
+                .agy_aborted_prompt_ids
+                .get(local_tid)
+                .is_some_and(|ids| !ids.is_empty())
+    }
+
+    pub(super) fn handle_agy_disconnect(
+        &mut self,
+        local_tid: String,
+        reason: String,
+        recent_stderr: Vec<String>,
+        now: i64,
+    ) {
+        self.session_credentials
+            .revoke_for_thread(&local_tid, Some(HarnessKind::Agy));
+        if let Some(mut client) = self.agy_clients.remove(&local_tid) {
+            client.clear_pending_server_requests();
+            let _ = client.shutdown(Duration::from_secs(2));
+        }
+        self.agy_session_ids.remove(&local_tid);
+        self.agy_config_options.remove(&local_tid);
+        self.agy_available_models.remove(&local_tid);
+        self.agy_current_modes.remove(&local_tid);
+        self.agy_aborted_prompt_ids.remove(&local_tid);
+        self.agy_last_activity_at.remove(&local_tid);
+        self.agy_auto_reclaim_blocked_kinds.remove(&local_tid);
+        self.agy_background_trackers.remove(&local_tid);
+        self.agy_wake_observers.remove(&local_tid);
+        if let Some(lifecycle) = self.agy_lifecycles.get_mut(&local_tid) {
+            lifecycle.mark_stopped();
+        }
+        self.flush_agy_thought_block(&local_tid, now);
+        self.flush_agy_text_block(&local_tid, now);
+        let turn_opt = self.active_agy_turns.remove(&local_tid);
+        let had_active_agy_turn = turn_opt.is_some();
+        if let Some(in_flight) = self.in_flight_watch_wakes.remove(&local_tid) {
+            if in_flight.dispatch_attempted {
+                let _ = mark_watches_undeliverable(
+                    &mut self.db,
+                    &in_flight.watch_ids,
+                    &format!("agy 唤醒派发途中连接断开，受理未知：{reason}"),
+                    now,
+                );
+            } else {
+                let _ = revert_delivering_watches_to_pending(
+                    &mut self.db,
+                    &in_flight.watch_ids,
+                    Some(&reason),
+                    now,
+                );
+            }
+        }
+        self.pending_agy_interactions
+            .retain(|_, p| p.local_thread_id != local_tid);
+
+        let settled_ids =
+            self.settle_thread_pending_interactions(&local_tid, "已随 agy 进程断开结清", now);
+        self.settle_running_tools_for_thread(&local_tid, now);
+
+        let metrics = turn_opt
+            .map(|t| t.turn_metrics)
+            .or_else(|| {
+                self.db
+                    .get_thread_metadata(&local_tid, now)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.turn_metrics)
+            })
+            .unwrap_or_else(TurnMetrics::empty);
+        let _ = self.db.update_thread_state_and_metrics(
+            &local_tid,
+            &ThreadRunState::Idle,
+            &metrics,
+            now,
+        );
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: local_tid.clone(),
+            state: ThreadRunState::Idle,
+            turn_metrics: metrics,
+        });
+
+        let suffix = if recent_stderr.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", recent_stderr.join(" ; "))
+        };
+        let settled_note = if settled_ids.is_empty() {
+            String::new()
+        } else {
+            format!("，已自动结清 {} 项挂起交互", settled_ids.len())
+        };
+        let _ = self.db.append_journal_event(
+            Some(&local_tid),
+            "agy.transport.closed",
+            &serde_json::json!({
+                "reason": reason,
+                "settled_interactions": settled_ids.len(),
+            })
+            .to_string(),
+            now,
+        );
+        self.persist_and_emit_notice(
+            &local_tid,
+            "agy-disconnected",
+            format!("agy ACP 进程已退出：{reason}{suffix}{settled_note}"),
+            now,
+        );
+        self.emit_agy_background_status(&local_tid, Some(AgyNativeStatus::Idle));
+        if had_active_agy_turn {
+            self.record_delegation_terminal_for_child(
+                &local_tid,
+                DelegationPhase::Failed,
+                Some(&reason),
+                now,
+            );
+            self.on_target_thread_terminal(
+                &local_tid,
+                WatchTerminalOutcome::Failed,
+                Some(&reason),
+                now,
+            );
+        }
+        self.sample_and_emit_memory();
+        self.emit_agy_reclaim_report(
+            Some(&local_tid),
+            ReclaimPhase::Idle,
+            Vec::new(),
+            "agy ACP 进程已退出".to_string(),
+            false,
+        );
+    }
+
+    pub(super) fn settle_agy_detached_task_card(
+        &mut self,
+        local_tid: &str,
+        tracked: &TrackedBackgroundTask,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        final_output: String,
+        now: i64,
+    ) {
+        let duration_ms = Some(tracked.started_at.elapsed().as_millis() as u64);
+        let line_count = (!final_output.is_empty()).then(|| final_output.lines().count());
+        let record = if tracked.is_command {
+            ToolCallRecord {
+                id: tracked.tool_item_id.clone(),
+                category: ToolCategory::Exec,
+                tool_name: tracked.tool_name.clone(),
+                summary: tracked.summary.clone(),
+                status,
+                line_count,
+                duration_ms,
+                payload: ToolPayload::Command {
+                    command: tracked
+                        .command
+                        .clone()
+                        .unwrap_or_else(|| tracked.summary.clone()),
+                    output: final_output,
+                    exit_code,
+                    cwd: tracked.cwd.clone(),
+                },
+                expanded: false,
+            }
+        } else {
+            ToolCallRecord {
+                id: tracked.tool_item_id.clone(),
+                category: ToolCategory::Agent,
+                tool_name: tracked.tool_name.clone(),
+                summary: tracked.summary.clone(),
+                status,
+                line_count,
+                duration_ms,
+                payload: ToolPayload::Text {
+                    detail: final_output,
+                },
+                expanded: false,
+            }
+        };
+        let item = TranscriptItem::tool_call(record);
+        if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+            if let Some(meta) = blob_meta {
+                self.emit(CoreEvent::PayloadBlobStored { meta });
+            }
+            self.emit(CoreEvent::TranscriptItemUpserted {
+                thread_id: local_tid.to_string(),
+                item: seq_item,
+            });
+        }
+    }
+
+    pub(super) fn settle_agy_subagent_card(
+        &mut self,
+        local_tid: &str,
+        sub: &TrackedSubagent,
+        succeeded: bool,
+        detail: String,
+        now: i64,
+    ) {
+        let duration_ms = Some(sub.started_at.elapsed().as_millis() as u64);
+        let record = ToolCallRecord {
+            id: sub.tool_item_id.clone(),
+            category: ToolCategory::Agent,
+            tool_name: "invoke_subagent".to_string(),
+            summary: sub.description.clone(),
+            status: if succeeded {
+                ToolStatus::Succeeded
+            } else {
+                ToolStatus::Failed
+            },
+            line_count: (!detail.is_empty()).then(|| detail.lines().count()),
+            duration_ms,
+            payload: ToolPayload::Text { detail },
+            expanded: false,
+        };
+        let item = TranscriptItem::tool_call(record);
+        if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+            if let Some(meta) = blob_meta {
+                self.emit(CoreEvent::PayloadBlobStored { meta });
+            }
+            self.emit(CoreEvent::TranscriptItemUpserted {
+                thread_id: local_tid.to_string(),
+                item: seq_item,
+            });
+        }
+    }
+
+    pub(super) fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
+        let now = unix_epoch_ms();
+        match event {
+            AgyEvent::SessionUpdate { update, .. } => match update {
+                AgySessionUpdate::UserText { .. } => {}
+                AgySessionUpdate::AgentThought { text } => {
+                    if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    self.touch_agy_activity(&local_tid);
+                    // Idle ACP output after foreground turn ended -> arm wake observer to sync
+                    // committed autonomous wake turn from native storage without duplicating chunks.
+                    if !self.active_agy_turns.contains_key(&local_tid) {
+                        if !text.trim().is_empty() {
+                            self.agy_wake_observers
+                                .entry(local_tid.clone())
+                                .or_default()
+                                .observe_activity(self.agy_wake_expect_timeout, Instant::now());
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                        return;
+                    }
+                    let fallback_id = if self
+                        .active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.active_thought_item_id.as_ref())
+                        .is_none()
+                    {
+                        Some(self.next_notice_id("agy-thought"))
+                    } else {
+                        None
+                    };
+                    let (item_id, latest_summary) =
+                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            let id = match turn.active_thought_item_id {
+                                Some(ref id) => id.clone(),
+                                None => {
+                                    let new_id = fallback_id.expect("allocated thought id");
+                                    turn.active_thought_item_id = Some(new_id.clone());
+                                    new_id
+                                }
+                            };
+                            turn.in_flight_thought.push_str(&text);
+                            let summary = turn
+                                .in_flight_thought
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| format!("思考：{}", l.trim()));
+                            (id, summary)
+                        } else {
+                            let id = fallback_id.unwrap_or_else(|| self.next_notice_id("agy-thought"));
+                            let summary = (!text.trim().is_empty())
+                                .then(|| format!("思考：{}", text.trim()));
+                            (id, summary)
+                        };
+                    if let Some(summary) = latest_summary {
+                        self.update_agy_running_action_summary(&local_tid, summary, now);
+                    }
+                    self.emit(CoreEvent::ReasoningDelta {
+                        thread_id: local_tid,
+                        item_id,
+                        delta: text,
+                        is_summary: false,
+                    });
+                }
+                AgySessionUpdate::AgentText { text } => {
+                    if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    self.touch_agy_activity(&local_tid);
+                    if !self.active_agy_turns.contains_key(&local_tid) {
+                        if !text.trim().is_empty() {
+                            self.agy_wake_observers
+                                .entry(local_tid.clone())
+                                .or_default()
+                                .observe_activity(self.agy_wake_expect_timeout, Instant::now());
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                        return;
+                    }
+                    self.flush_agy_thought_block(&local_tid, now);
+                    let fallback_id = if self
+                        .active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.active_text_item_id.as_ref())
+                        .is_none()
+                    {
+                        Some(self.next_notice_id("agy-msg"))
+                    } else {
+                        None
+                    };
+                    let item_id = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                        let id = match turn.active_text_item_id {
+                            Some(ref id) => id.clone(),
+                            None => {
+                                let new_id = fallback_id.expect("allocated msg id");
+                                turn.active_text_item_id = Some(new_id.clone());
+                                new_id
+                            }
+                        };
+                        turn.in_flight_text.push_str(&text);
+                        id
+                    } else {
+                        fallback_id.unwrap_or_else(|| self.next_notice_id("agy-msg"))
+                    };
+                    self.emit(CoreEvent::StreamTextDelta {
+                        thread_id: local_tid,
+                        item_id,
+                        delta: text,
+                    });
+                }
+                AgySessionUpdate::ToolCall(incoming) | AgySessionUpdate::ToolUpdate(incoming) => {
+                    if self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    self.touch_agy_activity(&local_tid);
+                    if !self.active_agy_turns.contains_key(&local_tid) {
+                        self.agy_wake_observers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .observe_activity(self.agy_wake_expect_timeout, Instant::now());
+                    }
+                    self.flush_agy_thought_block(&local_tid, now);
+                    self.flush_agy_text_block(&local_tid, now);
+
+                    let wire_id = incoming.tool_call_id.clone();
+                    let fallback_cwd = self
+                        .db
+                        .get_thread_metadata(&local_tid, now)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten());
+
+                    let needs_tool_id = self
+                        .active_agy_turns
+                        .get(&local_tid)
+                        .is_none_or(|t| !t.tools_by_wire_id.contains_key(&wire_id));
+                    let allocated_tool_id =
+                        needs_tool_id.then(|| self.next_notice_id("agy-tool"));
+                    let (item_id, merged_update, duration_ms) =
+                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            if let Some(existing) = turn.tools_by_wire_id.get_mut(&wire_id) {
+                                existing.update.merge_from(incoming);
+                                let dur = (!existing.update.tool_status().is_running())
+                                    .then(|| existing.started_at.elapsed().as_millis() as u64);
+                                (existing.item_id.clone(), existing.update.clone(), dur)
+                            } else {
+                                let new_item_id = allocated_tool_id.expect("allocated tool id");
+                                let dur = (!incoming.tool_status().is_running()).then_some(0);
+                                let state = ActiveAgyToolState {
+                                    item_id: new_item_id.clone(),
+                                    update: incoming.clone(),
+                                    started_at: Instant::now(),
+                                };
+                                turn.tools_by_wire_id.insert(wire_id, state);
+                                (new_item_id, incoming, dur)
+                            }
+                        } else {
+                            let new_item_id = allocated_tool_id
+                                .unwrap_or_else(|| self.next_notice_id("agy-tool"));
+                            let dur = (!incoming.tool_status().is_running()).then_some(0);
+                            (new_item_id, incoming, dur)
+                        };
+
+                    let (mut record, confirmed_changes) = build_agy_tool_call_record(
+                        &item_id,
+                        &merged_update,
+                        fallback_cwd.as_deref(),
+                        duration_ms,
+                    );
+
+                    // M3-03: Detect finite detached background tasks, `manage_task(kill)`,
+                    // `invoke_subagent`, and `manage_subagents(kill)` on completed tools.
+                    let output_text = extract_tool_output_text(
+                        merged_update.raw_output.as_ref(),
+                        &merged_update.content,
+                    );
+                    let native_sid = self.agy_session_ids.get(&local_tid).cloned();
+                    let tool_succeeded = merged_update.tool_status().is_succeeded();
+                    let tool_failed = merged_update.tool_status() == ToolStatus::Failed;
+
+                    if tool_succeeded
+                        && let Some(detected) = detect_agy_background_task(
+                            merged_update.display_name(),
+                            merged_update.kind.as_deref(),
+                            merged_update.args.as_ref(),
+                            &output_text,
+                            native_sid.as_deref(),
+                        )
+                    {
+                        // Foreground tool returned task ID -> detached background task is still running!
+                        record.status = ToolStatus::Running;
+                        record.duration_ms = None;
+                        let (is_command, command, cwd) = match &mut record.payload {
+                            ToolPayload::Command {
+                                command,
+                                exit_code,
+                                cwd,
+                                ..
+                            } => {
+                                *exit_code = None;
+                                (true, Some(command.clone()), cwd.clone())
+                            }
+                            _ => (false, None, fallback_cwd.clone()),
+                        };
+                        let tracked = TrackedBackgroundTask {
+                            task_id: detected.task_id.clone(),
+                            task_number: detected.task_number.clone(),
+                            tool_item_id: record.id.clone(),
+                            tool_name: record.tool_name.clone(),
+                            summary: record.summary.clone(),
+                            command,
+                            cwd,
+                            is_command,
+                            log_offset: 0,
+                            accumulated_output: output_text.clone(),
+                            started_at: Instant::now(),
+                        };
+                        if self
+                            .agy_background_trackers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .track_task(tracked)
+                        {
+                            let _ = self.db.append_journal_event(
+                                Some(&local_tid),
+                                "agy.background_task.tracked",
+                                &serde_json::json!({
+                                    "task_id": detected.task_id,
+                                    "task_number": detected.task_number,
+                                    "tool_item_id": record.id,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                    } else if tool_succeeded
+                        && let Some(killed_task_id) = extract_killed_background_task_id(
+                            merged_update.display_name(),
+                            merged_update.args.as_ref(),
+                        )
+                    {
+                        let removed = self
+                            .agy_background_trackers
+                            .get_mut(&local_tid)
+                            .and_then(|tracker| tracker.kill_task(&killed_task_id));
+                        if let Some(tracked) = removed {
+                            let mut out = tracked.accumulated_output.clone();
+                            if !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str("[已通过 manage_task(kill) 终止后台任务]");
+                            self.settle_agy_detached_task_card(
+                                &local_tid,
+                                &tracked,
+                                ToolStatus::Failed,
+                                Some(1),
+                                out,
+                                now,
+                            );
+                            let _ = self.db.append_journal_event(
+                                Some(&local_tid),
+                                "agy.background_task.killed",
+                                &serde_json::json!({ "task_id": killed_task_id }).to_string(),
+                                now,
+                            );
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                    } else if !tool_failed
+                        && let Some(sub) = detect_agy_subagent_spawn(
+                            merged_update.display_name(),
+                            merged_update.title.as_deref(),
+                            merged_update.args.as_ref(),
+                            merged_update.raw_output.as_ref(),
+                            &output_text,
+                        )
+                    {
+                        record.status = ToolStatus::Running;
+                        record.duration_ms = None;
+                        let tracked_sub = TrackedSubagent {
+                            subagent_id: sub.subagent_id.clone(),
+                            tool_item_id: record.id.clone(),
+                            description: sub.description.clone(),
+                            role: sub.role.clone(),
+                            started_at: Instant::now(),
+                        };
+                        if self
+                            .agy_background_trackers
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .track_subagent(tracked_sub)
+                        {
+                            let _ = self.db.append_journal_event(
+                                Some(&local_tid),
+                                "agy.subagent.tracked",
+                                &serde_json::json!({
+                                    "subagent_id": sub.subagent_id,
+                                    "description": sub.description,
+                                    "tool_item_id": record.id,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
+                    } else if tool_succeeded
+                        && let Some(killed_subs) = extract_killed_subagents(
+                            merged_update.display_name(),
+                            merged_update.args.as_ref(),
+                        )
+                    {
+                        let removed = self
+                            .agy_background_trackers
+                            .get_mut(&local_tid)
+                            .map(|tracker| tracker.kill_subagents(&killed_subs))
+                            .unwrap_or_default();
+                        for sub in removed {
+                            self.settle_agy_subagent_card(
+                                &local_tid,
+                                &sub,
+                                false,
+                                format!("子代理 {} 已通过 manage_subagents 终止", sub.subagent_id),
+                                now,
+                            );
+                        }
+                        self.emit_agy_background_status(&local_tid, None);
+                    }
+
+                    if record.status.is_running() {
+                        self.update_agy_running_action_summary(
+                            &local_tid,
+                            merged_update.running_action_summary(),
+                            now,
+                        );
+                    }
+                    let t_item = TranscriptItem::tool_call(record);
+                    if let Ok((seq_item, blob_meta)) =
+                        self.db.upsert_transcript_item(&local_tid, &t_item, now)
+                    {
+                        if let Some(meta) = blob_meta {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item: seq_item,
+                        });
+                    }
+                    if !confirmed_changes.is_empty() {
+                        let (merged, changed) = if let Some(turn) =
+                            self.active_agy_turns.get_mut(&local_tid)
+                        {
+                            let next = merge_confirmed_diff_files(
+                                &turn.confirmed_file_changes,
+                                &confirmed_changes,
+                            );
+                            let diff_changed = turn.confirmed_file_changes != next;
+                            turn.confirmed_file_changes = next.clone();
+                            (next, diff_changed)
+                        } else {
+                            let existing = self
+                                .db
+                                .load_thread_turn_changes(&local_tid)
+                                .unwrap_or_default();
+                            let next = merge_confirmed_diff_files(&existing, &confirmed_changes);
+                            let diff_changed = existing != next;
+                            (next, diff_changed)
+                        };
+                        if changed && !merged.is_empty() {
+                            let _ = self.db.update_thread_turn_changes(
+                                &local_tid,
+                                &merged,
+                                Some(true),
+                                now,
+                            );
+                            self.emit(CoreEvent::TurnChangesUpdated {
+                                thread_id: local_tid,
+                                changes: merged,
+                            });
+                        }
+                    }
+                }
+                AgySessionUpdate::UsageContext { used, size } => {
+                    let metrics = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                        turn.turn_metrics.context_used_tokens = Some(used);
+                        if size > 0 {
+                            turn.turn_metrics.context_window_tokens = Some(size);
+                        }
+                        turn.turn_metrics.clone()
+                    } else {
+                        let mut existing = self
+                            .db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.turn_metrics)
+                            .unwrap_or_else(TurnMetrics::empty);
+                        existing.context_used_tokens = Some(used);
+                        if size > 0 {
+                            existing.context_window_tokens = Some(size);
+                        }
+                        existing
+                    };
+                    let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
+                    self.emit(CoreEvent::TurnMetricsUpdated {
+                        thread_id: local_tid,
+                        turn_metrics: metrics,
+                    });
+                }
+                AgySessionUpdate::ConfigUpdate { config_options } => {
+                    if !config_options.is_empty() {
+                        let avail = self
+                            .agy_available_models
+                            .get(&local_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.agy_config_options
+                            .insert(local_tid.clone(), config_options.clone());
+                        let (current_model, current_thinking) =
+                            self.emit_agy_catalog(&config_options, &avail, None);
+                        self.sync_agy_thread_config_from_options(
+                            &local_tid,
+                            current_model,
+                            current_thinking,
+                            now,
+                        );
+                    }
+                }
+                AgySessionUpdate::ModeUpdate { current_mode_id } => {
+                    if !current_mode_id.trim().is_empty() {
+                        self.agy_current_modes
+                            .insert(local_tid.clone(), current_mode_id.clone());
+                        let _ = self.db.append_journal_event(
+                            Some(&local_tid),
+                            "agy.mode.updated",
+                            &serde_json::json!({ "mode_id": current_mode_id }).to_string(),
+                            now,
+                        );
+                        self.emit(CoreEvent::SessionModeUpdated {
+                            thread_id: local_tid,
+                            mode_id: current_mode_id,
+                        });
+                    }
+                }
+                AgySessionUpdate::SessionInfo { title } => {
+                    if let Some(title) = title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                        && self
+                            .db
+                            .update_thread_title(&local_tid, &title, now)
+                            .unwrap_or(false)
+                    {
+                        let _ = self.db.append_journal_event(
+                            Some(&local_tid),
+                            "agy.session.info",
+                            &serde_json::json!({ "title": title }).to_string(),
+                            now,
+                        );
+                        self.emit(CoreEvent::ThreadTitleUpdated {
+                            thread_id: local_tid,
+                            title,
+                        });
+                    }
+                }
+            },
+            AgyEvent::PermissionRequested(req) => {
+                if self.is_stale_agy_stream_event(&local_tid) {
+                    if let Some(client) = self.agy_clients.get(&local_tid) {
+                        let _ = client.reply_server_request(
+                            &req.request_key,
+                            AgyPermissionRequest::cancel_response(),
+                        );
+                    }
+                    return;
+                }
+                self.flush_agy_thought_block(&local_tid, now);
+                self.flush_agy_text_block(&local_tid, now);
+                let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
+                    self.active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.tools_by_wire_id.get(wid))
+                        .map(|st| st.item_id.clone())
+                });
+                let interaction_id = self.next_notice_id("agy-ui");
+                let (card, pending_ref) =
+                    req.to_interaction_card(interaction_id.clone(), related_tool_id);
+                let transcript_item =
+                    TranscriptItem::interaction(format!("item-{interaction_id}"), card);
+                match self.db.record_pending_interaction(
+                    &local_tid,
+                    &transcript_item,
+                    pending_ref,
+                    now,
+                ) {
+                    Ok(Some((updated_thread, seq_item))) => {
+                        self.pending_agy_interactions.insert(
+                            interaction_id,
+                            PendingAgyInteraction {
+                                local_thread_id: local_tid,
+                                request_key: req.request_key.clone(),
+                                kind: PendingAgyInteractionKind::Permission(req),
+                            },
+                        );
+                        self.emit(CoreEvent::InteractionRequested {
+                            updated_thread,
+                            item: seq_item,
+                        });
+                    }
+                    Ok(None) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyPermissionRequest::cancel_response(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyPermissionRequest::cancel_response(),
+                            );
+                        }
+                        self.emit(CoreEvent::Error {
+                            operation: "AgyPermissionRequested".into(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            AgyEvent::ElicitationRequested(req) => {
+                if self.is_stale_agy_stream_event(&local_tid) {
+                    if let Some(client) = self.agy_clients.get(&local_tid) {
+                        let _ = client.reply_server_request(
+                            &req.request_key,
+                            AgyElicitationRequest::cancel_response(),
+                        );
+                    }
+                    return;
+                }
+                self.flush_agy_thought_block(&local_tid, now);
+                self.flush_agy_text_block(&local_tid, now);
+                let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
+                    self.active_agy_turns
+                        .get(&local_tid)
+                        .and_then(|t| t.tools_by_wire_id.get(wid))
+                        .map(|st| st.item_id.clone())
+                });
+                let interaction_id = self.next_notice_id("agy-ui");
+                let (card, pending_ref) =
+                    req.to_interaction_card(interaction_id.clone(), related_tool_id);
+                let transcript_item =
+                    TranscriptItem::interaction(format!("item-{interaction_id}"), card);
+                match self.db.record_pending_interaction(
+                    &local_tid,
+                    &transcript_item,
+                    pending_ref,
+                    now,
+                ) {
+                    Ok(Some((updated_thread, seq_item))) => {
+                        self.pending_agy_interactions.insert(
+                            interaction_id,
+                            PendingAgyInteraction {
+                                local_thread_id: local_tid,
+                                request_key: req.request_key.clone(),
+                                kind: PendingAgyInteractionKind::Elicitation(req),
+                            },
+                        );
+                        self.emit(CoreEvent::InteractionRequested {
+                            updated_thread,
+                            item: seq_item,
+                        });
+                    }
+                    Ok(None) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyElicitationRequest::cancel_response(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            let _ = client.reply_server_request(
+                                &req.request_key,
+                                AgyElicitationRequest::cancel_response(),
+                            );
+                        }
+                        self.emit(CoreEvent::Error {
+                            operation: "AgyElicitationRequested".into(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+            }
+            AgyEvent::ServerRequestRejected { method, reason, .. } => {
+                let notice_text =
+                    format!("暂未支持的 agy 双向请求 `{method}`（已返回 -32601）：{reason}");
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.server_request.rejected",
+                    &serde_json::json!({
+                        "method": method,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.persist_and_emit_notice(
+                    &local_tid,
+                    "agy-srvreq-unsupported",
+                    notice_text,
+                    now,
+                );
+            }
+            AgyEvent::PromptCompleted {
+                request_id,
+                stop_reason,
+                usage,
+                error,
+                ..
+            } => {
+                if let Some(aborted) = self.agy_aborted_prompt_ids.get_mut(&local_tid)
+                    && aborted.remove(&request_id)
+                {
+                    if aborted.is_empty() {
+                        self.agy_aborted_prompt_ids.remove(&local_tid);
+                    }
+                    return;
+                }
+
+                if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                    turn.in_flight_prompt_ids.remove(&request_id);
+                    if let Some(ref u) = usage
+                        && turn.turn_metrics.context_used_tokens.is_none()
+                        && let Some(tokens) = u.total_tokens.or(u.input_tokens)
+                    {
+                        turn.turn_metrics.context_used_tokens = Some(tokens);
+                    }
+                    if !turn.in_flight_prompt_ids.is_empty() {
+                        return;
+                    }
+                }
+
+                self.flush_agy_thought_block(&local_tid, now);
+                self.flush_agy_text_block(&local_tid, now);
+                let finished_turn = self.active_agy_turns.remove(&local_tid);
+                self.touch_agy_activity(&local_tid);
+
+                let mut metrics = finished_turn
+                    .as_ref()
+                    .map(|t| t.turn_metrics.clone())
+                    .or_else(|| {
+                        self.db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.turn_metrics)
+                    })
+                    .unwrap_or_else(TurnMetrics::empty);
+                if let Some(ref turn) = finished_turn {
+                    metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
+                }
+
+                let is_cancelled = stop_reason == "cancelled";
+                let had_error = error.is_some();
+                if is_cancelled || had_error {
+                    self.settle_running_tools_for_thread(&local_tid, now);
+                }
+
+                let native_status = self
+                    .agy_session_ids
+                    .get(&local_tid)
+                    .map(|sid| self.agy_native_reader.read_conversation_status(sid))
+                    .unwrap_or(AgyNativeStatus::Unknown);
+                let bg_status = self.emit_agy_background_status(&local_tid, Some(native_status));
+                let has_active_bg_work = self
+                    .agy_background_trackers
+                    .get(&local_tid)
+                    .is_some_and(AgyBackgroundTracker::has_active_work)
+                    || self
+                        .agy_wake_observers
+                        .get(&local_tid)
+                        .is_some_and(AgyWakeObserver::is_observing);
+
+                let has_pending_interactions = self
+                    .db
+                    .get_thread_metadata(&local_tid, now)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|meta| meta.has_pending_interactions());
+                let final_state = if has_pending_interactions {
+                    ThreadRunState::NeedsAttention
+                } else if is_cancelled || had_error {
+                    ThreadRunState::Idle
+                } else if has_active_bg_work {
+                    ThreadRunState::Running {
+                        action_summary: bg_status.summary,
+                    }
+                } else {
+                    ThreadRunState::Completed
+                };
+
+                let _ = self.db.update_thread_state_and_metrics(
+                    &local_tid,
+                    &final_state,
+                    &metrics,
+                    now,
+                );
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.turn.completed",
+                    &serde_json::json!({
+                        "request_id": request_id,
+                        "stop_reason": stop_reason,
+                        "had_error": had_error,
+                        "background_listening": has_active_bg_work,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: local_tid.clone(),
+                    state: final_state,
+                    turn_metrics: metrics,
+                });
+
+                if let Some(err) = error {
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Failed,
+                        Some(&err.message),
+                        now,
+                    );
+                    self.on_target_thread_terminal(
+                        &local_tid,
+                        WatchTerminalOutcome::Failed,
+                        Some(&err.message),
+                        now,
+                    );
+                    self.persist_and_emit_notice(
+                        &local_tid,
+                        "agy-turn-failed",
+                        format!("agy 回合失败：{}", err.message),
+                        now,
+                    );
+                    self.emit(CoreEvent::Error {
+                        operation: "AgyTurn".into(),
+                        message: err.message,
+                    });
+                } else if is_cancelled {
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Cancelled,
+                        Some("agy 回合已取消"),
+                        now,
+                    );
+                    self.on_target_thread_terminal(
+                        &local_tid,
+                        WatchTerminalOutcome::Cancelled,
+                        Some("agy 回合已取消"),
+                        now,
+                    );
+                } else if !has_active_bg_work && !has_pending_interactions {
+                    let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
+                    let gate_ready = !has_armed_watch || native_status == AgyNativeStatus::Idle;
+                    if gate_ready {
+                        self.record_delegation_terminal_for_child(
+                            &local_tid,
+                            DelegationPhase::Succeeded,
+                            None,
+                            now,
+                        );
+                    }
+                    // `on_target_thread_terminal` strictly checks agy Gate-4 (including `Idle`).
+                    self.on_target_thread_terminal(
+                        &local_tid,
+                        WatchTerminalOutcome::Succeeded,
+                        None,
+                        now,
+                    );
+                }
+                if !has_pending_interactions {
+                    self.drain_pending_watches_for_parent(&local_tid, now);
+                }
+                self.sample_and_emit_memory();
+            }
+            AgyEvent::TransportClosed {
+                reason,
+                recent_stderr,
+            } => {
+                self.handle_agy_disconnect(local_tid, reason, recent_stderr, now);
+            }
+        }
+    }
+
+    pub(super) fn tick_agy_background_and_wake_observers(&mut self, now: i64) {
+        if self.agy_clients.is_empty() {
+            return;
+        }
+        let poll_now = Instant::now();
+        let mut active_tids: Vec<String> = self.agy_clients.keys().cloned().collect();
+        active_tids.sort();
+
+        for local_tid in active_tids {
+            let Some(native_sid) = self.agy_session_ids.get(&local_tid).cloned() else {
+                continue;
+            };
+            let has_local_bg = self
+                .agy_background_trackers
+                .get(&local_tid)
+                .is_some_and(AgyBackgroundTracker::has_active_work);
+            let is_observing = self
+                .agy_wake_observers
+                .get(&local_tid)
+                .is_some_and(AgyWakeObserver::is_observing);
+            let last_native_running = self
+                .agy_wake_observers
+                .get(&local_tid)
+                .is_some_and(|obs| obs.last_native_status() == AgyNativeStatus::Running);
+            let has_armed_watch = has_armed_watch_for_target(&self.db, &local_tid);
+            if !has_local_bg && !is_observing && !last_native_running && !has_armed_watch {
+                continue;
+            }
+            let due = self
+                .agy_wake_observers
+                .get(&local_tid)
+                .is_none_or(|obs| obs.should_poll(self.agy_wake_poll_interval, poll_now));
+            if !due {
+                continue;
+            }
+
+            let has_active_fg = self.active_agy_turns.contains_key(&local_tid);
+            let reader = Arc::clone(&self.agy_native_reader);
+            let wake_window = self.agy_wake_expect_timeout;
+
+            let mut tracker = self
+                .agy_background_trackers
+                .remove(&local_tid)
+                .unwrap_or_default();
+            let mut observer = self
+                .agy_wake_observers
+                .remove(&local_tid)
+                .unwrap_or_default();
+            let outcome = observer.poll(
+                &native_sid,
+                reader.as_ref(),
+                &mut tracker,
+                has_active_fg,
+                wake_window,
+                poll_now,
+            );
+            let remaining_bg_work = tracker.has_active_work() || observer.is_observing();
+            self.agy_background_trackers
+                .insert(local_tid.clone(), tracker);
+            self.agy_wake_observers.insert(local_tid.clone(), observer);
+
+            let mut had_meaningful_activity = false;
+
+            // 1. Stream incremental task log deltas to UI.
+            for log_delta in outcome.task_log_deltas {
+                had_meaningful_activity = true;
+                self.emit(CoreEvent::ToolOutputDelta {
+                    thread_id: local_tid.clone(),
+                    item_id: log_delta.tool_item_id,
+                    delta: log_delta.delta,
+                });
+            }
+
+            // 2. Persist & emit settled subagents.
+            for settled_sub in outcome.settled_subagents {
+                had_meaningful_activity = true;
+                let detail = if settled_sub.succeeded {
+                    format!("子代理 {} 已执行完成（CASCADE_RUN_STATUS_IDLE）", settled_sub.subagent.subagent_id)
+                } else {
+                    format!("子代理 {} 归属核验异常已结清", settled_sub.subagent.subagent_id)
+                };
+                self.settle_agy_subagent_card(
+                    &local_tid,
+                    &settled_sub.subagent,
+                    settled_sub.succeeded,
+                    detail,
+                    now,
+                );
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.subagent.settled",
+                    &serde_json::json!({
+                        "subagent_id": settled_sub.subagent.subagent_id,
+                        "succeeded": settled_sub.succeeded,
+                    })
+                    .to_string(),
+                    now,
+                );
+            }
+
+            // 3. Persist & emit settled detached background tasks (tool card + idempotent notice).
+            for settled_task in outcome.settled_tasks {
+                had_meaningful_activity = true;
+                let settlement = settled_task.settlement;
+                let tool_status = match settlement.kind {
+                    BackgroundTaskSettlementKind::Cancelled => ToolStatus::Failed,
+                    BackgroundTaskSettlementKind::Finished => {
+                        if settlement.exit_code.is_some_and(|code| code != 0) {
+                            ToolStatus::Failed
+                        } else {
+                            ToolStatus::Succeeded
+                        }
+                    }
+                };
+                if let Some(tracked) = settled_task.tracked {
+                    let final_output = if tracked.accumulated_output.trim().is_empty() {
+                        settlement.result_text.clone()
+                    } else if !settlement.result_text.trim().is_empty()
+                        && !tracked.accumulated_output.contains(settlement.result_text.trim())
+                    {
+                        format!("{}\n{}", tracked.accumulated_output, settlement.result_text)
+                    } else {
+                        tracked.accumulated_output.clone()
+                    };
+                    self.settle_agy_detached_task_card(
+                        &local_tid,
+                        &tracked,
+                        tool_status,
+                        settlement.exit_code.or(Some(if tool_status.is_succeeded() { 0 } else { 1 })),
+                        final_output,
+                        now,
+                    );
+                }
+
+                let notice_id = background_settlement_item_id(
+                    &native_sid,
+                    &settlement.task_number,
+                    settlement.step_index,
+                );
+                let summary_text = match settlement.kind {
+                    BackgroundTaskSettlementKind::Finished => {
+                        if let Some(code) = settlement.exit_code {
+                            format!(
+                                "后台任务 {} 已结清（finished，exit_code={}）",
+                                settlement.task_id, code
+                            )
+                        } else {
+                            format!("后台任务 {} 已结清（finished）", settlement.task_id)
+                        }
+                    }
+                    BackgroundTaskSettlementKind::Cancelled => {
+                        format!("后台任务 {} 已取消（cancelled）", settlement.task_id)
+                    }
+                };
+                let notice = TranscriptItem::system_notice(notice_id, summary_text, "刚刚");
+                if let Ok((seq_item, _)) = self.db.upsert_transcript_item(&local_tid, &notice, now)
+                {
+                    self.emit(CoreEvent::TranscriptItemUpserted {
+                        thread_id: local_tid.clone(),
+                        item: seq_item,
+                    });
+                }
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.background_task.settled",
+                    &serde_json::json!({
+                        "task_id": settlement.task_id,
+                        "step_index": settlement.step_index,
+                        "kind": settlement.kind.as_str(),
+                        "exit_code": settlement.exit_code,
+                    })
+                    .to_string(),
+                    now,
+                );
+            }
+
+            // 4. Persist & emit autonomous wake replies idempotently via deterministic item IDs.
+            for reply in outcome.wake_replies {
+                had_meaningful_activity = true;
+                if let Some(ref thought) = reply.thinking {
+                    let thought_id = wake_thought_item_id(&native_sid, reply.step_index);
+                    let rec = ToolCallRecord {
+                        id: thought_id,
+                        category: ToolCategory::Agent,
+                        tool_name: "reasoning".to_string(),
+                        summary: "agy 自主唤醒思考".to_string(),
+                        status: ToolStatus::Succeeded,
+                        line_count: Some(thought.lines().count()),
+                        duration_ms: None,
+                        payload: ToolPayload::Text {
+                            detail: thought.clone(),
+                        },
+                        expanded: false,
+                    };
+                    let item = TranscriptItem::tool_call(rec);
+                    if let Ok((seq_item, blob_meta)) =
+                        self.db.upsert_transcript_item(&local_tid, &item, now)
+                    {
+                        if let Some(meta) = blob_meta {
+                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        }
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.clone(),
+                            item: seq_item,
+                        });
+                    }
+                }
+                let reply_id = wake_reply_item_id(&native_sid, reply.step_index);
+                let msg = TranscriptItem::assistant(reply_id, reply.content.clone(), "刚刚", false);
+                if let Ok((seq_item, _)) = self.db.upsert_transcript_item(&local_tid, &msg, now) {
+                    self.emit(CoreEvent::TranscriptItemUpserted {
+                        thread_id: local_tid.clone(),
+                        item: seq_item,
+                    });
+                }
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "agy.wake.reply_synced",
+                    &serde_json::json!({
+                        "step_index": reply.step_index,
+                        "native_session_id": native_sid,
+                    })
+                    .to_string(),
+                    now,
+                );
+            }
+
+            if had_meaningful_activity {
+                self.touch_agy_activity(&local_tid);
+            }
+
+            let bg_status = self.emit_agy_background_status(&local_tid, Some(outcome.native_status));
+
+            // 5. Reconcile thread run state between "后台监听中" and Completed once settled.
+            if !has_active_fg
+                && let Ok(Some(meta)) = self.db.get_thread_metadata(&local_tid, now)
+                && !meta.has_pending_interactions()
+            {
+                if remaining_bg_work {
+                    let listening_state = ThreadRunState::Running {
+                        action_summary: bg_status.summary,
+                    };
+                    if meta.state != listening_state {
+                        let _ = self.db.update_thread_state_and_metrics(
+                            &local_tid,
+                            &listening_state,
+                            &meta.turn_metrics,
+                            now,
+                        );
+                        self.emit(CoreEvent::ThreadStateUpdated {
+                            thread_id: local_tid.clone(),
+                            state: listening_state,
+                            turn_metrics: meta.turn_metrics,
+                        });
+                    }
+                } else if meta
+                    .state
+                    .running_summary()
+                    .is_some_and(|s| s.starts_with("后台监听中"))
+                {
+                    let completed = ThreadRunState::Completed;
+                    let _ = self.db.update_thread_state_and_metrics(
+                        &local_tid,
+                        &completed,
+                        &meta.turn_metrics,
+                        now,
+                    );
+                    self.record_delegation_terminal_for_child(
+                        &local_tid,
+                        DelegationPhase::Succeeded,
+                        None,
+                        now,
+                    );
+                    self.emit(CoreEvent::ThreadStateUpdated {
+                        thread_id: local_tid.clone(),
+                        state: completed,
+                        turn_metrics: meta.turn_metrics,
+                    });
+                    self.touch_agy_activity(&local_tid);
+                }
+                if !remaining_bg_work && outcome.native_status == AgyNativeStatus::Idle {
+                    if has_armed_watch {
+                        self.record_delegation_terminal_for_child(
+                            &local_tid,
+                            DelegationPhase::Succeeded,
+                            None,
+                            now,
+                        );
+                        self.on_target_thread_terminal(
+                            &local_tid,
+                            WatchTerminalOutcome::Succeeded,
+                            None,
+                            now,
+                        );
+                    }
+                    self.drain_pending_watches_for_parent(&local_tid, now);
+                }
+            }
+        }
+    }
+}
