@@ -4125,3 +4125,289 @@ fn core_runtime_r010_reclaim_guards_refresh_models_stop_turn_queued_failed_start
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_04_codex_runtime_enforces_strict_model_and_effort_and_propagates_delegate_config() {
+    use std::io::{BufRead, BufReader, Write};
+
+    type SeenTurn = (Option<String>, Option<String>);
+    let seen_turns: Arc<Mutex<Vec<SeenTurn>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_turns_srv = Arc::clone(&seen_turns);
+
+    let factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let seen = Arc::clone(&seen_turns_srv);
+
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut thread_seq = 0usize;
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            loop {
+                line.clear();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/0.177.0",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "model/list" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "data": [
+                                    {
+                                        "id": "gpt-5.3-codex",
+                                        "model": "gpt-5.3-codex",
+                                        "displayName": "GPT-5.3 Codex",
+                                        "description": "Strict reasoning model",
+                                        "defaultReasoningEffort": "high",
+                                        "supportedReasoningEfforts": ["low", "high"],
+                                        "isDefault": true,
+                                        "hidden": false
+                                    }
+                                ],
+                                "nextCursor": null
+                            }
+                        }),
+                    ),
+                    "thread/start" => {
+                        thread_seq += 1;
+                        let tid = format!("codex-v304-{thread_seq}");
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "thread": { "id": tid },
+                                    "model": msg["params"].get("model").cloned().unwrap_or(serde_json::json!("gpt-5.3-codex")),
+                                    "cwd": msg["params"]["cwd"]
+                                }
+                            }),
+                        );
+                    }
+                    "turn/start" => {
+                        let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                        let model = msg["params"]
+                            .get("model")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        let effort = msg["params"]
+                            .get("effort")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        seen.lock().unwrap().push((model, effort));
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": "turn-1", "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "turn/completed",
+                                "params": { "threadId": tid, "turn": { "id": "turn-1", "status": "completed", "items": [] } }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let handle = CoreRuntime::spawn_in_memory_with_factories(
+        CoreRuntimeConfig::default(),
+        Some(factory),
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: r"D:\v3-04-codex".into(),
+        })
+        .unwrap();
+    let ws_id = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event {
+            break project.id;
+        }
+    };
+
+    // Populate Codex model catalog.
+    handle
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Codex,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ModelsLoaded {
+                harness: HarnessKind::Codex,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    // 1. Explicit ThinkingLevel::Off on gpt-5.3-codex (supports only low/high) MUST fail with Error.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "should fail off".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.3-codex".into()),
+            thinking_level: Some(ThinkingLevel::Off),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let off_err = loop {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "CodexSubmitPrompt"
+        {
+            break message;
+        }
+    };
+    assert!(off_err.contains("off"), "expected Off rejection error, got: {off_err}");
+    assert!(
+        seen_turns.lock().unwrap().is_empty(),
+        "rejected Off turn must never dispatch turn/start"
+    );
+
+    // 2. Unknown model MUST fail with Error.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "should fail unknown model".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-nonexistent".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let unknown_err = loop {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "CodexSubmitPrompt"
+        {
+            break message;
+        }
+    };
+    assert!(
+        unknown_err.contains("gpt-nonexistent"),
+        "expected unknown model error, got: {unknown_err}"
+    );
+
+    // 3. Unspecified thinking_level (`None`) succeeds and omits `effort`.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "unspecified effort ok".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.3-codex".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let parent_tid = loop {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => break thread.id,
+            _ => continue,
+        }
+    };
+    loop {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadStateUpdated {
+                ref thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == &parent_tid
+        ) {
+            break;
+        }
+    }
+    assert_eq!(
+        seen_turns.lock().unwrap().as_slice(),
+        &[(Some("gpt-5.3-codex".into()), None)]
+    );
+
+    // 4. Local `delegate_start` passes `model_id` & `thinking_level` through to child thread & turn/start.
+    let del_reply = match handle
+        .control()
+        .call(
+            ControlRequest::ExecuteSessionTool {
+                caller_thread_id: parent_tid.clone(),
+                harness: HarnessKind::Codex,
+                caller_principal: format!("codex:{parent_tid}"),
+                command: SessionControlCommand::DelegateStart,
+                arguments: serde_json::json!({
+                    "request_id": "req-codex-del-model",
+                    "prompt": "delegated low task",
+                    "harness": "codex",
+                    "model_id": "gpt-5.3-codex",
+                    "thinking_level": "low"
+                }),
+            },
+            Duration::from_secs(10),
+        )
+        .expect("execute delegate_start")
+    {
+        ControlResponse::SessionToolResult(reply) => reply,
+        other => panic!("expected SessionToolResult, got {other:?}"),
+    };
+    assert!(del_reply.ok, "delegate_start failed: {:?}", del_reply.body);
+    let child_tid = del_reply.body["delegation"]["child_thread_id"]
+        .as_str()
+        .expect("child_thread_id")
+        .to_string();
+    loop {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadStateUpdated {
+                ref thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == &child_tid
+        ) {
+            break;
+        }
+    }
+    assert_eq!(
+        seen_turns.lock().unwrap().last(),
+        Some(&(Some("gpt-5.3-codex".into()), Some("low".into())))
+    );
+
+    handle.shutdown();
+}

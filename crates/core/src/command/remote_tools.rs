@@ -203,16 +203,8 @@ impl CoreWorker {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let model_id = arguments
-                    .get("model_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let thinking_level = arguments
-                    .get("thinking_level")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(ThinkingLevel::from_code);
+                let (model_id, thinking_level) = parse_delegate_model_and_thinking(arguments)
+                    .unwrap_or((None, None));
 
                 let rpc_params = RemoteDelegateStartParams {
                     request_id: local_rec.request_id.clone(),
@@ -299,6 +291,22 @@ impl CoreWorker {
                         return;
                     }
                 };
+                let (pinned_seq, expected_sha256) = match parse_thread_read_pin_args(arguments) {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        self.send_remote_tool_reply(
+                            reply_target,
+                            CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                                "ok": false,
+                                "status_code": 400,
+                                "error": "invalid_arguments",
+                                "message": msg,
+                                "caller_thread_id": caller.thread_id,
+                            })),
+                        );
+                        return;
+                    }
+                };
                 let rpc_params = ReadRemoteThreadParams {
                     shared_workspace_id: arguments
                         .get("shared_workspace_id")
@@ -315,6 +323,9 @@ impl CoreWorker {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("result")
                         .to_string(),
+                    at_seq: pinned_seq,
+                    cursor_seq: None,
+                    expected_sha256,
                     before_seq: arguments.get("before_seq").and_then(serde_json::Value::as_i64),
                     after_seq: arguments.get("after_seq").and_then(serde_json::Value::as_i64),
                     limit: arguments

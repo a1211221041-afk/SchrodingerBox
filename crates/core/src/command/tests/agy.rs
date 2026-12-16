@@ -2608,3 +2608,102 @@ fn v3_08_agy_cold_resume_session_load_drains_2500_frames_without_deadlock_and_de
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_04_agy_runtime_rejects_invalid_model_and_unsupported_thinking_level() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-v304-agy-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+
+    let ws_clone = workspace.clone();
+    let agy_dir_clone = agy_dir.clone();
+    let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_clone,
+            req.cwd.as_deref().unwrap_or(&ws_clone),
+            false,
+        );
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event {
+            break project.id;
+        }
+    };
+
+    // 1. Unknown model_id MUST error (never silently skip and return Ok).
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "invalid model test".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-does-not-exist".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let model_err = loop {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "AgySubmitPrompt"
+        {
+            break message;
+        }
+    };
+    assert!(
+        model_err.contains("gemini-does-not-exist"),
+        "expected explicit invalid agy model error, got: {model_err}"
+    );
+
+    // 2. Unsupported thinking_level (`Off` is not in fake agy's low/medium/high/xhigh options) MUST error.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "unsupported off thinking test".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::Off),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let thinking_err = loop {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "AgySubmitPrompt"
+        {
+            break message;
+        }
+    };
+    assert!(
+        thinking_err.contains("off"),
+        "expected explicit unsupported agy thinking_level error, got: {thinking_err}"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

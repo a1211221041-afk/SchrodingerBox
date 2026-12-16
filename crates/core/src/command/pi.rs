@@ -112,6 +112,7 @@ impl CoreWorker {
                 }
             }
             if !levels.is_empty() {
+                self.pi_thinking_levels = levels.clone();
                 self.emit(CoreEvent::ThinkingLevelsLoaded {
                     harness: HarnessKind::Pi,
                     levels,
@@ -272,14 +273,24 @@ impl CoreWorker {
                 .as_ref()
                 .and_then(|(_, i)| i.empty_config.as_ref());
 
-            let desired_model: Option<(String, String)> = file_cfg
-                .and_then(|c| c.model.clone())
-                .or_else(|| {
-                    saved_meta
-                        .as_ref()
-                        .and_then(|m| m.model_id.as_deref())
-                        .and_then(|mid| split_pi_model_ref(mid, &self.pi_catalog))
-                });
+            let desired_model: Option<(String, String)> = match file_cfg.and_then(|c| c.model.clone()) {
+                Some(pair) => Some(pair),
+                None => match saved_meta.as_ref().and_then(|m| m.model_id.as_deref()) {
+                    Some(mid) => match split_pi_model_ref(mid, &self.pi_catalog) {
+                        Some(pair) => Some(pair),
+                        None => {
+                            let _ = client.shutdown(Duration::from_secs(2));
+                            self.session_credentials
+                                .revoke_for_thread(local_tid, Some(HarnessKind::Pi));
+                            return Err(HarnessError::new(format!(
+                                "Pi 模型 '{}' 不在当前可用模型目录中",
+                                mid.trim()
+                            )));
+                        }
+                    },
+                    None => None,
+                },
+            };
             let desired_thinking: Option<String> = file_cfg
                 .and_then(|c| c.thinking_level.clone())
                 .or_else(|| {
@@ -462,18 +473,39 @@ impl CoreWorker {
                     && let Some(client) = self.pi_clients.get(&thread.id)
                 {
                     let mut config_err: Option<HarnessError> = None;
-                    if let Some(ref model_ref) = thread.model_id
-                        && let Some((provider, id)) =
-                            split_pi_model_ref(model_ref, &self.pi_catalog)
-                        && let Err(err) = client.set_model(&provider, &id)
-                    {
-                        config_err = Some(err);
+                    if let Some(ref model_ref) = thread.model_id {
+                        match split_pi_model_ref(model_ref, &self.pi_catalog) {
+                            Some((provider, id)) => {
+                                if let Err(err) = client.set_model(&provider, &id) {
+                                    config_err = Some(err);
+                                }
+                            }
+                            None => {
+                                config_err = Some(HarnessError::new(format!(
+                                    "Pi 模型 '{}' 不在当前可用模型目录中",
+                                    model_ref.trim()
+                                )));
+                            }
+                        }
                     }
                     if config_err.is_none()
                         && let Some(level) = thread.thinking_level
-                        && let Err(err) = client.set_thinking_level(pi_thinking_level_str(level))
                     {
-                        config_err = Some(err);
+                        match validate_pi_thinking_level(
+                            &self.pi_catalog,
+                            &self.pi_thinking_levels,
+                            thread.model_id.as_deref(),
+                            level,
+                        ) {
+                            Ok(wire_level) => {
+                                if let Err(err) = client.set_thinking_level(wire_level) {
+                                    config_err = Some(err);
+                                }
+                            }
+                            Err(err) => {
+                                config_err = Some(err);
+                            }
+                        }
                     }
                     if let Some(err) = config_err {
                         self.emit(CoreEvent::Error {
@@ -572,15 +604,31 @@ impl CoreWorker {
             let should_apply_thinking =
                 !ensured.empty_config_restored || explicit_thinking.is_some();
 
-            if should_apply_model
-                && let Some(ref model_ref) = effective_model
-                && let Some((provider, id)) = split_pi_model_ref(model_ref, &self.pi_catalog)
-            {
+            if should_apply_model && let Some(ref model_ref) = effective_model {
+                let Some((provider, id)) = split_pi_model_ref(model_ref, &self.pi_catalog) else {
+                    let available: Vec<String> =
+                        self.pi_catalog.iter().map(PiNativeModel::model_ref).collect();
+                    return Err((
+                        HarnessError::new(format!(
+                            "Pi 模型 '{}' 不在当前可用模型目录中（可用列表：[{}]）",
+                            model_ref.trim(),
+                            available.join(", ")
+                        )),
+                        false,
+                    ));
+                };
                 let _ = client.set_model(&provider, &id).map_err(|err| (err, false))?;
             }
             if should_apply_thinking && let Some(level) = effective_thinking {
+                let wire_level = validate_pi_thinking_level(
+                    &self.pi_catalog,
+                    &self.pi_thinking_levels,
+                    effective_model.as_deref(),
+                    level,
+                )
+                .map_err(|err| (err, false))?;
                 client
-                    .set_thinking_level(pi_thinking_level_str(level))
+                    .set_thinking_level(wire_level)
                     .map_err(|err| (err, false))?;
             }
             let _ = (ensured.resumed_session_id, ensured.resume_latency_ms);

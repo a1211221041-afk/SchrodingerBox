@@ -323,7 +323,11 @@ pub fn resolve_agy_model_config_target(
         }
         return None;
     }
-    Some(("model".to_string(), trimmed.to_string()))
+    if config_options.is_empty() {
+        Some(("model".to_string(), trimmed.to_string()))
+    } else {
+        None
+    }
 }
 
 /// Resolves a workbench [`ThinkingLevel`] against live ACP `thought_level` `configOptions`,
@@ -356,10 +360,10 @@ pub fn resolve_agy_thought_level_target(
         }
         return None;
     }
-    if level == ThinkingLevel::Off {
-        None
-    } else {
+    if config_options.is_empty() {
         Some(("thought_level".to_string(), desired.to_string()))
+    } else {
+        None
     }
 }
 

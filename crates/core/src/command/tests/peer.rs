@@ -752,3 +752,383 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn v3_04_and_v3_05_peer_rpc_delegate_model_thinking_conflict_and_pinned_thread_read_anti_drift() {
+    let now = unix_epoch_ms();
+    let dir_a = std::env::temp_dir().join(format!(
+        "gpui-wb-v3-peer-a-{}-{now}",
+        std::process::id()
+    ));
+    let dir_b = std::env::temp_dir().join(format!(
+        "gpui-wb-v3-peer-b-{}-{now}",
+        std::process::id()
+    ));
+    let ws_a_dir = dir_a.join("ws-a");
+    let ws_b_dir = dir_b.join("ws-b");
+    std::fs::create_dir_all(&ws_a_dir).unwrap();
+    std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+    let cfg = CoreRuntimeConfig {
+        allow_loopback_peer_for_test: true,
+        ..CoreRuntimeConfig::default()
+    };
+    let db_b_path = dir_b.join("b.db");
+    let host_a = CoreRuntime::spawn_file(dir_a.join("a.db"), cfg.clone());
+    let host_b = CoreRuntime::spawn_file(db_b_path.clone(), cfg);
+    let mut guard_a = EventSeqGuard::new();
+    let mut guard_b = EventSeqGuard::new();
+
+    let addr_loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    host_a
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let (_, listen_a) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_a, &mut guard_a).event
+        {
+            break (host_id, listen_addr);
+        }
+    };
+    host_b
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let (host_b_id, listen_b) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_b, &mut guard_b).event
+        {
+            break (host_id, listen_addr);
+        }
+    };
+
+    host_a
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-A".into(),
+            endpoints: vec![listen_a],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_a = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_a, &mut guard_a).event {
+            break issued.code;
+        }
+    };
+    host_b
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-B".into(),
+            endpoints: vec![listen_b.clone()],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_b = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_b, &mut guard_b).event {
+            break issued.code;
+        }
+    };
+
+    host_a
+        .try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_a, &mut guard_a).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+    host_b
+        .try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+
+    host_a
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_a_dir.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let project_a = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&host_a, &mut guard_a).event
+        {
+            break project;
+        }
+    };
+    host_a
+        .try_send(UiCommand::CreateThread {
+            workspace_id: project_a.id.clone(),
+            title: "A 端父会话".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+        })
+        .unwrap();
+    let parent_a = loop {
+        if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&host_a, &mut guard_a).event {
+            break thread;
+        }
+    };
+
+    host_b
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_b_dir.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let project_b = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&host_b, &mut guard_b).event
+        {
+            break project;
+        }
+    };
+    host_b
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: project_b.id.clone(),
+            shared_workspace_id: Some("sws-v3-peer".into()),
+            enabled: true,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::SharedWorkspaceUpdated { .. }
+        ) {
+            break;
+        }
+    }
+
+    let call_tool = |handle: &CoreHandle,
+                     caller_tid: &str,
+                     command: SessionControlCommand,
+                     arguments: serde_json::Value|
+     -> SessionToolReply {
+        match handle
+            .control()
+            .call(
+                ControlRequest::ExecuteSessionTool {
+                    caller_thread_id: caller_tid.to_string(),
+                    harness: HarnessKind::Codex,
+                    caller_principal: format!("codex:{caller_tid}"),
+                    command,
+                    arguments,
+                },
+                Duration::from_secs(10),
+            )
+            .expect("call ExecuteSessionTool")
+        {
+            ControlResponse::SessionToolResult(reply) => reply,
+            other => panic!("expected SessionToolResult, got {other:?}"),
+        }
+    };
+
+    // --- V3-04: Remote delegate_start forwards model_id & thinking_level to Host B ---
+    let del_ok = call_tool(
+        &host_a,
+        &parent_a.id,
+        SessionControlCommand::DelegateStart,
+        serde_json::json!({
+            "request_id": "req-v304-remote-1",
+            "prompt": "remote v3-04 task",
+            "harness": "codex",
+            "workspace_id": "sws-v3-peer",
+            "target_host_id": host_b_id,
+            "model_id": "gpt-5.3-codex",
+            "thinking_level": "max"
+        }),
+    );
+    assert!(del_ok.ok, "remote delegate_start failed: {:?}", del_ok.body);
+    let child_b_id = del_ok.body["remote_child_thread_id"]
+        .as_str()
+        .expect("remote_child_thread_id")
+        .to_string();
+
+    // Verify Host B persisted `model_id` and `thinking_level` on the created child thread.
+    let child_b_meta = loop {
+        if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&host_b, &mut guard_b).event
+            && thread.id == child_b_id
+        {
+            break thread;
+        }
+    };
+    assert_eq!(child_b_meta.model_id.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(child_b_meta.thinking_level, Some(ThinkingLevel::Max));
+
+    // Same request_id with DIFFERENT model_id MUST return 409 Conflict (both locally and over Peer RPC).
+    let del_conflict_model = call_tool(
+        &host_a,
+        &parent_a.id,
+        SessionControlCommand::DelegateStart,
+        serde_json::json!({
+            "request_id": "req-v304-remote-1",
+            "prompt": "remote v3-04 task",
+            "harness": "codex",
+            "workspace_id": "sws-v3-peer",
+            "target_host_id": host_b_id,
+            "model_id": "gpt-5.2-codex",
+            "thinking_level": "max"
+        }),
+    );
+    assert!(!del_conflict_model.ok);
+    assert_eq!(del_conflict_model.status_code, 409);
+
+    // Directly test Peer RPC server-side 409 conflict when payload_hash is omitted and thinking_level differs.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let connector_a = host_a.peer_mtls_connector().unwrap();
+        let client = PeerRpcClient::connect_tcp(&connector_a, &host_b_id, &listen_b)
+            .await
+            .expect("connect A -> B");
+        let conflict = client
+            .delegate_start(&RemoteDelegateStartParams {
+                request_id: "req-v304-remote-1".into(),
+                payload_hash: None,
+                shared_workspace_id: "sws-v3-peer".into(),
+                harness: HarnessKind::Codex,
+                prompt: "remote v3-04 task".into(),
+                parent_thread_id: Some(parent_a.id.clone()),
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::Low),
+                references: Vec::new(),
+                watch: false,
+                watch_timeout_ms: None,
+            })
+            .await
+            .expect_err("Peer RPC delegate_start with different thinking_level must return 409");
+        assert_eq!(conflict.status_code, 409);
+        assert_eq!(conflict.code, "idempotency_conflict");
+    });
+
+    // --- V3-05: Remote pinned thread_read resists append and detects in-place UPDATE drift ---
+    let v1_text = "REMOTE_FINAL_REPORT_V1";
+    host_b
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: child_b_id.clone(),
+            item: Box::new(TranscriptItem::assistant("rem-a1", v1_text, "刚刚", false)),
+        })
+        .unwrap();
+    let pinned_seq = loop {
+        if let CoreEvent::TranscriptItemAppended { thread_id, item } =
+            wait_event(&host_b, &mut guard_b).event
+            && thread_id == child_b_id
+            && item.item.id() == "rem-a1"
+        {
+            break item.item_seq;
+        }
+    };
+
+    // Read pinned item from Host A -> receive content_sha256.
+    let remote_uri = format!("thread://{host_b_id}/{child_b_id}");
+    let read_v1 = call_tool(
+        &host_a,
+        &parent_a.id,
+        SessionControlCommand::ThreadRead,
+        serde_json::json!({
+            "thread_id": remote_uri,
+            "at_seq": pinned_seq
+        }),
+    );
+    assert!(read_v1.ok, "remote pinned read failed: {:?}", read_v1.body);
+    assert_eq!(read_v1.body["item_seq"], pinned_seq);
+    assert_eq!(read_v1.body["result"]["content"], v1_text);
+    let hash_v1 = read_v1.body["content_sha256"]
+        .as_str()
+        .expect("remote content_sha256")
+        .to_string();
+    assert_eq!(hash_v1, crate::peer::sha256_hex(v1_text.as_bytes()));
+
+    // Append a newer assistant message on Host B -> pinned read at `pinned_seq` MUST NOT drift.
+    host_b
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: child_b_id.clone(),
+            item: Box::new(TranscriptItem::assistant(
+                "rem-a2",
+                "REMOTE_NEWER_MESSAGE_V2",
+                "刚刚",
+                false,
+            )),
+        })
+        .unwrap();
+    let later_seq = loop {
+        if let CoreEvent::TranscriptItemAppended { thread_id, item } =
+            wait_event(&host_b, &mut guard_b).event
+            && thread_id == child_b_id
+            && item.item.id() == "rem-a2"
+        {
+            break item.item_seq;
+        }
+    };
+
+    let read_still_pinned = call_tool(
+        &host_a,
+        &parent_a.id,
+        SessionControlCommand::ThreadRead,
+        serde_json::json!({
+            "thread_id": remote_uri,
+            "cursor_seq": pinned_seq,
+            "expected_sha256": hash_v1
+        }),
+    );
+    assert!(
+        read_still_pinned.ok,
+        "remote pinned read after append failed: {:?}",
+        read_still_pinned.body
+    );
+    assert_eq!(read_still_pinned.body["item_seq"], pinned_seq);
+    assert_eq!(read_still_pinned.body["latest_seq"], later_seq);
+    assert_eq!(read_still_pinned.body["checksum_verified"], true);
+    assert_eq!(read_still_pinned.body["result"]["content"], v1_text);
+
+    // Mutate `rem-a1` in-place in Host B SQLite (same `item_seq`) -> remote read with `expected_sha256`
+    // MUST return 409 `content_drift_detected`.
+    {
+        let mut db_b = WorkbenchDb::open(&db_b_path).expect("open Host B DB");
+        let (updated, _) = db_b
+            .upsert_transcript_item(
+                &child_b_id,
+                &TranscriptItem::assistant("rem-a1", "REMOTE_MUTATED_IN_PLACE", "刚刚", false),
+                unix_epoch_ms(),
+            )
+            .expect("in-place update rem-a1");
+        assert_eq!(updated.item_seq, pinned_seq);
+    }
+
+    let read_drifted = call_tool(
+        &host_a,
+        &parent_a.id,
+        SessionControlCommand::ThreadRead,
+        serde_json::json!({
+            "thread_id": remote_uri,
+            "at_seq": pinned_seq,
+            "expected_sha256": hash_v1
+        }),
+    );
+    assert!(!read_drifted.ok);
+    assert_eq!(read_drifted.status_code, 409);
+    assert_eq!(read_drifted.body["error"], "content_drift_detected");
+
+    host_a.shutdown_sync();
+    host_b.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

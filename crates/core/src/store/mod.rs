@@ -32,6 +32,7 @@ use crate::model::{
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
+    sha256_hex,
 };
 
 /// Maximum inline byte budget for tool command output / text / diff previews inside `transcript_items`.
@@ -114,14 +115,18 @@ pub struct DraftRecord {
     pub updated_at_ms: i64,
 }
 
-/// Finalized assistant message returned by `thread read --view result` (`M4-09`).
+/// Finalized assistant message returned by `thread read --view result` (`M4-09` / `V3-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadReadResultItem {
     pub item_seq: i64,
     pub item_id: String,
     pub content: String,
+    #[serde(default)]
+    pub content_sha256: String,
     pub timestamp: String,
     pub byte_len: usize,
+    #[serde(default)]
+    pub full_byte_len: usize,
     pub truncated: bool,
 }
 
@@ -133,15 +138,42 @@ pub struct ThreadReadResultView {
     pub result: Option<ThreadReadResultItem>,
 }
 
-/// Single user or finalized assistant message returned by `thread read --view messages` (`M4-09`).
+/// Pinned single user or finalized assistant message returned by [`WorkbenchDb::read_thread_item_at_seq`] (`V3-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadPinnedItem {
+    pub item_seq: i64,
+    pub item_id: String,
+    pub role: String,
+    pub content: String,
+    pub content_sha256: String,
+    pub timestamp: String,
+    pub byte_len: usize,
+    pub full_byte_len: usize,
+    pub truncated: bool,
+}
+
+/// Output of [`WorkbenchDb::read_thread_item_at_seq`] (`V3-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReadPinnedView {
+    pub requested_seq: i64,
+    pub latest_seq: Option<i64>,
+    pub max_bytes: usize,
+    pub item: Option<ThreadReadPinnedItem>,
+}
+
+/// Single user or finalized assistant message returned by `thread read --view messages` (`M4-09` / `V3-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadReadMessageItem {
     pub item_seq: i64,
     pub item_id: String,
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub content_sha256: String,
     pub timestamp: String,
     pub byte_len: usize,
+    #[serde(default)]
+    pub full_byte_len: usize,
     pub truncated: bool,
 }
 
@@ -1471,14 +1503,18 @@ impl WorkbenchDb {
                 ..
             } = item
             {
+                let content_sha256 = sha256_hex(content.as_bytes());
+                let full_byte_len = content.len();
                 let (snippet, truncated) = truncate_utf8_bytes(&content, budget);
                 let byte_len = snippet.len();
                 result = Some(ThreadReadResultItem {
                     item_seq,
                     item_id: id,
                     content: snippet.to_string(),
+                    content_sha256,
                     timestamp,
                     byte_len,
+                    full_byte_len,
                     truncated,
                 });
                 break;
@@ -1489,6 +1525,94 @@ impl WorkbenchDb {
             latest_seq,
             max_bytes: budget,
             result,
+        })
+    }
+
+    /// Reads one exact pinned user or finalized (`is_streaming == false`) assistant message at
+    /// `item_seq` for `thread_id`, returning its full-content SHA-256 digest (`content_sha256`)
+    /// computed prior to any `max_bytes` truncation (`V3-05`).
+    pub fn read_thread_item_at_seq(
+        &self,
+        thread_id: &str,
+        item_seq: i64,
+        max_bytes: usize,
+    ) -> Result<ThreadReadPinnedView, StoreError> {
+        let budget = max_bytes.max(1);
+        let latest_seq: Option<i64> = self.conn.query_row(
+            "SELECT MAX(item_seq) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+
+        let row_opt: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT item_seq, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_seq = ?2",
+                params![thread_id, item_seq],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((seq, payload_json)) = row_opt else {
+            return Ok(ThreadReadPinnedView {
+                requested_seq: item_seq,
+                latest_seq,
+                max_bytes: budget,
+                item: None,
+            });
+        };
+
+        let parsed: TranscriptItem = serde_json::from_str(&payload_json)?;
+        let (id, role, content, timestamp) = match parsed {
+            TranscriptItem::UserMessage {
+                id,
+                content,
+                timestamp,
+                ..
+            } => (id, "user", content, timestamp),
+            TranscriptItem::AssistantMessage {
+                id,
+                content,
+                timestamp,
+                is_streaming: false,
+                ..
+            } => (id, "assistant", content, timestamp),
+            TranscriptItem::AssistantMessage {
+                is_streaming: true, ..
+            } => {
+                return Err(StoreError::InvalidInput(format!(
+                    "item_seq {seq} is still streaming and not yet finalized"
+                )));
+            }
+            _ => {
+                return Err(StoreError::InvalidInput(format!(
+                    "item_seq {seq} is not a readable user or finalized assistant message"
+                )));
+            }
+        };
+
+        let content_sha256 = sha256_hex(content.as_bytes());
+        let full_byte_len = content.len();
+        let (snippet, truncated) = truncate_utf8_bytes(&content, budget);
+        let byte_len = snippet.len();
+
+        Ok(ThreadReadPinnedView {
+            requested_seq: item_seq,
+            latest_seq,
+            max_bytes: budget,
+            item: Some(ThreadReadPinnedItem {
+                item_seq: seq,
+                item_id: id,
+                role: role.to_string(),
+                content: snippet.to_string(),
+                content_sha256,
+                timestamp,
+                byte_len,
+                full_byte_len,
+                truncated,
+            }),
         })
     }
 
@@ -1543,6 +1667,7 @@ impl WorkbenchDb {
                 return Ok(false);
             }
 
+            let content_sha256 = sha256_hex(content.as_bytes());
             let content_len = content.len();
             if total_bytes.saturating_add(content_len) <= budget {
                 total_bytes += content_len;
@@ -1551,8 +1676,10 @@ impl WorkbenchDb {
                     item_id: id,
                     role: role.to_string(),
                     content,
+                    content_sha256,
                     timestamp,
                     byte_len: content_len,
+                    full_byte_len: content_len,
                     truncated: false,
                 });
                 return Ok(true);
@@ -1570,8 +1697,10 @@ impl WorkbenchDb {
                     item_id: id,
                     role: role.to_string(),
                     content: snippet.to_string(),
+                    content_sha256,
                     timestamp,
                     byte_len,
+                    full_byte_len: content_len,
                     truncated: was_truncated,
                 });
                 return Ok(true);

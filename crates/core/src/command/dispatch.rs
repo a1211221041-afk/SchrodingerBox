@@ -703,6 +703,7 @@ impl CoreWorker {
                         .and_then(CodexClient::list_all_models)
                     {
                         Ok(raw_models) => {
+                            self.codex_catalog = raw_models.clone();
                             let models: Vec<ModelOption> = raw_models
                                 .into_iter()
                                 .filter(|m| !m.hidden)
@@ -1014,52 +1015,72 @@ impl CoreWorker {
                 thread_id,
                 model_id,
                 thinking_level,
-            } => self
-                .db
-                .update_thread_config(&thread_id, model_id.as_deref(), thinking_level, now)
-                .map(|updated| {
-                    if updated {
-                        let mut applied_live_pi = false;
-                        if !self.active_pi_turns.contains_key(&thread_id)
-                            && let Some(client) = self.pi_clients.get(&thread_id)
-                        {
-                            if let Some(ref mid) = model_id
-                                && let Some((provider, id)) =
-                                    split_pi_model_ref(mid, &self.pi_catalog)
-                            {
-                                let _ = client.set_model(&provider, &id);
-                                applied_live_pi = true;
-                            }
-                            if let Some(level) = thinking_level {
-                                let _ =
-                                    client.set_thinking_level(pi_thinking_level_str(level));
-                                applied_live_pi = true;
-                            }
+            } => {
+                let live_result: Result<(), String> = (|| {
+                    let mut applied_live_pi = false;
+                    if !self.active_pi_turns.contains_key(&thread_id)
+                        && let Some(client) = self.pi_clients.get(&thread_id)
+                    {
+                        if let Some(ref mid) = model_id {
+                            let Some((provider, id)) = split_pi_model_ref(mid, &self.pi_catalog)
+                            else {
+                                return Err(format!("Pi 模型 '{}' 不在当前可用模型目录中", mid.trim()));
+                            };
+                            client
+                                .set_model(&provider, &id)
+                                .map_err(|err| err.to_string())?;
+                            applied_live_pi = true;
                         }
-                        if applied_live_pi {
-                            self.touch_pi_activity(&thread_id);
-                        }
-                        if !self.active_agy_turns.contains_key(&thread_id)
-                            && let Some(sid) = self.agy_session_ids.get(&thread_id).cloned()
-                        {
-                            let _ = self.apply_agy_config_overrides(
-                                &thread_id,
-                                &sid,
+                        if let Some(level) = thinking_level {
+                            let wire_level = validate_pi_thinking_level(
+                                &self.pi_catalog,
+                                &self.pi_thinking_levels,
                                 model_id.as_deref(),
-                                thinking_level,
-                            );
-                            self.touch_agy_activity(&thread_id);
+                                level,
+                            )
+                            .map_err(|err| err.to_string())?;
+                            client
+                                .set_thinking_level(wire_level)
+                                .map_err(|err| err.to_string())?;
+                            applied_live_pi = true;
                         }
-                        Some(CoreEvent::ThreadConfigUpdated {
-                            thread_id,
-                            model_id,
-                            thinking_level,
-                        })
-                    } else {
-                        None
                     }
-                })
-                .map_err(|e| e.to_string()),
+                    if applied_live_pi {
+                        self.touch_pi_activity(&thread_id);
+                    }
+                    if !self.active_agy_turns.contains_key(&thread_id)
+                        && let Some(sid) = self.agy_session_ids.get(&thread_id).cloned()
+                    {
+                        self.apply_agy_config_overrides(
+                            &thread_id,
+                            &sid,
+                            model_id.as_deref(),
+                            thinking_level,
+                        )
+                        .map_err(|err| err.to_string())?;
+                        self.touch_agy_activity(&thread_id);
+                    }
+                    Ok(())
+                })();
+                match live_result {
+                    Ok(()) => self
+                        .db
+                        .update_thread_config(&thread_id, model_id.as_deref(), thinking_level, now)
+                        .map(|updated| {
+                            if updated {
+                                Some(CoreEvent::ThreadConfigUpdated {
+                                    thread_id,
+                                    model_id,
+                                    thinking_level,
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .map_err(|e| e.to_string()),
+                    Err(err) => Err(err),
+                }
+            }
             UiCommand::UpdateNativeSessionId {
                 thread_id,
                 native_session_id,

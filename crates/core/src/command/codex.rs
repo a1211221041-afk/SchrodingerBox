@@ -111,9 +111,28 @@ impl CoreWorker {
             .get_project_path(&thread.workspace_id)
             .ok()
             .flatten();
-        let effective_model = model_id.or_else(|| thread.model_id.clone());
+        let requested_model = model_id.or_else(|| thread.model_id.clone());
         let effective_thinking = thinking_level.or(thread.thinking_level);
-        let effort = codex_reasoning_effort(effective_thinking).map(str::to_string);
+        let (effective_model, effort) = match validate_codex_model_and_effort(
+            &self.codex_catalog,
+            requested_model.as_deref(),
+            effective_thinking,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.handle_codex_dispatch_error(
+                    thread,
+                    content,
+                    requested_model,
+                    effective_thinking,
+                    thread.native_session_id.clone(),
+                    false,
+                    err,
+                    now,
+                );
+                return;
+            }
+        };
 
         // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
         // cross-turn interleaving under concurrent dispatch or rapid retries.

@@ -191,6 +191,15 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                         "enum": ["codex", "pi", "agy"],
                         "description": "Target harness for the child session (defaults to codex)."
                     },
+                    "model_id": {
+                        "type": "string",
+                        "description": "Optional target model ID for the delegated child session."
+                    },
+                    "thinking_level": {
+                        "type": "string",
+                        "enum": ["off", "low", "medium", "high", "max"],
+                        "description": "Optional reasoning/thinking level for the delegated child session."
+                    },
                     "workspace_id": {
                         "type": "string",
                         "description": "Optional target workspace ID (defaults to the caller thread's workspace)."
@@ -254,7 +263,19 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     "view": {
                         "type": "string",
                         "enum": ["result", "messages"],
-                        "description": "View mode: 'result' returns the latest committed assistant message; 'messages' returns cursor-paginated user/assistant messages."
+                        "description": "View mode: 'result' returns the latest committed assistant message (or exact pinned message when at_seq/cursor_seq is provided); 'messages' returns cursor-paginated user/assistant messages."
+                    },
+                    "at_seq": {
+                        "type": "integer",
+                        "description": "Exact SQLite item_seq to read as a pinned snapshot with SHA-256 content digest."
+                    },
+                    "cursor_seq": {
+                        "type": "integer",
+                        "description": "Alias for at_seq (e.g. result_cursor_seq from a watch wake notice)."
+                    },
+                    "expected_sha256": {
+                        "type": "string",
+                        "description": "Optional expected lowercase 64-hex SHA-256 digest of the full message content; returns 409 conflict if the item drifted in place."
                     },
                     "before_seq": {
                         "type": "integer",

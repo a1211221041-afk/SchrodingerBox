@@ -26,8 +26,8 @@ pub use tools::{
     DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES, DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
     MAX_THREAD_READ_MESSAGES_MAX_BYTES, MAX_THREAD_READ_RESULT_MAX_BYTES, ParsedThreadTarget,
     VerifiedToolCaller, execute_dynamic_tool_call, format_prompt_with_thread_references,
-    parse_delegate_watch_option, parse_thread_reference_target,
-    resolve_thread_target_with_optional_host,
+    parse_delegate_model_and_thinking, parse_delegate_watch_option, parse_thread_read_pin_args,
+    parse_thread_reference_target, resolve_thread_target_with_optional_host,
 };
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -1454,6 +1454,255 @@ mod tests {
         assert_eq!(
             get_delegation(&db, &del_in_flight).unwrap().unwrap().phase,
             DelegationPhase::UnknownDispatch
+        );
+    }
+
+    #[test]
+    fn v3_04_delegate_start_model_thinking_idempotency_conflict_and_dynamic_tool_schema() {
+        use crate::harness::codex::default_workbench_dynamic_tools;
+        use serde_json::{Value, json};
+
+        // 1. Codex dynamicTools JSON Schema exposes V3-04 & V3-05 fields.
+        let tools = default_workbench_dynamic_tools();
+        let delegate_schema = &tools
+            .iter()
+            .find(|t| t.name == "delegate_start")
+            .expect("delegate_start tool")
+            .input_schema["properties"];
+        assert!(delegate_schema.get("model_id").is_some());
+        assert!(delegate_schema.get("thinking_level").is_some());
+
+        let read_schema = &tools
+            .iter()
+            .find(|t| t.name == "thread_read")
+            .expect("thread_read tool")
+            .input_schema["properties"];
+        assert!(read_schema.get("at_seq").is_some());
+        assert!(read_schema.get("cursor_seq").is_some());
+        assert!(read_schema.get("expected_sha256").is_some());
+
+        // 2. Local delegate_start hashes model_id & thinking_level into payload_hash.
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\v3-04-del", t0).unwrap();
+        let parent = db
+            .create_thread(&ws.id, "Parent", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let caller = VerifiedToolCaller::for_codex(&parent.id, "native-p1", &ws.id);
+
+        let parse_body = |resp: crate::harness::codex::CodexDynamicToolCallResponse| -> Value {
+            let crate::harness::codex::CodexDynamicToolOutputItem::InputText { text } =
+                &resp.content_items[0];
+            serde_json::from_str(text).unwrap()
+        };
+
+        // Invalid thinking_level is rejected immediately with 400.
+        let bad = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-bad-thinking",
+                "prompt": "do work",
+                "harness": "codex",
+                "thinking_level": "ultra"
+            }),
+            t0 + 1,
+        );
+        assert!(!bad.success);
+        assert_eq!(parse_body(bad)["status_code"], 400);
+
+        // First registration with model_id + thinking_level succeeds.
+        let first = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-model-conflict",
+                "prompt": "do work",
+                "harness": "codex",
+                "model_id": "gpt-5.3-codex",
+                "thinking_level": "high"
+            }),
+            t0 + 2,
+        );
+        assert!(first.success);
+        let first_body = parse_body(first);
+        assert_eq!(first_body["deduplicated"], false);
+        assert_eq!(first_body["model_id"], "gpt-5.3-codex");
+        assert_eq!(first_body["thinking_level"], "high");
+
+        // Exact same payload deduplicates cleanly.
+        let dup = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-model-conflict",
+                "prompt": "do work",
+                "harness": "codex",
+                "model_id": "gpt-5.3-codex",
+                "thinking_level": "high"
+            }),
+            t0 + 3,
+        );
+        assert!(dup.success);
+        assert_eq!(parse_body(dup)["deduplicated"], true);
+
+        // Same request_id with different model_id MUST return 409 Conflict.
+        let diff_model = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-model-conflict",
+                "prompt": "do work",
+                "harness": "codex",
+                "model_id": "gpt-5.2-codex",
+                "thinking_level": "high"
+            }),
+            t0 + 4,
+        );
+        assert!(!diff_model.success);
+        assert_eq!(parse_body(diff_model)["status_code"], 409);
+
+        // Same request_id with different thinking_level MUST return 409 Conflict.
+        let diff_thinking = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-model-conflict",
+                "prompt": "do work",
+                "harness": "codex",
+                "model_id": "gpt-5.3-codex",
+                "thinking_level": "low"
+            }),
+            t0 + 5,
+        );
+        assert!(!diff_thinking.success);
+        assert_eq!(parse_body(diff_thinking)["status_code"], 409);
+    }
+
+    #[test]
+    fn v3_05_pinned_thread_read_resists_append_and_detects_in_place_update_drift() {
+        use crate::model::TranscriptItem;
+        use serde_json::{Value, json};
+
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\v3-05-read", t0).unwrap();
+        let parent = db
+            .create_thread(&ws.id, "Reviewer", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let child = db
+            .create_thread(&ws.id, "Worker", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let caller = VerifiedToolCaller::for_codex(&parent.id, "native-rev", &ws.id);
+
+        let parse_body = |resp: crate::harness::codex::CodexDynamicToolCallResponse| -> Value {
+            let crate::harness::codex::CodexDynamicToolOutputItem::InputText { text } =
+                &resp.content_items[0];
+            serde_json::from_str(text).unwrap()
+        };
+
+        let orig_text = "DELIVERABLE_V1: full report payload with trailing token ALPHA";
+        let (seq_v1, _) = db
+            .upsert_transcript_item(
+                &child.id,
+                &TranscriptItem::assistant("asst-pinned-1", orig_text, "刚刚", false),
+                t0 + 10,
+            )
+            .unwrap();
+        let pinned_seq = seq_v1.item_seq;
+
+        // 1. Pinned read at `at_seq` returns exact item_seq & full-content SHA-256 even when truncated.
+        let r1 = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "thread_read",
+            &json!({
+                "thread_id": child.id,
+                "at_seq": pinned_seq,
+                "max_bytes": 20
+            }),
+            t0 + 20,
+        );
+        assert!(r1.success);
+        let b1 = parse_body(r1);
+        assert_eq!(b1["pinned_seq"], pinned_seq);
+        assert_eq!(b1["item_seq"], pinned_seq);
+        assert_eq!(b1["result"]["truncated"], true);
+        assert_eq!(b1["result"]["full_byte_len"], orig_text.len());
+        let hash_v1 = b1["content_sha256"]
+            .as_str()
+            .expect("content_sha256")
+            .to_string();
+        assert_eq!(hash_v1, crate::peer::sha256_hex(orig_text.as_bytes()));
+
+        // 2. Subsequent appended messages advance `latest_seq`, but pinned read stays anchored to `pinned_seq`.
+        let seq_later = db
+            .append_transcript_item(
+                &child.id,
+                &TranscriptItem::assistant("asst-later-2", "NEWER_MESSAGE_V2", "刚刚", false),
+                t0 + 30,
+            )
+            .unwrap();
+        assert!(seq_later > pinned_seq);
+
+        let r2 = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "thread_read",
+            &json!({
+                "thread_id": child.id,
+                "cursor_seq": pinned_seq,
+                "expected_sha256": hash_v1
+            }),
+            t0 + 40,
+        );
+        assert!(r2.success);
+        let b2 = parse_body(r2);
+        assert_eq!(b2["item_seq"], pinned_seq);
+        assert_eq!(b2["latest_seq"], seq_later);
+        assert_eq!(b2["checksum_verified"], true);
+        assert_eq!(b2["drifted"], false);
+        assert_eq!(b2["result"]["content"], orig_text);
+
+        // 3. In-place UPDATE of the same `item_seq` (even past the 20-byte truncation window)
+        //    changes `content_sha256` and triggers 409 `content_drift_detected` when verified.
+        let mutated_text = "DELIVERABLE_V1: full report payload with trailing token BETA!";
+        let (seq_mutated, _) = db
+            .upsert_transcript_item(
+                &child.id,
+                &TranscriptItem::assistant("asst-pinned-1", mutated_text, "刚刚", false),
+                t0 + 50,
+            )
+            .unwrap();
+        assert_eq!(seq_mutated.item_seq, pinned_seq);
+
+        let r_drift = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "thread_read",
+            &json!({
+                "thread_id": child.id,
+                "at_seq": pinned_seq,
+                "expected_sha256": hash_v1,
+                "max_bytes": 20
+            }),
+            t0 + 60,
+        );
+        assert!(!r_drift.success);
+        let b_drift = parse_body(r_drift);
+        assert_eq!(b_drift["status_code"], 409);
+        assert_eq!(b_drift["error"], "content_drift_detected");
+        assert_eq!(b_drift["drifted"], true);
+        assert_eq!(b_drift["checksum_verified"], false);
+        assert_eq!(b_drift["expected_sha256"], hash_v1);
+        assert_eq!(
+            b_drift["actual_sha256"],
+            crate::peer::sha256_hex(mutated_text.as_bytes())
         );
     }
 }

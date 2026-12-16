@@ -423,26 +423,37 @@ impl CoreWorker {
                 .get(local_tid)
                 .cloned()
                 .unwrap_or_default();
-            if let Some((cfg_id, target_val)) = resolve_agy_model_config_target(&current_opts, mid)
-            {
-                let already_selected = current_opts
+            let Some((cfg_id, target_val)) = resolve_agy_model_config_target(&current_opts, mid)
+            else {
+                let available: Vec<&str> = current_opts
                     .iter()
-                    .find(|o| o.id == cfg_id)
-                    .is_some_and(|o| o.current_value == target_val);
-                if !already_selected
-                    && let Some(client) = self.agy_clients.get(local_tid)
-                {
-                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
-                    if !updated.is_empty() {
-                        let avail = self
-                            .agy_available_models
-                            .get(local_tid)
-                            .cloned()
-                            .unwrap_or_default();
-                        self.agy_config_options
-                            .insert(local_tid.to_string(), updated.clone());
-                        let _ = self.emit_agy_catalog(&updated, &avail, Some(&target_val));
-                    }
+                    .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+                    .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
+                    .unwrap_or_default();
+                return Err(HarnessError::new(format!(
+                    "agy 当前会话不支持模型 '{}'（可用列表：[{}]）",
+                    mid.trim(),
+                    available.join(", ")
+                )));
+            };
+            let already_selected = current_opts
+                .iter()
+                .find(|o| o.id == cfg_id)
+                .is_some_and(|o| o.current_value == target_val);
+            if !already_selected {
+                let Some(client) = self.agy_clients.get(local_tid) else {
+                    return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换模型"));
+                };
+                let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                if !updated.is_empty() {
+                    let avail = self
+                        .agy_available_models
+                        .get(local_tid)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.agy_config_options
+                        .insert(local_tid.to_string(), updated.clone());
+                    let _ = self.emit_agy_catalog(&updated, &avail, Some(&target_val));
                 }
             }
         }
@@ -452,27 +463,40 @@ impl CoreWorker {
                 .get(local_tid)
                 .cloned()
                 .unwrap_or_default();
-            if let Some((cfg_id, target_val)) =
+            let Some((cfg_id, target_val)) =
                 resolve_agy_thought_level_target(&current_opts, level)
-            {
-                let already_selected = current_opts
+            else {
+                let available: Vec<&str> = current_opts
                     .iter()
-                    .find(|o| o.id == cfg_id)
-                    .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
-                if !already_selected
-                    && let Some(client) = self.agy_clients.get(local_tid)
-                {
-                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
-                    if !updated.is_empty() {
-                        let avail = self
-                            .agy_available_models
-                            .get(local_tid)
-                            .cloned()
-                            .unwrap_or_default();
-                        self.agy_config_options
-                            .insert(local_tid.to_string(), updated.clone());
-                        let _ = self.emit_agy_catalog(&updated, &avail, None);
-                    }
+                    .find(|o| {
+                        o.id == "thought_level" || o.category.as_deref() == Some("thought_level")
+                    })
+                    .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
+                    .unwrap_or_default();
+                return Err(HarnessError::new(format!(
+                    "agy 当前会话不支持思考档位 '{}'（可用列表：[{}]）",
+                    level.code(),
+                    available.join(", ")
+                )));
+            };
+            let already_selected = current_opts
+                .iter()
+                .find(|o| o.id == cfg_id)
+                .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
+            if !already_selected {
+                let Some(client) = self.agy_clients.get(local_tid) else {
+                    return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换思考档位"));
+                };
+                let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                if !updated.is_empty() {
+                    let avail = self
+                        .agy_available_models
+                        .get(local_tid)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.agy_config_options
+                        .insert(local_tid.to_string(), updated.clone());
+                    let _ = self.emit_agy_catalog(&updated, &avail, None);
                 }
             }
         }

@@ -193,6 +193,12 @@ pub struct RemoteThreadReadRequest {
     pub thread_id: String,
     pub view: String,
     #[serde(default)]
+    pub at_seq: Option<i64>,
+    #[serde(default)]
+    pub cursor_seq: Option<i64>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
     pub before_seq: Option<i64>,
     #[serde(default)]
     pub after_seq: Option<i64>,
