@@ -568,6 +568,111 @@ pub struct WorkspaceThreadGroup<'a> {
     pub threads: Vec<&'a ThreadSummary>,
 }
 
+/// Canonical ACP operational mode IDs for `agy` (`V3-09`, verified against live `agy.EXE acp --stdio`).
+pub const AGY_MODE_DEFAULT: &str = "default";
+pub const AGY_MODE_ACCEPT_EDITS: &str = "accept-edits";
+pub const AGY_MODE_AUTO: &str = "auto";
+pub const AGY_MODE_PLAN: &str = "plan";
+
+/// One selectable `agy` ACP session execution mode (`V3-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyModeOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl AgyModeOption {
+    /// Returns `true` when `mode_id` denotes the privileged `auto` execution mode (or variants).
+    pub fn is_auto_mode_id(mode_id: &str) -> bool {
+        let compact: String = mode_id
+            .trim()
+            .bytes()
+            .filter(|b| *b != b'-' && *b != b'_' && !b.is_ascii_whitespace())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        matches!(compact.as_str(), "auto" | "fullauto")
+    }
+
+    /// Returns `true` when `mode_id` is non-empty and safe to use as an initial/unconfirmed mode.
+    pub fn is_safe_initial_mode_id(mode_id: &str) -> bool {
+        let trimmed = mode_id.trim();
+        !trimmed.is_empty() && !Self::is_auto_mode_id(trimmed)
+    }
+
+    /// Canonical 4-mode `agy` catalog matching real `agy.EXE acp --stdio` `availableModes`
+    /// (used strictly as fallback before the first ACP `session/new` or `session/load`).
+    pub fn default_catalog() -> Vec<Self> {
+        vec![
+            Self {
+                id: AGY_MODE_DEFAULT.to_string(),
+                name: "Default".to_string(),
+                description: Some("按权限设置询问编辑与命令".to_string()),
+            },
+            Self {
+                id: AGY_MODE_ACCEPT_EDITS.to_string(),
+                name: "Accept edits".to_string(),
+                description: Some("自动批准工作区内文件编辑，命令仍需确认".to_string()),
+            },
+            Self {
+                id: AGY_MODE_AUTO.to_string(),
+                name: "Auto".to_string(),
+                description: Some("自动批准编辑与安全命令，高危操作前询问".to_string()),
+            },
+            Self {
+                id: AGY_MODE_PLAN.to_string(),
+                name: "Plan".to_string(),
+                description: Some("先制定计划再执行任务".to_string()),
+            },
+        ]
+    }
+
+    pub fn display_label(&self) -> &str {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            name
+        } else {
+            agy_mode_label(&self.id)
+        }
+    }
+}
+
+/// Human-readable label for known `agy` ACP mode IDs.
+pub fn agy_mode_label(mode_id: &str) -> &str {
+    match mode_id.trim().to_ascii_lowercase().as_str() {
+        "default" => "Default",
+        "accept-edits" | "accept_edits" | "acceptedits" => "Accept edits",
+        "auto" => "Auto",
+        "plan" => "Plan",
+        _ => {
+            let trimmed = mode_id.trim();
+            if trimmed.is_empty() {
+                "Default"
+            } else {
+                trimmed
+            }
+        }
+    }
+}
+
+/// Resolved composer view model for the active local `agy` execution mode (`V3-09`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyActiveModeView {
+    /// Active thread ID when bound to an existing local non-optimistic `agy` thread.
+    pub thread_id: Option<String>,
+    /// Current display mode ID (`default` / `accept-edits` / `auto` / `plan`).
+    pub mode_id: String,
+    /// `true` when `mode_id` has been explicitly confirmed by ACP (`session/new`, `session/load`,
+    /// `session/set_mode`, or `current_mode_update`).
+    pub is_confirmed: bool,
+    /// `true` ONLY for an existing local `agy` thread where explicit user switch can be confirmed
+    /// by ACP; `false` for unconfirmed new-thread drafts to block automatic/premature `auto` escalation.
+    pub allow_auto: bool,
+    /// Available mode options reported by ACP (or the canonical 4-mode `agy` catalog).
+    pub available_modes: Vec<AgyModeOption>,
+}
+
 /// Execution status of one step in an agy plan snapshot (`V3-12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1186,6 +1291,13 @@ pub struct WorkbenchStore {
     pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
     /// Per-thread latest read-only agy execution plan snapshot (`V3-12`).
     pub agy_plans: BTreeMap<String, AgyPlanSnapshot>,
+    /// Per-thread ACP-confirmed `agy` execution mode ID (`V3-09`).
+    /// Only updated by authoritative `CoreEvent::SessionModeUpdated`; never inherited across threads.
+    pub agy_session_modes: BTreeMap<String, String>,
+    /// Live `agy` ACP `availableModes` list reported by `session/new` or `session/load` (`V3-09`).
+    pub agy_available_modes: Vec<AgyModeOption>,
+    /// Safe (strictly non-`auto`) preferred initial mode for an unconfirmed new `agy` thread draft (`V3-09`).
+    pub agy_new_thread_mode_pref: Option<String>,
     /// Per-thread disconnect recovery / explicit retry banners shown above the composer dock (`M1-09`).
     pub disconnect_banners: BTreeMap<String, DisconnectBannerState>,
     pub available_models: Vec<ModelOption>,
@@ -1262,6 +1374,9 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_session_modes: BTreeMap::new(),
+            agy_available_modes: Vec::new(),
+            agy_new_thread_mode_pref: None,
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1313,6 +1428,9 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_session_modes: BTreeMap::new(),
+            agy_available_modes: Vec::new(),
+            agy_new_thread_mode_pref: None,
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1960,6 +2078,9 @@ impl WorkbenchStore {
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
             agy_plans: BTreeMap::new(),
+            agy_session_modes: BTreeMap::new(),
+            agy_available_modes: Vec::new(),
+            agy_new_thread_mode_pref: None,
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -2499,6 +2620,15 @@ impl WorkbenchStore {
         self.active_thread_id = None;
         self.active_remote_thread = None;
         self.focused_interaction_id = None;
+        // Security invariant (`V3-09`): a brand-new unconfirmed session NEVER inherits `auto`
+        // from any previous thread; drop any unsafe preference defensively.
+        if self
+            .agy_new_thread_mode_pref
+            .as_deref()
+            .is_some_and(AgyModeOption::is_auto_mode_id)
+        {
+            self.agy_new_thread_mode_pref = None;
+        }
         self.nav_tab = SidebarNavTab::Threads;
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
@@ -3989,6 +4119,115 @@ impl WorkbenchStore {
         self.agy_plans
             .get(thread_id)
             .filter(|plan| !plan.is_empty())
+    }
+
+    /// Applies an authoritative ACP session mode confirmation for `thread_id` (`V3-09`).
+    ///
+    /// Never leaks `auto` (or any thread-specific mode) into `agy_new_thread_mode_pref`.
+    pub fn apply_session_mode_updated(&mut self, thread_id: &str, mode_id: String) -> bool {
+        let trimmed = mode_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.agy_session_modes.get(thread_id).map(String::as_str) == Some(trimmed) {
+            return false;
+        }
+        self.agy_session_modes
+            .insert(thread_id.to_string(), trimmed.to_string());
+        true
+    }
+
+    /// Stores the live `agy` ACP `availableModes` catalog reported by `session/new` or `session/load` (`V3-09`).
+    pub fn apply_agy_modes_loaded(&mut self, modes: Vec<AgyModeOption>) -> bool {
+        if modes.is_empty() || self.agy_available_modes == modes {
+            return false;
+        }
+        self.agy_available_modes = modes;
+        true
+    }
+
+    /// Returns the ACP-confirmed `agy` session mode for `thread_id`, if any (`V3-09`).
+    pub fn agy_confirmed_mode_for(&self, thread_id: &str) -> Option<&str> {
+        self.agy_session_modes.get(thread_id).map(String::as_str)
+    }
+
+    /// Returns the live ACP `availableModes` list (or the canonical 4-mode `agy` catalog before first launch).
+    pub fn agy_available_modes(&self) -> Vec<AgyModeOption> {
+        if self.agy_available_modes.is_empty() {
+            AgyModeOption::default_catalog()
+        } else {
+            self.agy_available_modes.clone()
+        }
+    }
+
+    /// Sets the preferred safe (strictly non-`auto`) initial mode for an unconfirmed new `agy` thread draft.
+    ///
+    /// Security invariant (`V3-09`): rejects `auto` outright so an unconfirmed new session can never
+    /// auto-escalate without explicit ACP confirmation.
+    pub fn set_agy_new_thread_mode_pref(&mut self, mode_id: &str) -> Result<(), &'static str> {
+        let trimmed = mode_id.trim();
+        if trimmed.is_empty() {
+            return Err("agy 模式 ID 不能为空");
+        }
+        if AgyModeOption::is_auto_mode_id(trimmed) {
+            return Err("新会话未确认前不可预设 Auto 模式，请先进入会话再手动切换并由 ACP 确认");
+        }
+        if trimmed.eq_ignore_ascii_case(AGY_MODE_DEFAULT) {
+            self.agy_new_thread_mode_pref = None;
+        } else {
+            self.agy_new_thread_mode_pref = Some(trimmed.to_string());
+        }
+        Ok(())
+    }
+
+    /// Consumes and returns a safe non-`auto`, non-`default` initial mode preference for a newly
+    /// created `agy` thread (`V3-09`). Always returns `None` for `auto` or `default`.
+    pub fn take_safe_agy_new_thread_mode_pref(&mut self) -> Option<String> {
+        self.agy_new_thread_mode_pref
+            .take()
+            .filter(|m| AgyModeOption::is_safe_initial_mode_id(m))
+            .filter(|m| !m.eq_ignore_ascii_case(AGY_MODE_DEFAULT))
+    }
+
+    /// Resolves the composer `agy` execution mode view model for the currently active view (`V3-09`).
+    ///
+    /// Strictly returns `None` for remote threads (preventing remote privilege escalation) and for
+    /// non-`Agy` harnesses (`Codex` / `Pi` never fabricate agy's 4 execution modes).
+    pub fn active_agy_mode_view(&self) -> Option<AgyActiveModeView> {
+        if self.active_remote_thread.is_some() {
+            return None;
+        }
+        if self.active_harness() != HarnessKind::Agy {
+            return None;
+        }
+        let available_modes = self.agy_available_modes();
+        if let Some(tid) = self
+            .active_thread_id
+            .as_deref()
+            .filter(|tid| !Self::is_optimistic_thread_id(tid))
+        {
+            let confirmed = self.agy_confirmed_mode_for(tid);
+            Some(AgyActiveModeView {
+                thread_id: Some(tid.to_string()),
+                mode_id: confirmed.unwrap_or(AGY_MODE_DEFAULT).to_string(),
+                is_confirmed: confirmed.is_some(),
+                allow_auto: true,
+                available_modes,
+            })
+        } else {
+            let safe_draft_mode = self
+                .agy_new_thread_mode_pref
+                .as_deref()
+                .filter(|m| AgyModeOption::is_safe_initial_mode_id(m))
+                .unwrap_or(AGY_MODE_DEFAULT);
+            Some(AgyActiveModeView {
+                thread_id: None,
+                mode_id: safe_draft_mode.to_string(),
+                is_confirmed: false,
+                allow_auto: false,
+                available_modes,
+            })
+        }
     }
 
     pub fn disconnect_banner_for(&self, thread_id: &str) -> Option<&DisconnectBannerState> {

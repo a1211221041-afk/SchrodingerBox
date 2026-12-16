@@ -10,15 +10,15 @@
 //! - Explicit Chinese IME composition awareness (`is_composing` / `marked_range` guard)
 
 use gpui::{
-    Context, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement, Render,
+    Context, Entity, Focusable as _, Global, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
     svg,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    DraftAnnotation, HarnessKind, ModelOption, ThinkingLevel, ThreadReference, TurnMetrics,
-    format_compact_tokens,
+    AgyActiveModeView, AgyModeOption, DraftAnnotation, HarnessKind, ModelOption, ThinkingLevel,
+    ThreadReference, TurnMetrics, agy_mode_label, format_compact_tokens,
 };
 
 use crate::layout::WorkbenchShell;
@@ -150,6 +150,52 @@ pub enum ComposerPlacement {
 pub enum ComposerPopupMenu {
     Model,
     Thinking,
+    AgyMode,
+}
+
+/// Render-frame snapshot of the active local `agy` execution mode state (`V3-09`).
+///
+/// Populated synchronously in `WorkbenchShell::render` before rendering the thread sheet and read
+/// by [`render_composer_card`]. Strictly hidden (`visible = false`) for remote threads and for
+/// non-`Agy` harnesses (`Codex` / `Pi`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerAgyModeState {
+    pub visible: bool,
+    pub current_mode_id: String,
+    pub is_confirmed: bool,
+    pub allow_auto: bool,
+    pub pending_mode_id: Option<String>,
+    pub available_modes: Vec<AgyModeOption>,
+}
+
+impl Global for ComposerAgyModeState {}
+
+impl ComposerAgyModeState {
+    pub fn from_view(
+        view: Option<AgyActiveModeView>,
+        pending_mode_id: Option<String>,
+    ) -> Self {
+        match view {
+            Some(v) => Self {
+                visible: true,
+                current_mode_id: v.mode_id,
+                is_confirmed: v.is_confirmed,
+                allow_auto: v.allow_auto,
+                pending_mode_id,
+                available_modes: v.available_modes,
+            },
+            None => Self::default(),
+        }
+    }
+
+    /// Returns the human-readable label for the capsule button.
+    pub fn current_label(&self) -> &str {
+        self.available_modes
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&self.current_mode_id))
+            .map(AgyModeOption::display_label)
+            .unwrap_or_else(|| agy_mode_label(&self.current_mode_id))
+    }
 }
 
 /// Parameters for rendering the unified composer card.
@@ -251,12 +297,22 @@ pub fn render_composer_card(
         ComposerPlacement::CenteredEmpty => "btn-composer-thinking-empty",
         ComposerPlacement::BottomDock => "btn-composer-thinking-dock",
     };
+    let agy_mode_btn_id = match props.placement {
+        ComposerPlacement::CenteredEmpty => "btn-composer-agy-mode-empty",
+        ComposerPlacement::BottomDock => "btn-composer-agy-mode-dock",
+    };
+    let agy_mode_state = cx
+        .try_global::<ComposerAgyModeState>()
+        .cloned()
+        .filter(|st| st.visible && props.active_harness == HarnessKind::Agy);
     let model_label = props
         .selected_model
         .map(|m| m.label.as_str())
         .unwrap_or_else(|| props.active_harness.label());
     let model_open = props.open_menu == Some(ComposerPopupMenu::Model);
     let thinking_open = props.open_menu == Some(ComposerPopupMenu::Thinking);
+    let agy_mode_open =
+        agy_mode_state.is_some() && props.open_menu == Some(ComposerPopupMenu::AgyMode);
     let shortcut_hint = if props.is_submitting {
         "正在提交，请稍候…"
     } else if props.is_composing {
@@ -286,6 +342,13 @@ pub fn render_composer_card(
                 props.available_thinking_levels,
                 cx,
             ))
+        })
+        .when(agy_mode_open, |wrap| {
+            if let Some(ref mode_state) = agy_mode_state {
+                wrap.child(render_agy_mode_popover(theme, mode_state, cx))
+            } else {
+                wrap
+            }
         })
         // Main L2 composer card (also serves as GPUI on_drop target for DraggedThreadRef, M4-08)
         .child({
@@ -455,6 +518,65 @@ pub fn render_composer_card(
                                                 .text_color(theme.text_faint),
                                         ),
                                 )
+                                // Local `agy`-only native 4-mode execution picker capsule (`V3-09`)
+                                // Strictly hidden for remote threads and for Codex / Pi harnesses.
+                                .when_some(agy_mode_state, |row, mode_state| {
+                                    let (badge_bg, badge_border, badge_fg) = theme
+                                        .agy_mode_badge_colors(
+                                            &mode_state.current_mode_id,
+                                            agy_mode_open,
+                                        );
+                                    let mode_text = if mode_state.pending_mode_id.is_some() {
+                                        format!("模式 · {} (切换中…)", mode_state.current_label())
+                                    } else {
+                                        format!("模式 · {}", mode_state.current_label())
+                                    };
+                                    row.child(
+                                        div()
+                                            .id(agy_mode_btn_id)
+                                            .px(px(8.))
+                                            .h(px(26.))
+                                            .rounded(theme.r_sm)
+                                            .bg(badge_bg)
+                                            .border_1()
+                                            .border_color(badge_border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_composer_menu(
+                                                    ComposerPopupMenu::AgyMode,
+                                                    cx,
+                                                );
+                                            }))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .font_weight(
+                                                        if AgyModeOption::is_auto_mode_id(
+                                                            &mode_state.current_mode_id,
+                                                        ) || agy_mode_open
+                                                        {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui::FontWeight::MEDIUM
+                                                        },
+                                                    )
+                                                    .text_color(badge_fg)
+                                                    .child(mode_text),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path(IconName::ChevronDown.path())
+                                                    .size(px(11.))
+                                                    .text_color(badge_fg.opacity(0.75)),
+                                            ),
+                                    )
+                                })
                                 // Active workspace pill (shown in centered empty state)
                                 .when(
                                     props.placement == ComposerPlacement::CenteredEmpty,
@@ -1176,6 +1298,158 @@ fn render_thinking_popover(
         }))
 }
 
+fn render_agy_mode_popover(
+    theme: &GpuiTheme,
+    state: &ComposerAgyModeState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let modes = if state.available_modes.is_empty() {
+        AgyModeOption::default_catalog()
+    } else {
+        state.available_modes.clone()
+    };
+    let status_badge = if state.pending_mode_id.is_some() {
+        "等待 ACP 确认…"
+    } else if state.is_confirmed {
+        "ACP 已确认"
+    } else {
+        "未确认 · 安全默认"
+    };
+
+    div()
+        .id("composer-agy-mode-popover")
+        .absolute()
+        .bottom_full()
+        .left(px(232.))
+        .mb(px(6.))
+        .w(px(286.))
+        .p(px(6.))
+        .rounded(theme.r_lg)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_md.clone())
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_faint)
+                        .child("agy 执行模式"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(if state.is_confirmed {
+                            theme.good_ink
+                        } else {
+                            theme.text_faint
+                        })
+                        .child(status_badge),
+                ),
+        )
+        .children(modes.into_iter().map(|opt| {
+            let is_selected = opt.id.eq_ignore_ascii_case(&state.current_mode_id);
+            let is_auto = AgyModeOption::is_auto_mode_id(&opt.id);
+            let disabled = is_auto && !state.allow_auto;
+            let mode_id = opt.id.clone();
+            let label = opt.display_label().to_string();
+            let desc = if disabled {
+                "新会话未确认前禁止自动升权，请先发送进入会话再切换".to_string()
+            } else {
+                opt.description.clone().unwrap_or_default()
+            };
+            let (sel_bg, _, sel_fg) = theme.agy_mode_badge_colors(&opt.id, true);
+
+            div()
+                .id(SharedString::from(format!("agy-mode-opt-{}", opt.id)))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(theme.r_sm)
+                .when(disabled, |row| row.opacity(0.55))
+                .when(!disabled, |row| {
+                    row.cursor_pointer()
+                        .when(is_selected, |r| r.bg(sel_bg))
+                        .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_agy_session_mode(mode_id.clone(), cx);
+                        }))
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(if is_selected {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_selected {
+                                            sel_fg
+                                        } else if is_auto && !disabled {
+                                            theme.caution_ink
+                                        } else {
+                                            theme.text
+                                        })
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(px(10.))
+                                        .text_color(theme.text_faint)
+                                        .child(opt.id.clone()),
+                                ),
+                        )
+                        .when(!desc.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_faint)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                        }),
+                )
+                .when(is_selected && !disabled, |row| {
+                    row.child(
+                        svg()
+                            .path(IconName::Check.path())
+                            .size(px(13.))
+                            .text_color(sel_fg),
+                    )
+                })
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,5 +1645,70 @@ mod tests {
         );
         assert_eq!(p_remote.version, 1);
         assert!(p_remote.text.contains("24.1 MiB"));
+    }
+
+    #[test]
+    fn v3_09_composer_agy_mode_capsule_visibility_respects_harness_and_remote_boundary() {
+        use workbench_core::model::{ThreadRunState, TranscriptPage, WorkbenchStore};
+        use workbench_core::peer::RemoteThreadSummary;
+
+        let mut store = WorkbenchStore::with_demo_data();
+
+        // 1. Codex thread: agy mode capsule MUST NOT be shown (no fabricated 4 modes).
+        store.start_new_thread_with_harness(None, HarnessKind::Codex);
+        let codex_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        assert!(!codex_state.visible);
+
+        // 2. Pi thread: agy mode capsule MUST NOT be shown.
+        store.start_new_thread_with_harness(None, HarnessKind::Pi);
+        let pi_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        assert!(!pi_state.visible);
+
+        // 3. Local Agy unconfirmed new thread: visible, safe default, auto disallowed.
+        store.start_new_thread_with_harness(None, HarnessKind::Agy);
+        let agy_draft_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        assert!(agy_draft_state.visible);
+        assert_eq!(agy_draft_state.current_mode_id, "default");
+        assert_eq!(agy_draft_state.current_label(), "Default");
+        assert!(!agy_draft_state.is_confirmed);
+        assert!(!agy_draft_state.allow_auto);
+        assert_eq!(agy_draft_state.available_modes.len(), 4);
+
+        // 4. Remote Agy thread: MUST hide/disable local agy mode switch to prevent remote escalation.
+        let remote_agy = RemoteThreadSummary {
+            host_id: "wb-remote-01".into(),
+            shared_workspace_id: "sws-alpha".into(),
+            thread_id: "rthr-agy-1".into(),
+            title: "远端 agy 会话".into(),
+            harness: HarnessKind::Agy,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 4000,
+            total_transcript_items: 0,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        store.apply_remote_thread_opened(
+            "wb-remote-01".into(),
+            remote_agy,
+            TranscriptPage {
+                thread_id: "rthr-agy-1".into(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 0,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            },
+            77,
+        );
+        assert_eq!(store.active_harness(), HarnessKind::Agy);
+        let remote_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        assert!(
+            !remote_state.visible,
+            "remote agy thread must hide local agy mode escalation capsule"
+        );
     }
 }

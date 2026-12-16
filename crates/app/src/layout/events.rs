@@ -1,7 +1,7 @@
 use gpui::{Context, Window};
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::TranscriptItem;
+use workbench_core::model::{HarnessKind, TranscriptItem};
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::sidebar::PeerModalFeedback;
@@ -153,7 +153,20 @@ impl WorkbenchShell {
                 self.store.apply_thread_title_updated(&thread_id, title);
                 true
             }
-            CoreEvent::SessionModeUpdated { .. } => false,
+            CoreEvent::SessionModeUpdated { thread_id, mode_id } => {
+                let changed = self.store.apply_session_mode_updated(&thread_id, mode_id);
+                let cleared_pending = self
+                    .pending_agy_mode_switch
+                    .as_ref()
+                    .is_some_and(|(tid, _)| tid == &thread_id);
+                if cleared_pending {
+                    self.pending_agy_mode_switch = None;
+                }
+                changed
+                    || cleared_pending
+                    || self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+            }
+            CoreEvent::AgyModesLoaded { modes } => self.store.apply_agy_modes_loaded(modes),
             CoreEvent::PromptSubmitted {
                 thread,
                 user_item,
@@ -170,6 +183,8 @@ impl WorkbenchShell {
                 );
                 self.clear_submit_guard_timeout();
 
+                let is_new_local_agy =
+                    created_new_thread && origin.is_user() && thread.harness == HarnessKind::Agy;
                 let outcome = if let Some(ref temp_id) = optimistic_temp_id {
                     self.store
                         .commit_optimistic_new_thread(temp_id, thread, user_item, &origin)
@@ -181,6 +196,16 @@ impl WorkbenchShell {
                         &origin,
                     )
                 };
+                if is_new_local_agy
+                    && let Some(safe_mode) = self.store.take_safe_agy_new_thread_mode_pref()
+                {
+                    self.pending_agy_mode_switch =
+                        Some((target_thread_id.clone(), safe_mode.clone()));
+                    self.dispatch_core_command(UiCommand::SetAgySessionMode {
+                        thread_id: target_thread_id.clone(),
+                        mode_id: safe_mode,
+                    });
+                }
 
                 if origin.is_user() {
                     let is_active_target = outcome.switched_active_thread
@@ -574,6 +599,7 @@ impl WorkbenchShell {
                     .and_then(|(h, t, iid)| (h == host_id && t == opened_tid).then_some(iid));
                 self.store
                     .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
+                self.composer_menu = None;
                 self.store.focused_interaction_id = focus_id.clone();
                 self.question_inputs.clear();
                 self.question_textareas.clear();
@@ -706,6 +732,9 @@ impl WorkbenchShell {
                         | "SetSharedWorkspaceEnabled"
                 ) {
                     self.peer_modal_feedback = Some(PeerModalFeedback::Error(message.clone()));
+                }
+                if operation == "SetAgySessionMode" {
+                    self.pending_agy_mode_switch = None;
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true

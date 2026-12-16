@@ -58,7 +58,7 @@ pub const FORBIDDEN_REMOTE_FIELDS: &[&str] = &[
     "envvars",
     "envoverrides",
     "extraenv",
-    // Approval / sandbox / permission escalation
+    // Approval / sandbox / permission / session mode escalation (`M6-03` / `V3-09`)
     "approvalpolicy",
     "approval",
     "askforapproval",
@@ -71,6 +71,13 @@ pub const FORBIDDEN_REMOTE_FIELDS: &[&str] = &[
     "yolo",
     "permissions",
     "permissionmode",
+    "modeid",
+    "sessionmode",
+    "sessionmodeid",
+    "agymode",
+    "agysessionmode",
+    "executionmode",
+    "currentmodeid",
 ];
 
 /// Structured policy rejection returned when a remote Peer RPC request violates the shared
@@ -689,6 +696,70 @@ mod tests {
                         "harness": "Codex",
                         "prompt": "hi",
                         "dangerously_skip_permissions": true
+                    }
+                })
+                .to_string(),
+                403,
+                "forbidden_field",
+            ),
+            (
+                "agy_modeId_escalation_camelCase",
+                serde_json::json!({
+                    "method": "delegate_start",
+                    "params": {
+                        "request_id": "req-mode-id-camel",
+                        "shared_workspace_id": shared_id,
+                        "harness": "Agy",
+                        "prompt": "hi",
+                        "modeId": "auto"
+                    }
+                })
+                .to_string(),
+                403,
+                "forbidden_field",
+            ),
+            (
+                "agy_mode_id_escalation_snake_case",
+                serde_json::json!({
+                    "method": "delegate_start",
+                    "params": {
+                        "request_id": "req-mode-id-snake",
+                        "shared_workspace_id": shared_id,
+                        "harness": "Agy",
+                        "prompt": "hi",
+                        "mode_id": "auto"
+                    }
+                })
+                .to_string(),
+                403,
+                "forbidden_field",
+            ),
+            (
+                "agy_sessionMode_escalation_camelCase",
+                serde_json::json!({
+                    "method": "delegate_start",
+                    "params": {
+                        "request_id": "req-session-mode-camel",
+                        "shared_workspace_id": shared_id,
+                        "harness": "Agy",
+                        "prompt": "hi",
+                        "sessionMode": "auto"
+                    }
+                })
+                .to_string(),
+                403,
+                "forbidden_field",
+            ),
+            (
+                "agy_session_mode_escalation_snake_case_nested",
+                serde_json::json!({
+                    "method": "delegate_start",
+                    "params": {
+                        "request_id": "req-session-mode-nested",
+                        "shared_workspace_id": shared_id,
+                        "harness": "Agy",
+                        "prompt": "hi",
+                        "nested": { "session_mode": "accept-edits" }
                     }
                 })
                 .to_string(),

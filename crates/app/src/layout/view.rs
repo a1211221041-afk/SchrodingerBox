@@ -11,7 +11,7 @@ use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab
 use workbench_core::model::SidebarNavTab;
 use workbench_core::store::unix_epoch_ms;
 
-use crate::composer::DraggedThreadRef;
+use crate::composer::{ComposerAgyModeState, DraggedThreadRef};
 use crate::right_panel::{RightPanelRenderProps, render_right_panel};
 use crate::sidebar::{
     PeerManagerModalProps, SidebarRenderProps, SidebarRowPressTarget, render_peer_manager_modal,
@@ -32,6 +32,18 @@ pub(super) struct TabSlideAnim {
 }
 
 impl WorkbenchShell {
+    pub(super) fn build_composer_agy_mode_state(&self) -> ComposerAgyModeState {
+        let view = self.store.active_agy_mode_view();
+        let pending = view.as_ref().and_then(|v| {
+            let tid = v.thread_id.as_deref()?;
+            self.pending_agy_mode_switch
+                .as_ref()
+                .filter(|(pt, _)| pt == tid)
+                .map(|(_, mode)| mode.clone())
+        });
+        ComposerAgyModeState::from_view(view, pending)
+    }
+
     pub(super) fn is_viewing_changes_tab(&self, viewport_width: Option<f32>) -> bool {
         let right_visible = match viewport_width {
             Some(vw) => self.layout.metrics(vw, 900.0).right_panel_visible,
@@ -348,6 +360,8 @@ impl Render for WorkbenchShell {
         }
 
         let theme = cx.global::<GpuiTheme>().clone();
+        // Synchronize the local-`agy`-only execution mode snapshot for `render_composer_card` (`V3-09`).
+        cx.set_global(self.build_composer_agy_mode_state());
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.

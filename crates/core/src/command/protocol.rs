@@ -20,9 +20,9 @@ use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
 use crate::model::{
-    AgyBackgroundStatus, AgyPlanSnapshot, DraftAnnotation, DraftPayload, HarnessKind,
-    InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta,
-    PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
+    AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, DraftAnnotation, DraftPayload,
+    HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind,
+    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
     SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
     ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, TranscriptItem,
     TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
@@ -628,6 +628,10 @@ pub enum CoreEvent {
     SessionModeUpdated {
         thread_id: String,
         mode_id: String,
+    },
+    /// Live `agy` ACP `availableModes` list reported by `session/new` or `session/load` (`V3-09`).
+    AgyModesLoaded {
+        modes: Vec<AgyModeOption>,
     },
     PromptSubmitted {
         thread: ThreadSummary,
