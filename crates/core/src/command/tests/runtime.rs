@@ -1297,3 +1297,121 @@ fn v3_11_submit_annotated_prompt_packs_escaped_harness_prompt_and_keeps_stored_m
 
     handle.shutdown_sync();
 }
+
+#[test]
+fn v3_15_mention_pinned_messages_readonly_query_and_targeted_excerpt_zero_schema_change() {
+    use crate::delegation::tools::format_prompt_with_thread_references;
+    use crate::model::{ToolCallRecord, ToolPayload, ToolStatus};
+    use crate::theme::ToolCategory;
+
+    let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: r"D:\Projects\v3-15-mention".into(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "历史会话 A".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: Some(ThinkingLevel::High),
+            native_session_id: None,
+        })
+        .unwrap();
+    let thr_a = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    // Append: seq=1 user, seq=2 finalized assistant, seq=3 tool_call (must be excluded),
+    // seq=4 streaming assistant (must be excluded), seq=5 finalized assistant.
+    let items = vec![
+        TranscriptItem::user("u-1", "请核对 V3-05 的游标机制", "10:00"),
+        TranscriptItem::assistant("a-2", "第一条定稿结论：游标固定在第 2 条。", "10:01", false),
+        TranscriptItem::tool_call(ToolCallRecord {
+            id: "t-3".into(),
+            category: ToolCategory::Read,
+            tool_name: "read_file".into(),
+            summary: "crates/core/src/lib.rs".into(),
+            status: ToolStatus::Succeeded,
+            line_count: Some(12),
+            duration_ms: Some(4),
+            payload: ToolPayload::Text {
+                detail: "tool output should never appear as pinned message".into(),
+            },
+            expanded: false,
+        }),
+        TranscriptItem::assistant("a-4", "仍在流式输出中…", "10:02", true),
+        TranscriptItem::assistant("a-5", "第二条定稿结论：后续补充建议。", "10:03", false),
+    ];
+    for item in items {
+        handle
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: thr_a.clone(),
+                item: Box::new(item),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemAppended { .. } => {}
+            other => panic!("expected TranscriptItemAppended, got {other:?}"),
+        }
+    }
+
+    // Read-only query returns ONLY user & finalized assistant messages with real item_seq.
+    handle
+        .try_send(UiCommand::LoadMentionPinnedMessages {
+            workspace_id: Some(ws_id.clone()),
+            active_thread_id: Some(thr_a.clone()),
+            limit: 16,
+        })
+        .unwrap();
+    let messages = match wait_event(&handle, &mut guard).event {
+        CoreEvent::MentionPinnedMessagesLoaded { messages, .. } => messages,
+        other => panic!("expected MentionPinnedMessagesLoaded, got {other:?}"),
+    };
+    let seqs: Vec<i64> = messages.iter().map(|m| m.item_seq).collect();
+    assert_eq!(seqs, vec![5, 2, 1]);
+    assert!(messages.iter().all(|m| m.is_current_thread));
+    assert_eq!(messages[1].role, "assistant");
+    assert!(messages[1].preview.contains("第一条定稿结论"));
+
+    // Selecting item_seq=2 pinned reference extracts THAT exact message (NOT latest seq=5)!
+    let pinned_ref = messages[1].to_pinned_reference();
+    assert_eq!(pinned_ref.pinned_item_seq, Some(2));
+    handle
+        .try_send(UiCommand::ExtractThreadReferenceExcerpt {
+            target_draft_key: thr_a.clone(),
+            reference: pinned_ref.clone(),
+            max_bytes: 1024,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadReferenceExcerptReady(excerpt) => {
+            assert!(excerpt.available);
+            assert_eq!(excerpt.item_seq, Some(2));
+            assert!(excerpt.excerpt.contains("第一条定稿结论"));
+            assert!(!excerpt.excerpt.contains("第二条定稿结论"));
+        }
+        other => panic!("expected ThreadReferenceExcerptReady, got {other:?}"),
+    }
+
+    // Prompt reference formatting includes V3-05 `at_seq` contract alongside normal thread chip.
+    let plain_ref = ThreadReference::local(&thr_a, "历史会话 A", HarnessKind::Codex);
+    let formatted =
+        format_prompt_with_thread_references("请基于 @msg 复核", &[plain_ref, pinned_ref]);
+    assert!(formatted.contains("[pinned item_seq=#2]"));
+    assert!(formatted.contains("at_seq=<seq>"));
+    assert!(formatted.contains("--at-seq <seq>"));
+    assert!(formatted.ends_with("\n\n请基于 @msg 复核"));
+
+    handle.shutdown_sync();
+}

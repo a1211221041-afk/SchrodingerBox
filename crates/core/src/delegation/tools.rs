@@ -144,8 +144,9 @@ pub fn format_prompt_with_thread_references(
         return user_text.to_string();
     }
 
-    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut seen: HashSet<(Option<String>, String, Option<i64>)> = HashSet::new();
     let mut lines: Vec<String> = Vec::new();
+    let mut has_pinned = false;
     for reference in references {
         let tid = reference.thread_id.trim();
         if tid.is_empty() {
@@ -157,15 +158,23 @@ pub fn format_prompt_with_thread_references(
             .map(str::trim)
             .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("local"))
             .map(str::to_string);
-        if !seen.insert((host_key, tid.to_string())) {
+        if !seen.insert((host_key, tid.to_string(), reference.pinned_item_seq)) {
             continue;
         }
         let short_label = sanitize_reference_short_label(&reference.title);
         let canonical_uri = reference.canonical_uri();
-        lines.push(format!(
-            "- [{short_label}] ({}) {canonical_uri}",
-            reference.harness.label()
-        ));
+        if let Some(seq) = reference.pinned_item_seq {
+            has_pinned = true;
+            lines.push(format!(
+                "- [{short_label}] ({}) {canonical_uri} [pinned item_seq=#{seq}]",
+                reference.harness.label()
+            ));
+        } else {
+            lines.push(format!(
+                "- [{short_label}] ({}) {canonical_uri}",
+                reference.harness.label()
+            ));
+        }
     }
 
     if lines.is_empty() {
@@ -182,6 +191,11 @@ pub fn format_prompt_with_thread_references(
     block.push_str(
         "Read on demand via `thread_read` (Codex) or `workbench-cli thread read --thread-id <uri> --view result|messages` (Pi/agy).",
     );
+    if has_pinned {
+        block.push_str(
+            "\nFor pinned messages, read the exact item via `thread_read(thread_id=\"<uri>\", at_seq=<seq>)` (Codex) or `workbench-cli thread read --thread-id <uri> --at-seq <seq>` (Pi/agy).",
+        );
+    }
 
     if user_text.trim().is_empty() {
         block

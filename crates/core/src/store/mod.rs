@@ -25,13 +25,13 @@ use crate::model::{
     AgySlashCommand, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, HarnessKind,
     InitialStoreSnapshot, InteractionPayload, InteractionResolution, PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
-    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference,
+    PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
+    SubmitOrigin, ThinkingLevel, ThreadReference,
     ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus,
     TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
-    WorktreePolicy, decode_draft_attachments_json, detect_unity_project,
-    encode_draft_attachments_json, is_draft_attachments_json_empty, normalize_agy_slash_commands,
-    normalize_slash_command_name,
-    snap_to_char_boundary,
+    WorktreePolicy, compact_pinned_message_preview, decode_draft_attachments_json,
+    detect_unity_project, encode_draft_attachments_json, is_draft_attachments_json_empty,
+    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -1832,6 +1832,74 @@ impl WorkbenchDb {
                 truncated,
             }),
         })
+    }
+
+    /// Read-only helper listing recent user and finalized (`is_streaming == false`) assistant
+    /// messages across current and historical local threads for the composer `@` pinned-message
+    /// completion overlay (`V3-15`). Zero schema changes; returns compact previews only.
+    pub fn list_recent_pinnable_messages(
+        &self,
+        workspace_id: Option<&str>,
+        active_thread_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PinnedMessageCandidate>, StoreError> {
+        let cap = limit.clamp(1, 64);
+        let ws_key = workspace_id.unwrap_or("").trim();
+        let active_key = active_thread_id.unwrap_or("").trim();
+        let fetch_limit = (cap * 3) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT ti.thread_id, t.title, t.harness, ti.item_seq, ti.payload_json
+             FROM transcript_items ti
+             INNER JOIN threads t ON t.id = ti.thread_id
+             WHERE ti.item_kind IN ('user', 'assistant')
+             ORDER BY
+                 CASE WHEN ti.thread_id = ?1 THEN 0 ELSE 1 END ASC,
+                 CASE WHEN ?2 != '' AND t.project_id = ?2 THEN 0 ELSE 1 END ASC,
+                 t.updated_at_ms DESC,
+                 ti.item_seq DESC
+             LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![active_key, ws_key, fetch_limit])?;
+        let mut out = Vec::with_capacity(cap);
+        while let Some(row) = rows.next()? {
+            if out.len() >= cap {
+                break;
+            }
+            let thread_id: String = row.get(0)?;
+            let thread_title: String = row.get(1)?;
+            let harness_code: String = row.get(2)?;
+            let item_seq: i64 = row.get(3)?;
+            let payload_json: String = row.get(4)?;
+            let Ok(item) = serde_json::from_str::<TranscriptItem>(&payload_json) else {
+                continue;
+            };
+            let (role, content, timestamp) = match item {
+                TranscriptItem::UserMessage {
+                    content, timestamp, ..
+                } if !content.trim().is_empty() => ("user", content, timestamp),
+                TranscriptItem::AssistantMessage {
+                    content,
+                    timestamp,
+                    is_streaming: false,
+                    ..
+                } if !content.trim().is_empty() => ("assistant", content, timestamp),
+                _ => continue,
+            };
+            let harness = HarnessKind::from_code(&harness_code).unwrap_or(HarnessKind::Codex);
+            out.push(PinnedMessageCandidate {
+                is_current_thread: !active_key.is_empty() && thread_id == active_key,
+                thread_id,
+                host_id: None,
+                host_display_name: None,
+                thread_title,
+                harness,
+                item_seq,
+                role: role.to_string(),
+                preview: compact_pinned_message_preview(&content),
+                timestamp,
+            });
+        }
+        Ok(out)
     }
 
     /// Paginates user and finalized (`is_streaming == false`) assistant messages for `thread_id`

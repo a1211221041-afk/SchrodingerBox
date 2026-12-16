@@ -247,9 +247,15 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
-            if self.is_slash_menu_open(cx) {
-                self.dismiss_slash_menu(cx);
-                return;
+            if !self.composer_textarea.read(cx).is_composing() {
+                if self.is_mention_menu_open(cx) {
+                    self.dismiss_mention_menu(cx);
+                    return;
+                }
+                if self.is_slash_menu_open(cx) {
+                    self.dismiss_slash_menu(cx);
+                    return;
+                }
             }
             if self.composer_menu.take().is_some() {
                 cx.notify();
@@ -400,7 +406,9 @@ impl Render for WorkbenchShell {
             self.transcript.selection_scope
         };
         TextSelection::activate_scope(active_scope, window, cx);
-        // Sync per-render unified `/` autocomplete overlay state for `render_composer_card`.
+        // Sync per-render unified `/` and `@` autocomplete overlay states for `render_composer_card`.
+        let mention_overlay_state = self.compute_mention_overlay_state(cx);
+        cx.set_global(mention_overlay_state);
         let slash_overlay_state = self.compute_slash_overlay_state(cx);
         cx.set_global(slash_overlay_state);
         let active_draft_key = self.store.active_composer_draft_key();

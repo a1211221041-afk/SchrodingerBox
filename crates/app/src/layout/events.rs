@@ -55,10 +55,12 @@ impl WorkbenchShell {
             }
             CoreEvent::WorkspaceOpened { project, projects } => {
                 self.store.apply_workspace_opened(project, projects);
+                self.mention_pinned_loaded_key = None;
                 true
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {
                 self.store.apply_thread_tail_page(thread, tail_page, None);
+                self.mention_pinned_loaded_key = None;
                 self.reset_transcript_for_thread_switch(None, window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.clear_active_unread_changes_if_viewing(Some(f32::from(
@@ -76,6 +78,7 @@ impl WorkbenchShell {
                     return false;
                 }
                 self.store.apply_thread_tail_page(thread, tail_page, draft);
+                self.mention_pinned_loaded_key = None;
                 let focused_id = self.store.focused_interaction_id.clone();
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
@@ -173,6 +176,7 @@ impl WorkbenchShell {
                 created_new_thread,
                 origin,
             } => {
+                self.mention_pinned_loaded_key = None;
                 let target_thread_id = thread.id.clone();
                 // Background origins (Delegation / WatchWake) MUST NEVER unlock the user's
                 // submit guard or replace the user's optimistic placeholder thread.
@@ -360,6 +364,10 @@ impl WorkbenchShell {
             }
             CoreEvent::SlashTemplatesUpdated { templates } => {
                 self.store.set_slash_templates(templates);
+                true
+            }
+            CoreEvent::MentionPinnedMessagesLoaded { messages, .. } => {
+                self.store.apply_mention_pinned_messages_loaded(messages);
                 true
             }
             CoreEvent::DisconnectCheckPending {

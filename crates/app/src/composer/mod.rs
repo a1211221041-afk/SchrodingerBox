@@ -9,6 +9,7 @@
 //!   context usage (never fabricating missing values)
 //! - Explicit Chinese IME composition awareness (`is_composing` / `marked_range` guard)
 
+pub mod mention;
 pub mod slash;
 
 use gpui::{
@@ -311,11 +312,20 @@ pub fn render_composer_card(
         ComposerPlacement::CenteredEmpty => "btn-composer-slash-empty",
         ComposerPlacement::BottomDock => "btn-composer-slash-dock",
     };
+    let mention_btn_id = match props.placement {
+        ComposerPlacement::CenteredEmpty => "btn-composer-mention-empty",
+        ComposerPlacement::BottomDock => "btn-composer-mention-dock",
+    };
     let slash_overlay = cx
         .try_global::<slash::SlashMenuOverlayState>()
         .cloned()
         .unwrap_or_default();
-    let slash_open = slash_overlay.open && props.open_menu.is_none();
+    let mention_overlay = cx
+        .try_global::<mention::MentionMenuOverlayState>()
+        .cloned()
+        .unwrap_or_default();
+    let mention_open = mention_overlay.open && props.open_menu.is_none();
+    let slash_open = slash_overlay.open && !mention_open && props.open_menu.is_none();
     let model_label = props
         .selected_model
         .map(|m| m.label.as_str())
@@ -337,6 +347,13 @@ pub fn render_composer_card(
         .relative()
         .w_full()
         // Floating L2 picker popover rendered cleanly above the composer dock (unclipped)
+        .when(mention_open, |wrap| {
+            wrap.child(mention::render_mention_autocomplete_popover(
+                theme,
+                &mention_overlay,
+                cx,
+            ))
+        })
         .when(slash_open, |wrap| {
             wrap.child(slash::render_slash_autocomplete_popover(
                 theme,
@@ -636,20 +653,20 @@ pub fn render_composer_card(
                                             ),
                                     )
                                 })
-                                // Unified `/` command & 3-field template button (`V3-10`)
+                                // Quick `@` mention button (project file path / historical thread / pinned message, `V3-15`)
                                 .child(
                                     div()
-                                        .id(slash_btn_id)
+                                        .id(mention_btn_id)
                                         .px(px(8.))
                                         .h(px(26.))
                                         .rounded(theme.r_sm)
-                                        .bg(if slash_open {
+                                        .bg(if mention_open {
                                             theme.accent_soft
                                         } else {
                                             theme.inset
                                         })
                                         .border_1()
-                                        .border_color(if slash_open {
+                                        .border_color(if mention_open {
                                             theme.brand.opacity(0.55)
                                         } else {
                                             theme.line
@@ -657,7 +674,7 @@ pub fn render_composer_card(
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.hover))
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_slash_menu_manual(window, cx);
+                                            this.toggle_mention_menu_manual(window, cx);
                                         }))
                                         .flex()
                                         .flex_row()
@@ -669,12 +686,12 @@ pub fn render_composer_card(
                                                 .font(theme.fonts.mono_font.clone())
                                                 .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(if slash_open {
+                                                .text_color(if mention_open {
                                                     theme.accent_ink
                                                 } else {
                                                     theme.text_muted
                                                 })
-                                                .child("/ 指令"),
+                                                .child("@ 引用"),
                                         ),
                                 )
                                 // Active workspace pill (shown in centered empty state)
@@ -1012,6 +1029,7 @@ fn render_reference_chips_slot(
                     let excerpt_ref = reference.clone();
                     let short_title = format_reference_chip_title(&reference.title);
                     let remote_host_tag = format_reference_host_tag(reference, paired_peers);
+                    let pinned_badge = reference.pinned_badge_label();
                     let (tag_bg, tag_fg) = match reference.harness {
                         HarnessKind::Pi => (theme.accent_soft, theme.accent_ink),
                         HarnessKind::Agy => (theme.good.opacity(0.16), theme.good_ink),
@@ -1083,6 +1101,28 @@ fn render_reference_chips_slot(
                                 .truncate()
                                 .child(short_title),
                         )
+                        .when_some(pinned_badge, |chip, seq_label| {
+                            chip.child(
+                                div()
+                                    .px(px(4.))
+                                    .h(px(15.))
+                                    .rounded(theme.r_xs)
+                                    .bg(theme.caution.opacity(0.16))
+                                    .border_1()
+                                    .border_color(theme.caution.opacity(0.4))
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.caution_ink)
+                                            .child(seq_label),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .id(SharedString::from(format!("btn-insert-ref-excerpt-{idx}")))

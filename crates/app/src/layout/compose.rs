@@ -1,17 +1,21 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Focusable as _, KeyDownEvent, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, HarnessKind, SlashKeyAction, SlashMenuItem,
-    SlashPromptTemplate, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
-    TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text, decide_slash_key_action,
-    detect_slash_trigger, format_manual_thread_excerpt_block, parse_slash_template_markdown,
-    replace_slash_trigger,
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftPayload, HarnessKind,
+    MentionKeyAction, MentionMenuItem, SlashKeyAction, SlashMenuItem, SlashPromptTemplate,
+    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, TranscriptItem,
+    WorkbenchStore, append_excerpt_to_draft_text, decide_mention_key_action,
+    decide_slash_key_action, detect_mention_trigger, detect_slash_trigger,
+    format_file_mention_token, format_manual_thread_excerpt_block, parse_slash_template_markdown,
+    remove_mention_trigger, replace_mention_trigger, replace_slash_trigger, scan_workspace_files,
 };
 use workbench_core::store::truncate_utf8_bytes;
 
 use crate::composer::ComposerPopupMenu;
+use crate::composer::mention::MentionMenuOverlayState;
 use crate::composer::slash::SlashMenuOverlayState;
 
 use super::WorkbenchShell;
@@ -263,6 +267,15 @@ impl WorkbenchShell {
         if self.slash_menu_dismissed_text.as_deref() != Some(text.as_str()) {
             self.slash_menu_dismissed_text = None;
         }
+        if self.mention_menu_dismissed_text.as_deref() != Some(text.as_str()) {
+            self.mention_menu_dismissed_text = None;
+        }
+        let cursor = self.composer_textarea.read(cx).cursor();
+        if detect_mention_trigger(&text, cursor).is_some()
+            && self.mention_menu_dismissed_text.as_deref() != Some(text.as_str())
+        {
+            self.ensure_mention_sources_loaded(cx);
+        }
         let active_key = self.store.active_composer_draft_key();
         if self.store.draft_for(active_key.as_deref()) == text {
             return;
@@ -491,6 +504,7 @@ impl WorkbenchShell {
 
     pub fn toggle_composer_menu(&mut self, menu: ComposerPopupMenu, cx: &mut Context<Self>) {
         self.slash_menu_manual_open = false;
+        self.mention_menu_manual_open = false;
         self.composer_menu = if self.composer_menu == Some(menu) {
             None
         } else {
@@ -633,6 +647,9 @@ impl WorkbenchShell {
         self.composer_menu = None;
         self.slash_menu_manual_open = false;
         self.slash_menu_dismissed_text = None;
+        self.mention_menu_manual_open = false;
+        self.mention_menu_dismissed_text = None;
+        self.mention_menu_selected_index = 0;
         self.thread_context_menu = None;
         self.annotation_popover = None;
         self.draft_save_task = None;
@@ -838,6 +855,9 @@ impl WorkbenchShell {
         self.slash_menu_manual_open = false;
         self.slash_menu_dismissed_text = None;
         self.slash_menu_selected_index = 0;
+        self.mention_menu_manual_open = false;
+        self.mention_menu_dismissed_text = None;
+        self.mention_menu_selected_index = 0;
         let active_key = self.store.active_composer_draft_key();
         let draft = self.store.draft_for(active_key.as_deref()).to_string();
         if self.composer_textarea.read(cx).value().as_ref() != draft.as_str() {
@@ -902,6 +922,7 @@ impl WorkbenchShell {
 
     pub fn toggle_slash_menu_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_menu = None;
+        self.mention_menu_manual_open = false;
         if self.slash_menu_manual_open {
             self.slash_menu_manual_open = false;
         } else {
@@ -925,6 +946,248 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    /// Ensures workspace file paths (scanned off the UI thread) and historical pinned messages
+    /// are asynchronously loaded for the `@` completion popover (`V3-15`).
+    pub(super) fn ensure_mention_sources_loaded(&mut self, cx: &mut Context<Self>) {
+        let workspace_root = if self.store.active_remote_thread.is_none() {
+            self.store
+                .active_thread_workspace()
+                .map(|w| w.path.trim().to_string())
+                .filter(|p| !p.is_empty())
+        } else {
+            None
+        };
+
+        if let Some(root) = workspace_root {
+            if self.mention_scanned_workspace_root.as_deref() != Some(root.as_str()) {
+                self.mention_scanned_workspace_root = Some(root.clone());
+                self.mention_scanned_files.clear();
+                self.mention_files_truncated = false;
+                self.mention_file_scan_in_flight = true;
+                let root_for_scan = PathBuf::from(&root);
+                let expected_root = root;
+                self.mention_file_scan_task = Some(cx.spawn(async move |weak, cx| {
+                    let scan = cx
+                        .background_executor()
+                        .spawn(async move {
+                            scan_workspace_files(&root_for_scan, DEFAULT_MAX_WORKSPACE_SCAN_FILES)
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.mention_scanned_workspace_root.as_deref()
+                            == Some(expected_root.as_str())
+                        {
+                            this.mention_scanned_files = scan.files;
+                            this.mention_files_truncated = scan.truncated;
+                            this.mention_file_scan_in_flight = false;
+                            this.mention_file_scan_task = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        } else if self.mention_scanned_workspace_root.is_some() {
+            self.mention_scanned_workspace_root = None;
+            self.mention_scanned_files.clear();
+            self.mention_files_truncated = false;
+            self.mention_file_scan_in_flight = false;
+            self.mention_file_scan_task = None;
+        }
+
+        if self.core_handle.is_some() {
+            let ws_id = self.store.active_workspace_id.clone();
+            let active_tid = self
+                .store
+                .active_thread_id
+                .clone()
+                .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid));
+            let key = (ws_id.clone(), active_tid.clone());
+            if self.mention_pinned_loaded_key.as_ref() != Some(&key) {
+                self.mention_pinned_loaded_key = Some(key);
+                self.dispatch_core_command(UiCommand::LoadMentionPinnedMessages {
+                    workspace_id: (!ws_id.trim().is_empty()).then_some(ws_id),
+                    active_thread_id: active_tid,
+                    limit: 32,
+                });
+            }
+        }
+    }
+
+    pub(super) fn compute_mention_overlay_state(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> MentionMenuOverlayState {
+        if self.slash_template_modal_open || self.peer_manager_open || self.composer_menu.is_some()
+        {
+            return MentionMenuOverlayState::default();
+        }
+        let snapshot = self.composer_textarea.read(cx);
+        let text = snapshot.value().to_string();
+        let cursor = snapshot.cursor();
+        let trigger = detect_mention_trigger(&text, cursor);
+
+        let (open, query) = if let Some(ref tr) = trigger {
+            let dismissed = self.mention_menu_dismissed_text.as_deref() == Some(text.as_str());
+            if dismissed && !self.mention_menu_manual_open {
+                (false, String::new())
+            } else {
+                (true, tr.query.clone())
+            }
+        } else if self.mention_menu_manual_open {
+            (true, String::new())
+        } else {
+            (false, String::new())
+        };
+
+        if !open {
+            return MentionMenuOverlayState::default();
+        }
+
+        let files: &[String] = if self.store.active_remote_thread.is_none() {
+            &self.mention_scanned_files
+        } else {
+            &[]
+        };
+        let is_scanning =
+            self.store.active_remote_thread.is_none() && self.mention_file_scan_in_flight;
+        let truncated =
+            self.store.active_remote_thread.is_none() && self.mention_files_truncated;
+        let projection =
+            self.store
+                .build_mention_menu_projection(&query, files, is_scanning, truncated);
+        let total = projection.selectable_items().len();
+        if total == 0 {
+            self.mention_menu_selected_index = 0;
+        } else if self.mention_menu_selected_index >= total {
+            self.mention_menu_selected_index = total - 1;
+        }
+        MentionMenuOverlayState {
+            open: true,
+            projection,
+            selected_index: self.mention_menu_selected_index,
+        }
+    }
+
+    pub(super) fn is_mention_menu_open(&mut self, cx: &Context<Self>) -> bool {
+        self.compute_mention_overlay_state(cx).open
+    }
+
+    pub(super) fn dismiss_mention_menu(&mut self, cx: &mut Context<Self>) {
+        self.mention_menu_manual_open = false;
+        let text = self.composer_textarea.read(cx).value().to_string();
+        self.mention_menu_dismissed_text = Some(text);
+        cx.notify();
+    }
+
+    pub fn toggle_mention_menu_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.slash_menu_manual_open = false;
+        if self.mention_menu_manual_open {
+            self.mention_menu_manual_open = false;
+        } else {
+            self.mention_menu_dismissed_text = None;
+            self.mention_menu_manual_open = true;
+            self.mention_menu_selected_index = 0;
+            self.ensure_mention_sources_loaded(cx);
+            self.composer_textarea
+                .update(cx, |ta, cx| ta.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn select_mention_menu_index(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Strict Microsoft Pinyin IME guard: NEVER mutate textarea while composing!
+        if self.composer_textarea.read(cx).is_composing() {
+            return;
+        }
+        let overlay = self.compute_mention_overlay_state(cx);
+        let items = overlay.projection.selectable_items();
+        let Some(item) = items.get(idx).cloned() else {
+            return;
+        };
+
+        let snapshot = self.composer_textarea.read(cx);
+        let current_text = snapshot.value().to_string();
+        let cursor = snapshot.cursor();
+        let trigger = detect_mention_trigger(&current_text, cursor);
+        let active_key = self.store.active_composer_draft_key();
+
+        let (new_text, attached_ref): (String, Option<ThreadReference>) = match item {
+            MentionMenuItem::File { relative_path } => {
+                // Strictly insert ONLY the lightweight relative-path hint (NEVER embed file content).
+                let inserted = format_file_mention_token(&relative_path);
+                let updated = if let Some(ref tr) = trigger {
+                    replace_mention_trigger(&current_text, tr, &inserted).0
+                } else if current_text.is_empty() || current_text.ends_with(char::is_whitespace) {
+                    format!("{current_text}{inserted}")
+                } else {
+                    format!("{current_text} {inserted}")
+                };
+                (updated, None)
+            }
+            MentionMenuItem::Thread(cand) => {
+                // Reuse existing lightweight ThreadReference chip bound to draft_version.
+                let updated = if let Some(ref tr) = trigger {
+                    remove_mention_trigger(&current_text, tr).0
+                } else {
+                    current_text.clone()
+                };
+                (updated, Some(cand.reference))
+            }
+            MentionMenuItem::PinnedMessage(cand) => {
+                // Insert compact `@msg:<thread_short>#<item_seq>` anchor AND attach pinned chip.
+                let inserted = format!("{} ", cand.anchor_token());
+                let updated = if let Some(ref tr) = trigger {
+                    replace_mention_trigger(&current_text, tr, &inserted).0
+                } else if current_text.is_empty() || current_text.ends_with(char::is_whitespace) {
+                    format!("{current_text}{inserted}")
+                } else {
+                    format!("{current_text} {inserted}")
+                };
+                (updated, Some(cand.to_pinned_reference()))
+            }
+        };
+
+        self.mention_menu_manual_open = false;
+        self.mention_menu_dismissed_text = Some(new_text.clone());
+        self.mention_menu_selected_index = 0;
+
+        let mut draft_payload: Option<DraftPayload> = None;
+        if new_text != current_text {
+            draft_payload = Some(
+                self.store
+                    .set_draft_text(active_key.as_deref(), new_text.clone()),
+            );
+        }
+        if let Some(reference) = attached_ref
+            && let Some(payload) = self
+                .store
+                .attach_draft_reference(active_key.as_deref(), reference)
+        {
+            draft_payload = Some(payload);
+        }
+        if let Some(payload) = draft_payload
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        if new_text != current_text {
+            self.composer_textarea.update(cx, |textarea, cx| {
+                textarea.set_value(new_text, window, cx);
+                textarea.focus(window, cx);
+            });
+        } else {
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.focus(window, cx));
+        }
+        cx.notify();
+    }
+
     pub(super) fn on_shell_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -944,10 +1207,60 @@ impl WorkbenchShell {
         if is_composing {
             return;
         }
-        let overlay = self.compute_slash_overlay_state(cx);
-        let selectable_len = overlay.projection.selectable_items().len();
         let mods = &event.keystroke.modifiers;
         let ctrl_or_alt = mods.control || mods.alt || mods.platform;
+
+        // 1. Check `@` mention autocomplete overlay first when open.
+        let mention_overlay = self.compute_mention_overlay_state(cx);
+        if mention_overlay.open {
+            let selectable_len = mention_overlay.projection.selectable_items().len();
+            match decide_mention_key_action(
+                mention_overlay.open,
+                is_composing,
+                selectable_len > 0,
+                &event.keystroke.key,
+                mods.shift,
+                ctrl_or_alt,
+            ) {
+                MentionKeyAction::PassThrough => {}
+                MentionKeyAction::MovePrev => {
+                    if selectable_len > 0 {
+                        self.mention_menu_selected_index = if self.mention_menu_selected_index == 0
+                        {
+                            selectable_len - 1
+                        } else {
+                            self.mention_menu_selected_index - 1
+                        };
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                MentionKeyAction::MoveNext => {
+                    if selectable_len > 0 {
+                        self.mention_menu_selected_index =
+                            (self.mention_menu_selected_index + 1) % selectable_len;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                MentionKeyAction::AcceptSelected => {
+                    self.select_mention_menu_index(mention_overlay.selected_index, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                MentionKeyAction::Dismiss => {
+                    self.dismiss_mention_menu(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
+        // 2. Check unified `/` command overlay when open.
+        let overlay = self.compute_slash_overlay_state(cx);
+        let selectable_len = overlay.projection.selectable_items().len();
         match decide_slash_key_action(
             overlay.open,
             is_composing,

@@ -288,8 +288,8 @@ impl Default for SubmitOrigin {
     }
 }
 
-/// Reference to another thread attached to the composer dock via drag-and-drop or context menu
-/// (`M4-06`/`M4-07`/`M4-08`).
+/// Reference to another thread (or pinned message `item_seq`) attached to the composer dock via
+/// drag-and-drop, context menu, or `@` quick mention (`M4-06`/`M4-07`/`M4-08`/`V3-15`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadReference {
     pub uri: String,
@@ -298,6 +298,9 @@ pub struct ThreadReference {
     pub host_id: Option<String>,
     pub title: String,
     pub harness: HarnessKind,
+    /// Optional pinned SQLite `item_seq` aligned with `V3-05` targeted `thread_read(at_seq=...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_item_seq: Option<i64>,
 }
 
 impl ThreadReference {
@@ -344,6 +347,26 @@ impl ThreadReference {
             host_id: None,
             title: title.into(),
             harness,
+            pinned_item_seq: None,
+        }
+    }
+
+    /// Creates a local pinned-message reference anchored to `item_seq` (`V3-15`).
+    pub fn local_pinned(
+        thread_id: impl Into<String>,
+        title: impl Into<String>,
+        harness: HarnessKind,
+        item_seq: i64,
+    ) -> Self {
+        let thread_id = thread_id.into();
+        let uri = format!("{}#seq={item_seq}", Self::local_uri(&thread_id));
+        Self {
+            uri,
+            thread_id,
+            host_id: None,
+            title: title.into(),
+            harness,
+            pinned_item_seq: Some(item_seq),
         }
     }
 
@@ -363,13 +386,47 @@ impl ThreadReference {
             host_id: Some(host_id),
             title: title.into(),
             harness,
+            pinned_item_seq: None,
         }
     }
 
-    /// Returns `true` when `other` refers to the same logical thread (for chip deduplication).
+    /// Creates a remote-host pinned-message reference anchored to `item_seq` (`V3-15`).
+    pub fn remote_pinned(
+        host_id: impl Into<String>,
+        thread_id: impl Into<String>,
+        title: impl Into<String>,
+        harness: HarnessKind,
+        item_seq: i64,
+    ) -> Self {
+        let host_id = host_id.into();
+        let thread_id = thread_id.into();
+        let uri = format!(
+            "thread://{}/{}#seq={item_seq}",
+            host_id.trim(),
+            thread_id.trim()
+        );
+        Self {
+            uri,
+            thread_id,
+            host_id: Some(host_id),
+            title: title.into(),
+            harness,
+            pinned_item_seq: Some(item_seq),
+        }
+    }
+
+    /// Compact `#<item_seq>` badge text when this chip pins a specific message.
+    pub fn pinned_badge_label(&self) -> Option<String> {
+        self.pinned_item_seq.map(|seq| format!("#{seq}"))
+    }
+
+    /// Returns `true` when `other` refers to the same logical thread (and same pinned `item_seq`,
+    /// if any) for chip deduplication.
     pub fn matches_same_thread(&self, other: &Self) -> bool {
         self.uri == other.uri
-            || (self.thread_id == other.thread_id && self.host_id == other.host_id)
+            || (self.thread_id == other.thread_id
+                && self.host_id == other.host_id
+                && self.pinned_item_seq == other.pinned_item_seq)
     }
 }
 

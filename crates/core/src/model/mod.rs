@@ -5,6 +5,7 @@
 pub mod annotations;
 pub mod cards;
 pub mod composer;
+pub mod mention;
 pub mod slash;
 pub mod transcript;
 
@@ -48,6 +49,16 @@ pub use composer::{
     ThreadReference, ThreadReferenceExcerpt, TurnMetrics, append_excerpt_to_draft_text,
     decide_composer_enter_action, format_compact_tokens, format_manual_thread_excerpt_block,
     sanitize_reference_short_label,
+};
+pub use mention::{
+    DEFAULT_MAX_WORKSPACE_SCAN_DEPTH, DEFAULT_MAX_WORKSPACE_SCAN_FILES,
+    IGNORED_WORKSPACE_SCAN_DIRS, MAX_PINNED_MESSAGE_PREVIEW_CHARS, MAX_VISIBLE_MENTION_FILES,
+    MAX_VISIBLE_MENTION_PINNED_MESSAGES, MAX_VISIBLE_MENTION_THREADS, MentionKeyAction,
+    MentionMenuItem, MentionMenuProjection, MentionThreadCandidate, MentionTriggerMatch,
+    PinnedMessageCandidate, WorkspaceFileScanResult, compact_pinned_message_preview,
+    decide_mention_key_action, detect_mention_trigger, format_file_mention_token,
+    fuzzy_match_score, is_ignored_workspace_dir, normalize_workspace_relative_path,
+    remove_mention_trigger, replace_mention_trigger, scan_workspace_files, short_thread_token,
 };
 pub use slash::{
     AgyCommandsSource, AgySlashCommand, ApplySlashTemplateOutcome, DEFAULT_FOLDED_AGY_COMMANDS,
@@ -1394,6 +1405,10 @@ pub struct WorkbenchStore {
     pub agy_thread_commands: BTreeMap<String, Vec<AgySlashCommand>>,
     /// User-authored local `/` prompt templates with strict 3-field optional headers (`V3-10`).
     pub slash_templates: Vec<SlashPromptTemplate>,
+    /// Loaded `item.id() -> item_seq` map for the active local thread (cleared on thread switch, `V3-15`).
+    pub active_thread_item_seqs: BTreeMap<String, i64>,
+    /// Lightweight recent pinnable messages loaded on demand from SQLite for `@` completion (`V3-15`).
+    pub mention_pinned_messages: Vec<PinnedMessageCandidate>,
     /// Per-thread disconnect recovery / explicit retry banners shown above the composer dock (`M1-09`).
     pub disconnect_banners: BTreeMap<String, DisconnectBannerState>,
     pub available_models: Vec<ModelOption>,
@@ -1480,6 +1495,8 @@ impl WorkbenchStore {
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
+            active_thread_item_seqs: BTreeMap::new(),
+            mention_pinned_messages: Vec::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1538,6 +1555,8 @@ impl WorkbenchStore {
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
+            active_thread_item_seqs: BTreeMap::new(),
+            mention_pinned_messages: Vec::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -2198,6 +2217,8 @@ impl WorkbenchStore {
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
+            active_thread_item_seqs: BTreeMap::new(),
+            mention_pinned_messages: Vec::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -2857,6 +2878,10 @@ impl WorkbenchStore {
         self.payload_blob_metas
             .retain(|_, meta| keep_thread_id == Some(meta.thread_id.as_str()));
 
+        if keep_thread_id != self.active_thread_id.as_deref() {
+            self.active_thread_item_seqs.clear();
+        }
+
         stats
     }
 
@@ -3008,6 +3033,192 @@ impl WorkbenchStore {
             agy_cmds,
             agy_source,
             folded_manually_expanded,
+        )
+    }
+
+    /// Updates cached lightweight pinned message candidates returned from read-only SQLite lookup (`V3-15`).
+    pub fn apply_mention_pinned_messages_loaded(&mut self, messages: Vec<PinnedMessageCandidate>) {
+        self.mention_pinned_messages = messages;
+    }
+
+    /// Collects local & paired-host historical threads available for `@` quick mention (`V3-15`).
+    pub fn collect_mention_thread_candidates(&self) -> Vec<MentionThreadCandidate> {
+        let active_ws_id = self
+            .active_thread_workspace()
+            .map(|w| w.id.as_str())
+            .unwrap_or(self.active_workspace_id.as_str());
+        let active_local_tid = self.active_thread_id.as_deref();
+        let active_remote_key = self
+            .active_remote_thread
+            .as_ref()
+            .map(|r| (r.host_id.as_str(), r.summary.thread_id.as_str()));
+
+        let mut out = Vec::new();
+        for thread in &self.threads {
+            if Self::is_optimistic_thread_id(&thread.id) {
+                continue;
+            }
+            if active_local_tid == Some(thread.id.as_str()) && self.active_remote_thread.is_none()
+            {
+                continue;
+            }
+            out.push(MentionThreadCandidate {
+                reference: thread.to_reference(),
+                workspace_id: thread.workspace_id.clone(),
+                host_display_name: None,
+                updated_label: thread.updated_label.clone(),
+                updated_at_ms: thread.updated_at_ms,
+                is_current_workspace: thread.workspace_id == active_ws_id,
+            });
+        }
+
+        for (host_id, host_state) in &self.remote_host_states {
+            let display_name = self
+                .paired_peers
+                .iter()
+                .find(|p| p.host_id == *host_id)
+                .map(|p| p.display_name.clone())
+                .unwrap_or_else(|| host_id.clone());
+            for summary in &host_state.threads {
+                if active_remote_key
+                    == Some((summary.host_id.as_str(), summary.thread_id.as_str()))
+                {
+                    continue;
+                }
+                out.push(MentionThreadCandidate {
+                    reference: summary.to_reference(),
+                    workspace_id: summary.shared_workspace_id.clone(),
+                    host_display_name: Some(display_name.clone()),
+                    updated_label: summary.updated_label.clone(),
+                    updated_at_ms: summary.updated_at_ms,
+                    is_current_workspace: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// Collects pinnable messages (`item_seq`) from the currently open thread (local or remote)
+    /// merged with read-only historical SQLite candidates (`V3-15`).
+    pub fn collect_mention_pinned_message_candidates(&self) -> Vec<PinnedMessageCandidate> {
+        let mut seen: BTreeSet<(Option<String>, String, i64)> = BTreeSet::new();
+        let mut out = Vec::new();
+
+        // 1. Active remote thread items (exact `item_seq` from `items_by_seq`).
+        if let Some(ref remote) = self.active_remote_thread {
+            for (&seq, entry) in remote.items_by_seq.iter().rev() {
+                if let Some((role, content, timestamp)) = pinnable_item_fields(&entry.item)
+                    && seen.insert((Some(remote.host_id.clone()), remote.summary.thread_id.clone(), seq))
+                {
+                    out.push(PinnedMessageCandidate {
+                        thread_id: remote.summary.thread_id.clone(),
+                        host_id: Some(remote.host_id.clone()),
+                        host_display_name: Some(remote.host_display_name.clone()),
+                        thread_title: remote.summary.title.clone(),
+                        harness: remote.summary.harness,
+                        item_seq: seq,
+                        role: role.to_string(),
+                        preview: compact_pinned_message_preview(content),
+                        timestamp: timestamp.to_string(),
+                        is_current_thread: true,
+                    });
+                }
+            }
+        } else if let Some(thread) = self.active_thread()
+            && !Self::is_optimistic_thread_id(&thread.id)
+        {
+            // 2. Active local thread resident items (exact `item_seq` from `active_thread_item_seqs`,
+            //    or deterministic fallback derived from `earliest_loaded_seq` / 1-based position in demo mode).
+            let base_seq = thread.earliest_loaded_seq.unwrap_or(1);
+            for (idx, item) in thread.transcript.iter().enumerate().rev() {
+                if let Some((role, content, timestamp)) = pinnable_item_fields(item) {
+                    let item_seq = self
+                        .active_thread_item_seqs
+                        .get(item.id())
+                        .copied()
+                        .unwrap_or(base_seq + idx as i64);
+                    if seen.insert((None, thread.id.clone(), item_seq)) {
+                        out.push(PinnedMessageCandidate {
+                            thread_id: thread.id.clone(),
+                            host_id: None,
+                            host_display_name: None,
+                            thread_title: thread.title.clone(),
+                            harness: thread.harness,
+                            item_seq,
+                            role: role.to_string(),
+                            preview: compact_pinned_message_preview(content),
+                            timestamp: timestamp.to_string(),
+                            is_current_thread: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Cached read-only historical SQLite candidates (deduplicated against active thread).
+        let active_local_tid = self.active_thread_id.as_deref();
+        for cand in &self.mention_pinned_messages {
+            let key = (cand.host_id.clone(), cand.thread_id.clone(), cand.item_seq);
+            if seen.insert(key) {
+                let mut cloned = cand.clone();
+                cloned.is_current_thread =
+                    cloned.host_id.is_none() && active_local_tid == Some(cloned.thread_id.as_str());
+                out.push(cloned);
+            }
+        }
+
+        // 4. In-memory/demo fallback when not persistence-backed: surface other resident threads.
+        if !self.persistence_backed {
+            for thread in &self.threads {
+                if Self::is_optimistic_thread_id(&thread.id)
+                    || active_local_tid == Some(thread.id.as_str())
+                {
+                    continue;
+                }
+                let base_seq = thread.earliest_loaded_seq.unwrap_or(1);
+                for (idx, item) in thread.transcript.iter().enumerate().rev() {
+                    if let Some((role, content, timestamp)) = pinnable_item_fields(item) {
+                        let item_seq = base_seq + idx as i64;
+                        if seen.insert((None, thread.id.clone(), item_seq)) {
+                            out.push(PinnedMessageCandidate {
+                                thread_id: thread.id.clone(),
+                                host_id: None,
+                                host_display_name: None,
+                                thread_title: thread.title.clone(),
+                                harness: thread.harness,
+                                item_seq,
+                                role: role.to_string(),
+                                preview: compact_pinned_message_preview(content),
+                                timestamp: timestamp.to_string(),
+                                is_current_thread: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Builds the grouped `@` completion projection across scanned workspace files, historical
+    /// threads, and pinned messages (`V3-15`).
+    pub fn build_mention_menu_projection(
+        &self,
+        query: &str,
+        workspace_files: &[String],
+        is_scanning_files: bool,
+        files_truncated: bool,
+    ) -> MentionMenuProjection {
+        let threads = self.collect_mention_thread_candidates();
+        let pinned = self.collect_mention_pinned_message_candidates();
+        MentionMenuProjection::build(
+            query,
+            workspace_files,
+            is_scanning_files,
+            files_truncated,
+            &threads,
+            &pinned,
         )
     }
 
@@ -3708,6 +3919,11 @@ impl WorkbenchStore {
         let thread_id = thread_meta.id.clone();
         let eviction = self.evict_inactive_thread_caches(Some(&thread_id));
 
+        self.active_thread_item_seqs.clear();
+        for seq_item in &tail_page.items {
+            self.active_thread_item_seqs
+                .insert(seq_item.item.id().to_string(), seq_item.item_seq);
+        }
         thread_meta.transcript = tail_page.items.into_iter().map(|s| s.item).collect();
         thread_meta.archived_history_pages.clear();
         thread_meta.total_transcript_items = tail_page.total_items;
@@ -3754,6 +3970,13 @@ impl WorkbenchStore {
             .iter()
             .map(|item| item.id().to_string())
             .collect();
+        let is_active = self.active_thread_id.as_deref() == Some(page.thread_id.as_str());
+        if is_active {
+            for seq_item in &page.items {
+                self.active_thread_item_seqs
+                    .insert(seq_item.item.id().to_string(), seq_item.item_seq);
+            }
+        }
         let older_items: Vec<TranscriptItem> = page
             .items
             .into_iter()
@@ -3936,6 +4159,11 @@ impl WorkbenchStore {
         let created_harness = thread_meta.harness;
         let created_model = thread_meta.model_id.clone();
         let created_thinking = thread_meta.thinking_level;
+        if should_focus_real {
+            self.active_thread_item_seqs.clear();
+            self.active_thread_item_seqs
+                .insert(user_item.item.id().to_string(), user_item.item_seq);
+        }
         thread_meta.transcript = vec![user_item.item];
         thread_meta.total_transcript_items = 1;
         thread_meta.earliest_loaded_seq = Some(user_item.item_seq);
@@ -4111,6 +4339,9 @@ impl WorkbenchStore {
             let created_harness = thread_meta.harness;
             let created_model = thread_meta.model_id.clone();
             let created_thinking = thread_meta.thinking_level;
+            self.active_thread_item_seqs.clear();
+            self.active_thread_item_seqs
+                .insert(user_item.item.id().to_string(), user_item.item_seq);
             thread_meta.transcript = vec![user_item.item];
             thread_meta.total_transcript_items = 1;
             thread_meta.earliest_loaded_seq = Some(user_item.item_seq);
@@ -4148,6 +4379,9 @@ impl WorkbenchStore {
             existing.parent_thread_id = thread_meta.parent_thread_id;
             existing.delegation_request_id = thread_meta.delegation_request_id;
             existing.delegation_phase = thread_meta.delegation_phase;
+            let record_active_seq = self.active_thread_id.as_deref() == Some(thread_id.as_str());
+            let user_item_id = user_item.item.id().to_string();
+            let user_item_seq = user_item.item_seq;
             if existing
                 .transcript
                 .last()
@@ -4156,9 +4390,13 @@ impl WorkbenchStore {
                 existing.transcript.push(user_item.item);
             }
             if existing.earliest_loaded_seq.is_none() {
-                existing.earliest_loaded_seq = Some(user_item.item_seq);
+                existing.earliest_loaded_seq = Some(user_item_seq);
             }
             existing.transcript_loaded = true;
+            if record_active_seq {
+                self.active_thread_item_seqs
+                    .insert(user_item_id, user_item_seq);
+            }
             return PromptSubmittedOutcome {
                 appended_index: existing.transcript.len().checked_sub(1),
                 switched_active_thread: false,
@@ -4640,17 +4878,19 @@ impl WorkbenchStore {
         thread_id: &str,
         seq_item: SequencedTranscriptItem,
     ) -> Option<StreamApplyResult> {
+        let is_active = self.active_thread_id.as_deref() == Some(thread_id);
+        let item_id = seq_item.item.id().to_string();
+        let item_seq = seq_item.item_seq;
         let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
         if !thread.transcript_loaded {
-            thread.total_transcript_items = thread.total_transcript_items.max(seq_item.item_seq.max(0) as usize);
+            thread.total_transcript_items = thread.total_transcript_items.max(item_seq.max(0) as usize);
             thread.updated_label = "刚刚".into();
             return None;
         }
-
-        if let Some(index) = thread
+        let result = if let Some(index) = thread
             .transcript
             .iter()
-            .rposition(|existing| existing.id() == seq_item.item.id())
+            .rposition(|existing| existing.id() == item_id)
         {
             let preserved_expanded = match &thread.transcript[index] {
                 TranscriptItem::ToolCall(prev) => prev.expanded,
@@ -4671,11 +4911,15 @@ impl WorkbenchStore {
                 .saturating_add(1)
                 .max(thread.transcript.len());
             if thread.earliest_loaded_seq.is_none() {
-                thread.earliest_loaded_seq = Some(seq_item.item_seq);
+                thread.earliest_loaded_seq = Some(item_seq);
             }
             thread.updated_label = "刚刚".into();
             Some(StreamApplyResult::AppendedNew { index })
+        };
+        if is_active {
+            self.active_thread_item_seqs.insert(item_id, item_seq);
         }
+        result
     }
 
     /// Appends a streaming reasoning delta (`summaryTextDelta` or `textDelta`) to the matching
@@ -5492,6 +5736,23 @@ impl WorkbenchStore {
         self.clear_draft_if_version_matches(None, ver);
 
         Some(thread_id)
+    }
+}
+
+fn pinnable_item_fields(item: &TranscriptItem) -> Option<(&'static str, &str, &str)> {
+    match item {
+        TranscriptItem::UserMessage {
+            content, timestamp, ..
+        } if !content.trim().is_empty() => Some(("user", content.as_str(), timestamp.as_str())),
+        TranscriptItem::AssistantMessage {
+            content,
+            timestamp,
+            is_streaming: false,
+            ..
+        } if !content.trim().is_empty() => {
+            Some(("assistant", content.as_str(), timestamp.as_str()))
+        }
+        _ => None,
     }
 }
 

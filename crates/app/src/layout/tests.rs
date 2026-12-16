@@ -1487,3 +1487,149 @@ fn v3_10_slash_menu_trigger_ime_guard_folded_search_and_template_freeze() {
     assert!(existing_outcome.notice.is_some());
     assert_eq!(store.active_harness(), HarnessKind::Agy);
 }
+
+#[test]
+fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() {
+    use workbench_core::model::{
+        MentionKeyAction, MentionMenuItem, ThreadRunState, decide_mention_key_action,
+        detect_mention_trigger, format_file_mention_token, remove_mention_trigger,
+        replace_mention_trigger, scan_workspace_files,
+    };
+    use workbench_core::peer::{PairedPeerRecord, RemoteHostThreadsPage, RemoteThreadSummary};
+
+    // 1. Workspace path scanner: skips `.git`/`target`/`node_modules`/`.workorders`, normalizes
+    //    paths, fuzzy-ranks matches, and NEVER embeds full file content.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "gpui-wb-v3-15-scan-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    for noisy in [".git/refs", "target/debug", "node_modules/foo", ".workorders/055"] {
+        let p = tmp_dir.join(noisy);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("skip.rs"), "NOISY_SECRET_CONTENT").unwrap();
+    }
+    let src_dir = tmp_dir.join("crates").join("core").join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let full_file_sentinel = "FULL_FILE_BODY_MUST_NEVER_BE_INLINED_999";
+    std::fs::write(src_dir.join("lib.rs"), full_file_sentinel).unwrap();
+    std::fs::write(src_dir.join("main.rs"), full_file_sentinel).unwrap();
+
+    let scan = scan_workspace_files(&tmp_dir, 500);
+    assert_eq!(
+        scan.files,
+        vec![
+            "crates/core/src/lib.rs".to_string(),
+            "crates/core/src/main.rs".to_string(),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. Build WorkbenchStore with local & paired remote threads + active loaded item_seq map.
+    let mut store = WorkbenchStore::with_demo_data();
+    let active_tid = store.active_thread_id.clone().expect("active thread");
+    store.set_paired_peers(vec![PairedPeerRecord {
+        host_id: "wb-lab-01".into(),
+        display_name: "Lab Workstation".into(),
+        cert_sha256: "a".repeat(64),
+        endpoints: vec!["100.64.2.10:41234".into()],
+        relay_url: None,
+        paired_at_ms: 1000,
+        revoked: false,
+        updated_at_ms: 1000,
+    }]);
+    store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+        host_id: "wb-lab-01".into(),
+        shared_workspace_id: None,
+        search: String::new(),
+        threads: vec![RemoteThreadSummary {
+            host_id: "wb-lab-01".into(),
+            shared_workspace_id: "sws-lab".into(),
+            thread_id: "rthr-gpu-1".into(),
+            title: "远端 GPU 回归压测".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::Completed,
+            updated_label: "2 分钟前".into(),
+            updated_at_ms: 9000,
+            total_transcript_items: 4,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        }],
+        next_cursor: None,
+        has_more: false,
+        is_append: false,
+    });
+
+    // Trigger `@src/main` -> inserts ONLY relative path `@crates/core/src/main.rs `.
+    let file_tr = detect_mention_trigger("检查 @src/main", "检查 @src/main".len()).unwrap();
+    let file_proj = store.build_mention_menu_projection(&file_tr.query, &scan.files, false, false);
+    assert_eq!(file_proj.files, vec!["crates/core/src/main.rs".to_string()]);
+    let file_token = format_file_mention_token(&file_proj.files[0]);
+    let (file_text, _) = replace_mention_trigger("检查 @src/main", &file_tr, &file_token);
+    assert_eq!(file_text, "检查 @crates/core/src/main.rs ");
+    assert!(!file_text.contains(full_file_sentinel));
+
+    // Trigger `@gpu` -> selects paired remote thread -> attaches ThreadReference chip with draft_version.
+    let thread_tr = detect_mention_trigger("对比 @gpu", "对比 @gpu".len()).unwrap();
+    let thread_proj =
+        store.build_mention_menu_projection(&thread_tr.query, &scan.files, false, false);
+    let remote_cand = thread_proj
+        .selectable_items()
+        .into_iter()
+        .find_map(|item| match item {
+            MentionMenuItem::Thread(c) if c.reference.thread_id == "rthr-gpu-1" => Some(c),
+            _ => None,
+        })
+        .expect("remote thread candidate");
+    let (cleaned_text, _) = remove_mention_trigger("对比 @gpu", &thread_tr);
+    assert_eq!(cleaned_text, "对比 ");
+    let draft_after_thread = store
+        .attach_draft_reference(Some(&active_tid), remote_cand.reference.clone())
+        .expect("attach remote history thread chip");
+    assert_eq!(draft_after_thread.version, 1);
+    assert_eq!(draft_after_thread.references.len(), 1);
+    assert_eq!(
+        draft_after_thread.references[0].canonical_uri(),
+        "thread://wb-lab-01/rthr-gpu-1"
+    );
+
+    // Trigger `@` -> select a pinned message carrying exact `item_seq`, attaching pinned chip
+    // bound to `draft_version` AND inserting `@msg:<short>#<seq>` anchor.
+    let all_proj = store.build_mention_menu_projection("", &scan.files, false, false);
+    let pinned_cand = all_proj
+        .pinned_messages
+        .first()
+        .cloned()
+        .expect("at least one pinnable message from active thread");
+    assert!(pinned_cand.item_seq >= 1);
+    let pinned_ref = pinned_cand.to_pinned_reference();
+    assert_eq!(pinned_ref.pinned_item_seq, Some(pinned_cand.item_seq));
+    assert_eq!(
+        pinned_ref.pinned_badge_label().as_deref(),
+        Some(format!("#{}", pinned_cand.item_seq).as_str())
+    );
+    let draft_after_pin = store
+        .attach_draft_reference(Some(&active_tid), pinned_ref)
+        .expect("attach pinned message chip");
+    assert_eq!(draft_after_pin.version, 2);
+    assert_eq!(draft_after_pin.references.len(), 2);
+
+    // 3. Microsoft Pinyin IME composing guard: 100% pass-through on Enter/Tab/Up/Down/Esc.
+    for key in ["enter", "tab", "up", "down", "escape"] {
+        assert_eq!(
+            decide_mention_key_action(true, true, true, key, false, false),
+            MentionKeyAction::PassThrough,
+            "IME composing must never be intercepted by @ menu on `{key}`"
+        );
+    }
+    assert_eq!(
+        decide_mention_key_action(true, false, true, "enter", false, false),
+        MentionKeyAction::AcceptSelected
+    );
+    assert_eq!(
+        decide_mention_key_action(true, false, true, "tab", false, false),
+        MentionKeyAction::AcceptSelected
+    );
+}

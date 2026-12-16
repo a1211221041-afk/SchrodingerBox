@@ -128,6 +128,15 @@ pub struct WorkbenchShell {
     slash_template_harness: Option<HarnessKind>,
     slash_template_thinking: Option<ThinkingLevel>,
     slash_template_feedback: Option<(bool, String)>,
+    mention_menu_manual_open: bool,
+    mention_menu_dismissed_text: Option<String>,
+    mention_menu_selected_index: usize,
+    mention_scanned_workspace_root: Option<String>,
+    mention_scanned_files: Vec<String>,
+    mention_files_truncated: bool,
+    mention_file_scan_in_flight: bool,
+    mention_file_scan_task: Option<Task<()>>,
+    mention_pinned_loaded_key: Option<(String, Option<String>)>,
     collapsed_parent_threads: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
     remote_sync: RemoteHostSyncTracker,
@@ -320,6 +329,17 @@ impl WorkbenchShell {
                     InputEvent::PressEnter { shift, .. } => {
                         let snapshot = state.read(cx);
                         let is_composing = snapshot.is_composing();
+                        if !is_composing && !*shift && this.is_mention_menu_open(cx) {
+                            let overlay = this.compute_mention_overlay_state(cx);
+                            if !overlay.projection.selectable_items().is_empty() {
+                                this.select_mention_menu_index(
+                                    overlay.selected_index,
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
                         if !is_composing && !*shift && this.is_slash_menu_open(cx) {
                             let overlay = this.compute_slash_overlay_state(cx);
                             if !overlay.projection.selectable_items().is_empty() {
@@ -568,6 +588,15 @@ impl WorkbenchShell {
             slash_template_harness: None,
             slash_template_thinking: None,
             slash_template_feedback: None,
+            mention_menu_manual_open: false,
+            mention_menu_dismissed_text: None,
+            mention_menu_selected_index: 0,
+            mention_scanned_workspace_root: None,
+            mention_scanned_files: Vec::new(),
+            mention_files_truncated: false,
+            mention_file_scan_in_flight: false,
+            mention_file_scan_task: None,
+            mention_pinned_loaded_key: None,
             collapsed_parent_threads: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),

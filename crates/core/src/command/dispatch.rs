@@ -1187,6 +1187,47 @@ impl CoreWorker {
                         max_bytes,
                     );
                     Ok(None)
+                } else if let Some(pinned_seq) = reference.pinned_item_seq {
+                    let budget = if max_bytes == 0 {
+                        DEFAULT_MANUAL_EXCERPT_MAX_BYTES
+                    } else {
+                        max_bytes.min(MAX_MANUAL_EXCERPT_BYTES)
+                    };
+                    let target_tid = reference.thread_id.trim().to_string();
+                    let excerpt = if !target_tid.is_empty()
+                        && let Ok(pinned_view) =
+                            self.db.read_thread_item_at_seq(&target_tid, pinned_seq, budget)
+                        && let Some(item) = pinned_view.item
+                    {
+                        let meta = self.db.get_thread_metadata(&target_tid, now).ok().flatten();
+                        let title = meta
+                            .as_ref()
+                            .map(|m| m.title.clone())
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| reference.title.clone());
+                        let harness = meta.as_ref().map(|m| m.harness).unwrap_or(reference.harness);
+                        ThreadReferenceExcerpt {
+                            target_draft_key,
+                            thread_id: target_tid,
+                            uri: reference.canonical_uri(),
+                            title: format!("{title} #{pinned_seq}"),
+                            harness,
+                            excerpt: item.content,
+                            item_seq: Some(item.item_seq),
+                            byte_len: item.byte_len,
+                            truncated: item.truncated,
+                            available: true,
+                            unavailable_reason: None,
+                        }
+                    } else {
+                        self.extract_thread_reference_excerpt(
+                            target_draft_key,
+                            &reference,
+                            max_bytes,
+                            now,
+                        )
+                    };
+                    Ok(Some(CoreEvent::ThreadReferenceExcerptReady(excerpt)))
                 } else {
                     let excerpt = self.extract_thread_reference_excerpt(
                         target_draft_key,
@@ -1222,6 +1263,24 @@ impl CoreWorker {
                 .db
                 .delete_slash_template(&name, now)
                 .map(|templates| Some(CoreEvent::SlashTemplatesUpdated { templates }))
+                .map_err(|e| e.to_string()),
+            UiCommand::LoadMentionPinnedMessages {
+                workspace_id,
+                active_thread_id,
+                limit,
+            } => self
+                .db
+                .list_recent_pinnable_messages(
+                    workspace_id.as_deref(),
+                    active_thread_id.as_deref(),
+                    limit,
+                )
+                .map(|messages| {
+                    Some(CoreEvent::MentionPinnedMessagesLoaded {
+                        workspace_id,
+                        messages,
+                    })
+                })
                 .map_err(|e| e.to_string()),
             UiCommand::GetLocalHostIdentity => Ok(Some(CoreEvent::LocalHostIdentityLoaded(
                 self.host_identity.summary(),

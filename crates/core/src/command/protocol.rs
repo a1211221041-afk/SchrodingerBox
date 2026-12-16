@@ -23,7 +23,8 @@ use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, DraftAnnotation,
     DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption,
     PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind,
-    PendingInteractionRef, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
+    PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate,
+    StopTurnOutcome,
     SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
     ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage,
     TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
@@ -426,6 +427,13 @@ pub enum UiCommand {
     DeleteSlashTemplate {
         name: String,
     },
+    /// Read-only lookup of recent pinnable messages (`item_seq`) across current and historical
+    /// local threads for the composer `@` completion popover (`V3-15`, zero schema changes).
+    LoadMentionPinnedMessages {
+        workspace_id: Option<String>,
+        active_thread_id: Option<String>,
+        limit: usize,
+    },
     /// Extracts a strictly byte-bounded read-only excerpt from a referenced thread for manual
     /// insertion into the composer draft when the source is offline or tool-less (`M4-09`).
     ExtractThreadReferenceExcerpt {
@@ -576,6 +584,7 @@ impl UiCommand {
             Self::LoadWorkspaceAgyCommands { .. } => "LoadWorkspaceAgyCommands",
             Self::UpsertSlashTemplate { .. } => "UpsertSlashTemplate",
             Self::DeleteSlashTemplate { .. } => "DeleteSlashTemplate",
+            Self::LoadMentionPinnedMessages { .. } => "LoadMentionPinnedMessages",
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
             Self::GetLocalHostIdentity => "GetLocalHostIdentity",
@@ -723,6 +732,11 @@ pub enum CoreEvent {
     /// Full sorted list of persisted local `/` 3-field prompt templates after upsert/delete (`V3-10`).
     SlashTemplatesUpdated {
         templates: Vec<SlashPromptTemplate>,
+    },
+    /// Recent pinnable message candidates (`item_seq`) returned for `@` completion (`V3-15`).
+    MentionPinnedMessagesLoaded {
+        workspace_id: Option<String>,
+        messages: Vec<PinnedMessageCandidate>,
     },
     /// Emitted when an in-flight turn suffers an abnormal disconnect; awaits `thread/read` check (`M1-09`).
     DisconnectCheckPending {
