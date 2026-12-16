@@ -170,6 +170,9 @@ impl WorkbenchShell {
 
     /// Feeds a high-frequency token delta into `StreamDeltaBatcher` and commits coalesced
     /// batches to the tail assistant message without rebuilding earlier rows or selection state.
+    ///
+    /// Triggers `cx.notify()` strictly when at least one batch with actual visible content changes
+    /// is flushed and committed (`V4-01`), avoiding spurious repaints while deltas are buffering.
     pub fn enqueue_stream_delta(
         &mut self,
         thread_id: &str,
@@ -177,13 +180,28 @@ impl WorkbenchShell {
         delta: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.enqueue_stream_delta_batched(thread_id, item_id, delta, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn enqueue_stream_delta_batched(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        delta: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let now_ms = self.transcript.now_ms();
         let emitted = self
             .transcript
             .stream_batcher
             .push_delta(thread_id, item_id, delta, now_ms);
+        let mut committed_any = false;
         for batch in emitted {
-            self.commit_stream_batch(&batch, cx);
+            if self.commit_stream_batch(&batch, cx) {
+                committed_any = true;
+            }
         }
 
         if self.transcript.stream_batcher.has_pending() && !self.transcript.has_stream_flush_task()
@@ -197,7 +215,7 @@ impl WorkbenchShell {
             self.schedule_stream_flush(delay_ms, cx);
         }
 
-        cx.notify();
+        committed_any
     }
 
     fn schedule_stream_flush(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
@@ -220,8 +238,9 @@ impl WorkbenchShell {
             self.transcript.stream_batcher.poll_flush(now_ms)
         };
         if let Some(batch) = flushed {
-            self.commit_stream_batch(&batch, cx);
-            cx.notify();
+            if self.commit_stream_batch(&batch, cx) {
+                cx.notify();
+            }
         } else if !force
             && let Some(remaining_ms) = self.transcript.stream_batcher.remaining_flush_ms(now_ms)
         {
@@ -234,13 +253,20 @@ impl WorkbenchShell {
         self.flush_pending_stream_deltas(true, cx);
         if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id)
             && let Some(item) = thread.transcript.iter_mut().rev().find(|it| it.id() == item_id)
+            && matches!(
+                item,
+                TranscriptItem::AssistantMessage {
+                    is_streaming: true,
+                    ..
+                }
+            )
         {
             item.finish_streaming();
             cx.notify();
         }
     }
 
-    fn commit_stream_batch(&mut self, batch: &StreamBatchFlush, cx: &mut Context<Self>) {
+    fn commit_stream_batch(&mut self, batch: &StreamBatchFlush, cx: &mut Context<Self>) -> bool {
         if let Some(result) = self.store.apply_stream_batch(batch)
             && self.store.active_thread_id.as_deref() == Some(batch.thread_id.as_str())
         {
@@ -260,7 +286,9 @@ impl WorkbenchShell {
                     bench.awaiting_paint_for_commit = Some(enqueued_at);
                 }
             }
+            return true;
         }
+        false
     }
 
     /// Resets the transcript controller on thread switch, synchronously releasing all inactive

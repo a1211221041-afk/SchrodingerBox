@@ -452,8 +452,8 @@ pub fn render_sidebar(
                         .cursor_pointer()
                         .text_color(theme.text_muted)
                         .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_sidebar(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_sidebar(window, cx);
                         }))
                         .child(
                             svg()

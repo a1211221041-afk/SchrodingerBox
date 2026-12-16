@@ -1,14 +1,19 @@
 //! Pure three-column paper layout geometry and adaptive resize state.
 //!
 //! All dimensions are in device-independent pixels (DIP) locked to
-//! `TECH_BASELINES.md §2.1`:
+//! `TECH_BASELINES.md §2.1` and `V4-15`:
 //! - Outer margin and inter-sheet gap: 8 DIP
 //! - Left sidebar: 288 DIP on wide viewports (`>= 1024 DIP`), 256 DIP when narrower, collapsible
 //! - Center thread sheet: minimum protected width 360 DIP
 //! - Right panel: default 420 DIP, draggable down to 360 DIP (tight floor 300 DIP),
 //!   capped at 70% of viewport width; zero width jitter across tab switches
-//! - Narrow window (`< 1200 DIP`, e.g. `1100x720`): right panel prioritizes auto-collapse
-//!   and can be reopened via the thread header toggle
+//! - Empty state (`is_empty_state == true`): defaults to two columns (left + center) with the
+//!   blank right panel hidden unless explicitly opened by the user
+//! - Medium width (`760 <= vw < 1200`, e.g. `1100x720`): right panel prioritizes auto-collapse;
+//!   opening it via the header toggle temporarily collapses the left sidebar to protect the center
+//!   sheet, and closing it restores the user's sidebar preference
+//! - Ultra-narrow (`< 760 DIP`, e.g. `640x480`): both side panels switch to mutually exclusive
+//!   overlay drawers so the center sheet, composer, and window controls remain uncrushed
 
 /// Outer window margin and gap between adjacent paper sheets (DIP).
 pub const OUTER_GAP: f32 = 8.0;
@@ -18,6 +23,9 @@ pub const SIDEBAR_WIDE_WIDTH: f32 = 288.0;
 pub const SIDEBAR_COMPACT_WIDTH: f32 = 256.0;
 /// Viewport width threshold switching left sidebar between 256 DIP and 288 DIP.
 pub const SIDEBAR_WIDE_BREAKPOINT: f32 = 1024.0;
+/// Viewport width below which sidebars become mutually exclusive overlay drawers (`V4-15`).
+/// Matches `OUTER_GAP * 3 + MAIN_MIN_WIDTH + RIGHT_PANEL_MIN_WIDTH` (`744` DIP) rounded up cleanly.
+pub const DRAWER_BREAKPOINT: f32 = 760.0;
 
 /// Minimum protected width for the center conversation sheet (DIP).
 pub const MAIN_MIN_WIDTH: f32 = 360.0;
@@ -25,6 +33,8 @@ pub const MAIN_MIN_WIDTH: f32 = 360.0;
 pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 420.0;
 /// User drag minimum for the right panel when space permits (DIP).
 pub const RIGHT_PANEL_MIN_WIDTH: f32 = 360.0;
+/// Minimum width for the right panel when rendered as a narrow overlay drawer (fits 3 tabs + close + window controls).
+pub const RIGHT_PANEL_DRAWER_MIN_WIDTH: f32 = 392.0;
 /// Hard floor when the viewport is too narrow to fit both `MAIN_MIN_WIDTH` and `RIGHT_PANEL_MIN_WIDTH`.
 pub const RIGHT_PANEL_FLOOR_WIDTH: f32 = 300.0;
 /// Maximum right panel width as a fraction of total viewport width.
@@ -93,43 +103,66 @@ pub enum WindowControlsSlot {
     SystemTitlebar,
 }
 
-/// Pure input parameters for computing the three-column layout metrics.
+/// Active overlay drawer side when viewport width is below [`DRAWER_BREAKPOINT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerSide {
+    Left,
+    Right,
+}
+
+/// Pure input parameters for computing the responsive paper layout metrics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutInput {
     pub viewport_width: f32,
     pub viewport_height: f32,
-    pub sidebar_open: bool,
-    /// `None` follows automatic narrow-window collapse; `Some(v)` is an explicit user toggle.
-    pub right_panel_override: Option<bool>,
+    /// Explicit user preference for whether the left sidebar should be open when space allows.
+    pub sidebar_user_open: bool,
+    /// Explicit user preference for the right inspector panel:
+    /// `None` follows responsive & empty-state defaults; `Some(v)` is an explicit user choice.
+    pub right_panel_user_open: Option<bool>,
+    /// True when the workbench temporarily suppressed an open right panel upon shrinking across
+    /// `RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT` (cleared when widening back or explicitly reopening).
+    pub right_panel_narrow_suppressed: bool,
+    /// True when no historical thread is active (new-thread empty state defaults to two columns).
+    pub is_empty_state: bool,
+    /// Active mutually exclusive overlay drawer in ultra-narrow mode (`< DRAWER_BREAKPOINT`).
+    pub active_drawer: Option<DrawerSide>,
     pub right_panel_desired_width: f32,
     pub right_panel_tab: RightPanelTab,
     pub chrome_mode: WindowChromeMode,
 }
 
-/// Pure computed dimensions and chrome placement for one render frame.
+/// Pure computed dimensions, drawer overlay flags, and chrome placement for one render frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutMetrics {
     pub outer_gap: f32,
+    pub is_drawer_mode: bool,
+    pub active_drawer: Option<DrawerSide>,
     pub sidebar_visible: bool,
+    pub sidebar_is_drawer: bool,
+    pub sidebar_auto_collapsed: bool,
+    pub sidebar_user_open: bool,
     pub sidebar_width: f32,
     pub main_width: f32,
     pub right_panel_visible: bool,
+    pub right_panel_is_drawer: bool,
     pub right_panel_auto_collapsed: bool,
+    pub right_panel_user_open: Option<bool>,
     pub right_panel_width: f32,
     pub right_panel_resizable: bool,
     pub controls_slot: WindowControlsSlot,
     pub show_right_panel_close_x: bool,
 }
 
-/// Computes the maximum usable right-panel width for the current viewport and sidebar state,
+/// Computes the maximum usable right-panel width for the current viewport and docked sidebar state,
 /// matching `compute_layout`'s effective cap (`min(70% viewport, remaining space after MAIN_MIN_WIDTH)`).
-pub fn max_right_panel_width(viewport_width: f32, sidebar_open: bool) -> f32 {
+pub fn max_right_panel_width(viewport_width: f32, sidebar_docked: bool) -> f32 {
     let vw = if viewport_width.is_finite() && viewport_width > 0.0 {
         viewport_width
     } else {
         1280.0
     };
-    let sidebar_width = if !sidebar_open {
+    let sidebar_width = if !sidebar_docked {
         0.0
     } else if vw >= SIDEBAR_WIDE_BREAKPOINT {
         SIDEBAR_WIDE_WIDTH
@@ -137,7 +170,7 @@ pub fn max_right_panel_width(viewport_width: f32, sidebar_open: bool) -> f32 {
         SIDEBAR_COMPACT_WIDTH
     };
     let inner_width = (vw - OUTER_GAP * 2.0).max(0.0);
-    let left_footprint = if sidebar_open {
+    let left_footprint = if sidebar_docked {
         sidebar_width + OUTER_GAP
     } else {
         0.0
@@ -177,10 +210,10 @@ pub const fn window_controls_slot(
     }
 }
 
-/// Computes the exact three-column paper layout metrics for the given viewport and state.
+/// Computes the exact responsive paper layout metrics for the given viewport and state.
 ///
 /// The computed `right_panel_width` intentionally ignores `input.right_panel_tab` so switching
-/// between "信息" and "改动" causes zero width jitter.
+/// between "信息", "改动", and "文件" causes zero width jitter.
 pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
     let _ = input.right_panel_tab;
     let vw = if input.viewport_width.is_finite() && input.viewport_width > 0.0 {
@@ -189,7 +222,88 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
         1280.0
     };
 
-    let sidebar_visible = input.sidebar_open;
+    let inner_width = (vw - OUTER_GAP * 2.0).max(0.0);
+    let is_drawer_mode = vw < DRAWER_BREAKPOINT;
+
+    if is_drawer_mode {
+        let active_drawer = input.active_drawer;
+        let sidebar_visible = active_drawer == Some(DrawerSide::Left);
+        let right_panel_visible = active_drawer == Some(DrawerSide::Right);
+
+        let sidebar_width = if sidebar_visible {
+            let max_left_drawer = (inner_width - 48.0).max(inner_width.min(200.0)).min(inner_width);
+            SIDEBAR_COMPACT_WIDTH.min(max_left_drawer).round()
+        } else {
+            0.0
+        };
+
+        let right_panel_width = if right_panel_visible {
+            let max_right_drawer = (inner_width - 48.0)
+                .max(inner_width.min(RIGHT_PANEL_DRAWER_MIN_WIDTH))
+                .min(inner_width);
+            let min_right_drawer = RIGHT_PANEL_DRAWER_MIN_WIDTH.min(max_right_drawer);
+            let candidate = if input.right_panel_desired_width.is_finite() {
+                input.right_panel_desired_width
+            } else {
+                RIGHT_PANEL_DEFAULT_WIDTH
+            };
+            candidate.clamp(min_right_drawer, max_right_drawer).round()
+        } else {
+            0.0
+        };
+
+        let controls_slot = window_controls_slot(input.chrome_mode, right_panel_visible);
+        let show_right_panel_close_x = right_panel_visible;
+        let sidebar_auto_collapsed = input.sidebar_user_open && !sidebar_visible;
+        let right_panel_auto_collapsed = !right_panel_visible
+            && (input.right_panel_user_open == Some(true)
+                || (!input.is_empty_state && input.right_panel_user_open != Some(false)));
+
+        return LayoutMetrics {
+            outer_gap: OUTER_GAP,
+            is_drawer_mode: true,
+            active_drawer,
+            sidebar_visible,
+            sidebar_is_drawer: sidebar_visible,
+            sidebar_auto_collapsed,
+            sidebar_user_open: input.sidebar_user_open,
+            sidebar_width,
+            main_width: inner_width,
+            right_panel_visible,
+            right_panel_is_drawer: right_panel_visible,
+            right_panel_auto_collapsed,
+            right_panel_user_open: input.right_panel_user_open,
+            right_panel_width,
+            right_panel_resizable: false,
+            controls_slot,
+            show_right_panel_close_x,
+        };
+    }
+
+    let is_wide = vw >= RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT;
+
+    let right_panel_visible = if is_wide {
+        match input.right_panel_user_open {
+            Some(v) => v,
+            None => !input.is_empty_state,
+        }
+    } else {
+        match input.right_panel_user_open {
+            Some(true) => !input.right_panel_narrow_suppressed,
+            Some(false) | None => false,
+        }
+    };
+
+    // Medium width (`[760, 1200)`): opening the right panel temporarily auto-collapses the left
+    // sidebar so the center conversation sheet retains generous reading width.
+    let sidebar_auto_collapsed = !is_wide && right_panel_visible && input.sidebar_user_open;
+    let sidebar_visible = input.sidebar_user_open && !sidebar_auto_collapsed;
+
+    let right_panel_auto_collapsed = !is_wide
+        && !right_panel_visible
+        && (input.right_panel_narrow_suppressed
+            || (!input.is_empty_state && input.right_panel_user_open != Some(false)));
+
     let sidebar_width = if !sidebar_visible {
         0.0
     } else if vw >= SIDEBAR_WIDE_BREAKPOINT {
@@ -198,11 +312,6 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
         SIDEBAR_COMPACT_WIDTH
     };
 
-    let auto_open = vw >= RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT;
-    let right_panel_visible = input.right_panel_override.unwrap_or(auto_open);
-    let right_panel_auto_collapsed = !right_panel_visible && !auto_open && input.right_panel_override.is_none();
-
-    let inner_width = (vw - OUTER_GAP * 2.0).max(0.0);
     let left_footprint = if sidebar_visible {
         sidebar_width + OUTER_GAP
     } else {
@@ -233,11 +342,18 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
 
     LayoutMetrics {
         outer_gap: OUTER_GAP,
+        is_drawer_mode: false,
+        active_drawer: None,
         sidebar_visible,
+        sidebar_is_drawer: false,
+        sidebar_auto_collapsed,
+        sidebar_user_open: input.sidebar_user_open,
         sidebar_width,
         main_width,
         right_panel_visible,
+        right_panel_is_drawer: false,
         right_panel_auto_collapsed,
+        right_panel_user_open: input.right_panel_user_open,
         right_panel_width,
         right_panel_resizable,
         controls_slot,
@@ -245,11 +361,15 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
     }
 }
 
-/// Stateful controller wrapping `compute_layout` for live resize and user toggles.
+/// Stateful controller wrapping `compute_layout` for live resize, empty-state defaults,
+/// medium-width adaptation, and ultra-narrow mutually exclusive drawers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutState {
-    pub sidebar_open: bool,
-    pub right_panel_override: Option<bool>,
+    pub sidebar_user_open: bool,
+    pub right_panel_user_open: Option<bool>,
+    pub right_panel_narrow_suppressed: bool,
+    pub is_empty_state: bool,
+    pub active_drawer: Option<DrawerSide>,
     pub right_panel_desired_width: f32,
     pub right_panel_tab: RightPanelTab,
     pub sidebar_nav: SidebarNavSection,
@@ -260,8 +380,11 @@ pub struct LayoutState {
 impl LayoutState {
     pub fn new(chrome_mode: WindowChromeMode) -> Self {
         Self {
-            sidebar_open: true,
-            right_panel_override: None,
+            sidebar_user_open: true,
+            right_panel_user_open: None,
+            right_panel_narrow_suppressed: false,
+            is_empty_state: false,
+            active_drawer: None,
             right_panel_desired_width: RIGHT_PANEL_DEFAULT_WIDTH,
             right_panel_tab: RightPanelTab::Info,
             sidebar_nav: SidebarNavSection::Threads,
@@ -270,32 +393,130 @@ impl LayoutState {
         }
     }
 
-    /// Updates responsive state when the window width changes across the narrow-window threshold.
+    pub fn set_empty_state(&mut self, empty: bool) {
+        self.is_empty_state = empty;
+    }
+
+    /// Updates responsive state when the window width crosses wide / medium / drawer breakpoints,
+    /// preserving `sidebar_user_open` and `right_panel_user_open` for automatic restoration upon
+    /// widening back.
     pub fn sync_viewport_width(&mut self, viewport_width: f32) {
+        let vw = if viewport_width.is_finite() && viewport_width > 0.0 {
+            viewport_width
+        } else {
+            1280.0
+        };
+        let is_wide = vw >= RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT;
+        let is_drawer = vw < DRAWER_BREAKPOINT;
+
         if let Some(prev) = self.last_viewport_width {
             let was_wide = prev >= RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT;
-            let is_wide = viewport_width >= RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT;
-            // Crossing from wide into narrow automatically collapses the right panel first.
-            if was_wide && !is_wide {
-                self.right_panel_override = None;
+            let was_drawer = prev < DRAWER_BREAKPOINT;
+            // Crossing from wide into narrow temporarily suppresses right panel first without
+            // erasing the user's explicit wide-mode preference.
+            if was_wide && !is_wide && self.right_panel_user_open != Some(false) {
+                self.right_panel_narrow_suppressed = true;
+            }
+            if !was_wide && is_wide {
+                self.right_panel_narrow_suppressed = false;
+            }
+            if was_drawer != is_drawer {
+                self.active_drawer = None;
+            }
+        } else if is_drawer {
+            self.active_drawer = None;
+        }
+        if !is_drawer {
+            self.active_drawer = None;
+        }
+        self.last_viewport_width = Some(vw);
+    }
+
+    /// Toggles the left sidebar (or left overlay drawer in ultra-narrow mode).
+    pub fn toggle_sidebar(&mut self, viewport_width: f32) {
+        let m = self.metrics(viewport_width, 900.0);
+        if m.is_drawer_mode {
+            self.active_drawer = if m.sidebar_visible {
+                None
+            } else {
+                Some(DrawerSide::Left)
+            };
+            return;
+        }
+        if m.sidebar_visible {
+            self.sidebar_user_open = false;
+        } else {
+            self.sidebar_user_open = true;
+            // In medium width, reopening an auto-collapsed left sidebar closes the right panel so
+            // both columns never crush the center sheet.
+            if m.right_panel_visible && viewport_width < RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT {
+                self.right_panel_user_open = Some(false);
+                self.right_panel_narrow_suppressed = false;
             }
         }
-        self.last_viewport_width = Some(viewport_width);
     }
 
-    pub fn toggle_sidebar(&mut self) {
-        self.sidebar_open = !self.sidebar_open;
+    /// Explicitly ensures the left sidebar (or left overlay drawer) is visible.
+    pub fn ensure_sidebar_visible(&mut self, viewport_width: f32) {
+        let m = self.metrics(viewport_width, 900.0);
+        if m.is_drawer_mode {
+            self.active_drawer = Some(DrawerSide::Left);
+            return;
+        }
+        self.sidebar_user_open = true;
+        if m.right_panel_visible && viewport_width < RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT {
+            self.right_panel_user_open = Some(false);
+            self.right_panel_narrow_suppressed = false;
+        }
     }
 
+    /// Toggles the right inspector panel (or right overlay drawer in ultra-narrow mode).
     pub fn toggle_right_panel(&mut self, viewport_width: f32) {
-        let currently_open = self
-            .right_panel_override
-            .unwrap_or(viewport_width >= RIGHT_PANEL_AUTO_OPEN_MIN_VIEWPORT);
-        self.right_panel_override = Some(!currently_open);
+        let m = self.metrics(viewport_width, 900.0);
+        if m.is_drawer_mode {
+            self.active_drawer = if m.right_panel_visible {
+                None
+            } else {
+                Some(DrawerSide::Right)
+            };
+            return;
+        }
+        self.right_panel_narrow_suppressed = false;
+        self.right_panel_user_open = Some(!m.right_panel_visible);
     }
 
-    pub fn close_right_panel(&mut self) {
-        self.right_panel_override = Some(false);
+    /// Explicitly ensures the right inspector panel (or right overlay drawer) is visible.
+    pub fn ensure_right_panel_visible(&mut self, viewport_width: f32) {
+        let m = self.metrics(viewport_width, 900.0);
+        if m.is_drawer_mode {
+            self.active_drawer = Some(DrawerSide::Right);
+            return;
+        }
+        self.right_panel_narrow_suppressed = false;
+        self.right_panel_user_open = Some(true);
+    }
+
+    pub fn close_right_panel(&mut self, viewport_width: f32) {
+        if viewport_width < DRAWER_BREAKPOINT {
+            if self.active_drawer == Some(DrawerSide::Right) {
+                self.active_drawer = None;
+            }
+            return;
+        }
+        self.right_panel_narrow_suppressed = false;
+        self.right_panel_user_open = Some(false);
+    }
+
+    pub fn close_drawer(&mut self) -> bool {
+        self.active_drawer.take().is_some()
+    }
+
+    pub fn close_drawer_if_narrow(&mut self, viewport_width: f32) -> bool {
+        if viewport_width < DRAWER_BREAKPOINT {
+            self.close_drawer()
+        } else {
+            false
+        }
     }
 
     pub fn set_right_panel_width(&mut self, width: f32, viewport_width: f32) {
@@ -305,7 +526,8 @@ impl LayoutState {
     /// Updates right-panel width during live drag, clamping to the effective maximum available
     /// width from `compute_layout` so dragging past the left bound never creates a retreat dead zone.
     pub fn drag_right_panel_width(&mut self, width: f32, viewport_width: f32) {
-        let max_avail = max_right_panel_width(viewport_width, self.sidebar_open);
+        let m = self.metrics(viewport_width, 900.0);
+        let max_avail = max_right_panel_width(viewport_width, m.sidebar_visible);
         let min_avail = RIGHT_PANEL_MIN_WIDTH.min(max_avail);
         let candidate = if width.is_finite() {
             width
@@ -327,8 +549,11 @@ impl LayoutState {
         compute_layout(&LayoutInput {
             viewport_width,
             viewport_height,
-            sidebar_open: self.sidebar_open,
-            right_panel_override: self.right_panel_override,
+            sidebar_user_open: self.sidebar_user_open,
+            right_panel_user_open: self.right_panel_user_open,
+            right_panel_narrow_suppressed: self.right_panel_narrow_suppressed,
+            is_empty_state: self.is_empty_state,
+            active_drawer: self.active_drawer,
             right_panel_desired_width: self.right_panel_desired_width,
             right_panel_tab: self.right_panel_tab,
             chrome_mode: self.chrome_mode,
@@ -365,7 +590,7 @@ mod tests {
         assert!(narrow.sidebar_visible);
         assert_eq!(narrow.sidebar_width, 256.0);
 
-        state.toggle_sidebar();
+        state.toggle_sidebar(980.0);
         let collapsed = state.metrics(980.0, 720.0);
         assert!(!collapsed.sidebar_visible);
         assert_eq!(collapsed.sidebar_width, 0.0);
@@ -467,9 +692,155 @@ mod tests {
         );
 
         // Collapsing the sidebar raises the available cap up to 70% of viewport (1008 DIP).
-        state.toggle_sidebar();
+        state.toggle_sidebar(1440.0);
         assert_eq!(max_right_panel_width(1440.0, false), 1008.0);
         state.drag_right_panel_width(1200.0, 1440.0);
         assert_eq!(state.right_panel_desired_width, 1008.0);
+    }
+
+    #[test]
+    fn v4_15_empty_state_defaults_to_two_columns_and_allows_manual_open() {
+        let mut state = LayoutState::new(WindowChromeMode::Custom);
+        state.set_empty_state(true);
+        state.sync_viewport_width(1440.0);
+
+        let empty_wide = state.metrics(1440.0, 860.0);
+        assert!(empty_wide.sidebar_visible);
+        assert_eq!(empty_wide.sidebar_width, 288.0);
+        assert!(!empty_wide.right_panel_visible);
+        assert!(!empty_wide.right_panel_auto_collapsed);
+        assert_eq!(empty_wide.right_panel_width, 0.0);
+        assert_eq!(empty_wide.main_width, 1440.0 - 16.0 - 288.0 - 8.0);
+        assert_eq!(empty_wide.controls_slot, WindowControlsSlot::ThreadHeader);
+
+        // User explicitly clicks inspector toggle in empty state -> opens right panel.
+        state.toggle_right_panel(1440.0);
+        let opened = state.metrics(1440.0, 860.0);
+        assert!(opened.sidebar_visible);
+        assert!(opened.right_panel_visible);
+        assert_eq!(opened.right_panel_width, 420.0);
+        assert_eq!(opened.main_width, 700.0);
+        assert_eq!(opened.controls_slot, WindowControlsSlot::RightPanelHeader);
+    }
+
+    #[test]
+    fn v4_15_medium_width_collapses_sidebar_when_opening_right_panel_and_restores_on_close_or_widen() {
+        let mut state = LayoutState::new(WindowChromeMode::Custom);
+        state.sync_viewport_width(1440.0);
+
+        // Medium width (980x720): right panel auto-collapses first, sidebar stays open.
+        state.sync_viewport_width(980.0);
+        let m_medium = state.metrics(980.0, 720.0);
+        assert!(m_medium.sidebar_visible);
+        assert!(m_medium.sidebar_user_open);
+        assert!(!m_medium.sidebar_auto_collapsed);
+        assert!(!m_medium.right_panel_visible);
+        assert!(m_medium.right_panel_auto_collapsed);
+
+        // User opens right panel at 980 -> sidebar temporarily collapses to protect main_width.
+        state.toggle_right_panel(980.0);
+        let m_right_open = state.metrics(980.0, 720.0);
+        assert!(m_right_open.right_panel_visible);
+        assert!(!m_right_open.sidebar_visible);
+        assert!(m_right_open.sidebar_auto_collapsed);
+        assert!(m_right_open.sidebar_user_open);
+        assert!(m_right_open.main_width >= MAIN_MIN_WIDTH);
+        assert_eq!(
+            m_right_open.main_width,
+            980.0 - 16.0 - m_right_open.right_panel_width - 8.0
+        );
+
+        // Closing right panel restores sidebar automatically because `sidebar_user_open == true`.
+        state.close_right_panel(980.0);
+        let m_after_close = state.metrics(980.0, 720.0);
+        assert!(!m_after_close.right_panel_visible);
+        assert!(m_after_close.sidebar_visible);
+        assert!(!m_after_close.sidebar_auto_collapsed);
+
+        // Reopen right panel at 980, then widen back to 1440 -> both restore cleanly to 3 columns.
+        state.toggle_right_panel(980.0);
+        assert!(!state.metrics(980.0, 720.0).sidebar_visible);
+        state.sync_viewport_width(1440.0);
+        let m_widened = state.metrics(1440.0, 860.0);
+        assert!(m_widened.sidebar_visible);
+        assert!(!m_widened.sidebar_auto_collapsed);
+        assert!(m_widened.right_panel_visible);
+        assert_eq!(m_widened.main_width, 700.0);
+    }
+
+    #[test]
+    fn v4_15_ultra_narrow_640x480_uses_mutually_exclusive_drawers_and_restores_on_widen() {
+        let mut state = LayoutState::new(WindowChromeMode::Custom);
+        state.sync_viewport_width(1440.0);
+
+        // Shrink to 640x480 -> enters drawer mode with neither drawer auto-opened.
+        state.sync_viewport_width(640.0);
+        let m_idle = state.metrics(640.0, 480.0);
+        assert!(m_idle.is_drawer_mode);
+        assert_eq!(m_idle.active_drawer, None);
+        assert!(!m_idle.sidebar_visible);
+        assert!(!m_idle.right_panel_visible);
+        assert!(m_idle.sidebar_auto_collapsed);
+        assert!(m_idle.right_panel_auto_collapsed);
+        assert!(m_idle.sidebar_user_open);
+        assert_eq!(m_idle.main_width, 640.0 - 16.0);
+        assert_eq!(m_idle.controls_slot, WindowControlsSlot::ThreadHeader);
+
+        // Open left drawer -> center sheet keeps full width; right drawer remains closed.
+        state.toggle_sidebar(640.0);
+        let m_left = state.metrics(640.0, 480.0);
+        assert_eq!(m_left.active_drawer, Some(DrawerSide::Left));
+        assert!(m_left.sidebar_visible);
+        assert!(m_left.sidebar_is_drawer);
+        assert!(!m_left.right_panel_visible);
+        assert_eq!(m_left.sidebar_width, 256.0);
+        assert_eq!(m_left.main_width, 624.0);
+        assert_eq!(m_left.controls_slot, WindowControlsSlot::ThreadHeader);
+
+        // Switching to right drawer auto-closes left drawer (strictly mutually exclusive).
+        state.toggle_right_panel(640.0);
+        let m_right = state.metrics(640.0, 480.0);
+        assert_eq!(m_right.active_drawer, Some(DrawerSide::Right));
+        assert!(!m_right.sidebar_visible);
+        assert!(!m_right.sidebar_is_drawer);
+        assert!(m_right.right_panel_visible);
+        assert!(m_right.right_panel_is_drawer);
+        assert!(!m_right.right_panel_resizable);
+        assert!(m_right.right_panel_width >= RIGHT_PANEL_DRAWER_MIN_WIDTH);
+        assert!(m_right.right_panel_width <= 640.0 - 16.0 - 48.0);
+        assert_eq!(m_right.main_width, 624.0);
+        assert_eq!(m_right.controls_slot, WindowControlsSlot::RightPanelHeader);
+        assert!(m_right.show_right_panel_close_x);
+
+        // Closing drawer via Esc/backdrop resets active_drawer while preserving user preferences.
+        assert!(state.close_drawer());
+        assert_eq!(state.metrics(640.0, 480.0).active_drawer, None);
+
+        // Widening back to 1440x860 restores user's original three-column open preferences.
+        state.sync_viewport_width(1440.0);
+        let m_restored = state.metrics(1440.0, 860.0);
+        assert!(!m_restored.is_drawer_mode);
+        assert!(m_restored.sidebar_visible);
+        assert!(m_restored.right_panel_visible);
+        assert_eq!(m_restored.main_width, 700.0);
+    }
+
+    #[test]
+    fn v4_15_explicit_user_close_survives_narrow_roundtrip() {
+        let mut state = LayoutState::new(WindowChromeMode::Custom);
+        state.sync_viewport_width(1440.0);
+        state.toggle_sidebar(1440.0);
+        state.close_right_panel(1440.0);
+        assert!(!state.sidebar_user_open);
+        assert_eq!(state.right_panel_user_open, Some(false));
+
+        // Shrink to 640 and widen back to 1440: user's explicit closes remain honored.
+        state.sync_viewport_width(640.0);
+        state.sync_viewport_width(1440.0);
+        let m = state.metrics(1440.0, 860.0);
+        assert!(!m.sidebar_visible);
+        assert!(!m.right_panel_visible);
+        assert!(!m.sidebar_auto_collapsed);
+        assert!(!m.right_panel_auto_collapsed);
     }
 }

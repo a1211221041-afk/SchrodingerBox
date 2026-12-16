@@ -59,8 +59,39 @@ use crate::thread::TranscriptController;
 use crate::thread::annotations::PendingAnnotationPopover;
 use crate::window::LaunchConfig;
 
+#[allow(dead_code)]
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REMOTE_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+pub(crate) const CURSOR_BLINK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configures the global GPUI cursor blink policy to stop blinking after 5 seconds of input idle
+/// so focused inputs never cause infinite background repaints (`V4-01`).
+pub(crate) fn install_idle_cursor_blink_policy(cx: &mut gpui::App) {
+    let policy =
+        gpui_component::input::CursorBlink::default().with_idle_timeout(CURSOR_BLINK_IDLE_TIMEOUT);
+    if cx.has_global::<gpui_component::Theme>() {
+        gpui_component::Theme::update(cx, |theme| {
+            theme.cursor_blink = policy;
+        });
+    } else if cx.has_global::<gpui_base::Theme>() {
+        cx.global_mut::<gpui_base::Theme>().cursor_blink = policy;
+    } else {
+        let mut base_theme = gpui_base::Theme::default();
+        base_theme.cursor_blink = policy;
+        cx.set_global(base_theme);
+    }
+}
+
+/// Pure gate deciding whether periodic background memory telemetry polling should run (`V4-01`).
+///
+/// Disabled by default (`memory_telemetry_live_enabled = false`) until a dedicated runtime monitor
+/// view is opened, preventing idle 5-second UI wakeups when no monitor panel is visible.
+pub(crate) const fn should_poll_live_memory_telemetry(
+    live_enabled: bool,
+    is_one_shot_automation: bool,
+) -> bool {
+    live_enabled && !is_one_shot_automation
+}
 
 struct ActiveReplayBench {
     recording: bool,
@@ -183,6 +214,10 @@ pub struct WorkbenchShell {
     tab_anim: Option<TabSlideAnim>,
     folder_picker_task: Option<Task<()>>,
     replay_stream_task: Option<Task<()>>,
+    #[allow(dead_code)]
+    is_one_shot_automation: bool,
+    #[allow(dead_code)]
+    memory_telemetry_live_enabled: bool,
     _memory_poll_task: Option<Task<()>>,
     bench_state: Option<ActiveReplayBench>,
     _subscriptions: Vec<Subscription>,
@@ -198,9 +233,11 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        install_idle_cursor_blink_policy(cx);
+
         let mut layout = LayoutState::new(config.chrome_mode);
-        layout.sidebar_open = !config.sidebar_collapsed;
-        layout.right_panel_override = config
+        layout.sidebar_user_open = !config.sidebar_collapsed;
+        layout.right_panel_user_open = config
             .right_panel_override
             .or_else(|| automation.scenario.default_right_panel_override());
         layout.right_panel_tab = config.initial_tab;
@@ -599,21 +636,10 @@ impl WorkbenchShell {
             || automation.replay_bench_out.is_some()
             || automation.stress_m1_out.is_some();
 
-        let memory_poll_task = if is_one_shot_automation {
-            None
-        } else {
-            Some(cx.spawn(async move |weak, cx| {
-                loop {
-                    cx.background_executor().timer(MEMORY_POLL_INTERVAL).await;
-                    let alive = weak.update(cx, |this, cx| {
-                        this.refresh_memory_sample_if_changed(cx);
-                    });
-                    if alive.is_err() {
-                        return;
-                    }
-                }
-            }))
-        };
+        // V4-01: Live background memory polling stays disabled by default (`false`) until the
+        // stage-3 runtime monitor view opts in; startup & manual refresh remain intact.
+        let memory_telemetry_live_enabled = false;
+        let memory_poll_task = None;
 
         let remote_sync_poll_task = if core_handle.is_none() || is_one_shot_automation {
             None
@@ -682,7 +708,10 @@ impl WorkbenchShell {
             })
         });
 
-        let last_right_panel_visible = layout.right_panel_override.unwrap_or(true);
+        layout.set_empty_state(store.active_display_thread().is_none());
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let last_right_panel_visible = layout.metrics(vw, vh).right_panel_visible;
         let mut shell = Self {
             theme_mode: config.theme,
             layout,
@@ -766,6 +795,8 @@ impl WorkbenchShell {
             tab_anim: None,
             folder_picker_task: None,
             replay_stream_task: None,
+            is_one_shot_automation,
+            memory_telemetry_live_enabled,
             _memory_poll_task: memory_poll_task,
             bench_state: None,
             _subscriptions: subscriptions,
@@ -876,20 +907,64 @@ impl WorkbenchShell {
         crate::request_explicit_app_exit(cx);
     }
 
+    #[allow(dead_code)]
+    pub fn memory_telemetry_live_enabled(&self) -> bool {
+        self.memory_telemetry_live_enabled
+    }
+
+    /// Enables or disables periodic background memory telemetry polling (`V4-01`).
+    ///
+    /// Kept `false` by default until the dedicated stage-3 runtime monitor view is active.
+    #[allow(dead_code)]
+    pub fn set_memory_telemetry_live_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.memory_telemetry_live_enabled == enabled {
+            return;
+        }
+        self.memory_telemetry_live_enabled = enabled;
+        if should_poll_live_memory_telemetry(enabled, self.is_one_shot_automation) {
+            self._memory_poll_task = Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor().timer(MEMORY_POLL_INTERVAL).await;
+                    let alive = weak.update(cx, |this, cx| {
+                        this.refresh_memory_sample_if_changed(cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }));
+        } else {
+            self._memory_poll_task = None;
+        }
+        cx.notify();
+    }
+
     pub fn refresh_memory_sample(&mut self, cx: &mut Context<Self>) {
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::SampleMemoryTelemetry);
             return;
         }
         if let Ok(sample) = sample_current_process_memory() {
-            self.store
-                .memory_readings
-                .update_app_private_ws_kib(sample.private_working_set_kib());
-            cx.notify();
+            let kib = sample.private_working_set_kib();
+            if self.store.memory_readings.app_private_ws_kib != Some(kib) {
+                self.store.memory_readings.update_app_private_ws_kib(kib);
+                cx.notify();
+            }
         }
     }
 
+    #[allow(dead_code)]
     fn refresh_memory_sample_if_changed(&mut self, cx: &mut Context<Self>) {
+        if !should_poll_live_memory_telemetry(
+            self.memory_telemetry_live_enabled,
+            self.is_one_shot_automation,
+        ) {
+            return;
+        }
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::SampleMemoryTelemetry);
             return;

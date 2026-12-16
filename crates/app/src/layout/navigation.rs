@@ -170,7 +170,8 @@ impl WorkbenchShell {
     }
 
     pub fn open_projects_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout.sidebar_open = true;
+        let vw = f32::from(window.viewport_size().width);
+        self.layout.ensure_sidebar_visible(vw);
         self.store.set_nav_tab(SidebarNavTab::Projects);
         self.layout.set_sidebar_nav(SidebarNavTab::Projects);
         self.workspace_path_input
@@ -228,6 +229,8 @@ impl WorkbenchShell {
         self.question_inputs.clear();
         self.question_textareas.clear();
         self.reset_transcript_for_thread_switch(None, window, cx);
+        self.layout
+            .close_drawer_if_narrow(f32::from(window.viewport_size().width));
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
         self.composer_textarea
@@ -253,6 +256,8 @@ impl WorkbenchShell {
         self.question_inputs.clear();
         self.question_textareas.clear();
         self.reset_transcript_for_thread_switch(None, window, cx);
+        self.layout
+            .close_drawer_if_narrow(f32::from(window.viewport_size().width));
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
         self.composer_textarea
@@ -309,6 +314,8 @@ impl WorkbenchShell {
                 }
             }
             self.sync_composer_from_store_draft(window, cx);
+            self.layout
+                .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
             cx.notify();
         }
@@ -366,6 +373,8 @@ impl WorkbenchShell {
                 let _ = self.reveal_active_search_jump_target(cx);
             }
             self.sync_composer_from_store_draft(window, cx);
+            self.layout
+                .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
             cx.notify();
         }

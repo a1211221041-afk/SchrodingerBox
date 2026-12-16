@@ -318,6 +318,8 @@ impl WorkbenchShell {
         }
         self.composer_menu = None;
         self.thread_context_menu = None;
+        self.layout
+            .close_drawer_if_narrow(f32::from(window.viewport_size().width));
         self.flush_pending_draft_save();
         self.pending_history_anchor = None;
         self.pending_remote_focus_interaction = focus_interaction_id
