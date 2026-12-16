@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, SearchJumpTarget,
-    SidebarNavTab, ThreadReference, TranscriptSearchHit, WorkbenchStore,
+    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind,
+    REMOTE_FORK_UNSUPPORTED_MESSAGE, SearchJumpTarget, SidebarNavTab, ThreadReference,
+    TranscriptSearchHit, WorkbenchStore,
 };
 
 use crate::sidebar::ThreadContextMenuState;
@@ -443,5 +444,165 @@ impl WorkbenchShell {
     pub fn submit_local_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.workspace_path_input.read(cx).value().to_string();
         self.open_workspace_path(raw, window, cx);
+    }
+
+    /// Triggers native/fallback thread forking for `source_thread_id` (optionally anchored to
+    /// `fork_from_item_id`) (`V3-19`). Rejects remote peer threads explicitly without local spoofing.
+    pub fn fork_thread(
+        &mut self,
+        source_thread_id: String,
+        fork_from_item_id: Option<String>,
+        remote_host_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        self.composer_menu = None;
+        self.flush_pending_draft_save();
+
+        if remote_host_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            self.last_core_error = Some(REMOTE_FORK_UNSUPPORTED_MESSAGE.to_string());
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::ForkThread {
+                    source_thread_id,
+                    fork_from_item_seq: None,
+                    fork_from_item_id,
+                    remote_host_id,
+                });
+            }
+            cx.notify();
+            return;
+        }
+
+        let fork_from_item_seq = fork_from_item_id
+            .as_deref()
+            .and_then(|id| self.store.active_thread_item_seqs.get(id).copied());
+
+        if self.core_handle.is_some() {
+            if WorkbenchStore::is_optimistic_thread_id(&source_thread_id) {
+                self.last_core_error = Some("会话正在创建中，请稍候再执行分叉".to_string());
+                cx.notify();
+                return;
+            }
+            self.last_core_error = None;
+            self.dispatch_core_command(UiCommand::ForkThread {
+                source_thread_id,
+                fork_from_item_seq,
+                fork_from_item_id,
+                remote_host_id: None,
+            });
+            cx.notify();
+            return;
+        }
+
+        match self
+            .store
+            .fork_thread_in_memory(&source_thread_id, fork_from_item_id.as_deref())
+        {
+            Ok((_new_tid, _info)) => {
+                self.last_core_error = None;
+                self.mention_pinned_loaded_key = None;
+                self.question_inputs.clear();
+                self.question_textareas.clear();
+                self.reset_transcript_for_thread_switch(None, window, cx);
+                self.sync_composer_from_store_draft(window, cx);
+                self.sync_right_files_workspace_state(cx);
+                crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.focus(window, cx));
+            }
+            Err(err) => {
+                self.last_core_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Navigates from a forked thread's top origin bar back to its source thread and optional
+    /// branch point `fork_item_seq` (`V3-19`).
+    pub fn jump_to_fork_origin(
+        &mut self,
+        source_thread_id: String,
+        fork_item_seq: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.flush_pending_draft_save();
+        let was_remote = self.store.active_remote_thread.is_some();
+        if was_remote && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+
+        let switched = self.store.select_thread(&source_thread_id, None);
+        if !switched && self.core_handle.is_none() {
+            self.last_core_error = Some("原会话已不存在或已不在当前列表中".to_string());
+            cx.notify();
+            return;
+        }
+        self.last_core_error = None;
+        self.pending_history_anchor = None;
+        self.question_inputs.clear();
+        self.question_textareas.clear();
+
+        if let Some(seq) = fork_item_seq.filter(|&s| s > 0) {
+            let matched_item_id = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == source_thread_id)
+                .and_then(|t| t.transcript.get((seq as usize).saturating_sub(1)))
+                .map(|it| it.id().to_string())
+                .unwrap_or_default();
+            self.store.set_active_search_jump(Some(SearchJumpTarget {
+                thread_id: source_thread_id.clone(),
+                item_seq: seq,
+                item_id: matched_item_id,
+                query: String::new(),
+                source_highlight: None,
+            }));
+        } else {
+            self.store.set_active_search_jump(None);
+        }
+
+        self.reset_transcript_for_thread_switch(None, window, cx);
+        if self.core_handle.is_some() {
+            if let Some(seq) = fork_item_seq.filter(|&s| s > 0) {
+                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                    thread_id: source_thread_id,
+                    target_seq: seq,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+            } else {
+                self.dispatch_core_command(UiCommand::SelectThread {
+                    thread_id: source_thread_id,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+            }
+        } else {
+            if let Some(seq) = fork_item_seq.filter(|&s| s > 0) {
+                let target_idx = (seq as usize).saturating_sub(1);
+                if self
+                    .store
+                    .active_thread()
+                    .is_some_and(|t| target_idx < t.transcript.len())
+                {
+                    self.transcript.scroll_to_item(target_idx);
+                }
+            }
+            self.ensure_question_inputs_for_active_thread(window, cx);
+            self.clear_active_unread_changes_if_viewing(Some(f32::from(
+                window.viewport_size().width,
+            )));
+        }
+        self.sync_composer_from_store_draft(window, cx);
+        self.sync_right_files_workspace_state(cx);
+        crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+        cx.notify();
     }
 }

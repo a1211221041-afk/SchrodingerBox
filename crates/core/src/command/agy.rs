@@ -243,9 +243,10 @@ impl CoreWorker {
 
         let cwd_str = self
             .db
-            .get_project_path(workspace_id)
+            .get_thread_working_dir(local_tid)
             .ok()
             .flatten()
+            .or_else(|| self.db.get_project_path(workspace_id).ok().flatten())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
                 std::env::current_dir()
@@ -788,6 +789,8 @@ impl CoreWorker {
                         last_action_summary: initial_summary.clone(),
                         turn_metrics: metrics.clone(),
                         active_text_item_id: None,
+                        active_text_message_id: None,
+                        last_persisted_text_item_id: None,
                         in_flight_text: String::new(),
                         active_thought_item_id: None,
                         in_flight_thought: String::new(),
@@ -939,12 +942,21 @@ impl CoreWorker {
     pub(super) fn flush_agy_text_block(&mut self, local_tid: &str, now: i64) {
         let pending = self.active_agy_turns.get_mut(local_tid).and_then(|turn| {
             let item_id = turn.active_text_item_id.take()?;
+            let native_message_id = turn.active_text_message_id.take();
             let text = std::mem::take(&mut turn.in_flight_text);
-            (!text.is_empty()).then_some((item_id, text))
+            (!text.is_empty()).then_some((item_id, native_message_id, text))
         });
-        if let Some((item_id, text)) = pending {
-            let item = TranscriptItem::assistant(item_id, text, "刚刚", false);
+        if let Some((item_id, native_message_id, text)) = pending {
+            let item = TranscriptItem::assistant(item_id.clone(), text, "刚刚", false);
             if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+                if let Some(msg_id) = native_message_id.as_deref() {
+                    let _ = self.db.set_transcript_item_native_message_id(
+                        local_tid, &item_id, msg_id,
+                    );
+                }
+                if let Some(turn) = self.active_agy_turns.get_mut(local_tid) {
+                    turn.last_persisted_text_item_id = Some(item_id);
+                }
                 self.emit(CoreEvent::TranscriptItemUpserted {
                     thread_id: local_tid.to_string(),
                     item: seq_item,
@@ -1187,7 +1199,7 @@ impl CoreWorker {
         match event {
             AgyEvent::SessionUpdate { update, .. } => match update {
                 AgySessionUpdate::UserText { .. } => {}
-                AgySessionUpdate::AgentThought { text } => {
+                AgySessionUpdate::AgentThought { text, .. } => {
                     if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
                         return;
                     }
@@ -1248,7 +1260,7 @@ impl CoreWorker {
                         is_summary: false,
                     });
                 }
-                AgySessionUpdate::AgentText { text } => {
+                AgySessionUpdate::AgentText { text, message_id } => {
                     if text.is_empty() || self.is_stale_agy_stream_event(&local_tid) {
                         return;
                     }
@@ -1283,6 +1295,9 @@ impl CoreWorker {
                                 new_id
                             }
                         };
+                        if let Some(msg_id) = message_id {
+                            turn.active_text_message_id = Some(msg_id);
+                        }
                         turn.in_flight_text.push_str(&text);
                         id
                     } else {
@@ -1351,10 +1366,16 @@ impl CoreWorker {
                     let wire_id = incoming.tool_call_id.clone();
                     let fallback_cwd = self
                         .db
-                        .get_thread_metadata(&local_tid, now)
+                        .get_thread_working_dir(&local_tid)
                         .ok()
                         .flatten()
-                        .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten());
+                        .or_else(|| {
+                            self.db
+                                .get_thread_metadata(&local_tid, now)
+                                .ok()
+                                .flatten()
+                                .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten())
+                        });
 
                     let needs_tool_id = self
                         .active_agy_turns
@@ -1875,6 +1896,7 @@ impl CoreWorker {
                 request_id,
                 stop_reason,
                 usage,
+                message_id,
                 error,
                 ..
             } => {
@@ -1889,6 +1911,11 @@ impl CoreWorker {
 
                 if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
                     turn.in_flight_prompt_ids.remove(&request_id);
+                    if let Some(ref msg_id) = message_id
+                        && turn.active_text_message_id.is_none()
+                    {
+                        turn.active_text_message_id = Some(msg_id.clone());
+                    }
                     if let Some(ref u) = usage
                         && turn.turn_metrics.context_used_tokens.is_none()
                         && let Some(tokens) = u.total_tokens.or(u.input_tokens)
@@ -1903,6 +1930,16 @@ impl CoreWorker {
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
                 let finished_turn = self.active_agy_turns.remove(&local_tid);
+                if let (Some(msg_id), Some(item_id)) = (
+                    message_id.as_deref(),
+                    finished_turn
+                        .as_ref()
+                        .and_then(|t| t.last_persisted_text_item_id.as_deref()),
+                ) {
+                    let _ = self.db.set_transcript_item_native_message_id(
+                        &local_tid, item_id, msg_id,
+                    );
+                }
                 self.touch_agy_activity(&local_tid);
 
                 let mut metrics = finished_turn

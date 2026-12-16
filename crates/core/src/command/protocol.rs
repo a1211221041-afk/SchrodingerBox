@@ -25,9 +25,9 @@ use crate::model::{
     PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind,
     PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate,
     StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
-    ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage,
-    TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt,
+    ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, TranscriptItem,
+    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -581,6 +581,13 @@ pub enum UiCommand {
     ReconcileRemoteDelegations {
         host_id: String,
     },
+    /// Branches a local thread from its latest message or a specific completed message (`V3-19`).
+    ForkThread {
+        source_thread_id: String,
+        fork_from_item_seq: Option<i64>,
+        fork_from_item_id: Option<String>,
+        remote_host_id: Option<String>,
+    },
     Shutdown,
 }
 
@@ -644,6 +651,7 @@ impl UiCommand {
             }
             Self::ResolveRemoteInteraction { .. } => "ResolveRemoteInteraction",
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
+            Self::ForkThread { .. } => "ForkThread",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -954,6 +962,13 @@ pub enum CoreEvent {
     RemoteDelegationsReconciled {
         host_id: String,
         updated: Vec<DelegationRecord>,
+    },
+    /// A local thread was branched via native harness fork or explicit excerpt fallback (`V3-19`).
+    ThreadForked {
+        thread: ThreadSummary,
+        fork_info: ThreadForkInfo,
+        excerpt_draft_text: Option<String>,
+        worktree: Option<ThreadWorktreeInfo>,
     },
     Error {
         operation: String,

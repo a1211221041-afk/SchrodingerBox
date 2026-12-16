@@ -1683,6 +1683,18 @@ impl CoreWorker {
                 self.dispatch_reconcile_remote_delegations(&host_id, now);
                 Ok(None)
             }
+            UiCommand::ForkThread {
+                source_thread_id,
+                fork_from_item_seq,
+                fork_from_item_id,
+                remote_host_id,
+            } => self.handle_fork_thread(
+                source_thread_id,
+                fork_from_item_seq,
+                fork_from_item_id,
+                remote_host_id,
+                now,
+            ),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }

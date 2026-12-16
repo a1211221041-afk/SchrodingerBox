@@ -66,6 +66,7 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         draft_payloads: BTreeMap::new(),
         native_session_files: BTreeMap::new(),
         thread_worktrees: BTreeMap::new(),
+        thread_forks: BTreeMap::new(),
         background_host_mode: true,
         local_host_identity: None,
         paired_peers: Vec::new(),
@@ -1840,4 +1841,120 @@ fn v3_16_search_result_highlights_and_click_jump_resolve_target_thread_and_item_
     store.clear_filters();
     assert!(store.search_results_by_thread.is_empty());
     assert!(store.active_search_jump.is_none());
+}
+
+#[test]
+fn v3_19_fork_store_origin_bar_jump_back_and_sidebar_non_delegation_isolation() {
+    use std::collections::BTreeSet;
+    use workbench_core::model::{
+        FORK_DISK_DISCLAIMER, ForkMode, PendingInteractionKind, PendingInteractionRef,
+        ThreadForkInfo, ThreadRunState, ThreadSummary, TranscriptItem, format_fork_origin_summary,
+    };
+    use crate::sidebar::build_sidebar_thread_tree;
+
+    let mut store = WorkbenchStore::empty_state();
+    let ws_id = store.active_workspace_id.clone();
+
+    let mut source = ThreadSummary {
+        id: "thr-src-ui".into(),
+        workspace_id: ws_id.clone(),
+        title: "排查支付超时".into(),
+        harness: HarnessKind::Codex,
+        native_session_id: Some("codex-native-1".into()),
+        model_id: Some("gpt-6-luna".into()),
+        thinking_level: Some(ThinkingLevel::High),
+        state: ThreadRunState::NeedsAttention,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 100,
+        turn_metrics: workbench_core::model::TurnMetrics::empty(),
+        pending_interactions: vec![PendingInteractionRef {
+            id: "int-src-1".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "待审批写入".into(),
+        }],
+        transcript: vec![
+            TranscriptItem::user("m1", "检查超时配置", "刚刚"),
+            TranscriptItem::assistant("m2", "定位到 timeout_ms=500 过短", "刚刚", false),
+        ],
+        archived_history_pages: Vec::new(),
+        total_transcript_items: 2,
+        earliest_loaded_seq: Some(1),
+        has_older_history: false,
+        transcript_loaded: true,
+        turn_changes: Vec::new(),
+        has_unread_changes: false,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+    };
+    store.threads.push(source.clone());
+    assert!(store.select_thread(&source.id, None));
+
+    // 1. In-memory fallback fork from message `m2`: verifies mode label, disclaimer, draft excerpt,
+    //    empty post-fork transcript, zero inherited pending_interactions, and independent sidebar root.
+    let (fork_tid, fallback_info) = store
+        .fork_thread_in_memory(&source.id, Some("m2"))
+        .expect("in-memory fork succeeds");
+    assert_eq!(store.active_thread_id.as_deref(), Some(fork_tid.as_str()));
+    assert_eq!(fallback_info.fork_mode, ForkMode::ExcerptFallback);
+    assert_eq!(fallback_info.fork_mode.label(), "摘录新建");
+    assert_eq!(fallback_info.forked_from_item_seq, Some(2));
+    assert_eq!(
+        format_fork_origin_summary(&fallback_info),
+        "分叉自：排查支付超时 · 节点 #2"
+    );
+    assert_eq!(FORK_DISK_DISCLAIMER, "分叉不会还原硬盘代码改动");
+
+    let forked_thread = store.active_thread().expect("forked thread active");
+    assert!(forked_thread.parent_thread_id.is_none());
+    assert!(forked_thread.delegation_request_id.is_none());
+    assert!(forked_thread.pending_interactions.is_empty());
+    assert!(forked_thread.transcript.is_empty());
+
+    let draft = store.draft_for(Some(&fork_tid)).to_string();
+    assert!(draft.contains("摘录新建"));
+    assert!(draft.contains("timeout_ms=500 过短"));
+    assert!(draft.contains(FORK_DISK_DISCLAIMER));
+
+    // Sidebar tree MUST keep forked thread at depth 0 (never nested under source as delegated child).
+    let refs: Vec<&ThreadSummary> = store.threads.iter().collect();
+    let tree = build_sidebar_thread_tree(&refs, &BTreeSet::new());
+    let fork_node = tree
+        .iter()
+        .find(|n| n.thread.id == fork_tid)
+        .expect("fork node in sidebar");
+    assert_eq!(
+        fork_node.depth, 0,
+        "forked thread must NEVER impersonate a delegated child in sidebar tree"
+    );
+
+    // 2. Native fork event application (`apply_thread_forked`) + jump back to source origin.
+    source.id = "thr-native-fork-ui".into();
+    source.title = "排查支付超时 (分叉)".into();
+    source.native_session_id = Some("codex-forked-2".into());
+    let native_info = ThreadForkInfo {
+        forked_from_thread_id: Some("thr-src-ui".into()),
+        forked_from_item_seq: Some(2),
+        forked_from_title: "排查支付超时".into(),
+        fork_mode: ForkMode::Native,
+        fallback_reason: None,
+    };
+    store.apply_thread_forked(source, native_info.clone(), None, None);
+    assert_eq!(
+        store.thread_fork_for("thr-native-fork-ui"),
+        Some(&native_info)
+    );
+    assert_eq!(
+        store.active_thread().unwrap().pending_interactions.len(),
+        0
+    );
+
+    // Clicking origin bar jumps cleanly back to source thread and preserves source transcript.
+    let origin_tid = store
+        .thread_fork_for("thr-native-fork-ui")
+        .and_then(|f| f.forked_from_thread_id.clone())
+        .unwrap();
+    assert!(store.select_thread(&origin_tid, None));
+    assert_eq!(store.active_thread_id.as_deref(), Some("thr-src-ui"));
+    assert_eq!(store.active_thread().unwrap().transcript.len(), 2);
 }

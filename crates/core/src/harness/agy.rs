@@ -141,9 +141,28 @@ pub struct AgyInitializeResult {
     pub agent_version: Option<String>,
     pub supports_load_session: bool,
     pub supports_resume_session: bool,
+    /// Explicitly reported ACP `agentCapabilities.sessionCapabilities.fork` / `forkSession` capability (`V3-19`).
+    /// `None` when not advertised (client attempts `session/fork` and degrades gracefully on method-not-found).
+    pub supports_fork_session: Option<bool>,
     /// Explicitly reported ACP `agentCapabilities.promptCapabilities.image` flag (`V3-14`).
     pub supports_image_prompt: Option<bool>,
     pub raw: Value,
+}
+
+/// Returns `true` when an ACP `session/fork` error indicates the running `agy` binary does not
+/// implement `session/fork` or cannot natively fork the target session (`V3-19`).
+pub fn is_agy_fork_unsupported_error(err: &HarnessError) -> bool {
+    if err.rpc_code == Some(JSONRPC_METHOD_NOT_FOUND) {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("method not found")
+        || lower.contains("unknown method")
+        || lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("not implemented")
+        || lower.contains("session not found")
+        || lower.contains("not found")
 }
 
 /// One selectable choice inside an ACP [`AgyConfigOption`].
@@ -702,9 +721,18 @@ pub fn build_agy_tool_call_record(
 /// Projected ACP `session/update` notification variants (`M3-01`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgySessionUpdate {
-    UserText { text: String },
-    AgentText { text: String },
-    AgentThought { text: String },
+    UserText {
+        text: String,
+        message_id: Option<String>,
+    },
+    AgentText {
+        text: String,
+        message_id: Option<String>,
+    },
+    AgentThought {
+        text: String,
+        message_id: Option<String>,
+    },
     ToolCall(AgyToolCallUpdate),
     ToolUpdate(AgyToolCallUpdate),
     UsageContext { used: u64, size: u64 },
@@ -1241,6 +1269,8 @@ pub enum AgyEvent {
         session_id: String,
         stop_reason: String,
         usage: Option<AgyPromptUsage>,
+        /// Native ACP `messageId` returned by `session/prompt` when advertised (`V3-19`).
+        message_id: Option<String>,
         error: Option<HarnessError>,
     },
     PermissionRequested(Box<AgyPermissionRequest>),
@@ -1614,6 +1644,25 @@ impl AgyClient {
             .and_then(|c| c.get("sessionCapabilities").or_else(|| c.get("session_capabilities")))
             .and_then(|sc| sc.get("resume"))
             .is_some();
+        let supports_fork_session = caps.and_then(|c| {
+            if let Some(flag) = c
+                .get("forkSession")
+                .or_else(|| c.get("fork_session"))
+                .and_then(Value::as_bool)
+            {
+                return Some(flag);
+            }
+            let fork_cap = c
+                .get("sessionCapabilities")
+                .or_else(|| c.get("session_capabilities"))
+                .and_then(|sc| sc.get("fork"))?;
+            match fork_cap {
+                Value::Bool(b) => Some(*b),
+                Value::Null => Some(false),
+                Value::Object(_) => Some(true),
+                _ => None,
+            }
+        });
         let supports_image_prompt = caps
             .and_then(|c| c.get("promptCapabilities").or_else(|| c.get("prompt_capabilities")))
             .and_then(|pc| pc.get("image"))
@@ -1625,6 +1674,7 @@ impl AgyClient {
             agent_version,
             supports_load_session,
             supports_resume_session,
+            supports_fork_session,
             supports_image_prompt,
             raw: value,
         })
@@ -1737,6 +1787,58 @@ impl AgyClient {
         let mut parsed = parse_session_open_result(value, Some(trimmed_sid))?;
         parsed.retained_events = retained_events;
         Ok(parsed)
+    }
+
+    /// Forks an existing ACP session (`session/fork`, `V3-19`), optionally branching at a persisted
+    /// native `messageId` and appending native Workbench system instructions.
+    pub fn session_fork(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        message_id: Option<&str>,
+        additional_directories: &[String],
+        system_prompt_append: Option<&str>,
+    ) -> Result<AgySessionOpenResult, HarnessError> {
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() {
+            return Err(HarnessError::new("session/fork 需要非空的 sessionId"));
+        }
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "sessionId".to_string(),
+            Value::String(trimmed_sid.to_string()),
+        );
+        params.insert("cwd".to_string(), Value::String(cwd.to_string()));
+        params.insert("mcpServers".to_string(), Value::Array(Vec::new()));
+        if let Some(msg_id) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert("messageId".to_string(), Value::String(msg_id.to_string()));
+        }
+        if !additional_directories.is_empty() {
+            params.insert(
+                "additionalDirectories".to_string(),
+                Value::Array(
+                    additional_directories
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(prompt) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert(
+                "_meta".to_string(),
+                json!({
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": prompt,
+                        }
+                    }
+                }),
+            );
+        }
+        let value = self.request("session/fork", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        parse_session_open_result(value, None)
     }
 
     /// Sends `session/load` while concurrently consuming `self.event_rx` so unbounded replay
@@ -2228,11 +2330,16 @@ fn handle_inbound_frame(
                     let stop_reason =
                         str_field(&res, "stopReason").unwrap_or_else(|| "end_turn".to_string());
                     let usage = res.get("usage").and_then(parse_prompt_usage);
+                    let message_id = str_field(&res, "messageId")
+                        .or_else(|| str_field(&res, "message_id"))
+                        .or_else(|| str_field(&res, "assistantMessageId"))
+                        .or_else(|| str_field(&res, "userMessageId"));
                     AgyEvent::PromptCompleted {
                         request_id: id_num,
                         session_id,
                         stop_reason,
                         usage,
+                        message_id,
                         error: None,
                     }
                 }
@@ -2241,6 +2348,7 @@ fn handle_inbound_frame(
                     session_id,
                     stop_reason: "error".to_string(),
                     usage: None,
+                    message_id: None,
                     error: Some(err),
                 },
             };
@@ -2529,10 +2637,14 @@ pub fn parse_session_update(raw: &Value) -> Option<AgySessionUpdate> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let message_id = str_field(raw, "messageId")
+                .or_else(|| str_field(raw, "message_id"))
+                .or_else(|| str_field(content, "messageId"))
+                .or_else(|| str_field(content, "message_id"));
             match kind.as_str() {
-                "user_message_chunk" => Some(AgySessionUpdate::UserText { text }),
-                "agent_message_chunk" => Some(AgySessionUpdate::AgentText { text }),
-                _ => Some(AgySessionUpdate::AgentThought { text }),
+                "user_message_chunk" => Some(AgySessionUpdate::UserText { text, message_id }),
+                "agent_message_chunk" => Some(AgySessionUpdate::AgentText { text, message_id }),
+                _ => Some(AgySessionUpdate::AgentThought { text, message_id }),
             }
         }
         "tool_call" | "tool_call_update" => {
@@ -4135,7 +4247,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && !saw_partial {
             if let Ok(AgyEvent::SessionUpdate {
-                update: AgySessionUpdate::AgentText { text },
+                update: AgySessionUpdate::AgentText { text, .. },
                 ..
             }) = client.event_receiver().recv_timeout(Duration::from_millis(200))
                 && text.contains("Initial partial")
@@ -4154,7 +4266,7 @@ mod tests {
         while Instant::now() < deadline && completed_ids.len() < 2 {
             match client.event_receiver().recv_timeout(Duration::from_millis(200)) {
                 Ok(AgyEvent::SessionUpdate {
-                    update: AgySessionUpdate::AgentText { text },
+                    update: AgySessionUpdate::AgentText { text, .. },
                     ..
                 }) if text.contains("[steered:focus-now]") => {
                     saw_steered_text = true;
@@ -4461,7 +4573,7 @@ mod tests {
                 matches!(
                     ev,
                     AgyEvent::SessionUpdate {
-                        update: AgySessionUpdate::AgentText { text },
+                        update: AgySessionUpdate::AgentText { text, .. },
                         ..
                     } if text == "LIVE_AFTER_LOAD"
                 )
@@ -4477,9 +4589,9 @@ mod tests {
         // 1. ZERO historical replay frames may leak through!
         let leaked_replay = all_events.iter().any(|ev| match ev {
             AgyEvent::SessionUpdate { update, .. } => match update {
-                AgySessionUpdate::UserText { text }
-                | AgySessionUpdate::AgentThought { text } => text.starts_with("replay-"),
-                AgySessionUpdate::AgentText { text } => text.starts_with("replay-"),
+                AgySessionUpdate::UserText { text, .. }
+                | AgySessionUpdate::AgentThought { text, .. } => text.starts_with("replay-"),
+                AgySessionUpdate::AgentText { text, .. } => text.starts_with("replay-"),
                 AgySessionUpdate::ToolCall(tc) | AgySessionUpdate::ToolUpdate(tc) => {
                     tc.tool_call_id.starts_with("replay-tc-")
                 }
@@ -4565,7 +4677,7 @@ mod tests {
             all_events.iter().any(|ev| matches!(
                 ev,
                 AgyEvent::SessionUpdate {
-                    update: AgySessionUpdate::AgentText { text },
+                    update: AgySessionUpdate::AgentText { text, .. },
                     ..
                 } if text == "LIVE_AFTER_LOAD"
             )),
@@ -4779,5 +4891,112 @@ mod tests {
             }
             other => panic!("expected AgySessionUpdate::AvailableCommands, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn v3_19_agy_message_id_extraction_capabilities_and_session_fork_protocol() {
+        use std::io::{BufRead, BufReader, Write};
+
+        // 1. Parse `messageId` from `agent_message_chunk` / `user_message_chunk`.
+        let chunk = serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "acp-msg-101",
+            "content": { "type": "text", "text": "hello fork" }
+        });
+        match parse_session_update(&chunk).expect("parsed agent_message_chunk") {
+            AgySessionUpdate::AgentText { text, message_id } => {
+                assert_eq!(text, "hello fork");
+                assert_eq!(message_id.as_deref(), Some("acp-msg-101"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+
+        // 2. Full ACP initialize + session/fork with messageId + unsupported method error.
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let seen_fork_params = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_srv = Arc::clone(&seen_fork_params);
+
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "agy-mock", "version": "1.6.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "fork": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/fork" => {
+                        seen_srv.lock().unwrap().push(msg["params"].clone());
+                        if msg["params"]["sessionId"] == "agy-unsupported" {
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "error": { "code": -32601, "message": "Method not found: session/fork" }
+                                }),
+                            );
+                        } else {
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "sessionId": "agy-forked-88",
+                                        "models": { "currentModelId": "gemini-4-neon", "availableModels": [] }
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        let init = client.initialize().expect("initialize");
+        assert_eq!(init.supports_fork_session, Some(true));
+
+        let forked = client
+            .session_fork("agy-src-1", "D:\\repo", Some("acp-msg-101"), &[], None)
+            .expect("session/fork succeeds");
+        assert_eq!(forked.session_id, "agy-forked-88");
+
+        let err = client
+            .session_fork("agy-unsupported", "D:\\repo", None, &[], None)
+            .expect_err("method not found");
+        assert!(is_agy_fork_unsupported_error(&err));
+
+        let captured = seen_fork_params.lock().unwrap().clone();
+        assert_eq!(captured[0]["sessionId"], "agy-src-1");
+        assert_eq!(captured[0]["messageId"], "acp-msg-101");
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
     }
 }

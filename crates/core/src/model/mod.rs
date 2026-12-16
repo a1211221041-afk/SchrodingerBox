@@ -7,6 +7,7 @@ pub mod attachments;
 pub mod cards;
 pub mod composer;
 pub mod files;
+pub mod fork;
 pub mod mention;
 pub mod search;
 pub mod slash;
@@ -70,6 +71,11 @@ pub use files::{
     infer_syntect_language_for_path, is_markdown_path, list_workspace_dir_children,
     parse_file_preview_annotation_target, read_artifact_markdown_preview,
     read_workspace_file_preview, resolve_workspace_path, wrap_code_as_markdown_fence,
+};
+pub use fork::{
+    DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES, FORK_DISK_DISCLAIMER,
+    ForkMode, REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo, build_fork_excerpt_context_prefix,
+    format_fork_origin_summary, format_fork_thread_title,
 };
 pub use mention::{
     DEFAULT_MAX_WORKSPACE_SCAN_DEPTH, DEFAULT_MAX_WORKSPACE_SCAN_FILES,
@@ -393,6 +399,9 @@ pub struct InitialStoreSnapshot {
     /// Managed Git worktree bindings persisted on `threads` (`Schema v9`, `V3-07`).
     #[serde(default)]
     pub thread_worktrees: BTreeMap<String, ThreadWorktreeInfo>,
+    /// Native / excerpt fork origin references persisted on `threads` (`Schema v12`, `V3-19`).
+    #[serde(default)]
+    pub thread_forks: BTreeMap<String, ThreadForkInfo>,
     /// Persisted user preference for optional close-to-tray background host mode (`M5-04`).
     #[serde(default)]
     pub background_host_mode: bool,
@@ -1452,6 +1461,8 @@ pub struct WorkbenchStore {
     pub native_session_files: BTreeMap<String, String>,
     /// Persisted managed Git worktree metadata keyed by local thread ID (`Schema v9`, `V3-07`).
     pub thread_worktrees: BTreeMap<String, ThreadWorktreeInfo>,
+    /// Persisted fork origin metadata keyed by local thread ID (`Schema v12`, `V3-19`).
+    pub thread_forks: BTreeMap<String, ThreadForkInfo>,
     /// When `true`, switching threads automatically evicts non-active transcript/Diff view caches
     /// and relies on `CoreRuntime` + SQLite to load tail pages on demand.
     pub persistence_backed: bool,
@@ -1539,6 +1550,7 @@ impl WorkbenchStore {
             harness_thinking_levels: BTreeMap::new(),
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             search_results_by_thread: BTreeMap::new(),
@@ -1601,6 +1613,7 @@ impl WorkbenchStore {
             harness_thinking_levels: BTreeMap::new(),
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
             search_results_by_thread: BTreeMap::new(),
@@ -2265,6 +2278,7 @@ impl WorkbenchStore {
             harness_thinking_levels: BTreeMap::new(),
             native_session_files: BTreeMap::new(),
             thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
             search_results_by_thread: BTreeMap::new(),
@@ -2375,6 +2389,186 @@ impl WorkbenchStore {
     /// Records or updates the managed Git worktree binding for `thread_id` (`V3-07`).
     pub fn set_thread_worktree(&mut self, thread_id: impl Into<String>, info: ThreadWorktreeInfo) {
         self.thread_worktrees.insert(thread_id.into(), info);
+    }
+
+    /// Returns the persisted fork origin metadata bound to `thread_id`, if any (`V3-19`).
+    pub fn thread_fork_for(&self, thread_id: &str) -> Option<&ThreadForkInfo> {
+        self.thread_forks.get(thread_id)
+    }
+
+    /// Records or updates the fork origin metadata for `thread_id` (`V3-19`).
+    pub fn set_thread_fork(&mut self, thread_id: impl Into<String>, info: ThreadForkInfo) {
+        self.thread_forks.insert(thread_id.into(), info);
+    }
+
+    /// Applies a newly forked local thread received from `CoreRuntime` (`V3-19`):
+    /// - Inserts/updates the forked thread at the top of the list (never mutating source thread);
+    /// - Records `thread_forks` and optional inherited worktree binding;
+    /// - Explicitly clears `active_remote_thread` and switches focus to the new forked thread;
+    /// - Prefills `excerpt_draft_text` into the forked thread's composer draft when degraded.
+    pub fn apply_thread_forked(
+        &mut self,
+        mut thread: ThreadSummary,
+        fork_info: ThreadForkInfo,
+        excerpt_draft_text: Option<String>,
+        worktree: Option<ThreadWorktreeInfo>,
+    ) {
+        // Hard invariant: a forked thread must never impersonate a delegated child or inherit pending cards.
+        thread.parent_thread_id = None;
+        thread.delegation_request_id = None;
+        thread.delegation_phase = None;
+        thread.pending_interactions.clear();
+        thread.transcript.clear();
+        thread.archived_history_pages.clear();
+        thread.total_transcript_items = 0;
+        thread.earliest_loaded_seq = None;
+        thread.has_older_history = false;
+        thread.transcript_loaded = true;
+
+        let new_tid = thread.id.clone();
+        let ws_id = thread.workspace_id.clone();
+
+        self.active_remote_thread = None;
+        self.focused_interaction_id = None;
+        self.active_search_jump = None;
+        self.thread_forks.insert(new_tid.clone(), fork_info);
+        if let Some(wt) = worktree {
+            self.thread_worktrees.insert(new_tid.clone(), wt);
+        }
+
+        if let Some(existing) = self.threads.iter_mut().find(|t| t.id == new_tid) {
+            *existing = thread;
+        } else {
+            self.threads.insert(0, thread);
+        }
+        if let Some(ref mut ids) = self.sqlite_search_result_ids
+            && !ids.iter().any(|id| id == &new_tid)
+        {
+            ids.insert(0, new_tid.clone());
+        }
+        if !ws_id.is_empty() && self.workspaces.iter().any(|w| w.id == ws_id) {
+            self.active_workspace_id = ws_id;
+        }
+        self.active_thread_id = Some(new_tid.clone());
+        self.active_thread_item_seqs.clear();
+        if self.persistence_backed {
+            self.evict_inactive_thread_caches(Some(&new_tid));
+        }
+
+        if let Some(text) = excerpt_draft_text.filter(|s| !s.trim().is_empty()) {
+            let entry = self
+                .drafts
+                .entry(Some(new_tid.clone()))
+                .or_insert_with(|| DraftPayload::empty_for(Some(&new_tid), 0));
+            entry.text = text;
+            entry.version = entry.version.saturating_add(1);
+        }
+    }
+
+    /// In-memory fork fallback for standalone UI/store tests without a `CoreRuntime` (`V3-19`).
+    ///
+    /// Preserves all V3-19 invariants: independent `thread_forks` entry, `parent_thread_id == None`,
+    /// empty post-fork transcript, zero inherited `pending_interactions`, and explicit
+    /// `ForkMode::ExcerptFallback` draft prefix.
+    pub fn fork_thread_in_memory(
+        &mut self,
+        source_thread_id: &str,
+        fork_from_item_id: Option<&str>,
+    ) -> Result<(String, ThreadForkInfo), String> {
+        let Some(source) = self.threads.iter().find(|t| t.id == source_thread_id).cloned() else {
+            return Err(format!("未找到原会话：{source_thread_id}"));
+        };
+        let fork_seq = fork_from_item_id
+            .and_then(|id| {
+                self.active_thread_item_seqs
+                    .get(id)
+                    .copied()
+                    .or_else(|| {
+                        source
+                            .transcript
+                            .iter()
+                            .position(|it| it.id() == id)
+                            .map(|idx| (idx + 1) as i64)
+                    })
+            })
+            .or_else(|| {
+                let len = source.transcript.len();
+                (len > 0).then_some(len as i64)
+            });
+
+        let mut excerpt_msgs = Vec::new();
+        for (idx, item) in source.transcript.iter().enumerate() {
+            let seq = (idx + 1) as i64;
+            if let Some(limit_seq) = fork_seq
+                && seq > limit_seq
+            {
+                break;
+            }
+            match item {
+                TranscriptItem::UserMessage { content, .. } => {
+                    excerpt_msgs.push(("user".to_string(), content.clone()));
+                }
+                TranscriptItem::AssistantMessage {
+                    content,
+                    is_streaming: false,
+                    ..
+                } => {
+                    excerpt_msgs.push(("assistant".to_string(), content.clone()));
+                }
+                _ => {}
+            }
+        }
+        if excerpt_msgs.len() > DEFAULT_FORK_EXCERPT_MAX_MESSAGES {
+            let keep_from = excerpt_msgs.len() - DEFAULT_FORK_EXCERPT_MAX_MESSAGES;
+            excerpt_msgs = excerpt_msgs.split_off(keep_from);
+        }
+
+        let reason = "离线演示模式无底层 Harness 进程，已降级为摘录新建".to_string();
+        let fork_info = ThreadForkInfo {
+            forked_from_thread_id: Some(source.id.clone()),
+            forked_from_item_seq: fork_seq,
+            forked_from_title: source.title.clone(),
+            fork_mode: ForkMode::ExcerptFallback,
+            fallback_reason: Some(reason.clone()),
+        };
+        let excerpt_draft = build_fork_excerpt_context_prefix(
+            &source.title,
+            fork_seq,
+            Some(&reason),
+            &excerpt_msgs,
+            DEFAULT_FORK_EXCERPT_MAX_BYTES,
+        );
+
+        let new_id = format!("thr-fork-{}", self.next_thread_seq);
+        self.next_thread_seq = self.next_thread_seq.saturating_add(1);
+        let new_thread = ThreadSummary {
+            id: new_id.clone(),
+            workspace_id: source.workspace_id.clone(),
+            title: format_fork_thread_title(&source.title),
+            harness: source.harness,
+            native_session_id: None,
+            model_id: source.model_id.clone(),
+            thinking_level: source.thinking_level,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_string(),
+            updated_at_ms: source.updated_at_ms.saturating_add(1),
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 0,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+        };
+        let inherited_wt = self.thread_worktrees.get(&source.id).cloned();
+        self.apply_thread_forked(new_thread, fork_info.clone(), Some(excerpt_draft), inherited_wt);
+        Ok((new_id, fork_info))
     }
 
     /// Updates a workspace's `worktree_policy` in memory (`V3-07`).
@@ -3013,6 +3207,7 @@ impl WorkbenchStore {
         self.hydrate_drafts_from_snapshot(&snapshot.drafts, &snapshot.draft_payloads);
         self.native_session_files = snapshot.native_session_files;
         self.thread_worktrees = snapshot.thread_worktrees;
+        self.thread_forks = snapshot.thread_forks;
         self.background_host_mode = snapshot.background_host_mode;
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;

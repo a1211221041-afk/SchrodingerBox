@@ -6,6 +6,7 @@ mod delegation;
 mod peer;
 mod pi;
 mod runtime;
+mod v3_19_fork;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle

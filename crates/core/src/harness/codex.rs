@@ -448,6 +448,48 @@ pub struct ThreadResumeResult {
     pub raw: Value,
 }
 
+/// Parameters for native Codex `thread/fork` (`V3-19`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadForkRequest {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(rename = "approvalPolicy", skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    #[serde(rename = "dynamicTools", default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_tools: Vec<CodexDynamicToolSpec>,
+}
+
+/// Response returned by native Codex `thread/fork` (`V3-19`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadForkResult {
+    pub thread_id: String,
+    pub model: Option<String>,
+    pub cwd: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub raw: Value,
+}
+
+/// Returns `true` when a Codex `thread/fork` error indicates the runtime lacks `thread/fork`
+/// support or the source session cannot be forked natively (triggering `ForkMode::ExcerptFallback`).
+pub fn is_codex_fork_unsupported_error(err: &HarnessError) -> bool {
+    if err.rpc_code == Some(JSONRPC_METHOD_NOT_FOUND) {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("method not found")
+        || lower.contains("unknown method")
+        || lower.contains("unsupported")
+        || lower.contains("not implemented")
+        || lower.contains("thread not found")
+        || lower.contains("not found")
+}
+
 /// Parameters for `turn/start`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnStartRequest {
@@ -2222,6 +2264,30 @@ impl CodexRpcHandle {
         })
     }
 
+    /// Forks an existing Codex native thread (`thread/fork`, `V3-19`), returning the newly
+    /// created independent native `thread_id`.
+    pub fn thread_fork(
+        &self,
+        req: &ThreadForkRequest,
+    ) -> Result<ThreadForkResult, HarnessError> {
+        let params = build_thread_fork_params(req)?;
+        let value = self.request("thread/fork", params, DEFAULT_RPC_TIMEOUT)?;
+        let thread_id = value
+            .get("thread")
+            .and_then(|t| str_field(t, "id"))
+            .or_else(|| str_field(&value, "threadId"))
+            .ok_or_else(|| {
+                HarnessError::new(format!("thread/fork response missing thread.id: {value}"))
+            })?;
+        Ok(ThreadForkResult {
+            thread_id,
+            model: str_field(&value, "model"),
+            cwd: str_field(&value, "cwd"),
+            reasoning_effort: str_field(&value, "reasoningEffort"),
+            raw: value,
+        })
+    }
+
     pub fn turn_start(&self, req: &TurnStartRequest) -> Result<TurnStartResult, HarnessError> {
         let input_items = build_codex_turn_input_items(&req.input_text, &req.local_images)?;
         let mut params = serde_json::Map::new();
@@ -2916,6 +2982,30 @@ impl CodexClient {
         })
     }
 
+    /// Forks an existing Codex native thread (`thread/fork`, `V3-19`), returning the newly
+    /// created independent native `thread_id`.
+    pub fn thread_fork(
+        &self,
+        req: &ThreadForkRequest,
+    ) -> Result<ThreadForkResult, HarnessError> {
+        let params = build_thread_fork_params(req)?;
+        let value = self.request("thread/fork", params, DEFAULT_RPC_TIMEOUT)?;
+        let thread_id = value
+            .get("thread")
+            .and_then(|t| str_field(t, "id"))
+            .or_else(|| str_field(&value, "threadId"))
+            .ok_or_else(|| {
+                HarnessError::new(format!("thread/fork response missing thread.id: {value}"))
+            })?;
+        Ok(ThreadForkResult {
+            thread_id,
+            model: str_field(&value, "model"),
+            cwd: str_field(&value, "cwd"),
+            reasoning_effort: str_field(&value, "reasoningEffort"),
+            raw: value,
+        })
+    }
+
     /// Reads thread metadata / turns from Codex (`thread/read`).
     pub fn thread_read(&self, thread_id: &str, include_turns: bool) -> Result<Value, HarnessError> {
         self.request(
@@ -3042,6 +3132,14 @@ impl Drop for CodexClient {
 fn build_thread_start_params(req: &ThreadStartRequest) -> Result<Value, HarnessError> {
     serde_json::to_value(req)
         .map_err(|err| HarnessError::new(format!("serialize thread/start params failed: {err}")))
+}
+
+fn build_thread_fork_params(req: &ThreadForkRequest) -> Result<Value, HarnessError> {
+    if req.thread_id.trim().is_empty() {
+        return Err(HarnessError::new("thread/fork 需要非空的源 threadId"));
+    }
+    serde_json::to_value(req)
+        .map_err(|err| HarnessError::new(format!("serialize thread/fork params failed: {err}")))
 }
 
 fn encode_server_request_reply(
@@ -5318,5 +5416,92 @@ mod tests {
         let survivors = job.alive_pids().expect("query Job alive_pids");
         println!("[LIVE-M4-03] survivors after shutdown: {survivors:?}");
         assert!(survivors.is_empty(), "zero surviving codex processes");
+    }
+
+    #[test]
+    fn v3_19_codex_thread_fork_wire_protocol_and_unsupported_detection() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                if method == "thread/fork" {
+                    captured_srv.lock().unwrap().push(msg["params"].clone());
+                    let tid = msg["params"]["threadId"].as_str().unwrap_or("");
+                    if tid == "codex-unsupported" {
+                        send(
+                            &mut w,
+                            json!({
+                                "id": id.unwrap(),
+                                "error": { "code": -32601, "message": "Method not found: thread/fork" }
+                            }),
+                        );
+                    } else {
+                        send(
+                            &mut w,
+                            json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "thread": { "id": "codex-forked-01" },
+                                    "model": "gpt-6-luna",
+                                    "cwd": "D:\\repo",
+                                    "reasoningEffort": "high"
+                                }
+                            }),
+                        );
+                    }
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = CodexClient::from_io(s2c_read, c2s_write, None);
+        let res = client
+            .thread_fork(&ThreadForkRequest {
+                thread_id: "codex-orig-01".into(),
+                cwd: Some("D:\\repo".into()),
+                model: Some("gpt-6-luna".into()),
+                approval_policy: Some("on-request".into()),
+                sandbox: Some("workspace-write".into()),
+                dynamic_tools: default_workbench_dynamic_tools(),
+            })
+            .expect("native thread/fork succeeds");
+        assert_eq!(res.thread_id, "codex-forked-01");
+        assert_eq!(res.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(res.cwd.as_deref(), Some("D:\\repo"));
+        assert_eq!(res.reasoning_effort.as_deref(), Some("high"));
+
+        let err = client
+            .thread_fork(&ThreadForkRequest {
+                thread_id: "codex-unsupported".into(),
+                ..Default::default()
+            })
+            .expect_err("method not found error");
+        assert!(is_codex_fork_unsupported_error(&err));
+
+        let seen = captured.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["threadId"], "codex-orig-01");
+        assert!(seen[0]["dynamicTools"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
     }
 }

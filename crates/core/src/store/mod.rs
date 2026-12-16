@@ -25,17 +25,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::model::{
-    AgySlashCommand, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, HarnessKind,
-    ImageAttachment, InitialStoreSnapshot, InteractionPayload, InteractionResolution,
+    AgySlashCommand, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, ForkMode,
+    HarnessKind, ImageAttachment, InitialStoreSnapshot, InteractionPayload, InteractionResolution,
     PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSummary,
+    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadRunState, ThreadSummary,
     ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
     UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
-    compact_pinned_message_preview,
-    decode_draft_attachments_json, detect_unity_project, encode_draft_attachments_json,
-    is_draft_attachments_json_empty, normalize_agy_slash_commands, normalize_slash_command_name,
-    snap_to_char_boundary, validate_image_attachments_batch,
+    compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
+    encode_draft_attachments_json, format_fork_thread_title, is_draft_attachments_json_empty,
+    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
+    validate_image_attachments_batch,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -1166,6 +1166,373 @@ impl WorkbenchDb {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(proj_path)
         }))
+    }
+
+    /// Persists dedicated fork origin metadata (`forked_from_*`, `fork_mode`) on `thread_id`
+    /// (`Schema v12`, `V3-19`). Strictly independent of `parent_thread_id` / `delegation_request_id`.
+    pub fn set_thread_fork_metadata(
+        &mut self,
+        thread_id: &str,
+        info: &ThreadForkInfo,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET forked_from_thread_id = ?1,
+                 forked_from_item_seq = ?2,
+                 forked_from_title = ?3,
+                 fork_mode = ?4,
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                info.forked_from_thread_id.as_deref(),
+                info.forked_from_item_seq,
+                info.forked_from_title.as_str(),
+                info.fork_mode.code(),
+                now_ms,
+                thread_id,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Reads the persisted fork origin metadata for `thread_id` (`Schema v12`, `V3-19`).
+    pub fn get_thread_fork_metadata(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<ThreadForkInfo>, StoreError> {
+        type RawThreadForkRow = (Option<String>, Option<i64>, Option<String>, Option<String>);
+        let row: Option<RawThreadForkRow> = self
+            .conn
+            .query_row(
+                "SELECT forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode
+                 FROM threads
+                 WHERE id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((from_tid, from_seq, from_title, mode_code)) = row else {
+            return Ok(None);
+        };
+        let Some(fork_mode) = mode_code.as_deref().and_then(ForkMode::from_code) else {
+            return Ok(None);
+        };
+        Ok(Some(ThreadForkInfo {
+            forked_from_thread_id: from_tid
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            forked_from_item_seq: from_seq,
+            forked_from_title: from_title.unwrap_or_default(),
+            fork_mode,
+            fallback_reason: None,
+        }))
+    }
+
+    /// Lists all persisted `(thread_id -> ThreadForkInfo)` records in SQLite (`Schema v12`, `V3-19`).
+    pub fn list_thread_forks(&self) -> Result<BTreeMap<String, ThreadForkInfo>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode
+             FROM threads
+             WHERE fork_mode IS NOT NULL AND TRIM(fork_mode) != ''",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let from_tid: Option<String> = row.get(1)?;
+            let from_seq: Option<i64> = row.get(2)?;
+            let from_title: Option<String> = row.get(3)?;
+            let mode_code: String = row.get(4)?;
+            Ok((id, from_tid, from_seq, from_title, mode_code))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, from_tid, from_seq, from_title, mode_code) = row?;
+            let Some(fork_mode) = ForkMode::from_code(&mode_code) else {
+                continue;
+            };
+            out.insert(
+                id,
+                ThreadForkInfo {
+                    forked_from_thread_id: from_tid
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    forked_from_item_seq: from_seq,
+                    forked_from_title: from_title.unwrap_or_default(),
+                    fork_mode,
+                    fallback_reason: None,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Atomically creates a new forked local thread in SQLite (`Schema v12`, `V3-19`):
+    /// - Strictly sets `parent_thread_id = NULL` and `delegation_request_id = NULL` (never impersonates delegation);
+    /// - Keeps `transcript_items` empty (only post-fork messages are persisted; zero FTS5 duplication);
+    /// - Never inherits `pending_interactions`, Watch subscriptions, or `payload_blobs`;
+    /// - Persists `forked_from_*`, `fork_mode`, optional `native_session_id` / `native_session_file`,
+    ///   optional inherited `worktree`, and optional degraded `excerpt_draft_text`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_forked_thread(
+        &mut self,
+        source: &ThreadSummary,
+        fork_info: &ThreadForkInfo,
+        native_session_id: Option<&str>,
+        native_session_file: Option<&str>,
+        inherited_worktree: Option<&ThreadWorktreeInfo>,
+        excerpt_draft_text: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ThreadSummary, StoreError> {
+        let new_id = next_unique_id("thr", now_ms);
+        let title = format_fork_thread_title(&source.title);
+        let thinking_code = source.thinking_level.map(ThinkingLevel::code);
+        let clean_native_sid = native_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_native_file = native_session_file
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO threads (
+                id, project_id, title, harness, native_session_id,
+                model_id, thinking_level, status_kind, status_summary,
+                pending_interactions_json, pending_count,
+                elapsed_secs, context_used_tokens, context_window_tokens,
+                created_at_ms, updated_at_ms,
+                turn_changes_json, has_unread_changes,
+                native_session_file,
+                parent_thread_id, delegation_request_id,
+                worktree_path, worktree_branch, worktree_base_ref,
+                forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, 'idle', NULL,
+                '[]', 0,
+                NULL, NULL, NULL,
+                ?8, ?8,
+                '[]', 0,
+                ?9,
+                NULL, NULL,
+                ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16
+             )",
+            params![
+                new_id,
+                source.workspace_id,
+                title,
+                source.harness.code(),
+                clean_native_sid,
+                source.model_id,
+                thinking_code,
+                now_ms,
+                clean_native_file,
+                inherited_worktree.map(|w| w.path.as_str()),
+                inherited_worktree.map(|w| w.branch.as_str()),
+                inherited_worktree.and_then(|w| w.base_ref.as_deref()),
+                fork_info.forked_from_thread_id.as_deref(),
+                fork_info.forked_from_item_seq,
+                fork_info.forked_from_title.as_str(),
+                fork_info.fork_mode.code(),
+            ],
+        )?;
+        if let Some(draft_text) = excerpt_draft_text.filter(|s| !s.trim().is_empty()) {
+            tx.execute(
+                "INSERT INTO drafts (draft_key, text, version, references_json, updated_at_ms)
+                 VALUES (?1, ?2, 1, '[]', ?3)
+                 ON CONFLICT(draft_key) DO UPDATE SET
+                    text = excluded.text,
+                    version = drafts.version + 1,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![new_id, draft_text, now_ms],
+            )?;
+        }
+        tx.execute(
+            "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, source.workspace_id],
+        )?;
+        tx.commit()?;
+
+        Ok(ThreadSummary {
+            id: new_id,
+            workspace_id: source.workspace_id.clone(),
+            title,
+            harness: source.harness,
+            native_session_id: clean_native_sid,
+            model_id: source.model_id.clone(),
+            thinking_level: source.thinking_level,
+            state: ThreadRunState::Idle,
+            updated_label: "刚刚".to_string(),
+            updated_at_ms: now_ms,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 0,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+        })
+    }
+
+    /// Persists a harness-native `native_message_id` (e.g. `agy` ACP `messageId`) onto an existing
+    /// `transcript_items` row identified by `(thread_id, item_id)` (`Schema v12`, `V3-19`).
+    pub fn set_transcript_item_native_message_id(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        native_message_id: &str,
+    ) -> Result<bool, StoreError> {
+        let trimmed = native_message_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let rows = self.conn.execute(
+            "UPDATE transcript_items
+             SET native_message_id = ?1
+             WHERE thread_id = ?2 AND item_id = ?3",
+            params![trimmed, thread_id, item_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Resolves the most recent non-empty `native_message_id` for `thread_id` at or before
+    /// `up_to_seq` (or across the entire thread when `up_to_seq` is `None`) (`Schema v12`, `V3-19`).
+    pub fn get_transcript_item_native_message_id(
+        &self,
+        thread_id: &str,
+        up_to_seq: Option<i64>,
+    ) -> Result<Option<String>, StoreError> {
+        let res = match up_to_seq {
+            Some(seq) => self
+                .conn
+                .query_row(
+                    "SELECT native_message_id
+                     FROM transcript_items
+                     WHERE thread_id = ?1
+                       AND item_seq <= ?2
+                       AND native_message_id IS NOT NULL
+                       AND TRIM(native_message_id) != ''
+                     ORDER BY item_seq DESC
+                     LIMIT 1",
+                    params![thread_id, seq],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?,
+            None => self
+                .conn
+                .query_row(
+                    "SELECT native_message_id
+                     FROM transcript_items
+                     WHERE thread_id = ?1
+                       AND native_message_id IS NOT NULL
+                       AND TRIM(native_message_id) != ''
+                     ORDER BY item_seq DESC
+                     LIMIT 1",
+                    params![thread_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?,
+        };
+        Ok(res.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+
+    /// Returns the largest persisted `item_seq` for `thread_id`, if any (`V3-19`).
+    pub fn get_latest_transcript_seq(&self, thread_id: &str) -> Result<Option<i64>, StoreError> {
+        let seq: Option<i64> = self.conn.query_row(
+            "SELECT MAX(item_seq) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    /// Looks up the `item_seq` of a specific `item_id` within `thread_id` (`V3-19`).
+    pub fn get_transcript_item_seq_by_id(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT item_seq FROM transcript_items WHERE thread_id = ?1 AND item_id = ?2",
+                params![thread_id, item_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Reads up to `max_messages` most recent user / finalized assistant messages at or before
+    /// `up_to_seq` in chronological order, used to construct explicit `ExcerptFallback` prefixes (`V3-19`).
+    pub fn read_fork_excerpt_messages(
+        &self,
+        thread_id: &str,
+        up_to_seq: Option<i64>,
+        max_messages: usize,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let max_messages = max_messages.max(1);
+        let mut stmt = match up_to_seq {
+            Some(_) => self.conn.prepare(
+                "SELECT payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1
+                   AND item_seq <= ?2
+                   AND item_kind IN ('user', 'assistant')
+                 ORDER BY item_seq DESC
+                 LIMIT ?3",
+            )?,
+            None => self.conn.prepare(
+                "SELECT payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1
+                   AND item_kind IN ('user', 'assistant')
+                 ORDER BY item_seq DESC
+                 LIMIT ?2",
+            )?,
+        };
+        let fetch_limit = (max_messages.saturating_mul(2)).max(max_messages) as i64;
+        let rows: Vec<String> = match up_to_seq {
+            Some(seq) => {
+                let iter = stmt.query_map(params![thread_id, seq, fetch_limit], |r| r.get(0))?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let iter = stmt.query_map(params![thread_id, fetch_limit], |r| r.get(0))?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        let mut collected = Vec::new();
+        for json in rows {
+            if let Ok(item) = serde_json::from_str::<TranscriptItem>(&json) {
+                match item {
+                    TranscriptItem::UserMessage { content, .. } if !content.trim().is_empty() => {
+                        collected.push(("user".to_string(), content));
+                    }
+                    TranscriptItem::AssistantMessage {
+                        content,
+                        is_streaming: false,
+                        ..
+                    } if !content.trim().is_empty() => {
+                        collected.push(("assistant".to_string(), content));
+                    }
+                    _ => {}
+                }
+            }
+            if collected.len() >= max_messages {
+                break;
+            }
+        }
+        collected.reverse();
+        Ok(collected)
     }
 
     /// Updates a thread's run state and turn metrics in SQLite, returning the refreshed metadata.
@@ -3222,6 +3589,7 @@ impl WorkbenchDb {
             .collect();
         let native_session_files = self.list_thread_native_session_files()?;
         let thread_worktrees = self.list_thread_worktrees()?;
+        let thread_forks = self.list_thread_forks()?;
         let background_host_mode = self.get_background_host_mode()?;
         let peer_relay_url = self.get_peer_relay_url()?;
         let paired_peers = self.list_paired_peers(true)?;
@@ -3235,6 +3603,7 @@ impl WorkbenchDb {
             draft_payloads,
             native_session_files,
             thread_worktrees,
+            thread_forks,
             background_host_mode,
             local_host_identity: None,
             paired_peers,
@@ -6964,6 +7333,357 @@ mod tests {
                 remaining, 0,
                 "message_attachments must cascade delete when parent thread is deleted"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_19_schema_v11_to_v12_migration_idempotency_fork_isolation_and_native_message_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-wb-v11-to-v12-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy-v11.sqlite");
+        let t0 = 1_766_000_000_000_i64;
+
+        // 1. Seed a genuine Schema v11 database (without v12 fork / native_message_id columns).
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let _ = schema::apply_pragmas(&conn).unwrap();
+            let ver = schema::migrate(&mut conn, t0).unwrap();
+            assert_eq!(ver, schema::CURRENT_SCHEMA_VERSION);
+            // Simulate a real v11 DB by dropping the v12 columns & version row inside a fresh v11 file.
+        }
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1766000000000);
+                 INSERT INTO schema_migrations VALUES (2, '002_turn_changes_and_unread_flag', 1766000000100);
+                 INSERT INTO schema_migrations VALUES (3, '003_native_session_file', 1766000000200);
+                 INSERT INTO schema_migrations VALUES (4, '004_delegation_state_machine_and_lineage', 1766000000300);
+                 INSERT INTO schema_migrations VALUES (5, '005_delegation_watches', 1766000000400);
+                 INSERT INTO schema_migrations VALUES (6, '006_app_preferences', 1766000000500);
+                 INSERT INTO schema_migrations VALUES (7, '007_paired_peers_and_shared_workspaces', 1766000000600);
+                 INSERT INTO schema_migrations VALUES (8, '008_payload_blobs_composite_pk', 1766000000700);
+                 INSERT INTO schema_migrations VALUES (9, '009_worktree_policy_and_thread_worktree_metadata', 1766000000800);
+                 INSERT INTO schema_migrations VALUES (10, '010_local_image_attachment_indexes', 1766000000900);
+                 INSERT INTO schema_migrations VALUES (11, '011_transcript_fts5_full_text_search', 1766000001000);
+                 CREATE TABLE projects (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                     short_badge TEXT NOT NULL,
+                     last_active_at_ms INTEGER NOT NULL,
+                     worktree_policy TEXT NOT NULL DEFAULT 'allow'
+                 );
+                 CREATE TABLE threads (
+                     id TEXT PRIMARY KEY,
+                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                     title TEXT NOT NULL,
+                     harness TEXT NOT NULL,
+                     native_session_id TEXT,
+                     model_id TEXT,
+                     thinking_level TEXT,
+                     status_kind TEXT NOT NULL,
+                     status_summary TEXT,
+                     pending_interactions_json TEXT NOT NULL DEFAULT '[]',
+                     pending_count INTEGER NOT NULL DEFAULT 0,
+                     elapsed_secs INTEGER,
+                     context_used_tokens INTEGER,
+                     context_window_tokens INTEGER,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     turn_changes_json TEXT NOT NULL DEFAULT '[]',
+                     has_unread_changes INTEGER NOT NULL DEFAULT 0,
+                     native_session_file TEXT,
+                     parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                     delegation_request_id TEXT,
+                     worktree_path TEXT,
+                     worktree_branch TEXT,
+                     worktree_base_ref TEXT
+                 );
+                 CREATE TABLE transcript_items (
+                     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                     item_seq INTEGER NOT NULL,
+                     item_id TEXT NOT NULL,
+                     item_kind TEXT NOT NULL,
+                     payload_json TEXT NOT NULL,
+                     created_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (thread_id, item_seq),
+                     UNIQUE (thread_id, item_id)
+                 );
+                 CREATE TABLE payload_blobs (
+                     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                     item_id TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     content TEXT NOT NULL,
+                     byte_len INTEGER NOT NULL,
+                     line_count INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (thread_id, item_id)
+                 );
+                 CREATE TABLE event_journal (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+                     event_type TEXT NOT NULL,
+                     payload_json TEXT NOT NULL,
+                     created_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE drafts (
+                     draft_key TEXT PRIMARY KEY,
+                     text TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     version INTEGER NOT NULL DEFAULT 0,
+                     references_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE delegation_requests (
+                     id TEXT PRIMARY KEY,
+                     caller_principal TEXT NOT NULL,
+                     request_id TEXT NOT NULL,
+                     payload_hash TEXT NOT NULL,
+                     parent_thread_id TEXT,
+                     child_thread_id TEXT,
+                     target_host_id TEXT,
+                     workspace_id TEXT NOT NULL,
+                     harness TEXT NOT NULL,
+                     phase TEXT NOT NULL,
+                     native_acceptance_json TEXT,
+                     result_cursor_seq INTEGER,
+                     error_message TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     worktree_branch TEXT,
+                     worktree_base_ref TEXT,
+                     worktree_path TEXT,
+                     UNIQUE (caller_principal, request_id)
+                 );
+                 CREATE TABLE delegation_watches (
+                     id TEXT PRIMARY KEY,
+                     delegation_request_id TEXT,
+                     target_thread_id TEXT NOT NULL,
+                     target_host_id TEXT,
+                     notify_thread_id TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     terminal_outcome TEXT,
+                     result_cursor_seq INTEGER,
+                     failure_reason TEXT,
+                     delivery_acceptance_json TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     expires_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     delivered_at_ms INTEGER
+                 );
+                 CREATE TABLE app_preferences (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE paired_peers (
+                     host_id TEXT PRIMARY KEY,
+                     display_name TEXT NOT NULL,
+                     cert_sha256 TEXT NOT NULL UNIQUE,
+                     endpoints_json TEXT NOT NULL,
+                     relay_url TEXT,
+                     paired_at_ms INTEGER NOT NULL,
+                     revoked INTEGER NOT NULL DEFAULT 0,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE shared_workspaces (
+                     shared_workspace_id TEXT PRIMARY KEY,
+                     project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE draft_attachments (
+                     draft_key TEXT NOT NULL REFERENCES drafts(draft_key) ON DELETE CASCADE,
+                     ordinal INTEGER NOT NULL,
+                     attachment_id TEXT NOT NULL,
+                     rel_path TEXT NOT NULL,
+                     mime_type TEXT NOT NULL,
+                     byte_len INTEGER NOT NULL,
+                     width INTEGER NOT NULL,
+                     height INTEGER NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     file_name TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (draft_key, ordinal),
+                     UNIQUE (draft_key, attachment_id)
+                 );
+                 CREATE TABLE message_attachments (
+                     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                     item_id TEXT NOT NULL,
+                     ordinal INTEGER NOT NULL,
+                     attachment_id TEXT NOT NULL,
+                     rel_path TEXT NOT NULL,
+                     mime_type TEXT NOT NULL,
+                     byte_len INTEGER NOT NULL,
+                     width INTEGER NOT NULL,
+                     height INTEGER NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     file_name TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (thread_id, item_id, ordinal),
+                     UNIQUE (thread_id, item_id, attachment_id),
+                     FOREIGN KEY (thread_id, item_id) REFERENCES transcript_items(thread_id, item_id) ON DELETE CASCADE
+                 );
+                 CREATE VIRTUAL TABLE transcript_fts USING fts5(
+                     thread_id UNINDEXED,
+                     item_seq UNINDEXED,
+                     item_id UNINDEXED,
+                     role UNINDEXED,
+                     content,
+                     tokenize = 'trigram'
+                 );
+                 INSERT INTO projects (id, name, path, short_badge, last_active_at_ms)
+                 VALUES ('ws-v11', 'RepoV11', 'D:\\repo-v11', 'R', 1766000001000);
+                 INSERT INTO threads (
+                     id, project_id, title, harness, native_session_id, status_kind,
+                     pending_interactions_json, pending_count, created_at_ms, updated_at_ms
+                 ) VALUES (
+                     'thr-v11-src', 'ws-v11', '源会话任务', 'agy', 'agy-sid-1', 'needs_attention',
+                     '[{\"id\":\"int-1\",\"kind\":\"Approval\",\"summary\":\"待批准命令\"}]', 1, 1766000001000, 1766000001000
+                 );",
+            )
+            .unwrap();
+        }
+
+        // 2. Open with WorkbenchDb -> migrates v11 -> v12 cleanly and preserves V3-18 payload_blobs PK.
+        let fork_id: String;
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("migrate v11 -> v12");
+            assert_eq!(db.schema_version(), 12);
+
+            let u1 = TranscriptItem::user("u-1", "分析原线程报错", "刚刚");
+            let a1 = TranscriptItem::assistant("a-1", "已定位根因 UNIQUE_FORK_BODY_TOKEN", "刚刚", false);
+            let seq_u1 = db.append_transcript_item("thr-v11-src", &u1, t0 + 10).unwrap();
+            let seq_a1 = db.append_transcript_item("thr-v11-src", &a1, t0 + 20).unwrap();
+            assert_eq!(seq_u1, 1);
+            assert_eq!(seq_a1, 2);
+
+            // Persist native_message_id on assistant message and query by exact/up-to seq.
+            assert!(
+                db.set_transcript_item_native_message_id("thr-v11-src", "a-1", "acp-msg-77")
+                    .unwrap()
+            );
+            assert_eq!(
+                db.get_transcript_item_native_message_id("thr-v11-src", Some(2))
+                    .unwrap()
+                    .as_deref(),
+                Some("acp-msg-77")
+            );
+            assert_eq!(
+                db.get_transcript_item_native_message_id("thr-v11-src", Some(1))
+                    .unwrap(),
+                None
+            );
+
+            // Put a large payload_blob on source thread with item_id = "shared-tool-1".
+            db.put_payload_blob(
+                "shared-tool-1",
+                "thr-v11-src",
+                PayloadBlobKind::CommandOutput,
+                "SOURCE_BLOB_ORIGINAL_CONTENT",
+                t0 + 25,
+            )
+            .unwrap();
+
+            let src_meta = db
+                .get_thread_metadata("thr-v11-src", t0 + 30)
+                .unwrap()
+                .unwrap();
+            assert_eq!(src_meta.pending_interactions.len(), 1);
+
+            let fork_info = ThreadForkInfo {
+                forked_from_thread_id: Some("thr-v11-src".into()),
+                forked_from_item_seq: Some(2),
+                forked_from_title: src_meta.title.clone(),
+                fork_mode: ForkMode::Native,
+                fallback_reason: None,
+            };
+            let forked = db
+                .create_forked_thread(
+                    &src_meta,
+                    &fork_info,
+                    Some("agy-sid-forked-2"),
+                    None,
+                    None,
+                    None,
+                    t0 + 40,
+                )
+                .unwrap();
+            fork_id = forked.id.clone();
+
+            // Hard isolation assertions:
+            assert!(forked.parent_thread_id.is_none());
+            assert!(forked.delegation_request_id.is_none());
+            assert!(forked.pending_interactions.is_empty());
+            assert_eq!(forked.total_transcript_items, 0);
+            assert_eq!(
+                db.get_thread_lineage(&fork_id)
+                    .unwrap()
+                    .unwrap()
+                    .parent_thread_id,
+                None
+            );
+
+            // FTS5 search only matches source thread (no duplicated history in fork).
+            let search = db
+                .search_threads("UNIQUE_FORK_BODY_TOKEN", false, 0, 20, t0 + 45)
+                .unwrap();
+            assert_eq!(search.threads.len(), 1);
+            assert_eq!(search.threads[0].id, "thr-v11-src");
+
+            // V3-18 composite PK isolation: writing same item_id on fork NEVER steals source blob.
+            db.put_payload_blob(
+                "shared-tool-1",
+                &fork_id,
+                PayloadBlobKind::CommandOutput,
+                "FORK_BLOB_SEPARATE_CONTENT",
+                t0 + 50,
+            )
+            .unwrap();
+            let src_slice = db
+                .read_payload_slice("thr-v11-src", "shared-tool-1", PayloadSliceRange::Bytes { offset: 0, limit: 128 })
+                .unwrap()
+                .unwrap();
+            let fork_slice = db
+                .read_payload_slice(&fork_id, "shared-tool-1", PayloadSliceRange::Bytes { offset: 0, limit: 128 })
+                .unwrap()
+                .unwrap();
+            assert_eq!(src_slice.content, "SOURCE_BLOB_ORIGINAL_CONTENT");
+            assert_eq!(fork_slice.content, "FORK_BLOB_SEPARATE_CONTENT");
+
+            let snap = db.load_initial_snapshot(20, t0 + 60).unwrap();
+            let restored_fork = snap.thread_forks.get(&fork_id).expect("fork metadata in snapshot");
+            assert_eq!(restored_fork.forked_from_thread_id.as_deref(), Some("thr-v11-src"));
+            assert_eq!(restored_fork.forked_from_item_seq, Some(2));
+            assert_eq!(restored_fork.forked_from_title, "源会话任务");
+            assert_eq!(restored_fork.fork_mode, ForkMode::Native);
+        }
+
+        // 3. Re-open migrated v12 DB -> idempotent, metadata intact, deleting source sets forked_from_thread_id=NULL.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("reopen v12 idempotent");
+            assert_eq!(db.schema_version(), 12);
+            assert_eq!(
+                db.get_transcript_item_native_message_id("thr-v11-src", Some(2))
+                    .unwrap()
+                    .as_deref(),
+                Some("acp-msg-77")
+            );
+            db.conn()
+                .execute("DELETE FROM threads WHERE id = 'thr-v11-src'", [])
+                .unwrap();
+            let after_del = db.get_thread_fork_metadata(&fork_id).unwrap().unwrap();
+            assert_eq!(after_del.forked_from_thread_id, None);
+            assert_eq!(after_del.forked_from_title, "源会话任务");
+            assert_eq!(after_del.fork_mode, ForkMode::Native);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

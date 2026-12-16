@@ -25,10 +25,10 @@ use workbench_core::layout::{
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
     ActiveRemoteThreadState, AgyBackgroundStatus, AgyPlanSnapshot, AgyPlanStepStatus,
-    DraftAnnotation, HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult,
-    StreamDeltaBatcher, ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo,
-    TranscriptItem, WorkbenchStore, parse_workbench_anchor_url,
-    resolve_assistant_annotation_context,
+    DraftAnnotation, FORK_DISK_DISCLAIMER, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand,
+    StreamApplyResult, StreamDeltaBatcher, ThreadForkInfo, ThreadReference, ThreadRunState,
+    ThreadSummary, ThreadWorktreeInfo, TranscriptItem, WorkbenchStore, format_fork_origin_summary,
+    parse_workbench_anchor_url, resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
 
@@ -360,6 +360,13 @@ pub fn render_thread_sheet(
     } else {
         None
     };
+    let active_fork_info = if active_remote.is_none() {
+        store
+            .active_thread()
+            .and_then(|t| store.thread_fork_for(&t.id))
+    } else {
+        None
+    };
     let is_agy_bg_listening_only = active_remote.is_none()
         && active_thread.is_some_and(|t| {
             t.harness == HarnessKind::Agy
@@ -440,6 +447,10 @@ pub fn render_thread_sheet(
         .when_some(active_worktree, |sheet, wt| {
             sheet.child(render_thread_worktree_strip(theme, wt))
         })
+        // V3-19: Fork origin bar with clickable jump-back to source thread & mandatory disk disclaimer
+        .when_some(active_fork_info, |sheet, fork| {
+            sheet.child(render_thread_fork_strip(theme, fork, cx))
+        })
         // V3-12: Lightweight collapsible single-line agy plan bar (zero footprint when absent/non-agy)
         .when_some(active_agy_plan, |sheet, (tid, plan)| {
             sheet.child(render_agy_plan_strip(
@@ -497,6 +508,7 @@ pub fn render_thread_sheet(
                 .child(render_thread_transcript_body(
                     theme,
                     thread,
+                    active_fork_info,
                     props.list_state.clone(),
                     props.transcript_focus.clone(),
                     props.show_jump_to_bottom,
@@ -1026,6 +1038,145 @@ fn render_thread_worktree_strip(
         )
 }
 
+/// Renders the top fork origin bar (`V3-19`): mode pill (`原生分叉` / `摘录新建`), clickable
+/// source thread jump-back link, and the mandatory `FORK_DISK_DISCLAIMER` notice.
+fn render_thread_fork_strip(
+    theme: &GpuiTheme,
+    fork: &ThreadForkInfo,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let is_fallback = fork.fork_mode == ForkMode::ExcerptFallback;
+    let (pill_bg, pill_border, pill_fg) = if is_fallback {
+        (
+            theme.caution.opacity(0.16),
+            theme.caution.opacity(0.45),
+            theme.caution_ink,
+        )
+    } else {
+        (
+            theme.accent_soft,
+            theme.brand.opacity(0.38),
+            theme.accent_ink,
+        )
+    };
+    let origin_summary = format_fork_origin_summary(fork);
+    let source_tid = fork.forked_from_thread_id.clone();
+    let source_seq = fork.forked_from_item_seq;
+    let fallback_reason = fork
+        .fallback_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    div()
+        .id("thread-fork-origin-strip")
+        .px(px(14.))
+        .py(px(5.))
+        .bg(theme.inset)
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .flex_shrink_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id("thread-fork-mode-pill")
+                        .px(px(6.))
+                        .h(px(18.))
+                        .rounded(theme.r_xs)
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(pill_border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .child(
+                            svg()
+                                .path(IconName::GitCompare.path())
+                                .size(px(11.))
+                                .text_color(pill_fg),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(pill_fg)
+                                .child(fork.fork_mode.label()),
+                        ),
+                )
+                .when_some(source_tid.clone(), |row, tid| {
+                    row.child(
+                        div()
+                            .id("btn-jump-fork-origin")
+                            .px(px(7.))
+                            .h(px(20.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover).border_color(theme.brand.opacity(0.45)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.jump_to_fork_origin(tid.clone(), source_seq, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(origin_summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.accent_ink)
+                                    .child("· 回看原会话"),
+                            ),
+                    )
+                })
+                .when(source_tid.is_none(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.text_muted)
+                            .child(format!("{origin_summary}（原会话已删除）")),
+                    )
+                })
+                .child(
+                    div()
+                        .id("thread-fork-disk-disclaimer")
+                        .ml_auto()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.caution_ink)
+                        .child(FORK_DISK_DISCLAIMER),
+                ),
+        )
+        .when_some(fallback_reason, |col, reason| {
+            col.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.text_faint)
+                    .child(reason),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_thread_header(
     theme: &GpuiTheme,
@@ -1266,6 +1417,44 @@ fn render_thread_header(
                 ),
         )
         .child(drag_spacer(chrome_mode))
+        // V3-19: Fork button in thread header (local threads fork directly; remote threads report explicit boundary)
+        .when_some(active_thread, |header, thread| {
+            let fork_tid = thread.id.clone();
+            let remote_host = active_remote.map(|r| r.host_id.clone());
+            header.child(
+                div()
+                    .id("btn-fork-active-thread")
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(theme.r_md)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover).border_color(theme.brand.opacity(0.4)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.fork_thread(fork_tid.clone(), None, remote_host.clone(), window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::GitCompare.path())
+                            .size(px(13.))
+                            .text_color(theme.accent_ink),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child("分叉"),
+                    ),
+            )
+        })
         // Close active remote view (immediately unsubscribes & evicts remote cache, M6-05/M6-06)
         .when(active_remote.is_some(), |header| {
             header.child(
@@ -1697,6 +1886,7 @@ fn render_empty_state(
 fn render_thread_transcript_body(
     theme: &GpuiTheme,
     thread: &ThreadSummary,
+    active_fork_info: Option<&ThreadForkInfo>,
     list_state: ListState,
     transcript_focus: FocusHandle,
     show_jump_to_bottom: bool,
@@ -1709,6 +1899,7 @@ fn render_thread_transcript_body(
     let running_summary = thread.state.running_summary().map(str::to_string);
     let completed_label = matches!(thread.state, ThreadRunState::Completed)
         .then(|| format!("回合已完成 · {}", thread.updated_label));
+    let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
 
     div()
         .id("workbench-thread-transcript-shell")
@@ -1718,6 +1909,58 @@ fn render_thread_transcript_body(
         .flex()
         .flex_col()
         .track_focus(&transcript_focus)
+        .when(show_fork_empty_banner, |shell_div| {
+            let fork = active_fork_info.expect("checked is_some");
+            let mode_desc = match fork.fork_mode {
+                ForkMode::Native => {
+                    "已通过底层原生协议创建独立分叉分支，此处仅保存分叉后的新消息，不会重复复制原会话历史。"
+                }
+                ForkMode::ExcerptFallback => {
+                    "当前运行时不支持原生分叉，已降级为「摘录新建」并预填分叉点上下文摘录，你可以编辑后直接发送。"
+                }
+            };
+            shell_div.child(
+                div()
+                    .id("fork-empty-origin-card")
+                    .mx_auto()
+                    .mt(px(28.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .w_full()
+                    .max_w(px(640.))
+                    .rounded(theme.r_lg)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.ui_sm_size))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(format!(
+                                "{} · {}",
+                                fork.fork_mode.label(),
+                                format_fork_origin_summary(fork)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .child(mode_desc),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.caution_ink)
+                            .child(format!("注意：{FORK_DISK_DISCLAIMER}。")),
+                    ),
+            )
+        })
         // Virtualized variable-height list: only builds elements around the visible viewport
         .child(
             list(list_state, move |ix, _window, cx| {
@@ -2064,6 +2307,7 @@ fn render_transcript_item(
             images,
         } => render_user_message(
             theme,
+            thread_id,
             id,
             content,
             timestamp,
@@ -2074,6 +2318,7 @@ fn render_transcript_item(
             paired_peers,
             text_view_state,
             is_search_target,
+            remote_host_label.is_none(),
             copied_key,
             shell,
         )
@@ -2086,6 +2331,7 @@ fn render_transcript_item(
             ..
         } => render_assistant_message(
             theme,
+            thread_id,
             id,
             content,
             timestamp,
@@ -2094,6 +2340,7 @@ fn render_transcript_item(
             anchor_annotations,
             referenced_anchor_indices,
             is_search_target,
+            remote_host_label.is_none(),
             copied_key,
             shell,
         )
@@ -2169,6 +2416,7 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
 #[allow(clippy::too_many_arguments)]
 fn render_user_message(
     theme: &GpuiTheme,
+    thread_id: &str,
     item_id: &str,
     content: &str,
     timestamp: &str,
@@ -2179,6 +2427,7 @@ fn render_user_message(
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
     is_search_target: bool,
+    allow_fork: bool,
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -2268,8 +2517,16 @@ fn render_user_message(
                             feedback_key,
                             content.to_string(),
                             copied,
-                            shell,
-                        )),
+                            shell.clone(),
+                        ))
+                        .when(allow_fork, |row| {
+                            row.child(render_message_fork_button(
+                                theme,
+                                thread_id,
+                                item_id,
+                                shell.clone(),
+                            ))
+                        }),
                 ),
         )
 }
@@ -2529,6 +2786,7 @@ fn render_readonly_reference_chips(
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_message(
     theme: &GpuiTheme,
+    thread_id: &str,
     item_id: &str,
     raw_content: &str,
     timestamp: &str,
@@ -2537,6 +2795,7 @@ fn render_assistant_message(
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     is_search_target: bool,
+    allow_fork: bool,
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -2701,6 +2960,14 @@ fn render_assistant_message(
                     copied,
                     shell.clone(),
                 ))
+                .when(!is_streaming && allow_fork, |row| {
+                    row.child(render_message_fork_button(
+                        theme,
+                        thread_id,
+                        item_id,
+                        shell.clone(),
+                    ))
+                })
                 .when(
                     !is_streaming && !referenced_anchor_indices.is_empty() && !anchor_annotations.is_empty(),
                     |row| {
@@ -2765,6 +3032,44 @@ fn render_message_copy_button(
                     theme.text_faint
                 })
                 .child(if copied { "已复制" } else { "复制" }),
+        )
+}
+
+fn render_message_fork_button(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    item_id: &str,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let tid = thread_id.to_string();
+    let mid = item_id.to_string();
+    div()
+        .id(SharedString::from(format!("btn-fork-from-msg-{item_id}")))
+        .h(px(22.))
+        .px(px(7.))
+        .rounded(theme.r_xs)
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .hover(|s| s.bg(theme.hover))
+        .on_click(move |_, window, cx| {
+            let _ = shell.update(cx, |this, cx| {
+                this.fork_thread(tid.clone(), Some(mid.clone()), None, window, cx);
+            });
+        })
+        .child(
+            svg()
+                .path(IconName::GitCompare.path())
+                .size(px(11.))
+                .text_color(theme.text_faint),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme.text_faint)
+                .child("从此分叉"),
         )
 }
 

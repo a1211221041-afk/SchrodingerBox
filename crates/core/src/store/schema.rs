@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -281,6 +281,19 @@ BEGIN
 END;
 "#;
 
+const MIGRATION_012_SQL: &str = r#"
+ALTER TABLE threads ADD COLUMN forked_from_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL;
+ALTER TABLE threads ADD COLUMN forked_from_item_seq INTEGER;
+ALTER TABLE threads ADD COLUMN forked_from_title TEXT;
+ALTER TABLE threads ADD COLUMN fork_mode TEXT;
+CREATE INDEX IF NOT EXISTS idx_threads_forked_from
+    ON threads (forked_from_thread_id, updated_at_ms DESC);
+
+ALTER TABLE transcript_items ADD COLUMN native_message_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_transcript_items_native_msg
+    ON transcript_items (thread_id, native_message_id);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -443,6 +456,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 11;
+    }
+
+    if current < 12 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_012_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                12_i64,
+                "012_thread_fork_metadata_and_native_message_id",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 12;
     }
 
     Ok(current)

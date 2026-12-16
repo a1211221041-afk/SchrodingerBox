@@ -742,6 +742,27 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemoteDelegationsReconciled { .. } => true,
+            CoreEvent::ThreadForked {
+                thread,
+                fork_info,
+                excerpt_draft_text,
+                worktree,
+            } => {
+                self.store
+                    .apply_thread_forked(thread, fork_info, excerpt_draft_text, worktree);
+                self.last_core_error = None;
+                self.mention_pinned_loaded_key = None;
+                self.question_inputs.clear();
+                self.question_textareas.clear();
+                self.reset_transcript_for_thread_switch(None, window, cx);
+                self.ensure_question_inputs_for_active_thread(window, cx);
+                self.sync_composer_from_store_draft(window, cx);
+                self.sync_right_files_workspace_state(cx);
+                crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.focus(window, cx));
+                true
+            }
             CoreEvent::Error { operation, message } => {
                 if let Some((temp_thread_id, saved_text, saved_references, saved_images)) =
                     self.submit_guard.on_core_error(&operation)

@@ -42,8 +42,9 @@ use crate::delegation::{
 use crate::harness::agy::{
     AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
     AgyLaunchConfig, AgyModesState, AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate,
-    build_agy_tool_call_record, extract_tool_output_text, project_agy_config_options,
-    resolve_agy_model_config_target, resolve_agy_thought_level_target,
+    build_agy_tool_call_record, extract_tool_output_text, is_agy_fork_unsupported_error,
+    project_agy_config_options, resolve_agy_model_config_target,
+    resolve_agy_thought_level_target,
 };
 use crate::harness::agy_background::{
     AgyBackgroundTracker, AgyNativeStateReader, AgyNativeStatus, AgyWakeObserver,
@@ -56,13 +57,14 @@ use crate::harness::agy_background::{
 use crate::harness::codex::{
     CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
     CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexModelInfo, CodexRpcHandle,
-    CodexServerRequest, CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadResumeRequest,
-    ThreadStartRequest, TurnStartRequest, TurnStartResult, default_workbench_dynamic_tools,
+    CodexServerRequest, CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadForkRequest,
+    ThreadResumeRequest, ThreadStartRequest, TurnStartRequest, TurnStartResult,
+    default_workbench_dynamic_tools, is_codex_fork_unsupported_error,
 };
 use crate::harness::pi::{
     PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent, PiLaunchConfig,
-    PiNativeModel, build_pi_tool_call_record, inspect_pi_session_file, split_pi_model_ref,
-    validate_pi_thinking_level,
+    PiNativeModel, build_pi_tool_call_record, inspect_pi_session_file,
+    is_pi_fork_unsupported_error, split_pi_model_ref, validate_pi_thinking_level,
 };
 use crate::harness::{
     HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_agy_supports_images,
@@ -77,7 +79,9 @@ use crate::lifecycle::{
     parse_codex_thread_read_turns, reconcile_disconnect_against_native_turns,
 };
 use crate::model::{
-    AgyBackgroundStatus, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, HarnessKind,
+    AgyBackgroundStatus, DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES,
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, ForkMode, HarnessKind,
+    REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo, build_fork_excerpt_context_prefix,
     ImageAttachment, MAX_MANUAL_EXCERPT_BYTES, ModelOption, PeerTransportKind,
     SequencedTranscriptItem, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
     ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
@@ -138,6 +142,7 @@ mod codex;
 mod codex_events;
 mod dispatch;
 mod driver;
+mod fork;
 mod peer_rpc;
 mod pi;
 mod reclaim;
@@ -1043,6 +1048,8 @@ struct ActiveAgyTurn {
     last_action_summary: String,
     turn_metrics: TurnMetrics,
     active_text_item_id: Option<String>,
+    active_text_message_id: Option<String>,
+    last_persisted_text_item_id: Option<String>,
     in_flight_text: String,
     active_thought_item_id: Option<String>,
     in_flight_thought: String,

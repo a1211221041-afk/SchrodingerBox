@@ -688,7 +688,7 @@ mod tests {
         {
             let db = WorkbenchDb::open(&db_path).expect("migrate v10 -> v11");
             assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
-            assert_eq!(db.schema_version(), 11);
+            assert!(db.schema_version() >= 11);
 
             let fts_count: i64 = db
                 .conn()
@@ -749,7 +749,7 @@ mod tests {
         // 3. Reopen is idempotent.
         {
             let db = WorkbenchDb::open(&db_path).expect("reopen v11");
-            assert_eq!(db.schema_version(), 11);
+            assert!(db.schema_version() >= 11);
             let res = db
                 .search_threads("连接池耗尽", false, 0, 20, t0 + 200)
                 .unwrap();

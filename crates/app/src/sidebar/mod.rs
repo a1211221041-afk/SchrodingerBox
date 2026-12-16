@@ -2403,10 +2403,12 @@ pub fn render_thread_context_menu(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     const MENU_W: f32 = 216.0;
-    const MENU_H: f32 = 76.0;
+    const MENU_H: f32 = 112.0;
     let clamped_x = menu.x.clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
     let clamped_y = menu.y.clamp(8.0, (viewport_height - MENU_H - 8.0).max(8.0));
     let attach_ref = menu.reference.clone();
+    let fork_tid = menu.reference.thread_id.clone();
+    let fork_remote_host = menu.reference.is_remote().then(|| menu.reference.host_id.clone()).flatten();
 
     div()
         .id("thread-context-menu-backdrop")
@@ -2538,6 +2540,41 @@ pub fn render_thread_context_menu(
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child("引用到当前输入坞"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-ctx-fork-thread")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_sm)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.accent_soft))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.fork_thread(
+                                fork_tid.clone(),
+                                None,
+                                fork_remote_host.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(IconName::GitCompare.path())
+                                .size(px(13.))
+                                .text_color(theme.accent_ink),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("从此会话分叉"),
                         ),
                 ),
         )

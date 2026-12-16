@@ -752,6 +752,37 @@ pub struct PiSessionHistory {
     pub leaf_id: Option<String>,
 }
 
+/// Result returned by native Pi `clone` RPC (`V3-19`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiCloneResult {
+    pub cancelled: bool,
+    pub session_id: Option<String>,
+    pub session_file: Option<String>,
+    pub raw: Value,
+}
+
+/// Result returned by native Pi `fork` RPC (`V3-19`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiForkResult {
+    pub text: Option<String>,
+    pub cancelled: bool,
+    pub session_id: Option<String>,
+    pub session_file: Option<String>,
+    pub raw: Value,
+}
+
+/// Returns `true` when a Pi `clone`/`fork` error indicates native branching is unavailable for
+/// this runtime or session state (triggering explicit `ForkMode::ExcerptFallback`).
+pub fn is_pi_fork_unsupported_error(err: &HarnessError) -> bool {
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("unknown command")
+        || lower.contains("cannot clone")
+        || lower.contains("no current entry")
+        || lower.contains("cannot fork")
+        || lower.contains("not found")
+        || lower.contains("unsupported")
+}
+
 /// Result returned by Pi `steer`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PiSteerResult {
@@ -1604,6 +1635,69 @@ impl PiClient {
             .unwrap_or_default();
         let leaf_id = str_field(&data, "leafId");
         Ok(PiSessionHistory { entries, leaf_id })
+    }
+
+    /// Clones the currently loaded active branch into a brand-new Pi JSONL v3 session file via
+    /// native `clone` RPC (`V3-19`), then queries `get_state` to resolve the newly created
+    /// `sessionId` and `sessionFile` without modifying the original JSONL file.
+    pub fn clone_session(&self) -> Result<PiCloneResult, HarnessError> {
+        let data = self.request("clone", serde_json::Map::new(), DEFAULT_RPC_TIMEOUT)?;
+        let cancelled = data
+            .get("cancelled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if cancelled {
+            return Ok(PiCloneResult {
+                cancelled: true,
+                session_id: None,
+                session_file: None,
+                raw: data,
+            });
+        }
+        let state = self.get_state()?;
+        let session_id = (!state.session_id.trim().is_empty()).then_some(state.session_id);
+        Ok(PiCloneResult {
+            cancelled: false,
+            session_id,
+            session_file: state.session_file,
+            raw: data,
+        })
+    }
+
+    /// Forks from a specific user message `entryId` on the active branch via native Pi `fork` RPC
+    /// (`V3-19`), then queries `get_state` to resolve the newly created `sessionId` and
+    /// `sessionFile` without modifying the original JSONL file.
+    pub fn fork_session(&self, entry_id: &str) -> Result<PiForkResult, HarnessError> {
+        let trimmed = entry_id.trim();
+        if trimmed.is_empty() {
+            return Err(HarnessError::new("Pi fork 需要非空的 entryId"));
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("entryId".to_string(), Value::String(trimmed.to_string()));
+        let data = self.request("fork", payload, DEFAULT_RPC_TIMEOUT)?;
+        let cancelled = data
+            .get("cancelled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text = str_field(&data, "text");
+        if cancelled {
+            return Ok(PiForkResult {
+                text,
+                cancelled: true,
+                session_id: None,
+                session_file: None,
+                raw: data,
+            });
+        }
+        let state = self.get_state()?;
+        let session_id = (!state.session_id.trim().is_empty()).then_some(state.session_id);
+        Ok(PiForkResult {
+            text,
+            cancelled: false,
+            session_id,
+            session_file: state.session_file,
+            raw: data,
+        })
     }
 
     /// Starts a new prompt turn (`prompt`).
@@ -3772,5 +3866,113 @@ mod tests {
             .unwrap(),
             "high"
         );
+    }
+
+    #[test]
+    fn v3_19_pi_clone_and_fork_rpc_protocol_and_unsupported_detection() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut current_sid = "pi-orig-1".to_string();
+            let mut current_file = "D:\\pi\\orig.jsonl".to_string();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = msg["id"].as_str().unwrap_or("").to_string();
+                let cmd = msg["type"].as_str().unwrap_or("");
+                match cmd {
+                    "clone" => {
+                        current_sid = "pi-cloned-2".to_string();
+                        current_file = "D:\\pi\\cloned-2.jsonl".to_string();
+                        send(
+                            &mut w,
+                            json!({
+                                "id": id,
+                                "type": "response",
+                                "command": "clone",
+                                "success": true,
+                                "data": { "cancelled": false }
+                            }),
+                        );
+                    }
+                    "fork" => {
+                        let entry_id = msg["entryId"].as_str().unwrap_or("");
+                        if entry_id == "bad-entry" {
+                            send(
+                                &mut w,
+                                json!({
+                                    "id": id,
+                                    "type": "response",
+                                    "command": "fork",
+                                    "success": false,
+                                    "error": "Unknown command: fork"
+                                }),
+                            );
+                        } else {
+                            current_sid = "pi-forked-3".to_string();
+                            current_file = "D:\\pi\\forked-3.jsonl".to_string();
+                            send(
+                                &mut w,
+                                json!({
+                                    "id": id,
+                                    "type": "response",
+                                    "command": "fork",
+                                    "success": true,
+                                    "data": { "text": "原问题文本", "cancelled": false }
+                                }),
+                            );
+                        }
+                    }
+                    "get_state" => {
+                        send(
+                            &mut w,
+                            json!({
+                                "id": id,
+                                "type": "response",
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": current_sid,
+                                    "sessionFile": current_file,
+                                    "isStreaming": false,
+                                    "isCompacting": false
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = PiClient::from_io(s2c_read, c2s_write);
+        let cloned = client.clone_session().expect("Pi clone succeeds");
+        assert!(!cloned.cancelled);
+        assert_eq!(cloned.session_id.as_deref(), Some("pi-cloned-2"));
+        assert_eq!(cloned.session_file.as_deref(), Some("D:\\pi\\cloned-2.jsonl"));
+
+        let forked = client.fork_session("entry-10").expect("Pi fork succeeds");
+        assert!(!forked.cancelled);
+        assert_eq!(forked.text.as_deref(), Some("原问题文本"));
+        assert_eq!(forked.session_id.as_deref(), Some("pi-forked-3"));
+        assert_eq!(forked.session_file.as_deref(), Some("D:\\pi\\forked-3.jsonl"));
+
+        let err = client.fork_session("bad-entry").expect_err("unknown command");
+        assert!(is_pi_fork_unsupported_error(&err));
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
     }
 }
