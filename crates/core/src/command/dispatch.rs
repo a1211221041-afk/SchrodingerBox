@@ -286,6 +286,81 @@ impl CoreWorker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_submit_prompt_inner(
+        &mut self,
+        op: &str,
+        workspace_id: String,
+        thread_id: Option<String>,
+        content: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
+        annotations: Vec<crate::model::DraftAnnotation>,
+        now: i64,
+    ) {
+        // M4-09 / WO-032 / V3-11: User-visible transcript retains raw user text alongside
+        // structured `references` chips & `annotations` metadata; Harness receives lightweight
+        // short-label + canonical URI hints and escaped numbered `[#1]`/`[#2]` annotation blocks
+        // only (zero pollution of persisted `UserMessage.content`, FTS5, or `thread read`).
+        let harness_prompt =
+            crate::delegation::tools::format_prompt_with_references_and_annotations(
+                &content,
+                &references,
+                &annotations,
+            );
+        match self.db.submit_prompt_with_attachments(
+            &workspace_id,
+            thread_id.as_deref(),
+            &content,
+            harness,
+            model_id.as_deref(),
+            thinking_level,
+            &origin,
+            &references,
+            &annotations,
+            now,
+        ) {
+            Ok((thread, user_item, created_new_thread)) => {
+                let submitted_thread = thread.clone();
+                let had_stale_recovery = self
+                    .pending_disconnect_checks
+                    .remove(&submitted_thread.id)
+                    .is_some()
+                    | self
+                        .pending_disconnect_retries
+                        .remove(&submitted_thread.id)
+                        .is_some();
+                if had_stale_recovery {
+                    self.emit(CoreEvent::DisconnectRecoveryResolved {
+                        thread_id: submitted_thread.id.clone(),
+                        accepted_by_native: false,
+                        message: "已发起新回合，旧断连核对已清除".to_string(),
+                    });
+                }
+                self.emit(CoreEvent::PromptSubmitted {
+                    thread,
+                    user_item,
+                    created_new_thread,
+                    origin,
+                });
+                self.enqueue_and_dispatch_prompt(
+                    submitted_thread,
+                    harness_prompt,
+                    model_id,
+                    thinking_level,
+                    now,
+                );
+            }
+            Err(err) => self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
     pub(super) fn handle_command(&mut self, cmd: UiCommand) {
         let op = cmd.kind_name();
         let now = unix_epoch_ms();
@@ -301,57 +376,45 @@ impl CoreWorker {
                 origin,
                 references,
             } => {
-                // M4-09 / WO-032: User-visible transcript retains raw user text alongside
-                // structured `references` chips; Harness receives lightweight short-label +
-                // canonical URI on-demand reference hints only.
-                let harness_prompt = format_prompt_with_thread_references(&content, &references);
-                match self.db.submit_prompt_with_references(
-                    &workspace_id,
-                    thread_id.as_deref(),
-                    &content,
+                self.handle_submit_prompt_inner(
+                    op,
+                    workspace_id,
+                    thread_id,
+                    content,
                     harness,
-                    model_id.as_deref(),
+                    model_id,
                     thinking_level,
-                    &origin,
-                    &references,
+                    origin,
+                    references,
+                    Vec::new(),
                     now,
-                ) {
-                    Ok((thread, user_item, created_new_thread)) => {
-                        let submitted_thread = thread.clone();
-                        let had_stale_recovery = self
-                            .pending_disconnect_checks
-                            .remove(&submitted_thread.id)
-                            .is_some()
-                            | self
-                                .pending_disconnect_retries
-                                .remove(&submitted_thread.id)
-                                .is_some();
-                        if had_stale_recovery {
-                            self.emit(CoreEvent::DisconnectRecoveryResolved {
-                                thread_id: submitted_thread.id.clone(),
-                                accepted_by_native: false,
-                                message: "已发起新回合，旧断连核对已清除".to_string(),
-                            });
-                        }
-                        self.emit(CoreEvent::PromptSubmitted {
-                            thread,
-                            user_item,
-                            created_new_thread,
-                            origin,
-                        });
-                        self.enqueue_and_dispatch_prompt(
-                            submitted_thread,
-                            harness_prompt,
-                            model_id,
-                            thinking_level,
-                            now,
-                        );
-                    }
-                    Err(err) => self.emit(CoreEvent::Error {
-                        operation: op.to_string(),
-                        message: err.to_string(),
-                    }),
-                }
+                );
+                return;
+            }
+            UiCommand::SubmitAnnotatedPrompt {
+                workspace_id,
+                thread_id,
+                content,
+                harness,
+                model_id,
+                thinking_level,
+                origin,
+                references,
+                annotations,
+            } => {
+                self.handle_submit_prompt_inner(
+                    op,
+                    workspace_id,
+                    thread_id,
+                    content,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references,
+                    annotations,
+                    now,
+                );
                 return;
             }
             UiCommand::StopTurn { thread_id } => {
@@ -1277,11 +1340,34 @@ impl CoreWorker {
                 );
                 Ok(None)
             }
+            UiCommand::SendRemoteAnnotatedPrompt {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                content,
+                references,
+                annotations,
+                draft_key,
+                draft_version,
+            } => {
+                let packed = crate::model::format_prompt_with_annotations(&content, &annotations);
+                self.dispatch_send_remote_thread_prompt(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    packed,
+                    references,
+                    draft_key,
+                    draft_version,
+                );
+                Ok(None)
+            }
             UiCommand::ReconcileRemoteDelegations { host_id } => {
                 self.dispatch_reconcile_remote_delegations(&host_id, now);
                 Ok(None)
             }
             UiCommand::SubmitPrompt { .. }
+            | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::StopTurn { .. }
             | UiCommand::ResolveApproval { .. }
             | UiCommand::ResolveQuestion { .. }

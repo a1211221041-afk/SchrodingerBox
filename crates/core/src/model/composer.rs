@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::HarnessKind;
+use super::annotations::DraftAnnotation;
 
 /// Selectable LLM model option presented in the floating composer dock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +462,8 @@ pub struct DraftPayload {
     pub text: String,
     #[serde(default)]
     pub references: Vec<ThreadReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<DraftAnnotation>,
     #[serde(default)]
     pub version: u64,
 }
@@ -475,12 +478,13 @@ impl DraftPayload {
             draft_key: Self::draft_key_for(thread_id),
             text: String::new(),
             references: Vec::new(),
+            annotations: Vec::new(),
             version,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.references.is_empty()
+        self.text.is_empty() && self.references.is_empty() && self.annotations.is_empty()
     }
 
     pub fn thread_id(&self) -> Option<&str> {

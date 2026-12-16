@@ -20,11 +20,11 @@ use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
 use crate::model::{
-    AgyBackgroundStatus, DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution,
-    ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
-    PeerTransportKind, SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
-    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary,
-    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    AgyBackgroundStatus, DraftAnnotation, DraftPayload, HarnessKind, InitialStoreSnapshot,
+    InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
+    PayloadSliceRange, PeerTransportKind, SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin,
+    ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
+    ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -325,6 +325,20 @@ pub enum UiCommand {
         origin: SubmitOrigin,
         references: Vec<ThreadReference>,
     },
+    /// Submits a user prompt together with inline draft annotations (`V3-11`), packing escaped
+    /// `[#1]`/`[#2]` blocks only into the Harness prompt while keeping SQLite `UserMessage.content`
+    /// strictly clean (zero FTS5 / `thread read` pollution).
+    SubmitAnnotatedPrompt {
+        workspace_id: String,
+        thread_id: Option<String>,
+        content: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+    },
     StopTurn {
         thread_id: String,
     },
@@ -480,6 +494,17 @@ pub enum UiCommand {
         draft_key: String,
         draft_version: u64,
     },
+    /// Sends a follow-up user prompt with inline annotations to an open remote thread (`V3-11`).
+    SendRemoteAnnotatedPrompt {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        content: String,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        draft_key: String,
+        draft_version: u64,
+    },
     /// Reconciles in-flight `Dispatching` delegations targeting `host_id` via `delegate_reconcile`
     /// without ever automatically re-running unconfirmed attempts (`M6-04`).
     ReconcileRemoteDelegations {
@@ -501,7 +526,7 @@ impl UiCommand {
             Self::SaveDraft { .. } => "SaveDraft",
             Self::UpdateThreadConfig { .. } => "UpdateThreadConfig",
             Self::UpdateNativeSessionId { .. } => "UpdateNativeSessionId",
-            Self::SubmitPrompt { .. } => "SubmitPrompt",
+            Self::SubmitPrompt { .. } | Self::SubmitAnnotatedPrompt { .. } => "SubmitPrompt",
             Self::StopTurn { .. } => "StopTurn",
             Self::ResolveApproval { .. } => "ResolveApproval",
             Self::ResolveQuestion { .. } => "ResolveQuestion",
@@ -533,7 +558,9 @@ impl UiCommand {
             Self::LoadRemoteHostThreads { .. } => "LoadRemoteHostThreads",
             Self::OpenRemoteThread { .. } => "OpenRemoteThread",
             Self::CloseRemoteThread => "CloseRemoteThread",
-            Self::SendRemoteThreadPrompt { .. } => "SendRemoteThreadPrompt",
+            Self::SendRemoteThreadPrompt { .. } | Self::SendRemoteAnnotatedPrompt { .. } => {
+                "SendRemoteThreadPrompt"
+            }
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
             Self::Shutdown => "Shutdown",
         }

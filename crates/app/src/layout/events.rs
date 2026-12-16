@@ -58,8 +58,7 @@ impl WorkbenchShell {
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {
                 self.store.apply_thread_tail_page(thread, tail_page, None);
-                self.transcript
-                    .reset_for_thread(self.store.active_thread(), None);
+                self.reset_transcript_for_thread_switch(None, window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.clear_active_unread_changes_if_viewing(Some(f32::from(
                     window.viewport_size().width,
@@ -76,10 +75,8 @@ impl WorkbenchShell {
                     return false;
                 }
                 self.store.apply_thread_tail_page(thread, tail_page, draft);
-                self.transcript.reset_for_thread(
-                    self.store.active_thread(),
-                    self.store.focused_interaction_id.as_deref(),
-                );
+                let focused_id = self.store.focused_interaction_id.clone();
+                self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.clear_active_unread_changes_if_viewing(Some(f32::from(
                     window.viewport_size().width,
@@ -189,8 +186,7 @@ impl WorkbenchShell {
                         || self.store.active_thread_id.as_deref()
                             == Some(target_thread_id.as_str());
                     if outcome.switched_active_thread {
-                        self.transcript
-                            .reset_for_thread(self.store.active_thread(), None);
+                        self.reset_transcript_for_thread_switch(None, window, cx);
                         crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
                     } else if is_active_target && let Some(idx) = outcome.appended_index {
                         self.transcript.on_user_message_appended(idx);
@@ -492,8 +488,7 @@ impl WorkbenchShell {
                 self.peer_host_groups.remove_remote_host(&host_id);
                 self.store.apply_paired_peer_removed(&host_id, peers);
                 if was_viewing {
-                    self.transcript
-                        .reset_for_thread(self.store.active_display_thread(), None);
+                    self.reset_transcript_for_thread_switch(None, window, cx);
                     self.sync_composer_from_store_draft(window, cx);
                 }
                 self.peer_modal_feedback = Some(PeerModalFeedback::Success(format!(
@@ -560,8 +555,7 @@ impl WorkbenchShell {
                     .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
                 self.question_inputs.clear();
                 self.question_textareas.clear();
-                self.transcript
-                    .reset_for_thread(self.store.active_display_thread(), None);
+                self.reset_transcript_for_thread_switch(None, window, cx);
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -590,15 +584,13 @@ impl WorkbenchShell {
                     .store
                     .apply_remote_thread_resynced(&host_id, &thread_id, items, reason)
                 {
-                    self.transcript
-                        .reset_for_thread(self.store.active_display_thread(), None);
+                    self.reset_transcript_for_thread_switch(None, window, cx);
                 }
                 true
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
                 if self.store.apply_remote_thread_closed(&host_id, &thread_id) {
-                    self.transcript
-                        .reset_for_thread(self.store.active_display_thread(), None);
+                    self.reset_transcript_for_thread_switch(None, window, cx);
                     self.sync_composer_from_store_draft(window, cx);
                 }
                 true

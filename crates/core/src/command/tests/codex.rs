@@ -280,6 +280,7 @@ fn core_runtime_lazily_starts_codex_persists_native_session_streams_and_resumes_
                     draft_key: String::new(),
                     text: "草稿编辑绝不拉起 Codex".into(),
                     references: Vec::new(),
+                    annotations: Vec::new(),
                     version: 1,
                 },
             })

@@ -1,9 +1,10 @@
 //! GPUI visual tokens derived from `workbench_core::theme` (Oryn v0.2.7 D-draft).
 
 use gpui::{
-    App, BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global, Hsla,
-    Pixels, SharedString, point, px, rgb,
+    App, BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global,
+    HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, Styled as _, point, px, rems, rgb,
 };
+use gpui_component::text::TextViewStyle;
 use workbench_core::theme::{
     ColorPalette, MONO_FONT_STACK, RadiusScale, ThemeMode, ToolCategory, TypographyScale,
     UI_FONT_STACK,
@@ -225,6 +226,59 @@ impl GpuiTheme {
     pub fn close_hover_bg(&self) -> Hsla {
         self.bad.opacity(0.14)
     }
+
+    /// Persistent soft highlight tint for unsent draft annotations (`V3-11`).
+    pub fn annotation_draft_highlight(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => self.caution.opacity(0.24),
+            ThemeMode::Dark => self.caution.opacity(0.28),
+        }
+    }
+
+    /// Persistent subtle highlight tint for already-submitted annotations in the active thread.
+    pub fn annotation_submitted_highlight(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => self.brand.opacity(0.15),
+            ThemeMode::Dark => self.brand.opacity(0.22),
+        }
+    }
+
+    /// Emphasized highlight tint when jumping to an annotation via an inline `[#N]` anchor.
+    pub fn annotation_focused_highlight(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => self.brand.opacity(0.32),
+            ThemeMode::Dark => self.brand.opacity(0.40),
+        }
+    }
+
+    /// Builds a consistent Oryn-themed [`TextViewStyle`] for transcript Markdown messages.
+    pub fn markdown_text_view_style(&self) -> TextViewStyle {
+        let mut code_block = StyleRefinement::default()
+            .bg(self.inset)
+            .border_1()
+            .border_color(self.line)
+            .p(px(12.))
+            .text_size(px(self.typo.code_size));
+        code_block.corner_radii.top_left = Some(self.r_lg.into());
+        code_block.corner_radii.top_right = Some(self.r_lg.into());
+        code_block.corner_radii.bottom_left = Some(self.r_lg.into());
+        code_block.corner_radii.bottom_right = Some(self.r_lg.into());
+
+        let mut table = StyleRefinement::default();
+        table.overflow.x = Some(gpui::Overflow::Scroll);
+
+        let mut style = TextViewStyle::default()
+            .paragraph_gap(rems(0.65))
+            .code_block(code_block)
+            .table(table)
+            .inline_code(HighlightStyle {
+                color: Some(self.accent_ink),
+                background_color: Some(self.inset),
+                ..Default::default()
+            });
+        style.is_dark = self.mode == ThemeMode::Dark;
+        style
+    }
 }
 
 /// Synchronizes the global `GpuiTheme` and `gpui_component::Theme` polarity.
@@ -235,10 +289,19 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
         .unwrap_or_else(|| FontConfig::detect(cx));
     let gpui_theme = GpuiTheme::new(mode, fonts);
     let fg = gpui_theme.text;
-    let muted = gpui_theme.text_faint;
+    let muted_fg = gpui_theme.text_faint;
+    let muted_bg = gpui_theme.inset;
+    let border = gpui_theme.line;
+    let accent = gpui_theme.accent_soft;
+    let link = gpui_theme.accent_ink;
     let brand = gpui_theme.brand;
-    let selection = gpui_theme.accent_soft;
+    let selection = match mode {
+        ThemeMode::Light => gpui_theme.brand.opacity(0.22),
+        ThemeMode::Dark => gpui_theme.brand.opacity(0.32),
+    };
     let ui_font_family = gpui_theme.fonts.ui_font.family.clone();
+    let mono_font_family = gpui_theme.fonts.mono_font.family.clone();
+    let mono_font_size = px(gpui_theme.typo.code_size);
     cx.set_global(gpui_theme);
 
     let component_mode = match mode {
@@ -249,11 +312,18 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
 
     let comp = gpui_component::Theme::global_mut(cx);
     comp.colors.foreground = fg;
-    comp.colors.muted_foreground = muted;
+    comp.colors.muted_foreground = muted_fg;
+    comp.colors.muted = muted_bg;
+    comp.colors.border = border;
+    comp.colors.accent = accent;
+    comp.colors.link = link;
+    comp.colors.link_hover = brand;
     comp.colors.caret = brand;
     comp.colors.ring = brand;
     comp.colors.selection = selection;
     comp.font_family = ui_font_family;
+    comp.mono_font_family = mono_font_family;
+    comp.mono_font_size = mono_font_size;
 }
 
 #[cfg(test)]

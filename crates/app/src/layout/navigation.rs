@@ -223,7 +223,7 @@ impl WorkbenchShell {
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
-        self.transcript.reset_for_thread(None, None);
+        self.reset_transcript_for_thread_switch(None, window, cx);
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
         self.composer_textarea
@@ -248,7 +248,7 @@ impl WorkbenchShell {
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
-        self.transcript.reset_for_thread(None, None);
+        self.reset_transcript_for_thread_switch(None, window, cx);
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
         self.composer_textarea
@@ -287,10 +287,8 @@ impl WorkbenchShell {
                 self.pending_history_anchor = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
-                self.transcript.reset_for_thread(
-                    self.store.active_thread(),
-                    self.store.focused_interaction_id.as_deref(),
-                );
+                let focused_id = self.store.focused_interaction_id.clone();
+                self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
                         self.dispatch_core_command(UiCommand::SelectThread {

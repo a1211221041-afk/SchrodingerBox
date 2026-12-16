@@ -5,6 +5,7 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab};
 use workbench_core::model::SidebarNavTab;
@@ -17,6 +18,7 @@ use crate::sidebar::{
     render_sidebar, render_thread_context_menu,
 };
 use crate::theme::{GpuiTheme, apply_theme_mode};
+use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
 use crate::thread::{ThreadSheetProps, render_thread_sheet};
 
 use super::WorkbenchShell;
@@ -108,6 +110,11 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .annotation_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .question_inputs
                 .values()
                 .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
@@ -174,26 +181,29 @@ impl WorkbenchShell {
             return;
         }
 
-        // Ctrl+C copies active transcript segment/code-block selection ONLY when no input has focus.
+        // Ctrl+C copies active window-level TextView selection ONLY when no text input has focus.
         if mods.control
             && !mods.alt
             && !mods.shift
             && event.keystroke.key.eq_ignore_ascii_case("c")
             && !self.is_any_text_input_focused(window, cx)
-            && let Some(selected) = self
-                .store
-                .active_display_thread()
-                .and_then(|thread| self.transcript.selected_text(thread))
-                .map(str::to_string)
+            && TextSelection::has_selection(window, cx)
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(selected));
-            cx.stop_propagation();
-            return;
+            let selected = TextSelection::selected_text(window, cx);
+            if !selected.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             if self.peer_manager_open {
                 self.close_peer_manager_modal(cx);
+                return;
+            }
+            if self.annotation_popover.take().is_some() {
+                cx.notify();
                 return;
             }
             if self.thread_context_menu.take().is_some() {
@@ -204,7 +214,9 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
-            if !self.is_any_text_input_focused(window, cx) && self.transcript.clear_selection() {
+            if !self.is_any_text_input_focused(window, cx) && TextSelection::has_selection(window, cx)
+            {
+                TextSelection::clear(window, cx);
                 cx.notify();
             }
         }
@@ -279,7 +291,9 @@ impl WorkbenchShell {
             self.resizing_right = false;
             changed = true;
         }
-        if self.transcript.end_selection() {
+        // Trigger one re-render after mouse-up so the floating "添加批注" button appears
+        // immediately next to a settled TextView selection (or hides when selection was cleared).
+        if TextSelection::has_selection(window, cx) || self.annotation_popover.is_some() {
             changed = true;
         }
         if changed {
@@ -336,11 +350,51 @@ impl Render for WorkbenchShell {
         let theme = cx.global::<GpuiTheme>().clone();
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
+        // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
+        let active_scope = if self.peer_manager_open {
+            self.peer_modal_selection_scope
+        } else {
+            self.transcript.selection_scope
+        };
+        TextSelection::activate_scope(active_scope, window, cx);
+        let active_draft_key = self.store.active_composer_draft_key();
+        let has_draft_annotations = !self
+            .store
+            .draft_annotations_for(active_draft_key.as_deref())
+            .is_empty();
+        // Sync persistent annotation range highlights for the active thread and inspect whether
+        // a finalized-message selection should surface the floating "添加批注" action.
+        let floating_annotation_selection = if let Some(thread) = self.store.active_display_thread()
+        {
+            let draft_anns = self.store.draft_annotations_for(active_draft_key.as_deref());
+            self.transcript.text_views.retain_thread_items(thread);
+            self.transcript.text_views.sync_range_highlights(
+                thread,
+                draft_anns,
+                self.transcript.focused_annotation_id.as_deref(),
+                &theme,
+                cx,
+            );
+            if self.annotation_popover.is_none()
+                && !self.peer_manager_open
+                && self.thread_context_menu.is_none()
+            {
+                self.transcript
+                    .text_views
+                    .inspect_annotatable_selection(thread, window, cx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let composer_snapshot = self.composer_textarea.read(cx);
-        let can_send = !composer_snapshot.value().trim().is_empty();
+        let can_send = !composer_snapshot.value().trim().is_empty() || has_draft_annotations;
         let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
+        let annotation_popover = self.annotation_popover.clone();
+        let annotation_input = self.annotation_input.clone();
         let store_snapshot = self.store.clone();
         let search_input = self.search_input.clone();
         let workspace_path_input = self.workspace_path_input.clone();
@@ -489,6 +543,21 @@ impl Render for WorkbenchShell {
             // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
             .when_some(thread_context_menu, |root, menu| {
                 root.child(render_thread_context_menu(&theme, &menu, vw, vh, cx))
+            })
+            // Floating "添加批注" capsule near active finalized-message selection (`V3-11`)
+            .when_some(floating_annotation_selection, |root, sel| {
+                root.child(render_floating_annotate_button(&theme, &sel, vw, vh, cx))
+            })
+            // Floating inline annotation input popover (`V3-11`)
+            .when_some(annotation_popover, |root, popover| {
+                root.child(render_annotation_popover(
+                    &theme,
+                    &popover,
+                    &annotation_input,
+                    vw,
+                    vh,
+                    cx,
+                ))
             })
             // Root-level multi-host pairing & shared workspace management modal (`M6-06`)
             .when(peer_manager_open, |root| {

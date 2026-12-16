@@ -1,12 +1,16 @@
 use std::time::Duration;
 
-use gpui::{AppContext as _, ClipboardItem, Context, Window};
+use gpui::{AppContext as _, ClipboardItem, Context, Entity, Window, point, px};
+use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::text::TextViewState;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, InteractionPayload, PayloadSliceRange, SelectionBlockKey,
-    StreamBatchFlush, TranscriptItem,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, PayloadSliceRange,
+    StreamBatchFlush, TranscriptItem, resolve_assistant_annotation_context,
 };
+
+use crate::thread::annotations::{AnnotatableSelection, PendingAnnotationPopover};
 
 use super::WorkbenchShell;
 
@@ -121,7 +125,7 @@ impl WorkbenchShell {
             .stream_batcher
             .push_delta(thread_id, item_id, delta, now_ms);
         for batch in emitted {
-            self.commit_stream_batch(&batch);
+            self.commit_stream_batch(&batch, cx);
         }
 
         if self.transcript.stream_batcher.has_pending() && !self.transcript.has_stream_flush_task()
@@ -158,7 +162,7 @@ impl WorkbenchShell {
             self.transcript.stream_batcher.poll_flush(now_ms)
         };
         if let Some(batch) = flushed {
-            self.commit_stream_batch(&batch);
+            self.commit_stream_batch(&batch, cx);
             cx.notify();
         } else if !force
             && let Some(remaining_ms) = self.transcript.stream_batcher.remaining_flush_ms(now_ms)
@@ -178,10 +182,15 @@ impl WorkbenchShell {
         }
     }
 
-    fn commit_stream_batch(&mut self, batch: &StreamBatchFlush) {
+    fn commit_stream_batch(&mut self, batch: &StreamBatchFlush, cx: &mut Context<Self>) {
         if let Some(result) = self.store.apply_stream_batch(batch)
             && self.store.active_thread_id.as_deref() == Some(batch.thread_id.as_str())
         {
+            // Streaming hot path (`V3-11`): append directly via `TextViewState::push_str`
+            // without rebuilding the entity or reparsing earlier blocks.
+            self.transcript
+                .text_views
+                .push_stream_delta(&batch.item_id, &batch.delta, cx);
             self.transcript.apply_tail_stream_update(result);
             if let Some(bench) = self.bench_state.as_mut()
                 && bench.recording
@@ -194,6 +203,263 @@ impl WorkbenchShell {
                 }
             }
         }
+    }
+
+    /// Resets the transcript controller on thread switch, synchronously releasing all inactive
+    /// thread `Entity<TextViewState>` instances, highlight caches, selection, and popover state.
+    pub(super) fn reset_transcript_for_thread_switch(
+        &mut self,
+        focused_interaction_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.annotation_popover = None;
+        TextSelection::clear(window, cx);
+        self.transcript
+            .reset_for_thread(self.store.active_display_thread(), focused_interaction_id);
+    }
+
+    /// Lazily obtains or syncs the `Entity<TextViewState>` for one visible transcript message.
+    pub fn ensure_message_text_view(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        raw_content: &str,
+        is_streaming: bool,
+        anchor_max_index: usize,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        self.transcript.text_views.ensure_message(
+            thread_id,
+            item_id,
+            raw_content,
+            is_streaming,
+            anchor_max_index,
+            cx,
+        )
+    }
+
+    /// Returns distinct 1-based anchor indices referenced in a finalized assistant message.
+    pub fn referenced_anchor_indices_for(&self, item_id: &str) -> Vec<usize> {
+        self.transcript
+            .text_views
+            .get(item_id)
+            .map(|entry| entry.linkified.referenced_indices.clone())
+            .unwrap_or_default()
+    }
+
+    /// Opens the floating annotation input popover from a finalized-message selection (`V3-11`).
+    pub fn open_annotation_popover_from_selection(
+        &mut self,
+        selection: AnnotatableSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.annotation_popover = Some(PendingAnnotationPopover {
+            editing_annotation_id: None,
+            target_item_id: selection.target_item_id,
+            source_range: selection.source_range,
+            extra_ranges: selection.extra_ranges,
+            quote: selection.quote,
+            anchor_point: selection.anchor_point,
+        });
+        self.annotation_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Opens the floating annotation input popover to edit an existing draft annotation card.
+    pub fn open_edit_draft_annotation(
+        &mut self,
+        annotation_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_key = self.store.active_composer_draft_key();
+        let Some(existing) = self
+            .store
+            .draft_annotations_for(active_key.as_deref())
+            .iter()
+            .find(|a| a.id == annotation_id)
+            .cloned()
+        else {
+            return;
+        };
+        let viewport = window.viewport_size();
+        let anchor_point = point(
+            px((f32::from(viewport.width) * 0.5 - 170.0).max(24.0)),
+            px((f32::from(viewport.height) - 340.0).max(80.0)),
+        );
+        self.annotation_popover = Some(PendingAnnotationPopover {
+            editing_annotation_id: Some(existing.id.clone()),
+            target_item_id: existing.target_item_id.clone(),
+            source_range: existing.primary_range(),
+            extra_ranges: existing.extra_ranges.clone(),
+            quote: existing.quote.clone(),
+            anchor_point,
+        });
+        let note = existing.note;
+        self.annotation_input.update(cx, |input, cx| {
+            input.set_value(note, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_annotation_popover(&mut self, cx: &mut Context<Self>) {
+        if self.annotation_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Confirms the active annotation popover, updates the versioned draft, persists it via
+    /// `SaveDraft`, clears temporary selection, and lets `TextViewState::set_range_highlights`
+    /// paint the persistent highlight on the target source range (`V3-11`).
+    pub fn confirm_annotation_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.annotation_input.read(cx).is_composing() {
+            return;
+        }
+        let note = self.annotation_input.read(cx).value().trim().to_string();
+        if note.is_empty() {
+            return;
+        }
+        let Some(popover) = self.annotation_popover.take() else {
+            return;
+        };
+        let active_key = self.store.active_composer_draft_key();
+        let payload = if let Some(edit_id) = popover.editing_annotation_id {
+            self.store
+                .update_draft_annotation_note(active_key.as_deref(), &edit_id, note)
+        } else {
+            let ann_id = format!("ann-{}", self.next_annotation_seq);
+            self.next_annotation_seq = self.next_annotation_seq.saturating_add(1);
+            let ann = DraftAnnotation::new(
+                ann_id.clone(),
+                popover.target_item_id,
+                popover.source_range,
+                popover.quote,
+                note,
+            )
+            .with_extra_ranges(popover.extra_ranges);
+            self.transcript.focused_annotation_id = Some(ann_id);
+            Some(self.store.upsert_draft_annotation(active_key.as_deref(), ann))
+        };
+        if let Some(payload) = payload
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.annotation_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        TextSelection::clear(window, cx);
+        cx.notify();
+    }
+
+    /// Removes one draft annotation card by ID, bumping `draft_version` and clearing its highlight.
+    pub fn remove_draft_annotation(&mut self, annotation_id: String, cx: &mut Context<Self>) {
+        if self.transcript.focused_annotation_id.as_deref() == Some(annotation_id.as_str()) {
+            self.transcript.focused_annotation_id = None;
+        }
+        let active_key = self.store.active_composer_draft_key();
+        if let Some(payload) = self
+            .store
+            .remove_draft_annotation(active_key.as_deref(), &annotation_id)
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    /// Jumps to the target source excerpt of a draft annotation card by 0-based index.
+    pub fn jump_to_draft_annotation(&mut self, index: usize, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        let Some(ann) = self
+            .store
+            .draft_annotations_for(active_key.as_deref())
+            .get(index)
+            .cloned()
+        else {
+            return;
+        };
+        self.jump_to_annotation_target(&ann, cx);
+    }
+
+    /// Jumps from an inline `[#N]` anchor link or capsule inside `assistant_item_id` back to the
+    /// annotated source range using `ListState::scroll_to` + `TextViewState::reveal_range`.
+    pub fn jump_to_message_annotation_anchor(
+        &mut self,
+        assistant_item_id: &str,
+        anchor_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ann_idx) = anchor_index.checked_sub(1) else {
+            return;
+        };
+        let Some(ann) = self
+            .store
+            .active_display_thread()
+            .and_then(|thread| {
+                resolve_assistant_annotation_context(&thread.transcript, assistant_item_id)
+                    .get(ann_idx)
+                    .cloned()
+            })
+        else {
+            return;
+        };
+        self.jump_to_annotation_target(&ann, cx);
+    }
+
+    /// Scrolls the transcript list to `ann.target_item_id`, ensures its `TextViewState` exists,
+    /// highlights the annotation, and calls `TextViewState::reveal_range` on the exact excerpt.
+    pub fn jump_to_annotation_target(&mut self, ann: &DraftAnnotation, cx: &mut Context<Self>) {
+        let target_lookup = self.store.active_display_thread().and_then(|thread| {
+            let row_ix = thread
+                .transcript
+                .iter()
+                .position(|item| item.id() == ann.target_item_id)?;
+            let (raw_content, is_streaming, anchor_max) = match &thread.transcript[row_ix] {
+                TranscriptItem::AssistantMessage {
+                    id,
+                    content,
+                    is_streaming,
+                    ..
+                } => {
+                    let max_idx = if *is_streaming {
+                        0
+                    } else {
+                        resolve_assistant_annotation_context(&thread.transcript, id).len()
+                    };
+                    (content.clone(), *is_streaming, max_idx)
+                }
+                TranscriptItem::UserMessage { content, .. } => (content.clone(), false, 0),
+                _ => return None,
+            };
+            Some((thread.id.clone(), row_ix, raw_content, is_streaming, anchor_max))
+        });
+
+        let Some((thread_id, row_ix, raw_content, is_streaming, anchor_max)) = target_lookup else {
+            return;
+        };
+
+        self.transcript.scroll_to_item(row_ix);
+        self.transcript.focused_annotation_id = Some(ann.id.clone());
+        let _ = self.transcript.text_views.ensure_message(
+            &thread_id,
+            &ann.target_item_id,
+            &raw_content,
+            is_streaming,
+            anchor_max,
+            cx,
+        );
+        self.transcript
+            .text_views
+            .reveal_source_range(&ann.target_item_id, ann.primary_range(), cx);
+        cx.notify();
     }
 
     pub fn on_transcript_scrolled(&mut self, cx: &mut Context<Self>) {
@@ -240,47 +506,6 @@ impl WorkbenchShell {
         {
             self.transcript
                 .apply_history_prepend(thread, prepended, fallback_top);
-            cx.notify();
-        }
-    }
-
-    pub fn begin_transcript_selection(
-        &mut self,
-        block_key: SelectionBlockKey,
-        byte_ix: usize,
-        click_count: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(thread) = self.store.active_display_thread() {
-            window.focus(&self.transcript.focus_handle, cx);
-            self.transcript
-                .begin_selection(thread, block_key, byte_ix, click_count);
-            cx.notify();
-        }
-    }
-
-    pub fn is_dragging_selection_block(&self, block_key: &SelectionBlockKey) -> bool {
-        self.transcript.is_dragging_block(block_key)
-    }
-
-    pub fn update_transcript_selection(
-        &mut self,
-        block_key: &SelectionBlockKey,
-        byte_ix: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(thread) = self.store.active_display_thread()
-            && self
-                .transcript
-                .update_selection(thread, block_key, byte_ix)
-        {
-            cx.notify();
-        }
-    }
-
-    pub fn end_transcript_selection(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.end_selection() {
             cx.notify();
         }
     }

@@ -22,12 +22,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind, InitialStoreSnapshot,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, HarnessKind, InitialStoreSnapshot,
     InteractionPayload, InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
     PayloadSliceRange, PendingInteractionRef, SequencedTranscriptItem, StopTurnOutcome,
     SubmitOrigin, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary,
     ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
-    WorkspaceProject, snap_to_char_boundary,
+    WorkspaceProject, decode_draft_attachments_json, encode_draft_attachments_json,
+    is_draft_attachments_json_empty, snap_to_char_boundary,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -1835,7 +1836,7 @@ impl WorkbenchDb {
     /// Strictly enforces `WHERE excluded.version >= drafts.version` (or `version <= ?2` on empty
     /// delete), silently ignoring stale older versions. Returns `true` if applied.
     pub fn save_draft(&mut self, payload: &DraftPayload, now_ms: i64) -> Result<bool, StoreError> {
-        let refs_json = serde_json::to_string(&payload.references)?;
+        let refs_json = encode_draft_attachments_json(&payload.references, &payload.annotations)?;
         self.save_draft_versioned(
             payload.thread_id(),
             &payload.text,
@@ -1850,12 +1851,12 @@ impl WorkbenchDb {
         let Some(rec) = self.load_draft_record(thread_id)? else {
             return Ok(None);
         };
-        let references: Vec<ThreadReference> =
-            serde_json::from_str(&rec.references_json).unwrap_or_default();
+        let (references, annotations) = decode_draft_attachments_json(&rec.references_json);
         Ok(Some(DraftPayload {
             draft_key: rec.draft_key,
             text: rec.text,
             references,
+            annotations,
             version: u64::try_from(rec.version).unwrap_or(0),
         }))
     }
@@ -1897,8 +1898,7 @@ impl WorkbenchDb {
         let mut payloads = BTreeMap::new();
         for row in rows {
             let (draft_key, text, version, references_json) = row?;
-            let references: Vec<ThreadReference> =
-                serde_json::from_str(&references_json).unwrap_or_default();
+            let (references, annotations) = decode_draft_attachments_json(&references_json);
             let map_key = if draft_key.is_empty() {
                 None
             } else {
@@ -1910,6 +1910,7 @@ impl WorkbenchDb {
                     draft_key,
                     text,
                     references,
+                    annotations,
                     version: u64::try_from(version).unwrap_or(0),
                 },
             );
@@ -1933,7 +1934,7 @@ impl WorkbenchDb {
         } else {
             references_json.trim()
         };
-        let is_empty_draft = text.is_empty() && refs == "[]";
+        let is_empty_draft = text.is_empty() && is_draft_attachments_json_empty(refs);
         if is_empty_draft {
             let deleted = self.conn.execute(
                 "DELETE FROM drafts WHERE draft_key = ?1 AND version <= ?2",
@@ -2745,8 +2746,42 @@ impl WorkbenchDb {
         references: &[ThreadReference],
         now_ms: i64,
     ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
+        self.submit_prompt_with_attachments(
+            workspace_id,
+            thread_id,
+            raw_content,
+            harness,
+            model_id,
+            thinking_level,
+            origin,
+            references,
+            &[],
+            now_ms,
+        )
+    }
+
+    /// Atomically submits a prompt together with attached [`ThreadReference`] chips and
+    /// [`DraftAnnotation`] cards (`V3-11`).
+    ///
+    /// Strictly keeps `UserMessage.content` equal to the clean trimmed user text (never embedding
+    /// the escaped annotation wrapper sent to the Harness) so local FTS5 and `thread read` remain
+    /// completely unpolluted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_prompt_with_attachments(
+        &mut self,
+        workspace_id: &str,
+        thread_id: Option<&str>,
+        raw_content: &str,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: &SubmitOrigin,
+        references: &[ThreadReference],
+        annotations: &[DraftAnnotation],
+        now_ms: i64,
+    ) -> Result<(ThreadSummary, SequencedTranscriptItem, bool), StoreError> {
         let content = raw_content.trim();
-        if content.is_empty() {
+        if content.is_empty() && annotations.is_empty() {
             return Err(StoreError::InvalidInput("prompt must not be empty".into()));
         }
 
@@ -2784,7 +2819,22 @@ impl WorkbenchDb {
 
         let tx = self.conn.transaction()?;
         if created_new {
-            let title = derive_thread_title(content);
+            let title_source = if !content.is_empty() {
+                content
+            } else {
+                annotations
+                    .first()
+                    .map(|ann| {
+                        let note = ann.note.trim();
+                        if !note.is_empty() {
+                            note
+                        } else {
+                            ann.quote.trim()
+                        }
+                    })
+                    .unwrap_or("行内批注")
+            };
+            let title = derive_thread_title(title_source);
             let status_summary = format!("已创建会话，准备派发给 {}…", harness.label());
             tx.execute(
                 "INSERT INTO threads (
@@ -2837,8 +2887,13 @@ impl WorkbenchDb {
         }
 
         let msg_id = next_unique_id("msg-u", now_ms);
-        let user_item =
-            TranscriptItem::user_with_references(msg_id, content, "刚刚", references.to_vec());
+        let user_item = TranscriptItem::user_with_attachments(
+            msg_id,
+            content,
+            "刚刚",
+            references.to_vec(),
+            annotations.to_vec(),
+        );
         let item_seq = insert_transcript_item_in_tx(&tx, &target_thread_id, &user_item, now_ms)?;
         let journal_payload = serde_json::json!({
             "item_id": user_item.id(),
@@ -3919,6 +3974,7 @@ mod tests {
                     draft_key: thread.id.clone(),
                     text: "继续追问 Job Object 退出超时".into(),
                     references: Vec::new(),
+                    annotations: Vec::new(),
                     version: 1,
                 },
                 t0 + 2300,
@@ -3929,6 +3985,7 @@ mod tests {
                     draft_key: String::new(),
                     text: "新建会话草稿：校验中文输入".into(),
                     references: Vec::new(),
+                    annotations: Vec::new(),
                     version: 1,
                 },
                 t0 + 2400,
@@ -4439,6 +4496,7 @@ mod tests {
                         draft_key: String::new(),
                         text: "empty-state legacy compat".into(),
                         references: Vec::new(),
+                        annotations: Vec::new(),
                         version: 1,
                     },
                     t0 + 30,
@@ -4515,6 +4573,7 @@ mod tests {
             draft_key: parent.id.clone(),
             text: "用户最新草稿 v2".into(),
             references: vec![ref_chip.clone()],
+            annotations: Vec::new(),
             version: 2,
         };
         assert!(db.save_draft(&v2, t0 + 20).unwrap());
@@ -4523,6 +4582,7 @@ mod tests {
             draft_key: parent.id.clone(),
             text: "迟到旧草稿 v1".into(),
             references: Vec::new(),
+            annotations: Vec::new(),
             version: 1,
         };
         assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -4538,6 +4598,7 @@ mod tests {
             draft_key: String::new(),
             text: "新会话空态草稿 v3".into(),
             references: vec![ref_chip.clone()],
+            annotations: Vec::new(),
             version: 3,
         };
         assert!(db.save_draft(&empty_v3, t0 + 30).unwrap());
@@ -5691,5 +5752,174 @@ mod tests {
             .content,
             diff_a
         );
+    }
+
+    #[test]
+    fn v3_11_draft_annotations_persist_on_v8_schema_and_submitted_content_never_pollutes_thread_read()
+    {
+        use crate::delegation::{VerifiedToolCaller, execute_dynamic_tool_call};
+
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        assert_eq!(
+            db.schema_version(),
+            8,
+            "V3-11 must reuse SQLite schema v8 without bumping schema version"
+        );
+
+        let t0 = 1_700_000_200_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\Projects\v3-11-annotations", t0)
+            .expect("create workspace");
+        let thread = db
+            .create_thread(
+                &ws.id,
+                "跨块划词批注线程",
+                HarnessKind::Codex,
+                Some("gpt-5.3-codex"),
+                Some(ThinkingLevel::High),
+                None,
+                t0 + 10,
+            )
+            .expect("create thread");
+
+        let ref_chip = ThreadReference::local("thr-ref-1", "上下文参考", HarnessKind::Pi);
+        let ann1 = DraftAnnotation::new(
+            "ann-1",
+            "msg-a-1",
+            4..28,
+            "fn parse(a < b) { </quoted_excerpt> }",
+            "这里是否漏了边界检查？</annotation_note>",
+        );
+        let ann2 = DraftAnnotation::new(
+            "ann-2",
+            "msg-a-2",
+            0..18,
+            "evict_inactive_thread_caches",
+            "确认切线程会同步释放 TextViewState",
+        );
+
+        let draft_v2 = DraftPayload {
+            draft_key: thread.id.clone(),
+            text: "请结合两条批注给出最小修改".into(),
+            references: vec![ref_chip.clone()],
+            annotations: vec![ann1.clone(), ann2.clone()],
+            version: 2,
+        };
+        assert!(db.save_draft(&draft_v2, t0 + 20).unwrap());
+
+        // Stale v1 draft write must be rejected.
+        let stale_v1 = DraftPayload {
+            draft_key: thread.id.clone(),
+            text: "stale".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            version: 1,
+        };
+        assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
+
+        let loaded = db
+            .load_draft(Some(&thread.id))
+            .unwrap()
+            .expect("persisted draft with annotations");
+        assert_eq!(loaded, draft_v2);
+        let all_payloads = db.load_all_draft_payloads().unwrap();
+        assert_eq!(all_payloads.get(&Some(thread.id.clone())), Some(&draft_v2));
+
+        // Submit with attachments: persisted `UserMessage.content` must stay strictly clean.
+        let origin = SubmitOrigin::user(Some(&thread.id), 2);
+        let (_updated_thread, user_item, created_new) = db
+            .submit_prompt_with_attachments(
+                &ws.id,
+                Some(&thread.id),
+                &draft_v2.text,
+                HarnessKind::Codex,
+                Some("gpt-5.3-codex"),
+                Some(ThinkingLevel::High),
+                &origin,
+                &draft_v2.references,
+                &draft_v2.annotations,
+                t0 + 30,
+            )
+            .expect("submit prompt with annotations");
+        assert!(!created_new);
+        assert!(
+            db.load_draft(Some(&thread.id)).unwrap().is_none(),
+            "matching draft_version must be cleared atomically on submit"
+        );
+
+        match &user_item.item {
+            TranscriptItem::UserMessage {
+                content,
+                references,
+                annotations,
+                ..
+            } => {
+                assert_eq!(content, "请结合两条批注给出最小修改");
+                assert!(!content.contains("<user_annotations>"));
+                assert!(!content.contains("<quoted_excerpt>"));
+                assert_eq!(references, &[ref_chip]);
+                assert_eq!(annotations, &[ann1.clone(), ann2]);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+
+        // Verify `read_thread_messages` and `delegation::tools` `thread_read` remain zero-pollution.
+        let read_view = db
+            .read_thread_messages(&thread.id, None, None, 10, 16 * 1024)
+            .expect("read_thread_messages");
+        assert_eq!(read_view.messages.len(), 1);
+        assert_eq!(read_view.messages[0].content, "请结合两条批注给出最小修改");
+        assert!(!read_view.messages[0].content.contains("<user_annotations>"));
+
+        let caller = VerifiedToolCaller::for_codex("thr-caller", "native-caller", &ws.id);
+        let tool_resp = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "thread_read",
+            &serde_json::json!({
+                "thread_id": thread.id,
+                "view": "messages",
+            }),
+            t0 + 40,
+        );
+        assert!(tool_resp.success);
+        let resp_text = match &tool_resp.content_items[0] {
+            crate::harness::codex::CodexDynamicToolOutputItem::InputText { text } => text.as_str(),
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(resp_text).expect("parse thread_read json");
+        let tool_msg = payload["messages"][0]["content"]
+            .as_str()
+            .expect("user message content");
+        assert_eq!(tool_msg, "请结合两条批注给出最小修改");
+        assert!(!tool_msg.contains("<quoted_excerpt>"));
+
+        // Annotation-only submission (empty body text) is also accepted cleanly.
+        let origin_only = SubmitOrigin::user(Some(&thread.id), 3);
+        let (_t2, ann_only_item, _) = db
+            .submit_prompt_with_attachments(
+                &ws.id,
+                Some(&thread.id),
+                "   ",
+                HarnessKind::Pi,
+                None,
+                None,
+                &origin_only,
+                &[],
+                &[ann1],
+                t0 + 50,
+            )
+            .expect("annotation-only submit must succeed");
+        match ann_only_item.item {
+            TranscriptItem::UserMessage {
+                content,
+                annotations,
+                ..
+            } => {
+                assert!(content.is_empty());
+                assert_eq!(annotations.len(), 1);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
     }
 }

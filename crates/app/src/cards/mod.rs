@@ -8,8 +8,6 @@
 //! - Inline interactive approval card (Approve / Reject) and structured question card (single/multi-select
 //!   options + optional text input + Submit / Cancel) with immutable post-resolution audit trail (M0-09)
 
-use std::ops::Range;
-
 use gpui::{
     AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder as _, px, svg,
@@ -18,183 +16,12 @@ use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     ApprovalDetail, ApprovalTargetKind, DiffLineKind, InteractionCard, InteractionPayload,
-    QuestionDetail, SelectionBlockKey, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
+    QuestionDetail, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
 };
 use workbench_core::theme::{ThemeMode, ToolCategory};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
-use crate::thread::selection::{SelectableText, build_styled_text};
-
-/// Renders an Oryn-style recessed fenced code block (`--inset`, `r-lg = 13 DIP`) supporting
-/// in-block drag selection and a top-right independent "复制代码" button with "已复制" feedback.
-#[allow(clippy::too_many_arguments)]
-pub fn render_code_block_card(
-    theme: &GpuiTheme,
-    item_id: &str,
-    block_id: &str,
-    language: Option<&str>,
-    code: &str,
-    closed: bool,
-    selection_range: Option<Range<usize>>,
-    copied: bool,
-    shell: WeakEntity<WorkbenchShell>,
-) -> impl IntoElement {
-    let lang_label = language.unwrap_or("text").to_string();
-    let copy_feedback_key = format!("code:{block_id}");
-    let copy_payload = code.to_string();
-    let copy_shell = shell.clone();
-
-    let display_code = if code.is_empty() { " " } else { code };
-    let styled_code = build_styled_text(
-        theme,
-        SharedString::from(display_code.to_string()),
-        &[],
-        selection_range,
-    );
-    let block_key = SelectionBlockKey::new(item_id, block_id);
-
-    div()
-        .id(SharedString::from(format!("code-card-{block_id}")))
-        .w_full()
-        .rounded(theme.r_lg)
-        .bg(theme.inset)
-        .border_1()
-        .border_color(theme.line)
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        // Header strip: language label + streaming hint + independent "复制代码" button
-        .child(
-            div()
-                .h(px(34.))
-                .px(px(12.))
-                .border_b_1()
-                .border_color(theme.line)
-                .bg(theme.raised.opacity(0.65))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .min_w(px(0.))
-                        .child(
-                            svg()
-                                .path(IconName::Code.path())
-                                .size(px(13.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_faint),
-                        )
-                        .child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
-                                .child(lang_label),
-                        )
-                        .when(!closed, |row| {
-                            row.child(
-                                div()
-                                    .px(px(6.))
-                                    .h(px(17.))
-                                    .rounded(theme.r_xs)
-                                    .bg(theme.accent_soft)
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .text_color(theme.accent_ink)
-                                            .child("流式输出中"),
-                                    ),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("btn-copy-code-{block_id}")))
-                        .h(px(24.))
-                        .px(px(8.))
-                        .rounded(theme.r_sm)
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .border_1()
-                        .border_color(if copied {
-                            theme.good.opacity(0.45)
-                        } else {
-                            theme.line
-                        })
-                        .bg(if copied {
-                            theme.good.opacity(0.12)
-                        } else {
-                            theme.panel
-                        })
-                        .hover(|s| s.bg(theme.hover))
-                        .on_click(move |_, _window, cx| {
-                            cx.stop_propagation();
-                            let _ = copy_shell.update(cx, |this, cx| {
-                                this.copy_text_to_clipboard(
-                                    copy_feedback_key.clone(),
-                                    copy_payload.clone(),
-                                    cx,
-                                );
-                            });
-                        })
-                        .child(
-                            svg()
-                                .path(if copied {
-                                    IconName::Check.path()
-                                } else {
-                                    IconName::Copy.path()
-                                })
-                                .size(px(12.))
-                                .text_color(if copied {
-                                    theme.good_ink
-                                } else {
-                                    theme.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if copied {
-                                    theme.good_ink
-                                } else {
-                                    theme.text_muted
-                                })
-                                .child(if copied { "已复制" } else { "复制代码" }),
-                        ),
-                ),
-        )
-        // Selectable monospace code body preserving exact indentation and UTF-8 lines
-        .child(
-            div()
-                .w_full()
-                .px(px(14.))
-                .py(px(11.))
-                .font(theme.fonts.mono_font.clone())
-                .text_size(px(theme.typo.code_size))
-                .line_height(px(theme.typo.code_line_height))
-                .text_color(theme.text)
-                .child(SelectableText::new(
-                    SharedString::from(format!("sel-code-{block_id}")),
-                    block_key,
-                    styled_code,
-                    shell,
-                )),
-        )
-}
 
 /// Shared read-only inline unified Diff file block reused by M0-08 expanded edit tool cards,
 /// M0-09 file-change approval previews, and M0-11 right-panel "改动" grouped diffs.
