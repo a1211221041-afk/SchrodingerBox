@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use flume::{Receiver, Selector, Sender, TrySendError};
 
 use crate::control::{
@@ -39,7 +40,7 @@ use crate::delegation::{
     validate_worktree_spec_parts,
 };
 use crate::harness::agy::{
-    AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent,
+    AgyAvailableModel, AgyClient, AgyConfigOption, AgyElicitationRequest, AgyEvent, AgyImageBlock,
     AgyLaunchConfig, AgyModesState, AgyPermissionRequest, AgySessionUpdate, AgyToolCallUpdate,
     build_agy_tool_call_record, extract_tool_output_text, project_agy_config_options,
     resolve_agy_model_config_target, resolve_agy_thought_level_target,
@@ -59,13 +60,14 @@ use crate::harness::codex::{
     ThreadStartRequest, TurnStartRequest, TurnStartResult, default_workbench_dynamic_tools,
 };
 use crate::harness::pi::{
-    PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiLaunchConfig, PiNativeModel,
-    build_pi_tool_call_record, inspect_pi_session_file, split_pi_model_ref,
+    PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent, PiLaunchConfig,
+    PiNativeModel, build_pi_tool_call_record, inspect_pi_session_file, split_pi_model_ref,
     validate_pi_thinking_level,
 };
 use crate::harness::{
-    HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_codex_model_and_effort,
-    workbench_cli_system_instructions,
+    HarnessError, pi_thinking_level_str, thinking_level_from_pi, validate_agy_supports_images,
+    validate_codex_model_and_effort, validate_codex_model_supports_images,
+    validate_pi_model_supports_images, workbench_cli_system_instructions,
 };
 use crate::lifecycle::{
     BackgroundTasksState, DisconnectReconcileOutcome, PendingDisconnectCheck,
@@ -76,10 +78,10 @@ use crate::lifecycle::{
 };
 use crate::model::{
     AgyBackgroundStatus, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, HarnessKind,
-    MAX_MANUAL_EXCERPT_BYTES, ModelOption, PeerTransportKind, SequencedTranscriptItem,
-    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
-    ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TurnMetrics,
-    UnifiedDiffFile, merge_confirmed_diff_files,
+    ImageAttachment, MAX_MANUAL_EXCERPT_BYTES, ModelOption, PeerTransportKind,
+    SequencedTranscriptItem, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
+    ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
+    TurnMetrics, UnifiedDiffFile, merge_confirmed_diff_files, validate_image_attachments_batch,
 };
 use crate::theme::ToolCategory;
 use crate::peer::{
@@ -937,6 +939,8 @@ struct ActiveCodexTurn {
     native_thread_id: String,
     turn_id: String,
     prompt_text: String,
+    images: Vec<ImageAttachment>,
+    image_sha256s: Vec<String>,
     model_id: Option<String>,
     thinking_level: Option<ThinkingLevel>,
     started_at: Instant,
@@ -953,6 +957,7 @@ struct ActiveCodexTurn {
 struct QueuedCodexPrompt {
     thread: ThreadSummary,
     content: String,
+    images: Vec<ImageAttachment>,
     model_id: Option<String>,
     thinking_level: Option<ThinkingLevel>,
     submitted_at: Instant,
@@ -998,6 +1003,7 @@ struct ActivePiTurn {
 struct QueuedPiPrompt {
     thread: ThreadSummary,
     content: String,
+    images: Vec<ImageAttachment>,
     model_id: Option<String>,
     thinking_level: Option<ThinkingLevel>,
     submitted_at: Instant,
@@ -1058,6 +1064,7 @@ struct PendingAgyInteraction {
 struct QueuedAgyPrompt {
     thread: ThreadSummary,
     content: String,
+    images: Vec<ImageAttachment>,
     model_id: Option<String>,
     thinking_level: Option<ThinkingLevel>,
     submitted_at: Instant,
@@ -1088,6 +1095,7 @@ enum WorkerAsyncResult {
     CodexThreadPrepared {
         thread: ThreadSummary,
         content: String,
+        images: Vec<ImageAttachment>,
         effective_model: Option<String>,
         effective_thinking: Option<ThinkingLevel>,
         effort: Option<String>,
@@ -1099,6 +1107,7 @@ enum WorkerAsyncResult {
         thread: ThreadSummary,
         native_tid: String,
         content: String,
+        images: Vec<ImageAttachment>,
         effective_model: Option<String>,
         effective_thinking: Option<ThinkingLevel>,
         launch: PendingTurnLaunch,
@@ -1235,6 +1244,7 @@ struct CoreWorker {
     agy_session_ids: HashMap<String, String>,
     agy_config_options: HashMap<String, Vec<AgyConfigOption>>,
     agy_available_models: HashMap<String, Vec<AgyAvailableModel>>,
+    agy_prompt_image_support: HashMap<String, Option<bool>>,
     agy_current_modes: HashMap<String, String>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
     agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,
@@ -1360,6 +1370,44 @@ impl CoreWorker {
             }
         }
     }
+}
+
+fn resolve_validated_local_image_paths(
+    attachments_dir: &std::path::Path,
+    images: &[ImageAttachment],
+) -> Result<Vec<String>, HarnessError> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let abs_paths = validate_image_attachments_batch(images, Some(attachments_dir))
+        .map_err(HarnessError::new)?;
+    Ok(abs_paths
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect())
+}
+
+fn encode_validated_images_base64(
+    attachments_dir: &std::path::Path,
+    images: &[ImageAttachment],
+) -> Result<Vec<(String, String)>, HarnessError> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let abs_paths = validate_image_attachments_batch(images, Some(attachments_dir))
+        .map_err(HarnessError::new)?;
+    let mut encoded = Vec::with_capacity(images.len());
+    for (att, abs_path) in images.iter().zip(abs_paths.iter()) {
+        let bytes = std::fs::read(abs_path).map_err(|err| {
+            HarnessError::new(format!(
+                "读取本地图片附件失败（{}）：{err}",
+                att.display_name()
+            ))
+        })?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        encoded.push((att.mime_type.clone(), b64));
+    }
+    Ok(encoded)
 }
 
 fn is_transport_disconnect_error(err: &HarnessError) -> bool {

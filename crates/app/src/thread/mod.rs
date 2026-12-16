@@ -5,12 +5,14 @@
 
 pub mod annotations;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FollowMode, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, list,
+    AnyElement, Context, Entity, FocusHandle, FollowMode, Image, InteractiveElement, IntoElement,
+    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window, div, img, list,
     prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{GlobalState, TextSelectionScopeId};
@@ -308,6 +310,7 @@ pub struct ThreadSheetProps<'a> {
     pub store: &'a WorkbenchStore,
     pub composer: &'a Entity<TextareaState>,
     pub can_send: bool,
+    pub draft_image_thumbnails: &'a BTreeMap<String, Arc<Image>>,
     pub is_submitting: bool,
     pub is_composing: bool,
     pub open_composer_menu: Option<ComposerPopupMenu>,
@@ -454,6 +457,7 @@ pub fn render_thread_sheet(
                 store,
                 props.composer,
                 props.can_send,
+                props.draft_image_thumbnails,
                 props.is_submitting,
                 props.is_composing,
                 props.open_composer_menu,
@@ -544,6 +548,9 @@ pub fn render_thread_sheet(
                                             .draft_references_for(active_draft_key.as_deref()),
                                         annotations: store
                                             .draft_annotations_for(active_draft_key.as_deref()),
+                                        images: store
+                                            .draft_images_for(active_draft_key.as_deref()),
+                                        image_thumbnails: props.draft_image_thumbnails,
                                         paired_peers: &store.paired_peers,
                                         turn_metrics: &turn_metrics,
                                         status_left: status_left.clone(),
@@ -1361,6 +1368,7 @@ fn render_empty_state(
     store: &WorkbenchStore,
     composer: &Entity<TextareaState>,
     can_send: bool,
+    draft_image_thumbnails: &BTreeMap<String, Arc<Image>>,
     is_submitting: bool,
     is_composing: bool,
     open_composer_menu: Option<ComposerPopupMenu>,
@@ -1672,6 +1680,8 @@ fn render_empty_state(
                         open_menu: open_composer_menu,
                         references: store.draft_references_for(store.active_thread_id.as_deref()),
                         annotations: store.draft_annotations_for(store.active_thread_id.as_deref()),
+                        images: store.draft_images_for(store.active_thread_id.as_deref()),
+                        image_thumbnails: draft_image_thumbnails,
                         paired_peers: &store.paired_peers,
                         turn_metrics,
                         status_left,
@@ -1773,13 +1783,29 @@ fn render_thread_transcript_body(
                     is_last,
                 ) = row_data;
 
-                // Lazily obtain / sync `Entity<TextViewState>` for Markdown & User messages.
-                let (text_view_state, referenced_anchor_indices) = match &item {
-                    TranscriptItem::UserMessage { id, content, .. } if !content.is_empty() => {
-                        let tv = shell_entity.update(cx, |this, cx| {
-                            this.ensure_message_text_view(&thread_id, id, content, false, 0, cx)
+                // Lazily obtain / sync `Entity<TextViewState>` and bounded thumbnails for User messages.
+                let (text_view_state, referenced_anchor_indices, user_image_thumbs) = match &item {
+                    TranscriptItem::UserMessage {
+                        id,
+                        content,
+                        images,
+                        ..
+                    } => {
+                        let (tv, thumbs) = shell_entity.update(cx, |this, cx| {
+                            let tv = if !content.is_empty() {
+                                Some(this.ensure_message_text_view(
+                                    &thread_id, id, content, false, 0, cx,
+                                ))
+                            } else {
+                                None
+                            };
+                            let thumbs: Vec<Option<Arc<Image>>> = images
+                                .iter()
+                                .map(|att| this.ensure_thread_thumbnail(att))
+                                .collect();
+                            (tv, thumbs)
                         });
-                        (Some(tv), Vec::new())
+                        (tv, Vec::new(), thumbs)
                     }
                     TranscriptItem::AssistantMessage {
                         id,
@@ -1800,9 +1826,9 @@ fn render_thread_transcript_body(
                             let refs = this.referenced_anchor_indices_for(id);
                             (tv, refs)
                         });
-                        (Some(tv), refs)
+                        (Some(tv), refs, Vec::new())
                     }
-                    _ => (None, Vec::new()),
+                    _ => (None, Vec::new(), Vec::new()),
                 };
 
                 render_virtual_transcript_row(
@@ -1814,6 +1840,7 @@ fn render_thread_transcript_body(
                     remote_host_label.as_deref(),
                     copied_key.as_deref(),
                     text_view_state,
+                    &user_image_thumbs,
                     &anchor_annotations,
                     &referenced_anchor_indices,
                     question_input,
@@ -1954,6 +1981,7 @@ fn render_virtual_transcript_row(
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
+    user_image_thumbs: &[Option<Arc<Image>>],
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -1985,6 +2013,7 @@ fn render_virtual_transcript_row(
                     remote_host_label,
                     copied_key,
                     text_view_state,
+                    user_image_thumbs,
                     anchor_annotations,
                     referenced_anchor_indices,
                     question_input,
@@ -2005,6 +2034,7 @@ fn render_transcript_item(
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
+    user_image_thumbs: &[Option<Arc<Image>>],
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -2018,6 +2048,7 @@ fn render_transcript_item(
             timestamp,
             references,
             annotations,
+            images,
         } => render_user_message(
             theme,
             id,
@@ -2025,6 +2056,8 @@ fn render_transcript_item(
             timestamp,
             references,
             annotations,
+            images,
+            user_image_thumbs,
             paired_peers,
             text_view_state,
             copied_key,
@@ -2126,6 +2159,8 @@ fn render_user_message(
     timestamp: &str,
     references: &[ThreadReference],
     annotations: &[DraftAnnotation],
+    images: &[workbench_core::model::ImageAttachment],
+    image_thumbs: &[Option<Arc<Image>>],
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
     copied_key: Option<&str>,
@@ -2167,6 +2202,14 @@ fn render_user_message(
                         shell.clone(),
                     ))
                 })
+                .when(!images.is_empty(), |bubble| {
+                    bubble.child(render_user_message_images(
+                        theme,
+                        item_id,
+                        images,
+                        image_thumbs,
+                    ))
+                })
                 .when_some(text_view_state, |bubble, tv_state| {
                     bubble.child(
                         div()
@@ -2205,6 +2248,76 @@ fn render_user_message(
                         )),
                 ),
         )
+}
+
+fn render_user_message_images(
+    theme: &GpuiTheme,
+    item_id: &str,
+    images: &[workbench_core::model::ImageAttachment],
+    image_thumbs: &[Option<Arc<Image>>],
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("user-msg-images-{item_id}")))
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.))
+        .children(images.iter().enumerate().map(|(idx, att)| {
+            let thumb = image_thumbs.get(idx).and_then(|o| o.clone());
+            let caption = format!("{}×{} · {}", att.width, att.height, att.format_size());
+            let name = att.display_name();
+
+            div()
+                .id(SharedString::from(format!("user-msg-img-{item_id}-{idx}")))
+                .rounded(theme.r_md)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(match thumb {
+                    Some(thumb_img) => div()
+                        .w(px(136.))
+                        .h(px(96.))
+                        .bg(theme.bg)
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(thumb_img)
+                                .w(px(136.))
+                                .h(px(96.))
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                    None => div()
+                        .w(px(136.))
+                        .h(px(64.))
+                        .px(px(8.))
+                        .bg(theme.inset)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .child(format!("附件缺失 · {name}")),
+                        ),
+                })
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(3.))
+                        .max_w(px(136.))
+                        .text_size(px(10.))
+                        .text_color(theme.text_faint)
+                        .truncate()
+                        .child(caption),
+                )
+        }))
 }
 
 fn render_readonly_user_annotations(

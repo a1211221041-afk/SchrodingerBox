@@ -3,6 +3,7 @@
 //! and virtualized conversation transcripts.
 
 pub mod annotations;
+pub mod attachments;
 pub mod cards;
 pub mod composer;
 pub mod mention;
@@ -35,6 +36,15 @@ pub use annotations::{
     extract_annotation_anchor_indices, format_prompt_with_annotations,
     is_draft_attachments_json_empty, linkify_annotation_anchors_markdown,
     parse_workbench_anchor_url, resolve_assistant_annotation_context,
+};
+pub use attachments::{
+    ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_DIMENSION,
+    MAX_IMAGE_ATTACHMENT_PIXELS, MAX_IMAGES_PER_MESSAGE, MAX_TOTAL_IMAGE_ATTACHMENT_BYTES,
+    THUMBNAIL_MAX_EDGE, attachments_dir_for_db_path, encode_bounded_thumbnail_png,
+    format_byte_size, ingest_image_bytes, is_supported_image_file_extension,
+    load_thumbnail_png_bytes, normalize_supported_mime_type, resolve_attachment_path, sha256_hex,
+    sha256_hex_file, validate_draft_image_addition, validate_image_attachments_batch,
+    validate_image_dimensions, validate_relative_attachment_path,
 };
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
@@ -4045,18 +4055,36 @@ impl WorkbenchStore {
         raw_content: &str,
         references: Vec<ThreadReference>,
     ) -> Option<String> {
+        self.begin_optimistic_new_thread_with_images(raw_content, references, Vec::new())
+    }
+
+    /// Inserts an immediate 0ms optimistic placeholder thread for an empty-state local submission
+    /// supporting text and/or attached local images (`WO-033`/`V3-14`).
+    pub fn begin_optimistic_new_thread_with_images(
+        &mut self,
+        raw_content: &str,
+        references: Vec<ThreadReference>,
+        images: Vec<ImageAttachment>,
+    ) -> Option<String> {
         let content = raw_content.trim();
-        if content.is_empty() {
+        if content.is_empty() && images.is_empty() {
             return None;
         }
         let temp_id = format!("{}{}", Self::OPTIMISTIC_THREAD_ID_PREFIX, self.next_thread_seq);
         self.next_thread_seq += 1;
         let harness = self.selected_new_thread_harness;
         let now_ms = crate::store::unix_epoch_ms();
+        let title_source = if !content.is_empty() {
+            content.to_string()
+        } else if images.len() == 1 {
+            format!("截图 · {}", images[0].display_name())
+        } else {
+            format!("截图（{} 张图片）", images.len())
+        };
         let optimistic = ThreadSummary {
             id: temp_id.clone(),
             workspace_id: self.active_workspace_id.clone(),
-            title: derive_thread_title(content),
+            title: derive_thread_title(&title_source),
             harness,
             native_session_id: None,
             model_id: Some(self.selected_model_id.clone()),
@@ -4072,11 +4100,13 @@ impl WorkbenchStore {
                 context_window_tokens: None,
             },
             pending_interactions: Vec::new(),
-            transcript: vec![TranscriptItem::user_with_references(
+            transcript: vec![TranscriptItem::user_with_media(
                 format!("{temp_id}-msg-1"),
                 content,
                 "刚刚",
                 references,
+                Vec::new(),
+                images,
             )],
             archived_history_pages: Vec::new(),
             total_transcript_items: 1,
@@ -4223,6 +4253,23 @@ impl WorkbenchStore {
         saved_text: String,
         saved_references: Vec<ThreadReference>,
     ) -> bool {
+        self.rollback_optimistic_new_thread_with_images(
+            temp_thread_id,
+            saved_text,
+            saved_references,
+            Vec::new(),
+        )
+    }
+
+    /// Rolls back a failed optimistic placeholder thread, restoring the user's original empty-state
+    /// draft text, references, and attached images (`WO-033`/`V3-14`).
+    pub fn rollback_optimistic_new_thread_with_images(
+        &mut self,
+        temp_thread_id: &str,
+        saved_text: String,
+        saved_references: Vec<ThreadReference>,
+        saved_images: Vec<ImageAttachment>,
+    ) -> bool {
         self.threads.retain(|t| t.id != temp_thread_id);
         if let Some(ref mut ids) = self.sqlite_search_result_ids {
             ids.retain(|id| id != temp_thread_id);
@@ -4235,6 +4282,7 @@ impl WorkbenchStore {
             .or_insert_with(|| DraftPayload::empty_for(None, 0));
         entry.text = saved_text;
         entry.references = saved_references;
+        entry.images = saved_images;
         entry.version = entry.version.saturating_add(1);
 
         if self.active_thread_id.as_deref() == Some(temp_thread_id) {
@@ -5223,8 +5271,52 @@ impl WorkbenchStore {
         Some(entry.clone())
     }
 
-    /// Clears text, references, and annotations for `thread_id` ONLY when the current local
-    /// `version` is `<= expected_version` (guards against late submit receipts wiping newer edits, `M4-06`).
+    /// Returns attached local [`ImageAttachment`]s for `thread_id`'s draft (`V3-14`).
+    pub fn draft_images_for(&self, thread_id: Option<&str>) -> &[ImageAttachment] {
+        self.drafts
+            .get(&thread_id.map(str::to_string))
+            .map(|d| d.images.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Attaches one validated [`ImageAttachment`] to `thread_id`'s draft, enforcing per-message
+    /// count and aggregate byte caps and incrementing the shared `draft_version` lock (`V3-14`).
+    pub fn attach_draft_image(
+        &mut self,
+        thread_id: Option<&str>,
+        image: ImageAttachment,
+    ) -> Result<DraftPayload, String> {
+        let key = thread_id.map(str::to_string);
+        let entry = self
+            .drafts
+            .entry(key)
+            .or_insert_with(|| DraftPayload::empty_for(thread_id, 0));
+        validate_draft_image_addition(&entry.images, &image)?;
+        entry.images.push(image);
+        entry.version = entry.version.saturating_add(1);
+        Ok(entry.clone())
+    }
+
+    /// Removes one [`ImageAttachment`] by `attachment_id` from `thread_id`'s draft, incrementing
+    /// the shared `draft_version` lock (`V3-14`).
+    pub fn remove_draft_image(
+        &mut self,
+        thread_id: Option<&str>,
+        attachment_id: &str,
+    ) -> Option<DraftPayload> {
+        let key = thread_id.map(str::to_string);
+        let entry = self.drafts.get_mut(&key)?;
+        let before = entry.images.len();
+        entry.images.retain(|img| img.id != attachment_id);
+        if entry.images.len() == before {
+            return None;
+        }
+        entry.version = entry.version.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Clears text, references, annotations, and images for `thread_id` ONLY when the current local
+    /// `version` is `<= expected_version` (guards against late submit receipts wiping newer edits, `M4-06`/`V3-14`).
     pub fn clear_draft_if_version_matches(
         &mut self,
         thread_id: Option<&str>,
@@ -5240,6 +5332,7 @@ impl WorkbenchStore {
         entry.text.clear();
         entry.references.clear();
         entry.annotations.clear();
+        entry.images.clear();
         entry.version = expected_version;
         true
     }
@@ -5285,6 +5378,7 @@ impl WorkbenchStore {
                 text: text.clone(),
                 references: Vec::new(),
                 annotations: Vec::new(),
+                images: Vec::new(),
                 version: 0,
             };
             self.hydrate_draft_from_db(key.as_deref(), Some(payload));
@@ -5649,7 +5743,8 @@ impl WorkbenchStore {
         {
             let references = self.draft_references_for(Some(&thread_id)).to_vec();
             let annotations = self.draft_annotations_for(Some(&thread_id)).to_vec();
-            if content.is_empty() && annotations.is_empty() {
+            let images = self.draft_images_for(Some(&thread_id)).to_vec();
+            if content.is_empty() && annotations.is_empty() && images.is_empty() {
                 return None;
             }
             let thread = self
@@ -5658,12 +5753,13 @@ impl WorkbenchStore {
                 .find(|t| t.id == thread_id)
                 .expect("thread verified to exist");
             let msg_id = format!("{}-msg-{}", thread.id, thread.transcript.len() + 1);
-            thread.transcript.push(TranscriptItem::user_with_attachments(
+            thread.transcript.push(TranscriptItem::user_with_media(
                 msg_id,
                 content,
                 "刚刚",
                 references,
                 annotations,
+                images,
             ));
             thread.updated_label = "刚刚".into();
             if matches!(
@@ -5680,12 +5776,20 @@ impl WorkbenchStore {
             return Some(thread_id);
         }
 
-        if content.is_empty() {
+        let images = self.draft_images_for(None).to_vec();
+        if content.is_empty() && images.is_empty() {
             return None;
         }
         let thread_id = format!("thr-new-{}", self.next_thread_seq);
         self.next_thread_seq += 1;
-        let title = derive_thread_title(content);
+        let title_source = if !content.is_empty() {
+            content.to_string()
+        } else if images.len() == 1 {
+            format!("截图 · {}", images[0].display_name())
+        } else {
+            format!("截图（{} 张图片）", images.len())
+        };
+        let title = derive_thread_title(&title_source);
         let harness = self.selected_new_thread_harness;
 
         let references = self.draft_references_for(None).to_vec();
@@ -5708,11 +5812,13 @@ impl WorkbenchStore {
                 context_window_tokens: None,
             },
             pending_interactions: Vec::new(),
-            transcript: vec![TranscriptItem::user_with_references(
+            transcript: vec![TranscriptItem::user_with_media(
                 format!("{thread_id}-msg-1"),
                 content,
                 "刚刚",
                 references,
+                Vec::new(),
+                images,
             )],
             archived_history_pages: Vec::new(),
             total_transcript_items: 1,

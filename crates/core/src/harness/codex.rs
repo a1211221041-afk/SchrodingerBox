@@ -99,6 +99,8 @@ pub struct CodexModelInfo {
     pub description: String,
     pub default_reasoning_effort: Option<String>,
     pub supported_reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub supports_image: Option<bool>,
     pub is_default: bool,
     pub hidden: bool,
 }
@@ -120,6 +122,7 @@ impl CodexModelInfo {
             label,
             harness: HarnessKind::Codex,
             context_window_tokens: None,
+            supports_image: self.supports_image,
         }
     }
 }
@@ -450,9 +453,40 @@ pub struct ThreadResumeResult {
 pub struct TurnStartRequest {
     pub thread_id: String,
     pub input_text: String,
+    /// Absolute local image paths sent as Codex `localImage` input items (`V3-14`).
+    pub local_images: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub cwd: Option<String>,
+}
+
+/// Builds the Codex `turn/start` `input` array combining optional text and `localImage` items.
+pub fn build_codex_turn_input_items(
+    input_text: &str,
+    local_images: &[String],
+) -> Result<Vec<Value>, HarnessError> {
+    let mut items = Vec::new();
+    if !input_text.trim().is_empty() {
+        items.push(json!({
+            "type": "text",
+            "text": input_text,
+            "text_elements": []
+        }));
+    }
+    for path in local_images {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(HarnessError::new("Codex localImage 路径不能为空"));
+        }
+        items.push(json!({
+            "type": "localImage",
+            "path": trimmed
+        }));
+    }
+    if items.is_empty() {
+        return Err(HarnessError::new("Codex prompt 不能为空（既无正文也无图片附件）"));
+    }
+    Ok(items)
 }
 
 /// Response returned by `turn/start`.
@@ -509,6 +543,7 @@ pub enum CodexThreadItem {
     UserMessage {
         id: String,
         text: String,
+        local_image_paths: Vec<String>,
     },
     AgentMessage {
         id: String,
@@ -2188,16 +2223,10 @@ impl CodexRpcHandle {
     }
 
     pub fn turn_start(&self, req: &TurnStartRequest) -> Result<TurnStartResult, HarnessError> {
+        let input_items = build_codex_turn_input_items(&req.input_text, &req.local_images)?;
         let mut params = serde_json::Map::new();
         params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
-        params.insert(
-            "input".to_string(),
-            json!([{
-                "type": "text",
-                "text": req.input_text,
-                "text_elements": []
-            }]),
-        );
+        params.insert("input".to_string(), Value::Array(input_items));
         if let Some(ref model) = req.model {
             params.insert("model".to_string(), Value::String(model.clone()));
         }
@@ -2899,18 +2928,12 @@ impl CodexClient {
         )
     }
 
-    /// Starts a new turn on `req.thread_id` (`turn/start`) carrying text input, model, and effort.
+    /// Starts a new turn on `req.thread_id` (`turn/start`) carrying text/localImage input, model, and effort.
     pub fn turn_start(&self, req: &TurnStartRequest) -> Result<TurnStartResult, HarnessError> {
+        let input_items = build_codex_turn_input_items(&req.input_text, &req.local_images)?;
         let mut params = serde_json::Map::new();
         params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
-        params.insert(
-            "input".to_string(),
-            json!([{
-                "type": "text",
-                "text": req.input_text,
-                "text_elements": []
-            }]),
-        );
+        params.insert("input".to_string(), Value::Array(input_items));
         if let Some(ref model) = req.model {
             params.insert("model".to_string(), Value::String(model.clone()));
         }
@@ -3487,6 +3510,7 @@ fn parse_codex_model(val: &Value) -> Option<CodexModelInfo> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let hidden = val.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let supports_image = parse_model_supports_image(val);
 
     Some(CodexModelInfo {
         id,
@@ -3495,9 +3519,37 @@ fn parse_codex_model(val: &Value) -> Option<CodexModelInfo> {
         description,
         default_reasoning_effort,
         supported_reasoning_efforts,
+        supports_image,
         is_default,
         hidden,
     })
+}
+
+fn parse_model_supports_image(val: &Value) -> Option<bool> {
+    if let Some(arr) = val
+        .get("inputModalities")
+        .or_else(|| val.get("input_modalities"))
+        .and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        let has_image = arr.iter().any(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("image"))
+        });
+        return Some(has_image);
+    }
+    for key in [
+        "supportsImage",
+        "supports_image",
+        "supportsVision",
+        "supports_vision",
+    ] {
+        if let Some(flag) = val.get(key).and_then(Value::as_bool) {
+            return Some(flag);
+        }
+    }
+    None
 }
 
 pub fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
@@ -3506,6 +3558,7 @@ pub fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
 
     match item_type.as_str() {
         "userMessage" => {
+            let mut local_image_paths = Vec::new();
             let text = val
                 .get("content")
                 .and_then(Value::as_array)
@@ -3516,10 +3569,14 @@ pub fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
                             if let Some(s) = part.as_str() {
                                 return Some(s.to_string());
                             }
-                            let is_text = part
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_none_or(|t| t == "text");
+                            let part_type = part.get("type").and_then(Value::as_str);
+                            if part_type == Some("localImage") {
+                                if let Some(path) = str_field(part, "path") {
+                                    local_image_paths.push(path);
+                                }
+                                return None;
+                            }
+                            let is_text = part_type.is_none_or(|t| t == "text");
                             if is_text {
                                 str_field(part, "text")
                             } else {
@@ -3532,7 +3589,11 @@ pub fn parse_thread_item(val: &Value) -> Option<CodexThreadItem> {
                 .filter(|s| !s.is_empty())
                 .or_else(|| str_field(val, "text"))
                 .unwrap_or_default();
-            Some(CodexThreadItem::UserMessage { id, text })
+            Some(CodexThreadItem::UserMessage {
+                id,
+                text,
+                local_image_paths,
+            })
         }
         "agentMessage" => Some(CodexThreadItem::AgentMessage {
             id,
@@ -4169,6 +4230,7 @@ mod tests {
             .turn_start(&TurnStartRequest {
                 thread_id: "codex-thr-100".to_string(),
                 input_text: "run tests".to_string(),
+                local_images: Vec::new(),
                 model: Some("gpt-5.3-codex".to_string()),
                 effort: Some("high".to_string()),
                 cwd: Some(r"D:\Projects\demo".to_string()),
@@ -4246,6 +4308,7 @@ mod tests {
             .turn_start(&TurnStartRequest {
                 thread_id: "codex-thr-100".to_string(),
                 input_text: "long task to interrupt".to_string(),
+                local_images: Vec::new(),
                 model: Some("gpt-5.3-codex".to_string()),
                 effort: Some("high".to_string()),
                 cwd: None,

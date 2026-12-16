@@ -117,6 +117,7 @@ fn bounded_command_channel_returns_backpressure_and_coalesces_draft_saves() {
                     text: "draft v1".into(),
                     references: Vec::new(),
                     annotations: Vec::new(),
+                    images: Vec::new(),
                     version: 1,
                 },
             })
@@ -131,6 +132,7 @@ fn bounded_command_channel_returns_backpressure_and_coalesces_draft_saves() {
                     text: "draft v2 final".into(),
                     references: Vec::new(),
                     annotations: Vec::new(),
+                    images: Vec::new(),
                     version: 2,
                 },
             })
@@ -146,6 +148,7 @@ fn bounded_command_channel_returns_backpressure_and_coalesces_draft_saves() {
                     text: "stale v1 overwrite".into(),
                     references: Vec::new(),
                     annotations: Vec::new(),
+                    images: Vec::new(),
                     version: 1,
                 },
             })
@@ -245,6 +248,7 @@ fn core_runtime_round_trip_persists_across_restart_and_evicts_cached_threads_on_
                     text: "线程 A 的持久化草稿".into(),
                     references: Vec::new(),
                     annotations: Vec::new(),
+                    images: Vec::new(),
                     version: 1,
                 },
             })
@@ -1227,6 +1231,7 @@ fn v3_11_submit_annotated_prompt_packs_escaped_harness_prompt_and_keeps_stored_m
                 text: "请逐点回复".into(),
                 references: vec![ref_chip.clone()],
                 annotations: vec![ann.clone()],
+                images: Vec::new(),
                 version: 1,
             },
         })
@@ -1296,6 +1301,648 @@ fn v3_11_submit_annotated_prompt_packs_escaped_harness_prompt_and_keeps_stored_m
     assert!(harness_prompt.ends_with("\n\n请逐点回复"));
 
     handle.shutdown_sync();
+}
+
+#[test]
+fn v3_14_codex_agy_pi_wire_image_protocols_and_image_only_submissions() {
+    use base64::Engine as _;
+    use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    let root = std::env::temp_dir().join(format!(
+        "gpui-wb-v3-14-wire-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let db_path = root.join("workbench.sqlite");
+    let attachments_dir = crate::model::attachments_dir_for_db_path(&db_path);
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(48, 32, Rgba([59, 130, 246, 255])))
+        .write_to(&mut Cursor::new(&mut png_bytes), RasterFormat::Png)
+        .unwrap();
+    let att = crate::model::ingest_image_bytes(
+        &attachments_dir,
+        &png_bytes,
+        Some("image/png"),
+        Some("wire-shot.png"),
+        1_766_100_000_000,
+    )
+    .expect("ingest wire test png");
+    let expected_abs_path = attachments_dir.join(&att.rel_path);
+    let expected_b64 = base64::engine::general_purpose::STANDARD.encode(
+        std::fs::read(&expected_abs_path).unwrap(),
+    );
+
+    let codex_log = root.join("codex-turn-start.jsonl");
+    let agy_log = root.join("agy-prompt.jsonl");
+    let pi_log = root.join("pi-prompt.jsonl");
+
+    let codex_script = root.join("fake-codex-img.mjs");
+    std::fs::write(
+        &codex_script,
+        format!(
+            r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = {log};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ id: msg.id, result: {{ userAgent: 'fake-codex', codexHome: '.', platformFamily: 'windows', platformOs: 'windows' }} }});
+  }} else if (msg.method === 'model/list') {{
+    send({{ id: msg.id, result: {{ data: [{{ id: 'gpt-5.3-codex', model: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', inputModalities: ['text', 'image'], isDefault: true, hidden: false }}] }} }});
+  }} else if (msg.method === 'thread/start') {{
+    send({{ id: msg.id, result: {{ thread: {{ id: 'codex-img-thr-1' }} }} }});
+  }} else if (msg.method === 'turn/start') {{
+    fs.appendFileSync(logPath, JSON.stringify(msg.params) + '\n');
+    send({{ id: msg.id, result: {{ turn: {{ id: 'turn-img-1', status: 'inProgress' }} }} }});
+    send({{ method: 'turn/started', params: {{ threadId: 'codex-img-thr-1', turn: {{ id: 'turn-img-1' }} }} }});
+    send({{ method: 'turn/completed', params: {{ threadId: 'codex-img-thr-1', turn: {{ id: 'turn-img-1', status: 'completed' }} }} }});
+  }}
+}});
+"#,
+            log = serde_json::to_string(&codex_log.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let agy_script = root.join("fake-agy-img.mjs");
+    std::fs::write(
+        &agy_script,
+        format!(
+            r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = {log};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{ loadSession: true, promptCapabilities: {{ image: true }} }} }} }});
+  }} else if (msg.method === 'session/new') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'agy-img-sid-1', models: {{ currentModelId: 'gemini-2.5-pro', availableModels: [{{ modelId: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', supportsImage: true }}] }}, configOptions: [{{ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gemini-2.5-pro', options: [{{ value: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', supportsImage: true }}] }}] }} }});
+  }} else if (msg.method === 'session/prompt') {{
+    fs.appendFileSync(logPath, JSON.stringify(msg.params) + '\n');
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ stopReason: 'end_turn' }} }});
+  }}
+}});
+"#,
+            log = serde_json::to_string(&agy_log.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let pi_script = root.join("fake-pi-img.mjs");
+    std::fs::write(
+        &pi_script,
+        format!(
+            r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = {log};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'get_state') {{
+    send({{ id: msg.id, type: 'response', command: 'get_state', success: true, data: {{ sessionId: 'pi-img-sid-1', sessionFile: 'pi-img.jsonl', isStreaming: false, model: {{ provider: 'anthropic', id: 'claude-sonnet-4', name: 'Claude Sonnet 4', reasoning: true, input: ['text', 'image'] }} }} }});
+  }} else if (msg.type === 'get_available_models') {{
+    send({{ id: msg.id, type: 'response', command: 'get_available_models', success: true, data: {{ models: [{{ provider: 'anthropic', id: 'claude-sonnet-4', name: 'Claude Sonnet 4', reasoning: true, input: ['text', 'image'] }}] }} }});
+  }} else if (msg.type === 'set_model' || msg.type === 'set_thinking_level') {{
+    send({{ id: msg.id, type: 'response', command: msg.type, success: true, data: {{}} }});
+  }} else if (msg.type === 'prompt') {{
+    fs.appendFileSync(logPath, JSON.stringify(msg) + '\n');
+    send({{ id: msg.id, type: 'response', command: 'prompt', success: true, data: {{}} }});
+    send({{ type: 'agent_start' }});
+    send({{ type: 'agent_end' }});
+  }} else if (msg.id) {{
+    send({{ id: msg.id, type: 'response', command: msg.type, success: true, data: {{}} }});
+  }}
+}});
+"#,
+            log = serde_json::to_string(&pi_log.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let codex_script_c = codex_script.clone();
+    let agy_script_c = agy_script.clone();
+    let pi_script_c = pi_script.clone();
+
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        CodexClient::spawn(
+            &CodexLaunchConfig {
+                program: PathBuf::from("node"),
+                args: vec![codex_script_c.to_string_lossy().to_string()],
+                cwd: None,
+                env: Vec::new(),
+            },
+            None,
+        )
+    });
+    let agy_factory: AgyClientFactory = Arc::new(move |_req| {
+        AgyClient::spawn(&AgyLaunchConfig {
+            program: PathBuf::from("node"),
+            args: vec![agy_script_c.to_string_lossy().to_string()],
+            cwd: None,
+            env: Vec::new(),
+        })
+    });
+    let pi_factory: PiClientFactory = Arc::new(move |_req| {
+        PiClient::spawn(&PiLaunchConfig {
+            program: PathBuf::from("node"),
+            args: vec![pi_script_c.to_string_lossy().to_string()],
+            cwd: None,
+            env: Vec::new(),
+        })
+    });
+
+    let handle = CoreRuntime::spawn_inner(
+        DbSource::File(db_path.clone()),
+        CoreRuntimeConfig::default(),
+        Some(codex_factory),
+        Some(pi_factory),
+        Some(agy_factory),
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: root.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Codex image-only submission -> wire `localImage` with absolute path.
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "   ".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("gpt-5.3-codex".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 1),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![att.clone()],
+        })
+        .unwrap();
+    // Wait until codex turn completes.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(200)) {
+            let ev = guard.accept(ev).unwrap();
+            if let CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } = ev.event
+            {
+                break;
+            }
+        }
+    }
+    let codex_raw = std::fs::read_to_string(&codex_log).expect("codex turn/start log");
+    let codex_params: serde_json::Value =
+        serde_json::from_str(codex_raw.lines().next().unwrap()).unwrap();
+    let codex_input = codex_params["input"].as_array().unwrap();
+    assert_eq!(codex_input.len(), 1, "image-only Codex turn omits empty text item");
+    assert_eq!(codex_input[0]["type"], "localImage");
+    assert_eq!(
+        codex_input[0]["path"].as_str().unwrap(),
+        expected_abs_path.to_string_lossy().as_ref()
+    );
+
+    // 2. agy image-only submission -> wire ACP `image` content block (base64 + mimeType).
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: String::new(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 2),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![att.clone()],
+        })
+        .unwrap();
+    let mut agy_events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if agy_log.exists() && !std::fs::read_to_string(&agy_log).unwrap_or_default().is_empty() {
+            break;
+        }
+        if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(100)) {
+            let ev = guard.accept(ev).unwrap();
+            agy_events.push(format!("{:?}", ev.event));
+        }
+    }
+    let agy_raw = std::fs::read_to_string(&agy_log)
+        .unwrap_or_else(|e| panic!("agy session/prompt log ({e}); events={agy_events:?}"));
+    let agy_params: serde_json::Value =
+        serde_json::from_str(agy_raw.lines().next().unwrap()).unwrap();
+    let agy_prompt = agy_params["prompt"].as_array().unwrap();
+    assert_eq!(agy_prompt.len(), 1, "image-only agy prompt omits empty text block");
+    assert_eq!(agy_prompt[0]["type"], "image");
+    assert_eq!(agy_prompt[0]["mimeType"], "image/png");
+    assert_eq!(agy_prompt[0]["data"], expected_b64);
+
+    // 3. Pi image-only submission -> wire Pi RPC `images` payload.
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: String::new(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 3),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![att],
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if pi_log.exists() && !std::fs::read_to_string(&pi_log).unwrap_or_default().is_empty() {
+            break;
+        }
+        if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(100)) {
+            let _ = guard.accept(ev).unwrap();
+        }
+    }
+    let pi_raw = std::fs::read_to_string(&pi_log).expect("pi prompt log");
+    let pi_msg: serde_json::Value =
+        serde_json::from_str(pi_raw.lines().next().unwrap()).unwrap();
+    assert_eq!(pi_msg["type"], "prompt");
+    assert_eq!(pi_msg["message"], "");
+    let pi_imgs = pi_msg["images"].as_array().unwrap();
+    assert_eq!(pi_imgs.len(), 1);
+    assert_eq!(pi_imgs[0]["type"], "image");
+    assert_eq!(pi_imgs[0]["mimeType"], "image/png");
+    assert_eq!(pi_imgs[0]["data"], expected_b64);
+
+    handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v3_14_explicit_rejection_for_oversized_missing_non_vision_and_remote_images() {
+    use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    let root = std::env::temp_dir().join(format!(
+        "gpui-wb-v3-14-reject-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let db_path = root.join("workbench.sqlite");
+    let attachments_dir = crate::model::attachments_dir_for_db_path(&db_path);
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba([239, 68, 68, 255])))
+        .write_to(&mut Cursor::new(&mut png_bytes), RasterFormat::Png)
+        .unwrap();
+    let valid_att = crate::model::ingest_image_bytes(
+        &attachments_dir,
+        &png_bytes,
+        Some("image/png"),
+        Some("reject-test.png"),
+        1_766_200_000_000,
+    )
+    .unwrap();
+
+    let codex_log = root.join("codex-must-stay-empty.jsonl");
+    let agy_log = root.join("agy-must-stay-empty.jsonl");
+    let pi_log = root.join("pi-must-stay-empty.jsonl");
+
+    // Non-vision Codex model catalog (`inputModalities: ["text"]`).
+    let codex_script = root.join("fake-codex-novision.mjs");
+    std::fs::write(
+        &codex_script,
+        format!(
+            r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = {log};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ id: msg.id, result: {{ userAgent: 'fake-codex', codexHome: '.', platformFamily: 'windows', platformOs: 'windows' }} }});
+  }} else if (msg.method === 'model/list') {{
+    send({{ id: msg.id, result: {{ data: [{{ id: 'codex-text-only', model: 'codex-text-only', displayName: 'Codex Text Only', inputModalities: ['text'], isDefault: true, hidden: false }}] }} }});
+  }} else if (msg.method === 'thread/start') {{
+    send({{ id: msg.id, result: {{ thread: {{ id: 'codex-nv-1' }} }} }});
+  }} else if (msg.method === 'turn/start') {{
+    fs.appendFileSync(logPath, JSON.stringify(msg.params) + '\n');
+    send({{ id: msg.id, result: {{ turn: {{ id: 'turn-bad', status: 'inProgress' }} }} }});
+  }}
+}});
+"#,
+            log = serde_json::to_string(&codex_log.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Non-vision agy ACP (`promptCapabilities: { image: false }`).
+    let agy_script = root.join("fake-agy-novision.mjs");
+    std::fs::write(
+        &agy_script,
+        format!(
+            r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = {log};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{ loadSession: true, promptCapabilities: {{ image: false }} }} }} }});
+  }} else if (msg.method === 'session/new') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'agy-nv-1' }} }});
+  }} else if (msg.method === 'session/prompt') {{
+    fs.appendFileSync(logPath, JSON.stringify(msg.params) + '\n');
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ stopReason: 'end_turn' }} }});
+  }}
+}});
+"#,
+            log = serde_json::to_string(&agy_log.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Non-vision Pi model (`input: ["text"]`).
+    let pi_script = root.join("fake-pi-novision.mjs");
+    std::fs::write(
+        &pi_script,
+        format!(
+            r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = {log};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'get_state') {{
+    send({{ id: msg.id, type: 'response', command: 'get_state', success: true, data: {{ sessionId: 'pi-nv-1', sessionFile: 'pi-nv.jsonl', isStreaming: false, model: {{ provider: 'openai', id: 'text-only-pi', name: 'Text Only Pi', reasoning: false, input: ['text'] }} }} }});
+  }} else if (msg.type === 'get_available_models') {{
+    send({{ id: msg.id, type: 'response', command: 'get_available_models', success: true, data: {{ models: [{{ provider: 'openai', id: 'text-only-pi', name: 'Text Only Pi', reasoning: false, input: ['text'] }}] }} }});
+  }} else if (msg.type === 'set_model') {{
+    send({{ id: msg.id, type: 'response', command: 'set_model', success: true, data: {{}} }});
+  }} else if (msg.type === 'prompt') {{
+    fs.appendFileSync(logPath, JSON.stringify(msg) + '\n');
+    send({{ id: msg.id, type: 'response', command: 'prompt', success: true, data: {{}} }});
+  }} else if (msg.id) {{
+    send({{ id: msg.id, type: 'response', command: msg.type, success: true, data: {{}} }});
+  }}
+}});
+"#,
+            log = serde_json::to_string(&pi_log.to_string_lossy().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let codex_s = codex_script.clone();
+    let agy_s = agy_script.clone();
+    let pi_s = pi_script.clone();
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        CodexClient::spawn(
+            &CodexLaunchConfig {
+                program: PathBuf::from("node"),
+                args: vec![codex_s.to_string_lossy().to_string()],
+                cwd: None,
+                env: Vec::new(),
+            },
+            None,
+        )
+    });
+    let agy_factory: AgyClientFactory = Arc::new(move |_req| {
+        AgyClient::spawn(&AgyLaunchConfig {
+            program: PathBuf::from("node"),
+            args: vec![agy_s.to_string_lossy().to_string()],
+            cwd: None,
+            env: Vec::new(),
+        })
+    });
+    let pi_factory: PiClientFactory = Arc::new(move |_req| {
+        PiClient::spawn(&PiLaunchConfig {
+            program: PathBuf::from("node"),
+            args: vec![pi_s.to_string_lossy().to_string()],
+            cwd: None,
+            env: Vec::new(),
+        })
+    });
+
+    let handle = CoreRuntime::spawn_inner(
+        DbSource::File(db_path.clone()),
+        CoreRuntimeConfig::default(),
+        Some(codex_factory),
+        Some(pi_factory),
+        Some(agy_factory),
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: root.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    let wait_for_error = |label: &str, handle: &CoreHandle, guard: &mut EventSeqGuard| -> String {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(150)) {
+                let ev = guard.accept(ev).unwrap();
+                if let CoreEvent::Error { message, .. } = ev.event {
+                    return message;
+                }
+                seen.push(format!("{:?}", ev.event));
+            }
+        }
+        panic!("expected CoreEvent::Error for [{label}] before timeout; seen={seen:?}");
+    };
+
+    // 1. Missing local attachment file -> explicit error, zero dispatch.
+    let mut missing_att = valid_att.clone();
+    missing_att.rel_path = "img-missing-from-disk.png".into();
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "带缺失图片".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 1),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![missing_att],
+        })
+        .unwrap();
+    let err_missing = wait_for_error("missing", &handle, &mut guard);
+    assert!(err_missing.contains("缺失"), "unexpected error: {err_missing}");
+
+    // 2. Oversized image metadata -> explicit error, zero dispatch.
+    let mut huge_att = valid_att.clone();
+    huge_att.byte_len = (crate::model::MAX_IMAGE_ATTACHMENT_BYTES as u64) + 1;
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "带超限图片".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 2),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![huge_att],
+        })
+        .unwrap();
+    let err_oversized = wait_for_error("oversized", &handle, &mut guard);
+    assert!(err_oversized.contains("超限"), "unexpected error: {err_oversized}");
+
+    // 3. Codex non-vision model (`inputModalities: ["text"]`) -> explicit error, ZERO `turn/start`.
+    handle
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Codex,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(ev) = handle.recv_event_timeout(Duration::from_millis(150)) {
+            let ev = guard.accept(ev).unwrap();
+            if matches!(ev.event, CoreEvent::ModelsLoaded { .. }) {
+                break;
+            }
+        }
+    }
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "请看这张图".into(),
+            harness: HarnessKind::Codex,
+            model_id: Some("codex-text-only".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 3),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![valid_att.clone()],
+        })
+        .unwrap();
+    let err_codex_nv = wait_for_error("codex-novision", &handle, &mut guard);
+    assert!(
+        err_codex_nv.contains("不支持视觉"),
+        "unexpected codex non-vision error: {err_codex_nv}"
+    );
+    assert!(
+        !codex_log.exists(),
+        "Codex MUST NOT silently drop images and send plain text"
+    );
+
+    // 4. Pi non-vision model (`input: ["text"]`) -> explicit error, ZERO `prompt`.
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "请看这张图".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("openai/text-only-pi".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 4),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![valid_att.clone()],
+        })
+        .unwrap();
+    let err_pi_nv = wait_for_error("pi-novision", &handle, &mut guard);
+    assert!(
+        err_pi_nv.contains("不支持视觉"),
+        "unexpected pi non-vision error: {err_pi_nv}"
+    );
+    assert!(
+        !pi_log.exists(),
+        "Pi MUST NOT silently drop images and send plain text"
+    );
+
+    // 5. agy non-vision ACP (`promptCapabilities.image = false`) -> explicit error, ZERO `session/prompt`.
+    handle
+        .try_send(UiCommand::SubmitMediaPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "请看这张图".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::user(None, 5),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![valid_att.clone()],
+        })
+        .unwrap();
+    let err_agy_nv = wait_for_error("agy-novision", &handle, &mut guard);
+    assert!(
+        err_agy_nv.contains("不支持图像输入"),
+        "unexpected agy non-vision error: {err_agy_nv}"
+    );
+    assert!(
+        !agy_log.exists(),
+        "agy MUST NOT silently drop images and send plain text"
+    );
+
+    // 6. Cross-host remote thread image submission -> explicit error, ZERO silent drop.
+    handle
+        .try_send(UiCommand::SendRemoteMediaPrompt {
+            host_id: "peer-host-b".into(),
+            thread_id: "remote-thr-1".into(),
+            shared_workspace_id: Some("shared-ws-1".into()),
+            content: "远端发图测试".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: vec![valid_att],
+            draft_key: "remote::peer-host-b::remote-thr-1".into(),
+            draft_version: 1,
+        })
+        .unwrap();
+    let err_remote = wait_for_error("remote-image", &handle, &mut guard);
+    assert!(
+        err_remote.contains("跨电脑远端会话不支持发送图片附件"),
+        "unexpected remote image error: {err_remote}"
+    );
+
+    handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

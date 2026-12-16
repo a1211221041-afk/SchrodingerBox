@@ -12,11 +12,31 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) {
+        self.enqueue_and_dispatch_prompt_with_images(
+            submitted_thread,
+            harness_prompt,
+            Vec::new(),
+            model_id,
+            thinking_level,
+            now,
+        );
+    }
+
+    pub(super) fn enqueue_and_dispatch_prompt_with_images(
+        &mut self,
+        submitted_thread: ThreadSummary,
+        harness_prompt: String,
+        images: Vec<ImageAttachment>,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        now: i64,
+    ) {
         let effective_harness = submitted_thread.harness;
         if effective_harness == HarnessKind::Codex && self.codex_factory.is_some() {
             let queued_prompt = QueuedCodexPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
+                images,
                 model_id,
                 thinking_level,
                 submitted_at: Instant::now(),
@@ -26,6 +46,7 @@ impl CoreWorker {
                     self.dispatch_codex_prompt(
                         &prompt.thread,
                         &prompt.content,
+                        prompt.images,
                         prompt.model_id,
                         prompt.thinking_level,
                         prompt.submitted_at,
@@ -60,6 +81,7 @@ impl CoreWorker {
             let queued_prompt = QueuedPiPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
+                images,
                 model_id,
                 thinking_level,
                 submitted_at: Instant::now(),
@@ -74,6 +96,7 @@ impl CoreWorker {
                     self.dispatch_pi_prompt(
                         &prompt.thread,
                         &prompt.content,
+                        prompt.images,
                         prompt.model_id,
                         prompt.thinking_level,
                         prompt.submitted_at,
@@ -110,6 +133,7 @@ impl CoreWorker {
             let queued_prompt = QueuedAgyPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
+                images,
                 model_id,
                 thinking_level,
                 submitted_at: Instant::now(),
@@ -124,6 +148,7 @@ impl CoreWorker {
                     self.dispatch_agy_prompt(
                         &prompt.thread,
                         &prompt.content,
+                        prompt.images,
                         prompt.model_id,
                         prompt.thinking_level,
                         prompt.submitted_at,
@@ -300,12 +325,76 @@ impl CoreWorker {
         origin: SubmitOrigin,
         references: Vec<ThreadReference>,
         annotations: Vec<crate::model::DraftAnnotation>,
+        images: Vec<ImageAttachment>,
         now: i64,
     ) {
+        // V3-14: Pre-flight validation when image attachments are present — NEVER silently drop
+        // images (reject missing files, over-limit payloads, or known non-vision models upfront).
+        if !images.is_empty() {
+            if let Err(reason) = crate::model::validate_image_attachments_batch(
+                &images,
+                Some(self.db.attachments_dir()),
+            ) {
+                self.emit(CoreEvent::Error {
+                    operation: op.to_string(),
+                    message: reason,
+                });
+                return;
+            }
+            let existing_meta = thread_id
+                .as_deref()
+                .and_then(|tid| self.db.get_thread_metadata(tid, now).ok().flatten());
+            let effective_harness = existing_meta
+                .as_ref()
+                .map(|m| m.harness)
+                .unwrap_or(harness);
+            let effective_model = model_id
+                .clone()
+                .or_else(|| existing_meta.as_ref().and_then(|m| m.model_id.clone()));
+            let vision_check = match effective_harness {
+                HarnessKind::Codex => crate::harness::validate_codex_model_supports_images(
+                    &self.codex_catalog,
+                    effective_model.as_deref(),
+                ),
+                HarnessKind::Pi => crate::harness::validate_pi_model_supports_images(
+                    &self.pi_catalog,
+                    effective_model.as_deref(),
+                ),
+                HarnessKind::Agy => {
+                    let prompt_cap = thread_id
+                        .as_deref()
+                        .and_then(|tid| self.agy_prompt_image_support.get(tid).copied().flatten());
+                    let cfg_opts = thread_id
+                        .as_deref()
+                        .and_then(|tid| self.agy_config_options.get(tid))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let avail = thread_id
+                        .as_deref()
+                        .and_then(|tid| self.agy_available_models.get(tid))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    crate::harness::validate_agy_supports_images(
+                        prompt_cap,
+                        cfg_opts,
+                        avail,
+                        effective_model.as_deref(),
+                    )
+                }
+            };
+            if let Err(err) = vision_check {
+                self.emit(CoreEvent::Error {
+                    operation: op.to_string(),
+                    message: err.message,
+                });
+                return;
+            }
+        }
+
         // M4-09 / WO-032 / V3-11: User-visible transcript retains raw user text alongside
-        // structured `references` chips & `annotations` metadata; Harness receives lightweight
-        // short-label + canonical URI hints and escaped numbered `[#1]`/`[#2]` annotation blocks
-        // only (zero pollution of persisted `UserMessage.content`, FTS5, or `thread read`).
+        // structured `references` chips, `annotations` metadata, and local `images` metadata;
+        // Harness receives lightweight short-label + canonical URI hints and escaped numbered
+        // `[#1]`/`[#2]` annotation blocks only (zero pollution of persisted `UserMessage.content`).
         let harness_prompt =
             crate::delegation::tools::format_prompt_with_references_and_annotations(
                 &content,
@@ -322,6 +411,7 @@ impl CoreWorker {
             &origin,
             &references,
             &annotations,
+            &images,
             now,
         ) {
             Ok((thread, user_item, created_new_thread)) => {
@@ -347,9 +437,10 @@ impl CoreWorker {
                     created_new_thread,
                     origin,
                 });
-                self.enqueue_and_dispatch_prompt(
+                self.enqueue_and_dispatch_prompt_with_images(
                     submitted_thread,
                     harness_prompt,
+                    images,
                     model_id,
                     thinking_level,
                     now,
@@ -388,6 +479,7 @@ impl CoreWorker {
                     origin,
                     references,
                     Vec::new(),
+                    Vec::new(),
                     now,
                 );
                 return;
@@ -414,6 +506,35 @@ impl CoreWorker {
                     origin,
                     references,
                     annotations,
+                    Vec::new(),
+                    now,
+                );
+                return;
+            }
+            UiCommand::SubmitMediaPrompt {
+                workspace_id,
+                thread_id,
+                content,
+                harness,
+                model_id,
+                thinking_level,
+                origin,
+                references,
+                annotations,
+                images,
+            } => {
+                self.handle_submit_prompt_inner(
+                    op,
+                    workspace_id,
+                    thread_id,
+                    content,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references,
+                    annotations,
+                    images,
                     now,
                 );
                 return;
@@ -1484,6 +1605,19 @@ impl CoreWorker {
                 draft_key,
                 draft_version,
             } => {
+                let has_persisted_images = self
+                    .db
+                    .list_draft_attachments(&draft_key)
+                    .map(|imgs| !imgs.is_empty())
+                    .unwrap_or(false);
+                if has_persisted_images {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
+                            .to_string(),
+                    });
+                    return;
+                }
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
@@ -1505,6 +1639,50 @@ impl CoreWorker {
                 draft_key,
                 draft_version,
             } => {
+                let has_persisted_images = self
+                    .db
+                    .list_draft_attachments(&draft_key)
+                    .map(|imgs| !imgs.is_empty())
+                    .unwrap_or(false);
+                if has_persisted_images {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
+                            .to_string(),
+                    });
+                    return;
+                }
+                let packed = crate::model::format_prompt_with_annotations(&content, &annotations);
+                self.dispatch_send_remote_thread_prompt(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    packed,
+                    references,
+                    draft_key,
+                    draft_version,
+                );
+                Ok(None)
+            }
+            UiCommand::SendRemoteMediaPrompt {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                content,
+                references,
+                annotations,
+                images,
+                draft_key,
+                draft_version,
+            } => {
+                if !images.is_empty() {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                        message: "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
+                            .to_string(),
+                    });
+                    return;
+                }
                 let packed = crate::model::format_prompt_with_annotations(&content, &annotations);
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
@@ -1539,6 +1717,7 @@ impl CoreWorker {
             }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
+            | UiCommand::SubmitMediaPrompt { .. }
             | UiCommand::StopTurn { .. }
             | UiCommand::ResolveApproval { .. }
             | UiCommand::ResolveQuestion { .. }

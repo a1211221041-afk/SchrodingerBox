@@ -220,7 +220,8 @@ impl WorkbenchShell {
     }
 
     /// Resets the transcript controller on thread switch, synchronously releasing all inactive
-    /// thread `Entity<TextViewState>` instances, highlight caches, selection, and popover state.
+    /// thread `Entity<TextViewState>` instances, bounded thumbnail caches, highlight caches,
+    /// selection, and popover state (`V3-11`/`V3-14`).
     pub(super) fn reset_transcript_for_thread_switch(
         &mut self,
         focused_interaction_id: Option<&str>,
@@ -229,8 +230,93 @@ impl WorkbenchShell {
     ) {
         self.annotation_popover = None;
         TextSelection::clear(window, cx);
+        self.evict_inactive_thumbnail_caches(cx);
         self.transcript
             .reset_for_thread(self.store.active_display_thread(), focused_interaction_id);
+    }
+
+    /// Releases cached GPUI thumbnail assets for inactive threads and unused draft images (`V3-14`).
+    pub(super) fn evict_inactive_thumbnail_caches(&mut self, cx: &mut Context<Self>) {
+        let old_thread_thumbs = std::mem::take(&mut self.thread_thumb_cache);
+        for (sha, img) in old_thread_thumbs {
+            if !self.draft_thumb_cache.contains_key(&sha) {
+                img.remove_asset(cx);
+            }
+        }
+        self.prune_unused_draft_thumbnails(cx);
+    }
+
+    /// Releases draft thumbnail assets that are no longer referenced by the active composer draft.
+    pub(super) fn prune_unused_draft_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        let active_shas: std::collections::BTreeSet<String> = self
+            .store
+            .draft_images_for(active_key.as_deref())
+            .iter()
+            .map(|img| img.sha256.clone())
+            .collect();
+        let stale_keys: Vec<String> = self
+            .draft_thumb_cache
+            .keys()
+            .filter(|sha| !active_shas.contains(*sha))
+            .cloned()
+            .collect();
+        for sha in stale_keys {
+            if let Some(img) = self.draft_thumb_cache.remove(&sha)
+                && !self.thread_thumb_cache.contains_key(&sha)
+            {
+                img.remove_asset(cx);
+            }
+        }
+    }
+
+    /// Lazily loads a bounded (`<= 240px`) PNG thumbnail for one active-thread user message image.
+    pub fn ensure_thread_thumbnail(
+        &mut self,
+        attachment: &workbench_core::model::ImageAttachment,
+    ) -> Option<std::sync::Arc<gpui::Image>> {
+        if let Some(cached) = self.thread_thumb_cache.get(&attachment.sha256) {
+            return Some(cached.clone());
+        }
+        if let Some(cached) = self.draft_thumb_cache.get(&attachment.sha256) {
+            self.thread_thumb_cache
+                .insert(attachment.sha256.clone(), cached.clone());
+            return Some(cached.clone());
+        }
+        let png_bytes =
+            workbench_core::model::load_thumbnail_png_bytes(&self.attachments_dir, attachment)
+                .ok()?;
+        let img = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            png_bytes,
+        ));
+        self.thread_thumb_cache
+            .insert(attachment.sha256.clone(), img.clone());
+        Some(img)
+    }
+
+    /// Ensures bounded (`<= 240px`) PNG thumbnails are cached for the active composer draft's images.
+    pub(super) fn sync_active_draft_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.prune_unused_draft_thumbnails(cx);
+        let active_key = self.store.active_composer_draft_key();
+        let images = self
+            .store
+            .draft_images_for(active_key.as_deref())
+            .to_vec();
+        for att in images {
+            if self.draft_thumb_cache.contains_key(&att.sha256) {
+                continue;
+            }
+            if let Ok(png_bytes) =
+                workbench_core::model::load_thumbnail_png_bytes(&self.attachments_dir, &att)
+            {
+                let img = std::sync::Arc::new(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Png,
+                    png_bytes,
+                ));
+                self.draft_thumb_cache.insert(att.sha256, img);
+            }
+        }
     }
 
     /// Lazily obtains or syncs the `Entity<TextViewState>` for one visible transcript message.

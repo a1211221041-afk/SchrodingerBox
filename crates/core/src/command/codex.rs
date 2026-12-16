@@ -97,6 +97,7 @@ impl CoreWorker {
         &mut self,
         thread: &ThreadSummary,
         content: &str,
+        images: Vec<ImageAttachment>,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         submitted_at: Instant,
@@ -106,6 +107,20 @@ impl CoreWorker {
         }
         self.prune_finished_dispatch_workers();
         let now = unix_epoch_ms();
+        if content.trim().is_empty() && images.is_empty() {
+            self.handle_codex_dispatch_error(
+                thread,
+                content,
+                &images,
+                model_id.or_else(|| thread.model_id.clone()),
+                thinking_level.or(thread.thinking_level),
+                thread.native_session_id.clone(),
+                false,
+                HarnessError::new("Codex prompt 不能为空（既无正文也无图片附件）"),
+                now,
+            );
+            return;
+        }
         let cwd = self
             .db
             .get_thread_working_dir(&thread.id)
@@ -124,6 +139,7 @@ impl CoreWorker {
                 self.handle_codex_dispatch_error(
                     thread,
                     content,
+                    &images,
                     requested_model,
                     effective_thinking,
                     thread.native_session_id.clone(),
@@ -134,6 +150,40 @@ impl CoreWorker {
                 return;
             }
         };
+        if !images.is_empty() {
+            if let Err(err) = validate_codex_model_supports_images(
+                &self.codex_catalog,
+                effective_model.as_deref(),
+            ) {
+                self.handle_codex_dispatch_error(
+                    thread,
+                    content,
+                    &images,
+                    effective_model,
+                    effective_thinking,
+                    thread.native_session_id.clone(),
+                    false,
+                    err,
+                    now,
+                );
+                return;
+            }
+            if let Err(err) = resolve_validated_local_image_paths(self.db.attachments_dir(), &images)
+            {
+                self.handle_codex_dispatch_error(
+                    thread,
+                    content,
+                    &images,
+                    effective_model,
+                    effective_thinking,
+                    thread.native_session_id.clone(),
+                    false,
+                    err,
+                    now,
+                );
+                return;
+            }
+        }
 
         // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
         // cross-turn interleaving under concurrent dispatch or rapid retries.
@@ -158,6 +208,7 @@ impl CoreWorker {
                 self.handle_codex_dispatch_error(
                     thread,
                     content,
+                    &images,
                     effective_model,
                     effective_thinking,
                     None,
@@ -204,6 +255,7 @@ impl CoreWorker {
                 thread.clone(),
                 native_tid,
                 content.to_string(),
+                images,
                 effective_model,
                 effective_thinking,
                 effort,
@@ -255,6 +307,7 @@ impl CoreWorker {
                 let _ = result_tx.send(WorkerAsyncResult::CodexThreadPrepared {
                     thread: thread_owned,
                     content: content_owned,
+                    images,
                     effective_model,
                     effective_thinking,
                     effort,
@@ -274,12 +327,39 @@ impl CoreWorker {
         thread: ThreadSummary,
         native_tid: String,
         content: String,
+        images: Vec<ImageAttachment>,
         effective_model: Option<String>,
         effective_thinking: Option<ThinkingLevel>,
         effort: Option<String>,
         cwd: Option<String>,
         launch: PendingTurnLaunch,
     ) {
+        let local_images =
+            match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    let live_gen = self
+                        .codex_client
+                        .as_ref()
+                        .map_or(0, CodexClient::connection_generation);
+                    self.pending_turn_launches
+                        .complete(&thread.id, launch, live_gen);
+                    self.handle_codex_dispatch_error(
+                        &thread,
+                        &content,
+                        &images,
+                        effective_model,
+                        effective_thinking,
+                        Some(native_tid),
+                        false,
+                        err,
+                        unix_epoch_ms(),
+                    );
+                    return;
+                }
+            };
+        let image_sha256s: Vec<String> = images.iter().map(|img| img.sha256.clone()).collect();
+
         self.codex_hosted_threads.insert(thread.id.clone());
         self.interrupting_turns.remove(&thread.id);
         self.native_to_local_thread
@@ -303,6 +383,8 @@ impl CoreWorker {
                 native_thread_id: native_tid.clone(),
                 turn_id: String::new(),
                 prompt_text: content.clone(),
+                images: images.clone(),
+                image_sha256s,
                 model_id: effective_model.clone(),
                 thinking_level: effective_thinking,
                 started_at: Instant::now(),
@@ -326,6 +408,7 @@ impl CoreWorker {
         let req = TurnStartRequest {
             thread_id: native_tid.clone(),
             input_text: content.clone(),
+            local_images,
             model: effective_model.clone(),
             effort,
             cwd,
@@ -338,6 +421,7 @@ impl CoreWorker {
                     thread,
                     native_tid,
                     content,
+                    images,
                     effective_model,
                     effective_thinking,
                     launch,
@@ -353,6 +437,7 @@ impl CoreWorker {
         &mut self,
         thread: &ThreadSummary,
         content: &str,
+        images: &[ImageAttachment],
         effective_model: Option<String>,
         effective_thinking: Option<ThinkingLevel>,
         established_native_tid: Option<String>,
@@ -391,6 +476,8 @@ impl CoreWorker {
                 thread_id: thread.id.clone(),
                 native_session_id: native_tid.clone(),
                 prompt_text: content.to_string(),
+                image_sha256s: images.iter().map(|img| img.sha256.clone()).collect(),
+                images: images.to_vec(),
                 expected_turn_id: None,
                 prior_turn_id: self.last_completed_turn_ids.get(&thread.id).cloned(),
                 model_id: effective_model,
@@ -557,16 +644,18 @@ impl CoreWorker {
                 format!("，已自动结清 {} 项挂起交互", settled_ids.len())
             };
 
-            // M1-09: record an in-flight turn for `thread/read` native reconciliation instead
-            // of blindly auto-resending after abnormal process exit / stdio EOF.
+            // M1-09 / V3-14: record an in-flight turn (text and/or image-only) for `thread/read`
+            // native reconciliation instead of blindly auto-resending after abnormal disconnect.
             if let Some(turn) = turn_opt
                 && !turn.native_thread_id.trim().is_empty()
-                && !turn.prompt_text.trim().is_empty()
+                && (!turn.prompt_text.trim().is_empty() || !turn.image_sha256s.is_empty())
             {
                 let check = PendingDisconnectCheck {
                     thread_id: local_tid.clone(),
                     native_session_id: turn.native_thread_id.clone(),
                     prompt_text: turn.prompt_text.clone(),
+                    image_sha256s: turn.image_sha256s.clone(),
+                    images: turn.images.clone(),
                     expected_turn_id: (!turn.turn_id.trim().is_empty())
                         .then(|| turn.turn_id.clone()),
                     prior_turn_id: self.last_completed_turn_ids.get(&local_tid).cloned(),
@@ -802,6 +891,7 @@ impl CoreWorker {
         let queued_prompt = QueuedCodexPrompt {
             thread: thread.clone(),
             content: check.prompt_text,
+            images: check.images,
             model_id: check.model_id,
             thinking_level: check.thinking_level,
             submitted_at: Instant::now(),
@@ -811,6 +901,7 @@ impl CoreWorker {
                 self.dispatch_codex_prompt(
                     &prompt.thread,
                     &prompt.content,
+                    prompt.images,
                     prompt.model_id,
                     prompt.thinking_level,
                     prompt.submitted_at,

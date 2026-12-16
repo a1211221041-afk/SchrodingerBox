@@ -1,18 +1,19 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Focusable as _, KeyDownEvent, Window};
+use gpui::{ClipboardEntry, Context, Focusable as _, ImageFormat, KeyDownEvent, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftPayload, HarnessKind,
-    MentionKeyAction, MentionMenuItem, SlashKeyAction, SlashMenuItem, SlashPromptTemplate,
-    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, TranscriptItem,
-    WorkbenchStore, append_excerpt_to_draft_text, decide_mention_key_action,
+    ImageAttachment, MentionKeyAction, MentionMenuItem, SlashKeyAction, SlashMenuItem,
+    SlashPromptTemplate, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
+    TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text, decide_mention_key_action,
     decide_slash_key_action, detect_mention_trigger, detect_slash_trigger,
-    format_file_mention_token, format_manual_thread_excerpt_block, parse_slash_template_markdown,
-    remove_mention_trigger, replace_mention_trigger, replace_slash_trigger, scan_workspace_files,
+    format_file_mention_token, format_manual_thread_excerpt_block, ingest_image_bytes,
+    is_supported_image_file_extension, parse_slash_template_markdown, remove_mention_trigger,
+    replace_mention_trigger, replace_slash_trigger, scan_workspace_files,
 };
-use workbench_core::store::truncate_utf8_bytes;
+use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
 use crate::composer::ComposerPopupMenu;
 use crate::composer::mention::MentionMenuOverlayState;
@@ -30,6 +31,7 @@ pub(super) enum PendingSubmitKind {
         temp_thread_id: String,
         saved_draft_text: String,
         saved_draft_references: Vec<ThreadReference>,
+        saved_draft_images: Vec<ImageAttachment>,
     },
     ExistingLocal {
         thread_id: String,
@@ -149,12 +151,12 @@ impl SubmitGuardState {
 
     /// Handles a `CoreEvent::Error` receipt.
     ///
-    /// Returns `Some((temp_thread_id, saved_text, saved_references))` when an optimistic new-thread
-    /// submission failed and must be rolled back.
+    /// Returns `Some((temp_thread_id, saved_text, saved_references, saved_images))` when an
+    /// optimistic new-thread submission failed and must be rolled back.
     pub(super) fn on_core_error(
         &mut self,
         operation: &str,
-    ) -> Option<(String, String, Vec<ThreadReference>)> {
+    ) -> Option<(String, String, Vec<ThreadReference>, Vec<ImageAttachment>)> {
         let guard = self.active.as_ref()?;
         match (&guard.kind, operation) {
             (PendingSubmitKind::OptimisticNewLocal { .. }, "SubmitPrompt") => {
@@ -164,13 +166,19 @@ impl SubmitGuardState {
                             temp_thread_id,
                             saved_draft_text,
                             saved_draft_references,
+                            saved_draft_images,
                         },
                     ..
                 }) = self.active.take()
                 else {
                     return None;
                 };
-                Some((temp_thread_id, saved_draft_text, saved_draft_references))
+                Some((
+                    temp_thread_id,
+                    saved_draft_text,
+                    saved_draft_references,
+                    saved_draft_images,
+                ))
             }
             (PendingSubmitKind::ExistingLocal { .. }, "SubmitPrompt") => {
                 self.active = None;
@@ -221,12 +229,14 @@ impl WorkbenchShell {
                     temp_thread_id,
                     saved_draft_text,
                     saved_draft_references,
+                    saved_draft_images,
                 } = expired.kind
                 {
                     this.rollback_optimistic_new_thread_ui(
                         &temp_thread_id,
                         saved_draft_text,
                         saved_draft_references,
+                        saved_draft_images,
                         window,
                         cx,
                     );
@@ -248,13 +258,15 @@ impl WorkbenchShell {
         temp_thread_id: &str,
         saved_draft_text: String,
         saved_draft_references: Vec<ThreadReference>,
+        saved_draft_images: Vec<ImageAttachment>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let switched_back = self.store.rollback_optimistic_new_thread(
+        let switched_back = self.store.rollback_optimistic_new_thread_with_images(
             temp_thread_id,
             saved_draft_text,
             saved_draft_references,
+            saved_draft_images,
         );
         if switched_back {
             self.reset_transcript_for_thread_switch(None, window, cx);
@@ -352,6 +364,143 @@ impl WorkbenchShell {
             self.schedule_draft_save(payload, cx);
         }
         cx.notify();
+    }
+
+    /// Removes one local image attachment chip from the active composer draft (`V3-14`) without
+    /// touching `composer_textarea` or interrupting IME composition.
+    pub fn remove_draft_image(&mut self, attachment_id: String, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        if let Some(payload) = self
+            .store
+            .remove_draft_image(active_key.as_deref(), &attachment_id)
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.prune_unused_draft_thumbnails(cx);
+        cx.notify();
+    }
+
+    /// Handles `Ctrl+V` inside the composer when the Windows clipboard carries an image bitmap/PNG
+    /// or copied image file(s) (`V3-14`).
+    ///
+    /// Returns `true` if the paste event was handled (either attached or explicitly rejected),
+    /// or `false` to let `Textarea` perform ordinary text paste untouched.
+    pub(super) fn paste_clipboard_images_into_composer(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(clip) = cx.read_from_clipboard() else {
+            return false;
+        };
+
+        let mut clipboard_images: Vec<(Vec<u8>, Option<&'static str>, Option<String>)> = Vec::new();
+        let mut has_plain_text = false;
+        let mut file_image_paths = Vec::new();
+
+        for entry in clip.entries {
+            match entry {
+                ClipboardEntry::String(s) if !s.text.is_empty() => {
+                    has_plain_text = true;
+                }
+                ClipboardEntry::Image(img) => {
+                    let mime = match img.format {
+                        ImageFormat::Png => Some("image/png"),
+                        ImageFormat::Jpeg => Some("image/jpeg"),
+                        ImageFormat::Webp => Some("image/webp"),
+                        ImageFormat::Gif => Some("image/gif"),
+                        ImageFormat::Bmp => Some("image/bmp"),
+                        _ => None,
+                    };
+                    clipboard_images.push((img.bytes, mime, None));
+                }
+                ClipboardEntry::ExternalPaths(ext_paths) => {
+                    for p in ext_paths.paths() {
+                        if p.is_file() && is_supported_image_file_extension(p) {
+                            file_image_paths.push(p.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // If clipboard contains plain text and no direct image bitmap, let Textarea paste text.
+        if clipboard_images.is_empty() && (has_plain_text || file_image_paths.is_empty()) {
+            return false;
+        }
+
+        // Cross-host remote threads strictly forbid image attachments (v3 hard redline).
+        if self.store.active_remote_thread.is_some() {
+            self.last_core_error = Some(
+                "跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string(),
+            );
+            cx.notify();
+            return true;
+        }
+
+        if clipboard_images.is_empty() {
+            for path in file_image_paths {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                match std::fs::read(&path) {
+                    Ok(bytes) => clipboard_images.push((bytes, None, name)),
+                    Err(err) => {
+                        self.last_core_error =
+                            Some(format!("读取剪贴板图片文件失败（{}）：{err}", path.display()));
+                        cx.notify();
+                        return true;
+                    }
+                }
+            }
+        }
+
+        let active_key = self.store.active_composer_draft_key();
+        let now_ms = unix_epoch_ms();
+        let mut last_payload: Option<DraftPayload> = None;
+        let mut first_error: Option<String> = None;
+
+        for (raw_bytes, mime_hint, file_name) in clipboard_images {
+            match ingest_image_bytes(
+                &self.attachments_dir,
+                &raw_bytes,
+                mime_hint,
+                file_name.as_deref(),
+                now_ms,
+            ) {
+                Ok(att) => {
+                    match self.store.attach_draft_image(active_key.as_deref(), att) {
+                        Ok(payload) => {
+                            last_payload = Some(payload);
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(payload) = last_payload {
+            if self.core_handle.is_some() {
+                self.schedule_draft_save(payload, cx);
+            }
+            if first_error.is_none() {
+                self.last_core_error = None;
+            }
+        }
+        if let Some(err) = first_error {
+            self.last_core_error = Some(err);
+        }
+        cx.notify();
+        true
     }
 
     /// Requests a strictly byte-bounded read-only excerpt for `reference` and inserts it into the
@@ -614,12 +763,14 @@ impl WorkbenchShell {
                 temp_thread_id,
                 saved_draft_text,
                 saved_draft_references,
+                saved_draft_images,
             } = expired.kind
             {
                 self.rollback_optimistic_new_thread_ui(
                     &temp_thread_id,
                     saved_draft_text,
                     saved_draft_references,
+                    saved_draft_images,
                     window,
                     cx,
                 );
@@ -641,7 +792,11 @@ impl WorkbenchShell {
             .store
             .draft_annotations_for(active_draft_key.as_deref())
             .is_empty();
-        if raw.trim().is_empty() && !has_annotations {
+        let has_images = !self
+            .store
+            .draft_images_for(active_draft_key.as_deref())
+            .is_empty();
+        if raw.trim().is_empty() && !has_annotations && !has_images {
             return;
         }
         self.composer_menu = None;
@@ -658,6 +813,14 @@ impl WorkbenchShell {
         if let Some(remote) = self.store.active_remote_thread.clone() {
             let draft_key = remote.draft_key();
             let draft_payload = self.store.draft_payload_for(Some(&draft_key));
+            if !draft_payload.images.is_empty() {
+                self.last_core_error = Some(
+                    "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
             if self.core_handle.is_some() {
                 let Some(guard_id) = self.submit_guard.try_begin(
                     PendingSubmitKind::Remote {
@@ -721,15 +884,17 @@ impl WorkbenchShell {
             let origin = SubmitOrigin::user(thread_id.as_deref(), draft_payload.version);
             let references = draft_payload.references;
             let annotations = draft_payload.annotations;
+            let images = draft_payload.images;
 
             if thread_id.is_none() {
                 // 0ms optimistic new local thread: immediately insert placeholder thread & user
-                // message (with reference chips), switch view, and clear composer before backend
-                // confirmation arrives.
-                let Some(temp_thread_id) = self
-                    .store
-                    .begin_optimistic_new_thread(&raw, references.clone())
-                else {
+                // message (with reference chips & image attachments), switch view, and clear
+                // composer before backend confirmation arrives.
+                let Some(temp_thread_id) = self.store.begin_optimistic_new_thread_with_images(
+                    &raw,
+                    references.clone(),
+                    images.clone(),
+                ) else {
                     return;
                 };
                 let Some(guard_id) = self.submit_guard.try_begin(
@@ -737,13 +902,15 @@ impl WorkbenchShell {
                         temp_thread_id: temp_thread_id.clone(),
                         saved_draft_text: raw.clone(),
                         saved_draft_references: references.clone(),
+                        saved_draft_images: images.clone(),
                     },
                     Instant::now(),
                 ) else {
-                    self.store.rollback_optimistic_new_thread(
+                    self.store.rollback_optimistic_new_thread_with_images(
                         &temp_thread_id,
                         raw,
                         references,
+                        images,
                     );
                     return;
                 };
@@ -752,8 +919,8 @@ impl WorkbenchShell {
                 self.composer_textarea
                     .update(cx, |textarea, cx| textarea.set_value("", window, cx));
 
-                if self
-                    .try_dispatch_core_command(UiCommand::SubmitPrompt {
+                let new_thread_cmd = if images.is_empty() && annotations.is_empty() {
+                    UiCommand::SubmitPrompt {
                         workspace_id,
                         thread_id: None,
                         content: raw,
@@ -762,9 +929,22 @@ impl WorkbenchShell {
                         thinking_level,
                         origin,
                         references,
-                    })
-                    .is_ok()
-                {
+                    }
+                } else {
+                    UiCommand::SubmitMediaPrompt {
+                        workspace_id,
+                        thread_id: None,
+                        content: raw,
+                        harness,
+                        model_id,
+                        thinking_level,
+                        origin,
+                        references,
+                        annotations,
+                        images,
+                    }
+                };
+                if self.try_dispatch_core_command(new_thread_cmd).is_ok() {
                     self.arm_submit_guard_timeout(guard_id, window, cx);
                 } else if let Some(PendingSubmitGuard {
                     kind:
@@ -772,6 +952,7 @@ impl WorkbenchShell {
                             temp_thread_id,
                             saved_draft_text,
                             saved_draft_references,
+                            saved_draft_images,
                         },
                     ..
                 }) = self.submit_guard.cancel_active()
@@ -780,6 +961,7 @@ impl WorkbenchShell {
                         &temp_thread_id,
                         saved_draft_text,
                         saved_draft_references,
+                        saved_draft_images,
                         window,
                         cx,
                     );
@@ -797,7 +979,20 @@ impl WorkbenchShell {
             ) else {
                 return;
             };
-            let cmd = if annotations.is_empty() {
+            let cmd = if !images.is_empty() {
+                UiCommand::SubmitMediaPrompt {
+                    workspace_id,
+                    thread_id,
+                    content: raw,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references,
+                    annotations,
+                    images,
+                }
+            } else if annotations.is_empty() {
                 UiCommand::SubmitPrompt {
                     workspace_id,
                     thread_id,
@@ -1208,6 +1403,17 @@ impl WorkbenchShell {
             return;
         }
         let mods = &event.keystroke.modifiers;
+        // Local Ctrl+V screenshot / image paste (`V3-14`): intercept only when clipboard holds
+        // image content; ordinary text paste falls through untouched to Textarea.
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("v")
+            && self.paste_clipboard_images_into_composer(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let ctrl_or_alt = mods.control || mods.alt || mods.platform;
 
         // 1. Check `@` mention autocomplete overlay first when open.

@@ -11,11 +11,13 @@
 //! - Otherwise returns [`DisconnectReconcileOutcome::NotFound`] so the UI prompts the user
 //!   explicitly with "重试发送 / 放弃".
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::codex::{CodexThreadItem, CodexTurnStatus, parse_thread_item};
-use crate::model::{ThinkingLevel, TranscriptItem};
+use crate::model::{ImageAttachment, ThinkingLevel, TranscriptItem, sha256_hex_file};
 
 /// Unconfirmed in-flight turn recorded when Codex disconnects abnormally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +25,12 @@ pub struct PendingDisconnectCheck {
     pub thread_id: String,
     pub native_session_id: String,
     pub prompt_text: String,
+    /// Ordered SHA-256 digests of attached local images sent in this turn (`V3-14`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_sha256s: Vec<String>,
+    /// Original local image attachment metadata retained so manual retry can resend them (`V3-14`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     pub expected_turn_id: Option<String>,
     /// Last confirmed native turn ID before this turn began (prevents false-matching an
     /// earlier round that happened to share identical prompt text).
@@ -47,6 +55,8 @@ impl PendingDisconnectCheck {
             thread_id: thread_id.into(),
             native_session_id: native_session_id.into(),
             prompt_text: prompt_text.into(),
+            image_sha256s: Vec::new(),
+            images: Vec::new(),
             expected_turn_id,
             prior_turn_id: None,
             model_id: None,
@@ -56,12 +66,22 @@ impl PendingDisconnectCheck {
     }
 }
 
+/// One parsed user message inside a native Codex turn, carrying both text and image references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeUserMessageRecord {
+    pub text: String,
+    pub local_image_paths: Vec<String>,
+    /// SHA-256 digests computed from existing `local_image_paths` on disk (if readable).
+    pub image_sha256s: Vec<String>,
+}
+
 /// One native turn parsed from Codex `thread/read(includeTurns: true)` (`ThreadReadResponse`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTurnRecord {
     pub turn_id: String,
     pub status: CodexTurnStatus,
     pub user_prompt_texts: Vec<String>,
+    pub user_messages: Vec<NativeUserMessageRecord>,
     pub items: Vec<CodexThreadItem>,
     pub duration_ms: Option<u64>,
     pub error_message: Option<String>,
@@ -70,13 +90,55 @@ pub struct NativeTurnRecord {
 impl NativeTurnRecord {
     /// Returns `true` if any `userMessage` in this turn matches `prompt_text` after trimming.
     pub fn matches_user_prompt(&self, prompt_text: &str) -> bool {
+        self.matches_user_prompt_and_images(prompt_text, &[])
+    }
+
+    /// Returns `true` if any `userMessage` in this turn matches both `prompt_text` and
+    /// `expected_image_sha256s` (`V3-14`, preventing false positives on image-only or
+    /// same-text-different-image turns).
+    pub fn matches_user_prompt_and_images(
+        &self,
+        prompt_text: &str,
+        expected_image_sha256s: &[String],
+    ) -> bool {
         let needle = prompt_text.trim();
-        if needle.is_empty() {
+        if needle.is_empty() && expected_image_sha256s.is_empty() {
             return false;
         }
-        self.user_prompt_texts
-            .iter()
-            .any(|candidate| candidate.trim() == needle)
+        if expected_image_sha256s.is_empty() {
+            return self.user_messages.iter().any(|msg| {
+                msg.local_image_paths.is_empty() && msg.text.trim() == needle
+            }) || (self.user_messages.is_empty()
+                && self
+                    .user_prompt_texts
+                    .iter()
+                    .any(|candidate| candidate.trim() == needle));
+        }
+
+        self.user_messages.iter().any(|msg| {
+            if msg.text.trim() != needle {
+                return false;
+            }
+            if msg.local_image_paths.len() != expected_image_sha256s.len() {
+                return false;
+            }
+            // Prefer exact on-disk SHA-256 comparison when every file was readable.
+            if msg.image_sha256s.len() == expected_image_sha256s.len() {
+                return msg
+                    .image_sha256s
+                    .iter()
+                    .zip(expected_image_sha256s.iter())
+                    .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected));
+            }
+            // Fallback when file moved/cleaned: match canonical `img-<sha24>` filename prefix.
+            msg.local_image_paths
+                .iter()
+                .zip(expected_image_sha256s.iter())
+                .all(|(path, expected)| {
+                    let prefix = &expected[..expected.len().min(24)];
+                    !prefix.is_empty() && path.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase())
+                })
+        })
     }
 
     /// Projects non-user native items from this turn into local [`TranscriptItem`]s for
@@ -158,14 +220,31 @@ pub fn parse_codex_thread_read_turns(raw: &Value) -> Vec<NativeTurnRecord> {
             .map(str::to_string);
 
         let mut user_prompt_texts = Vec::new();
+        let mut user_messages = Vec::new();
         let mut items = Vec::new();
         if let Some(raw_items) = turn_val.get("items").and_then(Value::as_array) {
             for raw_item in raw_items {
                 if let Some(item) = parse_thread_item(raw_item) {
-                    if let CodexThreadItem::UserMessage { ref text, .. } = item
-                        && !text.trim().is_empty()
+                    if let CodexThreadItem::UserMessage {
+                        ref text,
+                        ref local_image_paths,
+                        ..
+                    } = item
                     {
-                        user_prompt_texts.push(text.clone());
+                        if !text.trim().is_empty() {
+                            user_prompt_texts.push(text.clone());
+                        }
+                        let mut image_sha256s = Vec::new();
+                        for path_str in local_image_paths {
+                            if let Ok(hash) = sha256_hex_file(Path::new(path_str)) {
+                                image_sha256s.push(hash);
+                            }
+                        }
+                        user_messages.push(NativeUserMessageRecord {
+                            text: text.clone(),
+                            local_image_paths: local_image_paths.clone(),
+                            image_sha256s,
+                        });
                     }
                     items.push(item);
                 }
@@ -176,6 +255,7 @@ pub fn parse_codex_thread_read_turns(raw: &Value) -> Vec<NativeTurnRecord> {
             turn_id,
             status,
             user_prompt_texts,
+            user_messages,
             items,
             duration_ms,
             error_message,
@@ -212,7 +292,8 @@ pub fn reconcile_disconnect_against_native_turns(
                 .prior_turn_id
                 .as_deref()
                 .is_some_and(|prior| prior == tail.turn_id);
-            !is_prior_turn && tail.matches_user_prompt(&check.prompt_text)
+            !is_prior_turn
+                && tail.matches_user_prompt_and_images(&check.prompt_text, &check.image_sha256s)
         })
     });
 
@@ -352,5 +433,106 @@ mod tests {
             reconcile_disconnect_against_native_turns(&check_missing, &turns),
             DisconnectReconcileOutcome::NotFound { .. }
         ));
+    }
+
+    #[test]
+    fn v3_14_disconnect_reconcile_verifies_image_sha256_digests_and_prevents_false_matches() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-disconnect-img-reconcile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img_a_path = dir.join("img-a.png");
+        let img_b_path = dir.join("img-b.png");
+        std::fs::write(&img_a_path, b"fake-png-bytes-alpha").unwrap();
+        std::fs::write(&img_b_path, b"fake-png-bytes-beta").unwrap();
+        let sha_a = crate::model::sha256_hex(b"fake-png-bytes-alpha");
+        let sha_b = crate::model::sha256_hex(b"fake-png-bytes-beta");
+
+        let raw = json!({
+            "thread": {
+                "id": "codex-thr-img",
+                "turns": [
+                    {
+                        "id": "turn-img-1",
+                        "status": "completed",
+                        "items": [
+                            {
+                                "id": "u-img-1",
+                                "type": "userMessage",
+                                "content": [
+                                    { "type": "localImage", "path": img_a_path.to_string_lossy() }
+                                ]
+                            },
+                            {
+                                "id": "a-img-1",
+                                "type": "agentMessage",
+                                "text": "已查看截图"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let turns = parse_codex_thread_read_turns(&raw);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_messages.len(), 1);
+        assert_eq!(turns[0].user_messages[0].image_sha256s, vec![sha_a.clone()]);
+
+        // 1. Image-only disconnect check with matching SHA-256 -> AlreadyAccepted.
+        let mut check_match = PendingDisconnectCheck::new("thr-1", "codex-thr-img", "", None);
+        check_match.image_sha256s = vec![sha_a];
+        match reconcile_disconnect_against_native_turns(&check_match, &turns) {
+            DisconnectReconcileOutcome::AlreadyAccepted {
+                matched_turn_id,
+                missing_items,
+                ..
+            } => {
+                assert_eq!(matched_turn_id, "turn-img-1");
+                assert_eq!(missing_items.len(), 1);
+                assert_eq!(missing_items[0].id(), "a-img-1");
+            }
+            other => panic!("expected AlreadyAccepted for matching image sha256, got {other:?}"),
+        }
+
+        // 2. Image-only disconnect check with DIFFERENT SHA-256 -> MUST NOT false-match!
+        let mut check_diff = PendingDisconnectCheck::new("thr-1", "codex-thr-img", "", None);
+        check_diff.image_sha256s = vec![sha_b];
+        assert!(matches!(
+            reconcile_disconnect_against_native_turns(&check_diff, &turns),
+            DisconnectReconcileOutcome::NotFound { .. }
+        ));
+
+        // 3. Text-only turn MUST NOT match an image-attached check.
+        let text_only_raw = json!({
+            "thread": {
+                "id": "codex-thr-img",
+                "turns": [
+                    {
+                        "id": "turn-txt-1",
+                        "status": "completed",
+                        "items": [
+                            {
+                                "id": "u-txt-1",
+                                "type": "userMessage",
+                                "content": [{ "type": "text", "text": "看报错" }]
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let text_turns = parse_codex_thread_read_turns(&text_only_raw);
+        let mut check_with_img =
+            PendingDisconnectCheck::new("thr-1", "codex-thr-img", "看报错", None);
+        check_with_img.image_sha256s = vec![crate::model::sha256_hex(b"fake-png-bytes-alpha")];
+        assert!(matches!(
+            reconcile_disconnect_against_native_turns(&check_with_img, &text_turns),
+            DisconnectReconcileOutcome::NotFound { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

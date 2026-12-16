@@ -740,13 +740,14 @@ impl WorkbenchShell {
             }
             CoreEvent::RemoteDelegationsReconciled { .. } => true,
             CoreEvent::Error { operation, message } => {
-                if let Some((temp_thread_id, saved_text, saved_references)) =
+                if let Some((temp_thread_id, saved_text, saved_references, saved_images)) =
                     self.submit_guard.on_core_error(&operation)
                 {
                     self.rollback_optimistic_new_thread_ui(
                         &temp_thread_id,
                         saved_text,
                         saved_references,
+                        saved_images,
                         window,
                         cx,
                     );

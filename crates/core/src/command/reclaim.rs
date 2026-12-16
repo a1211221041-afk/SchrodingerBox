@@ -533,6 +533,7 @@ impl CoreWorker {
                 self.dispatch_pi_prompt(
                     &fresh_thread,
                     &pending.content,
+                    pending.images,
                     pending.model_id,
                     pending.thinking_level,
                     pending.submitted_at,
@@ -790,6 +791,7 @@ impl CoreWorker {
                 self.agy_session_ids.remove(local_tid);
                 self.agy_config_options.remove(local_tid);
                 self.agy_available_models.remove(local_tid);
+                self.agy_prompt_image_support.remove(local_tid);
                 self.agy_current_modes.remove(local_tid);
                 self.agy_last_activity_at.remove(local_tid);
                 self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
@@ -952,6 +954,7 @@ impl CoreWorker {
                 self.dispatch_agy_prompt(
                     &fresh_thread,
                     &pending.content,
+                    pending.images,
                     pending.model_id,
                     pending.thinking_level,
                     pending.submitted_at,
@@ -1234,6 +1237,7 @@ impl CoreWorker {
             self.dispatch_codex_prompt(
                 &fresh_thread,
                 &pending.content,
+                pending.images,
                 pending.model_id,
                 pending.thinking_level,
                 pending.submitted_at,

@@ -541,6 +541,7 @@ impl CoreWorker {
         &mut self,
         thread: &ThreadSummary,
         content: &str,
+        images: Vec<ImageAttachment>,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
         submitted_at: Instant,
@@ -549,12 +550,55 @@ impl CoreWorker {
             return;
         }
         let now = unix_epoch_ms();
+        if content.trim().is_empty() && images.is_empty() {
+            self.emit(CoreEvent::Error {
+                operation: "PiSubmitPrompt".into(),
+                message: "Pi prompt 不能为空（既无正文也无图片附件）".to_string(),
+            });
+            return;
+        }
 
         // If Pi already has an active turn on this thread, inject via `steer`.
         if self.active_pi_turns.contains_key(&thread.id)
             && let Some(client) = self.pi_clients.get(&thread.id)
         {
-            match client.steer(content) {
+            let pi_images_res: Result<Vec<PiImageContent>, HarnessError> = if images.is_empty() {
+                Ok(Vec::new())
+            } else {
+                let effective_model = model_id
+                    .clone()
+                    .or_else(|| thread.model_id.clone());
+                validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
+                    .and_then(|()| {
+                        encode_validated_images_base64(self.db.attachments_dir(), &images)
+                    })
+                    .map(|pairs| {
+                        pairs
+                            .into_iter()
+                            .map(|(mime_type, data_base64)| PiImageContent {
+                                mime_type,
+                                data_base64,
+                            })
+                            .collect()
+                    })
+            };
+            let pi_images = match pi_images_res {
+                Ok(imgs) => imgs,
+                Err(err) => {
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "pi-err",
+                        format!("Pi 图像引导被拒绝：{}", err.message),
+                        now,
+                    );
+                    self.emit(CoreEvent::Error {
+                        operation: "PiSteer".into(),
+                        message: err.message,
+                    });
+                    return;
+                }
+            };
+            match client.steer_with_images(content, &pi_images) {
                 Ok(res) => {
                     self.touch_pi_activity(&thread.id);
                     let _ = self.db.append_journal_event(
@@ -599,6 +643,23 @@ impl CoreWorker {
                 .or_else(|| refreshed_meta.as_ref().and_then(|m| m.thinking_level))
                 .or(thread.thinking_level);
 
+            if !images.is_empty() {
+                validate_pi_model_supports_images(&self.pi_catalog, effective_model.as_deref())
+                    .map_err(|err| (err, false))?;
+            }
+            let pi_images: Vec<PiImageContent> = if images.is_empty() {
+                Vec::new()
+            } else {
+                encode_validated_images_base64(self.db.attachments_dir(), &images)
+                    .map_err(|err| (err, false))?
+                    .into_iter()
+                    .map(|(mime_type, data_base64)| PiImageContent {
+                        mime_type,
+                        data_base64,
+                    })
+                    .collect()
+            };
+
             let client = self
                 .pi_clients
                 .get(&thread.id)
@@ -640,7 +701,9 @@ impl CoreWorker {
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
-            client.prompt(content).map_err(|err| (err, true))?;
+            client
+                .prompt_with_images(content, &pi_images)
+                .map_err(|err| (err, true))?;
             Ok(())
         })();
 

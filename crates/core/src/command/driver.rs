@@ -172,6 +172,7 @@ impl CoreWorker {
             WorkerAsyncResult::CodexThreadPrepared {
                 thread,
                 content,
+                images,
                 effective_model,
                 effective_thinking,
                 effort,
@@ -237,6 +238,7 @@ impl CoreWorker {
                             self.handle_codex_dispatch_error(
                                 &thread,
                                 &content,
+                                &images,
                                 effective_model,
                                 effective_thinking,
                                 Some(prepared.native_tid),
@@ -251,6 +253,7 @@ impl CoreWorker {
                             thread,
                             prepared.native_tid,
                             content,
+                            images,
                             effective_model,
                             effective_thinking,
                             effort,
@@ -264,6 +267,7 @@ impl CoreWorker {
                         self.handle_codex_dispatch_error(
                             &thread,
                             &content,
+                            &images,
                             effective_model,
                             effective_thinking,
                             thread.native_session_id.clone(),
@@ -278,6 +282,7 @@ impl CoreWorker {
                 thread,
                 native_tid,
                 content,
+                images,
                 effective_model,
                 effective_thinking,
                 launch,
@@ -400,6 +405,7 @@ impl CoreWorker {
                         self.handle_codex_dispatch_error(
                             &thread,
                             &content,
+                            &images,
                             effective_model,
                             effective_thinking,
                             Some(native_tid),
@@ -667,6 +673,7 @@ pub(super) fn run_worker_loop(
         agy_session_ids: HashMap::new(),
         agy_config_options: HashMap::new(),
         agy_available_models: HashMap::new(),
+        agy_prompt_image_support: HashMap::new(),
         agy_current_modes: HashMap::new(),
         active_agy_turns: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),

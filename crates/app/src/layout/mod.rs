@@ -14,6 +14,7 @@ mod transcript;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,7 @@ use workbench_core::model::SubmitOrigin;
 use workbench_core::model::{
     ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
     DraftPayload, HarnessKind, InteractionPayload, ThinkingLevel, TranscriptItem, WorkbenchStore,
-    decide_composer_enter_action,
+    attachments_dir_for_db_path, decide_composer_enter_action,
 };
 use workbench_core::peer::IssuedPairingCode;
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
@@ -93,6 +94,9 @@ pub struct WorkbenchShell {
     layout: LayoutState,
     store: WorkbenchStore,
     transcript: TranscriptController,
+    attachments_dir: PathBuf,
+    thread_thumb_cache: BTreeMap<String, Arc<gpui::Image>>,
+    draft_thumb_cache: BTreeMap<String, Arc<gpui::Image>>,
     core_handle: Option<Arc<CoreHandle>>,
     lifecycle_mode_explicit: bool,
     event_seq_guard: EventSeqGuard,
@@ -184,6 +188,15 @@ impl WorkbenchShell {
         layout.right_panel_tab = config.initial_tab;
 
         let resolved_db_path = automation.resolved_db_path();
+        let attachments_dir = resolved_db_path
+            .as_deref()
+            .map(attachments_dir_for_db_path)
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!(
+                    "gpui-workbench-demo-attachments-{}",
+                    std::process::id()
+                ))
+            });
         let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
             let mut st = WorkbenchStore::empty_for_persistence();
             st.set_background_host_mode(initial_background_host_mode);
@@ -352,10 +365,14 @@ impl WorkbenchShell {
                             .store
                             .draft_annotations_for(active_draft_key.as_deref())
                             .is_empty();
+                        let has_images = !this
+                            .store
+                            .draft_images_for(active_draft_key.as_deref())
+                            .is_empty();
                         let action = decide_composer_enter_action(
                             is_composing,
                             *shift,
-                            !snapshot.value().trim().is_empty() || has_annotations,
+                            !snapshot.value().trim().is_empty() || has_annotations || has_images,
                         );
                         if action == ComposerEnterAction::Submit {
                             this.submit_composer(window, cx);
@@ -553,6 +570,9 @@ impl WorkbenchShell {
             layout,
             store,
             transcript,
+            attachments_dir,
+            thread_thumb_cache: BTreeMap::new(),
+            draft_thumb_cache: BTreeMap::new(),
             core_handle,
             lifecycle_mode_explicit: config.lifecycle_mode_explicit,
             event_seq_guard: EventSeqGuard::new(),

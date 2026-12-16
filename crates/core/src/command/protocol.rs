@@ -347,6 +347,20 @@ pub enum UiCommand {
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
     },
+    /// Submits a user prompt with optional text, thread references, inline annotations, and
+    /// local image attachments (`V3-14`, supports image-only submissions with empty text).
+    SubmitMediaPrompt {
+        workspace_id: String,
+        thread_id: Option<String>,
+        content: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<crate::model::ImageAttachment>,
+    },
     StopTurn {
         thread_id: String,
     },
@@ -533,6 +547,18 @@ pub enum UiCommand {
         draft_key: String,
         draft_version: u64,
     },
+    /// Explicitly rejected cross-host media prompt variant (`V3-14`: never silently drops images).
+    SendRemoteMediaPrompt {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        content: String,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<crate::model::ImageAttachment>,
+        draft_key: String,
+        draft_version: u64,
+    },
     /// Resolves a pending approval or structured question on a paired remote host over mTLS
     /// `resolve_interaction` RPC (`V3-06`). Strictly manual desktop UI click only; NEVER exposed
     /// to Codex `dynamicTools`, `workbench-cli`, or any AI-callable control channel.
@@ -565,7 +591,9 @@ impl UiCommand {
             Self::SaveDraft { .. } => "SaveDraft",
             Self::UpdateThreadConfig { .. } => "UpdateThreadConfig",
             Self::UpdateNativeSessionId { .. } => "UpdateNativeSessionId",
-            Self::SubmitPrompt { .. } | Self::SubmitAnnotatedPrompt { .. } => "SubmitPrompt",
+            Self::SubmitPrompt { .. }
+            | Self::SubmitAnnotatedPrompt { .. }
+            | Self::SubmitMediaPrompt { .. } => "SubmitPrompt",
             Self::StopTurn { .. } => "StopTurn",
             Self::ResolveApproval { .. } => "ResolveApproval",
             Self::ResolveQuestion { .. } => "ResolveQuestion",
@@ -601,7 +629,9 @@ impl UiCommand {
             Self::LoadRemoteHostThreads { .. } => "LoadRemoteHostThreads",
             Self::OpenRemoteThread { .. } => "OpenRemoteThread",
             Self::CloseRemoteThread => "CloseRemoteThread",
-            Self::SendRemoteThreadPrompt { .. } | Self::SendRemoteAnnotatedPrompt { .. } => {
+            Self::SendRemoteThreadPrompt { .. }
+            | Self::SendRemoteAnnotatedPrompt { .. }
+            | Self::SendRemoteMediaPrompt { .. } => {
                 "SendRemoteThreadPrompt"
             }
             Self::ResolveRemoteInteraction { .. } => "ResolveRemoteInteraction",

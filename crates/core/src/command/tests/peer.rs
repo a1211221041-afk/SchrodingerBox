@@ -692,6 +692,7 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
                 version: 3,
                 references: vec![local_ref.clone()],
                 annotations: Vec::new(),
+                images: Vec::new(),
             },
         })
         .unwrap();

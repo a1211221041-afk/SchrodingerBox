@@ -93,6 +93,7 @@ fn m4_01_explicit_event_subscriptions_isolate_consumers_and_resync_after_lag() {
                 text: "after-resync".into(),
                 references: Vec::new(),
                 annotations: Vec::new(),
+                images: Vec::new(),
                 version: 1,
             },
         })
@@ -1505,6 +1506,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         agy_session_ids: HashMap::new(),
         agy_config_options: HashMap::new(),
         agy_available_models: HashMap::new(),
+        agy_prompt_image_support: HashMap::new(),
         agy_current_modes: HashMap::new(),
         active_agy_turns: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
@@ -1554,6 +1556,8 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
                 native_thread_id: "native-gen-1".into(),
                 turn_id: "turn-1".into(),
                 prompt_text: "hi".into(),
+                images: Vec::new(),
+                image_sha256s: Vec::new(),
                 model_id: None,
                 thinking_level: None,
                 started_at: Instant::now(),
@@ -1934,6 +1938,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
         text: "用户草稿 v2".into(),
         references: vec![ref_chip.clone()],
         annotations: Vec::new(),
+        images: Vec::new(),
         version: 2,
     };
     handle
@@ -1962,6 +1967,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
                 text: "旧草稿 v1".into(),
                 references: Vec::new(),
                 annotations: Vec::new(),
+                images: Vec::new(),
                 version: 1,
             },
         })
