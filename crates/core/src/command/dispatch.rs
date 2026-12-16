@@ -1383,6 +1383,22 @@ impl CoreWorker {
                 );
                 Ok(None)
             }
+            UiCommand::ResolveRemoteInteraction {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                interaction_id,
+                action,
+            } => {
+                self.dispatch_resolve_remote_interaction(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    &interaction_id,
+                    action,
+                );
+                Ok(None)
+            }
             UiCommand::ReconcileRemoteDelegations { host_id } => {
                 self.dispatch_reconcile_remote_delegations(&host_id, now);
                 Ok(None)

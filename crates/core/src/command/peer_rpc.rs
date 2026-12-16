@@ -1,6 +1,11 @@
 //! Symmetric Peer RPC server/client routing, transport selection, and cross-host watch callbacks.
 
 use super::*;
+use crate::model::InteractionPayload;
+use crate::peer::{
+    METHOD_RESOLVE_INTERACTION, RemoteInteractionAction, RemotePendingInteraction,
+    RemoteResolveInteractionParams, RemoteResolveInteractionResponse,
+};
 
 impl CoreWorker {
     // -------------------------------------------------------------------------
@@ -274,23 +279,35 @@ impl CoreWorker {
                     now,
                 ) {
                     Ok(page) => {
-                        let threads = page
-                            .threads
-                            .into_iter()
-                            .map(|(sw_id, summary)| {
-                                RemoteThreadSummary::from_local_summary(
-                                    &local_host_id,
-                                    &sw_id,
-                                    &summary,
-                                )
-                            })
-                            .collect();
+                        let mut pending_interactions = Vec::new();
+                        let mut threads = Vec::with_capacity(page.threads.len());
+                        for (sw_id, summary) in page.threads {
+                            for pending in &summary.pending_interactions {
+                                pending_interactions.push(RemotePendingInteraction {
+                                    host_id: local_host_id.clone(),
+                                    shared_workspace_id: sw_id.clone(),
+                                    thread_id: summary.id.clone(),
+                                    thread_title: summary.title.clone(),
+                                    harness: summary.harness,
+                                    interaction_id: pending.id.clone(),
+                                    kind: pending.kind,
+                                    summary: pending.summary.clone(),
+                                    updated_at_ms: summary.updated_at_ms,
+                                });
+                            }
+                            threads.push(RemoteThreadSummary::from_local_summary(
+                                &local_host_id,
+                                &sw_id,
+                                &summary,
+                            ));
+                        }
                         PeerRpcControlReply::ok(
                             serde_json::to_value(ListRemoteThreadsResponse {
                                 host_id: local_host_id,
                                 threads,
                                 next_cursor: page.next_cursor,
                                 has_more: page.has_more,
+                                pending_interactions,
                             })
                             .unwrap_or_else(|_| serde_json::json!({})),
                         )
@@ -1171,6 +1188,7 @@ impl CoreWorker {
                 };
                 match snapshot_res {
                     Ok(snapshot) => {
+                        let pending_interactions = meta.pending_interactions.clone();
                         let summary = RemoteThreadSummary::from_local_summary(
                             &local_host_id,
                             &ws.shared_workspace_id,
@@ -1181,6 +1199,7 @@ impl CoreWorker {
                                 host_id: local_host_id,
                                 thread: summary,
                                 snapshot,
+                                pending_interactions,
                             })
                             .unwrap_or_else(|_| serde_json::json!({})),
                         )
@@ -1188,11 +1207,187 @@ impl CoreWorker {
                     Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
                 }
             }
+            METHOD_RESOLVE_INTERACTION => {
+                let req: RemoteResolveInteractionParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let interaction_id =
+                    match validate_opaque_remote_id("interaction_id", &req.interaction_id) {
+                        Ok(v) => v,
+                        Err(rej) => {
+                            return PeerRpcControlReply::err(
+                                rej.status_code,
+                                rej.code,
+                                rej.reason,
+                            );
+                        }
+                    };
+                let (meta, _ws) = match self.authorize_shared_thread(
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let card = match self.find_thread_interaction_card(&meta.id, &interaction_id) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        return PeerRpcControlReply::err(
+                            404,
+                            "not_found",
+                            format!(
+                                "interaction '{interaction_id}' not found in thread '{}'",
+                                meta.id
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                };
+                if card.is_resolved() {
+                    return PeerRpcControlReply::ok(
+                        serde_json::to_value(RemoteResolveInteractionResponse {
+                            host_id: local_host_id,
+                            thread_id: meta.id,
+                            interaction_id,
+                            resolved: false,
+                            already_resolved: true,
+                            resolution: card.resolution,
+                            state: meta.state,
+                            pending_interaction_count: meta.pending_interactions.len(),
+                            pending_interactions: meta.pending_interactions,
+                        })
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    );
+                }
+
+                let resolve_action = match (&card.payload, req.action) {
+                    (
+                        InteractionPayload::Approval(_),
+                        RemoteInteractionAction::Approval { approved, note },
+                    ) => InteractionResolveAction::Approval { approved, note },
+                    (
+                        InteractionPayload::Question(_),
+                        RemoteInteractionAction::Question { cancel: true, .. },
+                    ) => InteractionResolveAction::CancelQuestion,
+                    (
+                        InteractionPayload::Question(detail),
+                        RemoteInteractionAction::Question {
+                            selected_options,
+                            free_text,
+                            cancel: false,
+                        },
+                    ) => {
+                        let has_valid_option = selected_options
+                            .iter()
+                            .any(|opt_id| detail.options.iter().any(|o| o.id == *opt_id));
+                        let has_valid_text = detail.allow_free_text
+                            && free_text.as_deref().is_some_and(|s| !s.trim().is_empty());
+                        if !has_valid_option && !has_valid_text {
+                            return PeerRpcControlReply::err(
+                                400,
+                                "invalid_payload",
+                                "question resolution requires at least one valid option, free_text, or cancel=true",
+                            );
+                        }
+                        InteractionResolveAction::Question {
+                            selected_options,
+                            free_text,
+                        }
+                    }
+                    (InteractionPayload::Approval(_), RemoteInteractionAction::Question { .. }) => {
+                        return PeerRpcControlReply::err(
+                            400,
+                            "invalid_payload",
+                            format!(
+                                "interaction '{interaction_id}' is an approval card, not a question"
+                            ),
+                        );
+                    }
+                    (InteractionPayload::Question(_), RemoteInteractionAction::Approval { .. }) => {
+                        return PeerRpcControlReply::err(
+                            400,
+                            "invalid_payload",
+                            format!(
+                                "interaction '{interaction_id}' is a question card, not an approval"
+                            ),
+                        );
+                    }
+                };
+
+                self.handle_resolve_interaction_command(
+                    "PeerResolveInteraction",
+                    meta.id.clone(),
+                    interaction_id.clone(),
+                    resolve_action,
+                    now,
+                );
+
+                let updated_meta = self
+                    .db
+                    .get_thread_metadata(&meta.id, now)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(meta);
+                let final_resolution = self
+                    .find_thread_interaction_card(&updated_meta.id, &interaction_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.resolution);
+
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(RemoteResolveInteractionResponse {
+                        host_id: local_host_id,
+                        thread_id: updated_meta.id,
+                        interaction_id,
+                        resolved: final_resolution.is_some(),
+                        already_resolved: false,
+                        resolution: final_resolution,
+                        state: updated_meta.state,
+                        pending_interaction_count: updated_meta.pending_interactions.len(),
+                        pending_interactions: updated_meta.pending_interactions,
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
             other => PeerRpcControlReply::err(
                 404,
                 "unknown_method",
                 format!("unsupported Peer RPC method '{other}'"),
             ),
+        }
+    }
+
+    fn find_thread_interaction_card(
+        &self,
+        thread_id: &str,
+        interaction_id: &str,
+    ) -> Result<Option<crate::model::InteractionCard>, crate::store::StoreError> {
+        let mut before_seq: Option<i64> = None;
+        loop {
+            let page = match before_seq {
+                None => self.db.load_transcript_tail(thread_id, 500)?,
+                Some(seq) => self.db.load_transcript_before(thread_id, seq, 500)?,
+            };
+            for entry in page.items.iter().rev() {
+                if let TranscriptItem::Interaction { card, .. } = &entry.item
+                    && card.id == interaction_id
+                {
+                    return Ok(Some(card.clone()));
+                }
+            }
+            if !page.has_more {
+                return Ok(None);
+            }
+            match page.earliest_seq {
+                Some(seq) if before_seq.is_none_or(|prev| seq < prev) => {
+                    before_seq = Some(seq);
+                }
+                _ => return Ok(None),
+            }
         }
     }
 

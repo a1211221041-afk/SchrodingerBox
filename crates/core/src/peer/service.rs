@@ -26,15 +26,17 @@ use super::rpc::{
     AuthorizedThreadViewSnapshot, ListRemoteThreadsParams, ListRemoteThreadsResponse,
     ListSharedWorkspacesResponse, METHOD_AUTHORIZE_THREAD_VIEW, METHOD_DELEGATE_RECONCILE,
     METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_LIST_SHARED_WORKSPACES,
-    METHOD_LIST_THREADS, METHOD_READ_THREAD, METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL,
-    METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_VIEW,
-    METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError,
-    PeerRpcFrame, ReadRemoteThreadParams, RemoteDelegateReconcileParams,
-    RemoteDelegateReconcileResponse, RemoteDelegateStartParams, RemoteDelegateStartResponse,
-    RemoteDelegateStatusParams, RemoteThreadCancelParams, RemoteThreadSendParams,
-    RemoteThreadViewUpdate, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
-    SubscribeThreadViewParams, SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams,
-    UnsubscribeThreadViewParams, WatchTerminalCallbackParams, read_rpc_frame, write_rpc_frame,
+    METHOD_LIST_THREADS, METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION,
+    METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
+    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_WATCH_REGISTER,
+    METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
+    ReadRemoteThreadParams, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
+    RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
+    RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
+    RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteWatchRegisterParams,
+    RemoteWatchRegisterResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
+    ThreadTranscriptSnapshotParams, UnsubscribeThreadViewParams, WatchTerminalCallbackParams,
+    read_rpc_frame, write_rpc_frame,
 };
 use super::tailnet::bind_peer_tcp_listener;
 use super::PeerError;
@@ -59,6 +61,7 @@ pub struct PeerRpcServerMetrics {
     pub read_thread_requests: AtomicUsize,
     pub delegate_start_requests: AtomicUsize,
     pub delegate_reconcile_requests: AtomicUsize,
+    pub resolve_interaction_requests: AtomicUsize,
     pub snapshot_resync_requests: AtomicUsize,
     pub active_view_subscriptions: AtomicUsize,
     pub total_view_subscribes: AtomicUsize,
@@ -88,6 +91,10 @@ impl PeerRpcServerMetrics {
 
     pub fn snapshot_resync_requests(&self) -> usize {
         self.snapshot_resync_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn resolve_interaction_requests(&self) -> usize {
+        self.resolve_interaction_requests.load(Ordering::Relaxed)
     }
 }
 
@@ -234,6 +241,12 @@ where
                         backend
                             .metrics
                             .delegate_reconcile_requests
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    METHOD_RESOLVE_INTERACTION => {
+                        backend
+                            .metrics
+                            .resolve_interaction_requests
                             .fetch_add(1, Ordering::Relaxed);
                     }
                     METHOD_THREAD_TRANSCRIPT_SNAPSHOT => {
@@ -415,6 +428,7 @@ async fn dispatch_server_request(
                 subscription_id: sub_id,
                 thread: snapshot_bundle.thread,
                 snapshot: snapshot_bundle.snapshot,
+                pending_interactions: snapshot_bundle.pending_interactions,
             };
             PeerRpcControlReply::ok(serde_json::to_value(response).unwrap_or_else(|_| json!({})))
         }
@@ -607,6 +621,28 @@ fn project_event_for_thread(
             turn_metrics,
         } if thread_id == target_thread_id => {
             Some(RemoteThreadViewUpdate::TurnMetricsUpdated { turn_metrics })
+        }
+        CoreEvent::InteractionRequested {
+            updated_thread,
+            item,
+        } if updated_thread.id == target_thread_id => {
+            Some(RemoteThreadViewUpdate::InteractionRequested {
+                item: Box::new(item),
+                state: updated_thread.state,
+                pending_interactions: updated_thread.pending_interactions,
+            })
+        }
+        CoreEvent::InteractionResolved {
+            updated_thread,
+            interaction_id,
+            resolution,
+        } if updated_thread.id == target_thread_id => {
+            Some(RemoteThreadViewUpdate::InteractionResolved {
+                interaction_id,
+                resolution,
+                state: updated_thread.state,
+                pending_interactions: updated_thread.pending_interactions,
+            })
         }
         _ => None,
     }
@@ -1004,5 +1040,13 @@ impl PeerRpcClient {
         params: &ThreadTranscriptSnapshotParams,
     ) -> Result<TranscriptPage, PeerRpcError> {
         self.call_typed(METHOD_THREAD_TRANSCRIPT_SNAPSHOT, params).await
+    }
+
+    /// Manual desktop UI-only RPC to resolve a pending approval or question on the remote peer (`V3-06`).
+    pub async fn resolve_interaction(
+        &self,
+        params: &RemoteResolveInteractionParams,
+    ) -> Result<RemoteResolveInteractionResponse, PeerRpcError> {
+        self.call_typed(METHOD_RESOLVE_INTERACTION, params).await
     }
 }

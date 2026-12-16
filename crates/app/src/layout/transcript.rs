@@ -6,9 +6,11 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, PayloadSliceRange,
-    StreamBatchFlush, TranscriptItem, resolve_assistant_annotation_context,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, InteractionResolution,
+    PayloadSliceRange, StreamBatchFlush, ThreadRunState, TranscriptItem,
+    resolve_assistant_annotation_context,
 };
+use workbench_core::peer::RemoteInteractionAction;
 
 use crate::thread::annotations::{AnnotatableSelection, PendingAnnotationPopover};
 
@@ -22,7 +24,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(thread) = self.store.active_thread() else {
+        let Some(thread) = self.store.active_display_thread() else {
             return;
         };
         let thread_id = thread.id.clone();
@@ -548,7 +550,11 @@ impl WorkbenchShell {
                     },
                 });
             }
-            if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+            if self
+                .store
+                .active_display_thread()
+                .is_some_and(|t| t.id == thread_id)
+            {
                 self.transcript.remeasure_item(row_idx);
             }
             cx.notify();
@@ -566,7 +572,11 @@ impl WorkbenchShell {
             self.store
                 .toggle_question_option(&thread_id, &interaction_id, &option_id)
         {
-            if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+            if self
+                .store
+                .active_display_thread()
+                .is_some_and(|t| t.id == thread_id)
+            {
                 self.transcript.remeasure_item(row_idx);
             }
             cx.notify();
@@ -581,6 +591,58 @@ impl WorkbenchShell {
         note: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(remote) = self.store.active_remote_thread()
+            && remote.summary.thread_id == thread_id
+        {
+            let host_id = remote.host_id.clone();
+            let sw_id = Some(remote.shared_workspace_id.clone());
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::ResolveRemoteInteraction {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: sw_id,
+                    interaction_id,
+                    action: RemoteInteractionAction::Approval { approved, note },
+                });
+                cx.notify();
+                return;
+            }
+            let remaining = remote
+                .thread
+                .pending_interactions
+                .iter()
+                .filter(|p| p.id != interaction_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            let next_state = if remaining.is_empty() {
+                if approved {
+                    ThreadRunState::Running {
+                        action_summary: "远端审批已通过，继续执行…".into(),
+                    }
+                } else {
+                    ThreadRunState::Idle
+                }
+            } else {
+                ThreadRunState::NeedsAttention
+            };
+            let res = if approved {
+                InteractionResolution::Approved { note }
+            } else {
+                InteractionResolution::Rejected { note }
+            };
+            if let Some(idx) = self.store.apply_remote_interaction_resolved(
+                &host_id,
+                &thread_id,
+                &interaction_id,
+                Some(res),
+                next_state,
+                remaining,
+            ) {
+                self.transcript.remeasure_item(idx);
+            }
+            cx.notify();
+            return;
+        }
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::ResolveApproval {
                 thread_id,
@@ -616,28 +678,42 @@ impl WorkbenchShell {
         interaction_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some((row_idx, selected_options, draft_text)) = self
+        let remote_target = self
             .store
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .and_then(|t| {
-                t.transcript.iter().enumerate().find_map(|(idx, item)| {
-                    if let TranscriptItem::Interaction { card, .. } = item
-                        && card.id == interaction_id
-                        && let InteractionPayload::Question(detail) = &card.payload
-                    {
-                        Some((
-                            idx,
-                            detail.draft_selected.clone(),
-                            detail.draft_free_text.clone(),
-                        ))
-                    } else {
-                        None
-                    }
-                })
+            .active_remote_thread()
+            .filter(|r| r.summary.thread_id == thread_id)
+            .map(|r| (r.host_id.clone(), r.shared_workspace_id.clone()));
+
+        let transcript_source = if let Some(remote) = self
+            .store
+            .active_remote_thread()
+            .filter(|r| r.summary.thread_id == thread_id)
+        {
+            Some(&remote.thread.transcript)
+        } else {
+            self.store
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map(|t| &t.transcript)
+        };
+
+        let Some((row_idx, selected_options, draft_text)) = transcript_source.and_then(|items| {
+            items.iter().enumerate().find_map(|(idx, item)| {
+                if let TranscriptItem::Interaction { card, .. } = item
+                    && card.id == interaction_id
+                    && let InteractionPayload::Question(detail) = &card.payload
+                {
+                    Some((
+                        idx,
+                        detail.draft_selected.clone(),
+                        detail.draft_free_text.clone(),
+                    ))
+                } else {
+                    None
+                }
             })
-        else {
+        }) else {
             return;
         };
 
@@ -651,6 +727,62 @@ impl WorkbenchShell {
                     .map(|input| input.read(cx).value().to_string())
             })
             .unwrap_or(draft_text);
+
+        if let Some((host_id, sw_id)) = remote_target {
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::ResolveRemoteInteraction {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: Some(sw_id),
+                    interaction_id,
+                    action: RemoteInteractionAction::Question {
+                        selected_options,
+                        free_text: Some(free_text),
+                        cancel: false,
+                    },
+                });
+                cx.notify();
+                return;
+            }
+            let remaining = self
+                .store
+                .active_remote_thread()
+                .map(|r| {
+                    r.thread
+                        .pending_interactions
+                        .iter()
+                        .filter(|p| p.id != interaction_id)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let next_state = if remaining.is_empty() {
+                ThreadRunState::Running {
+                    action_summary: "已提交远端回答，继续执行…".into(),
+                }
+            } else {
+                ThreadRunState::NeedsAttention
+            };
+            let normalized = (!free_text.trim().is_empty()).then_some(free_text);
+            let res = InteractionResolution::Submitted {
+                selected_options,
+                free_text: normalized,
+            };
+            self.question_inputs.remove(&interaction_id);
+            self.question_textareas.remove(&interaction_id);
+            if let Some(idx) = self.store.apply_remote_interaction_resolved(
+                &host_id,
+                &thread_id,
+                &interaction_id,
+                Some(res),
+                next_state,
+                remaining,
+            ) {
+                self.transcript.remeasure_item(idx);
+            }
+            cx.notify();
+            return;
+        }
 
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::ResolveQuestion {
@@ -682,6 +814,53 @@ impl WorkbenchShell {
         interaction_id: String,
         cx: &mut Context<Self>,
     ) {
+        if let Some(remote) = self.store.active_remote_thread()
+            && remote.summary.thread_id == thread_id
+        {
+            let host_id = remote.host_id.clone();
+            let sw_id = Some(remote.shared_workspace_id.clone());
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::ResolveRemoteInteraction {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: sw_id,
+                    interaction_id,
+                    action: RemoteInteractionAction::Question {
+                        selected_options: Vec::new(),
+                        free_text: None,
+                        cancel: true,
+                    },
+                });
+                cx.notify();
+                return;
+            }
+            let remaining = remote
+                .thread
+                .pending_interactions
+                .iter()
+                .filter(|p| p.id != interaction_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            let next_state = if remaining.is_empty() {
+                ThreadRunState::Idle
+            } else {
+                ThreadRunState::NeedsAttention
+            };
+            self.question_inputs.remove(&interaction_id);
+            self.question_textareas.remove(&interaction_id);
+            if let Some(idx) = self.store.apply_remote_interaction_resolved(
+                &host_id,
+                &thread_id,
+                &interaction_id,
+                Some(InteractionResolution::Cancelled),
+                next_state,
+                remaining,
+            ) {
+                self.transcript.remeasure_item(idx);
+            }
+            cx.notify();
+            return;
+        }
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CancelQuestion {
                 thread_id,

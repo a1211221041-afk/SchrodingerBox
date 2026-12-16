@@ -22,14 +22,15 @@ use crate::lifecycle::{
 use crate::model::{
     AgyBackgroundStatus, DraftAnnotation, DraftPayload, HarnessKind, InitialStoreSnapshot,
     InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
-    PayloadSliceRange, PeerTransportKind, SequencedTranscriptItem, StopTurnOutcome, SubmitOrigin,
-    ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
-    ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject,
+    PayloadSliceRange, PeerTransportKind, PendingInteractionRef, SequencedTranscriptItem,
+    StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
+    ThreadRunState, ThreadSearchPage, ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics,
+    UnifiedDiffFile, WorkspaceProject,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
-    RemoteHostThreadsPage, RemoteResyncReason, RemoteThreadSummary, RemoteThreadViewUpdate,
-    SharedWorkspaceRecord,
+    RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction, RemoteResyncReason,
+    RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
 
@@ -505,6 +506,16 @@ pub enum UiCommand {
         draft_key: String,
         draft_version: u64,
     },
+    /// Resolves a pending approval or structured question on a paired remote host over mTLS
+    /// `resolve_interaction` RPC (`V3-06`). Strictly manual desktop UI click only; NEVER exposed
+    /// to Codex `dynamicTools`, `workbench-cli`, or any AI-callable control channel.
+    ResolveRemoteInteraction {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        interaction_id: String,
+        action: RemoteInteractionAction,
+    },
     /// Reconciles in-flight `Dispatching` delegations targeting `host_id` via `delegate_reconcile`
     /// without ever automatically re-running unconfirmed attempts (`M6-04`).
     ReconcileRemoteDelegations {
@@ -561,6 +572,7 @@ impl UiCommand {
             Self::SendRemoteThreadPrompt { .. } | Self::SendRemoteAnnotatedPrompt { .. } => {
                 "SendRemoteThreadPrompt"
             }
+            Self::ResolveRemoteInteraction { .. } => "ResolveRemoteInteraction",
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
             Self::Shutdown => "Shutdown",
         }
@@ -815,6 +827,23 @@ pub enum CoreEvent {
         thread_id: String,
         draft_key: String,
         draft_version: u64,
+    },
+    /// Pending approvals/questions synced from a paired remote host for local sidebar inbox (`V3-06`).
+    RemoteHostPendingInteractionsSynced {
+        host_id: String,
+        is_append: bool,
+        pending_interactions: Vec<RemotePendingInteraction>,
+    },
+    /// Confirmed result of a manual desktop UI `ResolveRemoteInteraction` RPC (`V3-06`).
+    RemoteInteractionResolved {
+        host_id: String,
+        thread_id: String,
+        interaction_id: String,
+        resolved: bool,
+        already_resolved: bool,
+        resolution: Option<InteractionResolution>,
+        state: ThreadRunState,
+        pending_interactions: Vec<PendingInteractionRef>,
     },
     /// Remote delegations reconciled after disconnect via `(caller_id, request_id)` + `payload_hash` (`M6-04`).
     RemoteDelegationsReconciled {

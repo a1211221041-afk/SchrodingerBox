@@ -20,8 +20,9 @@ use super::relay_client::{
 };
 use super::remote_view::RemoteResyncReason;
 use super::rpc::{
-    PeerPushEvent, PeerRpcError, RemoteThreadViewUpdate, SubscribeThreadViewParams,
-    SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
+    PeerPushEvent, PeerRpcError, RemotePendingInteraction, RemoteResolveInteractionResponse,
+    RemoteThreadViewUpdate, SubscribeThreadViewParams, SubscribeThreadViewResponse,
+    ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
 };
 use super::service::{PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics};
 use super::tailnet::is_tailnet_ip;
@@ -516,6 +517,19 @@ pub enum RemoteViewStreamSignal {
         thread_id: String,
         message: String,
     },
+    /// Pending approval/question snapshot synced alongside `list_threads` (`V3-06`).
+    HostPendingInteractionsSynced {
+        host_id: String,
+        is_append: bool,
+        pending_interactions: Vec<RemotePendingInteraction>,
+    },
+    /// Completed manual UI `resolve_interaction` RPC (`V3-06`).
+    InteractionResolved {
+        host_id: String,
+        thread_id: String,
+        interaction_id: String,
+        result: Result<RemoteResolveInteractionResponse, PeerRpcError>,
+    },
 }
 
 /// Handle held by `CoreWorker` to cancel the currently active remote thread view subscription.
@@ -656,7 +670,8 @@ where
                             }
                             match &update {
                                 RemoteThreadViewUpdate::TranscriptItemAppended { item }
-                                | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
+                                | RemoteThreadViewUpdate::TranscriptItemUpserted { item }
+                                | RemoteThreadViewUpdate::InteractionRequested { item, .. } => {
                                     record_seq(item.item_seq);
                                 }
                                 _ => {}

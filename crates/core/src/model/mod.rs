@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
 use crate::peer::{
-    HostIdentitySummary, PairedPeerRecord, RemoteHostThreadsPage, RemoteResyncReason,
-    RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord, is_tailnet_ip,
+    HostIdentitySummary, PairedPeerRecord, RemoteHostThreadsPage, RemotePendingInteraction,
+    RemoteResyncReason, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
+    is_tailnet_ip,
 };
 use crate::process::LifecycleMode;
 use crate::store::truncate_utf8_bytes;
@@ -667,6 +668,8 @@ pub struct RemoteHostSidebarState {
     pub loading: bool,
     pub last_error: Option<String>,
     pub threads: Vec<RemoteThreadSummary>,
+    /// Synced pending approvals/questions on this remote host (`V3-06`).
+    pub pending_interactions: Vec<RemotePendingInteraction>,
     pub search: String,
     pub next_cursor: Option<String>,
     pub has_more: bool,
@@ -702,6 +705,23 @@ impl ActiveRemoteThreadState {
         }
         let transcript: Vec<TranscriptItem> =
             items_by_seq.values().map(|e| e.item.clone()).collect();
+        let pending_interactions: Vec<PendingInteractionRef> = transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Interaction { card, .. } if card.is_pending() => {
+                    Some(PendingInteractionRef {
+                        id: card.id.clone(),
+                        kind: card.kind(),
+                        summary: card.title.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        let mut summary = summary;
+        summary.pending_interaction_count = summary
+            .pending_interaction_count
+            .max(pending_interactions.len());
         let total_items = snapshot.total_items.max(transcript.len());
         let earliest_loaded_seq = items_by_seq.keys().next().copied();
         let thread = ThreadSummary {
@@ -716,7 +736,7 @@ impl ActiveRemoteThreadState {
             updated_label: summary.updated_label.clone(),
             updated_at_ms: summary.updated_at_ms,
             turn_metrics: TurnMetrics::empty(),
-            pending_interactions: Vec::new(),
+            pending_interactions,
             transcript,
             archived_history_pages: Vec::new(),
             total_transcript_items: total_items,
@@ -885,6 +905,58 @@ impl ActiveRemoteThreadState {
                 self.thread.turn_metrics = turn_metrics.clone();
                 None
             }
+            RemoteThreadViewUpdate::InteractionRequested {
+                item,
+                state,
+                pending_interactions,
+            } => {
+                let existed = self.items_by_seq.contains_key(&item.item_seq);
+                self.items_by_seq.insert(item.item_seq, (**item).clone());
+                self.rebuild_transcript_vec();
+                self.summary.state = state.clone();
+                self.thread.state = state.clone();
+                self.thread.pending_interactions = pending_interactions.clone();
+                self.summary.pending_interaction_count = pending_interactions.len();
+                let idx = self
+                    .items_by_seq
+                    .keys()
+                    .position(|seq| *seq == item.item_seq)?;
+                if existed {
+                    Some(StreamApplyResult::UpdatedExisting { index: idx })
+                } else {
+                    Some(StreamApplyResult::AppendedNew { index: idx })
+                }
+            }
+            RemoteThreadViewUpdate::InteractionResolved {
+                interaction_id,
+                resolution,
+                state,
+                pending_interactions,
+            } => {
+                for entry in self.items_by_seq.values_mut().rev() {
+                    if let TranscriptItem::Interaction { card, .. } = &mut entry.item
+                        && card.id == *interaction_id
+                    {
+                        card.resolution = Some(resolution.clone());
+                        break;
+                    }
+                }
+                let mut found_idx = None;
+                for (idx, item) in self.thread.transcript.iter_mut().enumerate().rev() {
+                    if let TranscriptItem::Interaction { card, .. } = item
+                        && card.id == *interaction_id
+                    {
+                        card.resolution = Some(resolution.clone());
+                        found_idx = Some(idx);
+                        break;
+                    }
+                }
+                self.summary.state = state.clone();
+                self.thread.state = state.clone();
+                self.thread.pending_interactions = pending_interactions.clone();
+                self.summary.pending_interaction_count = pending_interactions.len();
+                found_idx.map(|index| StreamApplyResult::UpdatedExisting { index })
+            }
         }
     }
 
@@ -893,6 +965,22 @@ impl ActiveRemoteThreadState {
             self.items_by_seq.insert(entry.item_seq, entry);
         }
         self.rebuild_transcript_vec();
+        self.thread.pending_interactions = self
+            .thread
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Interaction { card, .. } if card.is_pending() => {
+                    Some(PendingInteractionRef {
+                        id: card.id.clone(),
+                        kind: card.kind(),
+                        summary: card.title.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        self.summary.pending_interaction_count = self.thread.pending_interactions.len();
         self.resync_notice = Some(match reason {
             RemoteResyncReason::Reconnected => "已重连并按序号同步最新消息".into(),
             RemoteResyncReason::Lagged { .. } => "已从远端快照补齐遗漏消息".into(),
@@ -2078,18 +2166,75 @@ impl WorkbenchStore {
         })
     }
 
-    /// Finds the virtualized list index of `focused_interaction_id` inside the active thread.
+    /// Finds the virtualized list index of `focused_interaction_id` inside the active thread
+    /// (supporting both local and opened remote threads).
     pub fn active_focused_interaction_index(&self) -> Option<usize> {
         let target = self.focused_interaction_id.as_deref()?;
-        self.active_thread()?.find_interaction_index(target)
+        self.active_display_thread()?.find_interaction_index(target)
     }
 
-    /// Total count of pending approvals and questions across all threads (drives inbox badge).
+    /// Total count of pending approvals and questions across local and paired remote hosts (drives inbox badge).
     pub fn pending_interaction_count(&self) -> usize {
-        self.threads
+        let local: usize = self
+            .threads
             .iter()
             .map(|t| t.pending_interactions.len())
+            .sum();
+        local + self.remote_pending_interaction_count()
+    }
+
+    /// Total count of synced pending approvals and questions across non-revoked paired remote hosts (`V3-06`).
+    pub fn remote_pending_interaction_count(&self) -> usize {
+        self.remote_host_states
+            .iter()
+            .filter(|(host_id, _)| {
+                self.paired_peers
+                    .iter()
+                    .find(|p| p.host_id == **host_id)
+                    .is_none_or(|p| !p.revoked)
+            })
+            .map(|(_, st)| st.pending_interactions.len())
             .sum()
+    }
+
+    /// Synced remote pending interactions matching the active sidebar search query, paired with
+    /// each remote host's display name (`@主机名`) and ordered newest-first (`V3-06`).
+    pub fn remote_inbox_items(&self) -> Vec<(RemotePendingInteraction, String)> {
+        let query = self.filter.search_query.trim().to_lowercase();
+        let mut out: Vec<(RemotePendingInteraction, String)> = Vec::new();
+        for (host_id, st) in &self.remote_host_states {
+            let is_revoked = self
+                .paired_peers
+                .iter()
+                .find(|p| p.host_id == *host_id)
+                .is_some_and(|p| p.revoked);
+            if is_revoked {
+                continue;
+            }
+            let display_name = self.peer_display_name(host_id);
+            let display_lower = display_name.to_lowercase();
+            let host_at_lower = format!("@{display_lower}");
+            for item in &st.pending_interactions {
+                if !query.is_empty()
+                    && !item.thread_title.to_lowercase().contains(&query)
+                    && !item.summary.to_lowercase().contains(&query)
+                    && !item.shared_workspace_id.to_lowercase().contains(&query)
+                    && !display_lower.contains(&query)
+                    && !host_at_lower.contains(&query)
+                {
+                    continue;
+                }
+                out.push((item.clone(), display_name.clone()));
+            }
+        }
+        out.sort_by(|a, b| {
+            b.0.updated_at_ms
+                .cmp(&a.0.updated_at_ms)
+                .then_with(|| a.0.host_id.cmp(&b.0.host_id))
+                .then_with(|| a.0.thread_id.cmp(&b.0.thread_id))
+                .then_with(|| a.0.interaction_id.cmp(&b.0.interaction_id))
+        });
+        out
     }
 
     /// Number of threads belonging to a specific workspace.
@@ -2324,6 +2469,7 @@ impl WorkbenchStore {
             {
                 st.status = PeerConnectionStatus::Revoked;
                 st.loading = false;
+                st.pending_interactions.clear();
             }
         }
     }
@@ -2508,6 +2654,181 @@ impl WorkbenchStore {
         }
     }
 
+    /// Merges synced pending approvals/questions from a remote host into sidebar inbox state (`V3-06`).
+    pub fn apply_remote_host_pending_interactions_synced(
+        &mut self,
+        host_id: &str,
+        is_append: bool,
+        pending_interactions: Vec<RemotePendingInteraction>,
+    ) {
+        let entry = self
+            .remote_host_states
+            .entry(host_id.to_string())
+            .or_default();
+        if is_append {
+            for incoming in pending_interactions {
+                if let Some(existing) = entry.pending_interactions.iter_mut().find(|p| {
+                    p.thread_id == incoming.thread_id && p.interaction_id == incoming.interaction_id
+                }) {
+                    *existing = incoming;
+                } else {
+                    entry.pending_interactions.push(incoming);
+                }
+            }
+        } else {
+            let loaded_thread_ids: BTreeSet<&str> = entry
+                .threads
+                .iter()
+                .map(|t| t.thread_id.as_str())
+                .collect();
+            let preserved_tail: Vec<RemotePendingInteraction> = if entry.has_appended_pages {
+                entry
+                    .pending_interactions
+                    .iter()
+                    .filter(|p| {
+                        loaded_thread_ids.contains(p.thread_id.as_str())
+                            && !pending_interactions.iter().any(|fresh| {
+                                fresh.thread_id == p.thread_id
+                                    && fresh.interaction_id == p.interaction_id
+                            })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut merged = pending_interactions;
+            merged.extend(preserved_tail);
+            entry.pending_interactions = merged;
+        }
+        // Keep per-thread `pending_interaction_count` aligned with synced pending list.
+        let mut counts_by_thread: BTreeMap<String, usize> = BTreeMap::new();
+        for p in &entry.pending_interactions {
+            *counts_by_thread.entry(p.thread_id.clone()).or_insert(0) += 1;
+        }
+        for row in &mut entry.threads {
+            if let Some(&count) = counts_by_thread.get(&row.thread_id) {
+                row.pending_interaction_count = count;
+            }
+        }
+    }
+
+    /// Synchronizes a single remote thread's pending interaction list inside `remote_host_states`.
+    fn sync_remote_host_pending_for_thread(
+        &mut self,
+        summary: &RemoteThreadSummary,
+        pending: &[PendingInteractionRef],
+    ) {
+        let entry = self
+            .remote_host_states
+            .entry(summary.host_id.clone())
+            .or_default();
+        entry
+            .pending_interactions
+            .retain(|p| p.thread_id != summary.thread_id);
+        for p in pending {
+            entry.pending_interactions.push(RemotePendingInteraction {
+                host_id: summary.host_id.clone(),
+                shared_workspace_id: summary.shared_workspace_id.clone(),
+                thread_id: summary.thread_id.clone(),
+                thread_title: summary.title.clone(),
+                harness: summary.harness,
+                interaction_id: p.id.clone(),
+                kind: p.kind,
+                summary: p.summary.clone(),
+                updated_at_ms: summary.updated_at_ms,
+            });
+        }
+        if let Some(row) = entry
+            .threads
+            .iter_mut()
+            .find(|t| t.thread_id == summary.thread_id)
+        {
+            row.pending_interaction_count = pending.len();
+        }
+    }
+
+    /// Applies an idempotent `RemoteInteractionResolved` receipt to both the sidebar inbox and
+    /// any currently open remote thread view (`V3-06`). Returns the transcript row index to
+    /// remeasure when the resolved card belongs to the currently open remote thread.
+    pub fn apply_remote_interaction_resolved(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        interaction_id: &str,
+        resolution: Option<InteractionResolution>,
+        state: ThreadRunState,
+        pending_interactions: Vec<PendingInteractionRef>,
+    ) -> Option<usize> {
+        let summary_snapshot = if let Some(view) = self.active_remote_thread.as_ref()
+            && view.host_id == host_id
+            && view.summary.thread_id == thread_id
+        {
+            Some(view.summary.clone())
+        } else {
+            self.remote_host_states
+                .get(host_id)
+                .and_then(|st| st.threads.iter().find(|t| t.thread_id == thread_id))
+                .cloned()
+        };
+
+        if let Some(entry) = self.remote_host_states.get_mut(host_id) {
+            if let Some(row) = entry
+                .threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+            {
+                row.state = state.clone();
+                row.pending_interaction_count = pending_interactions.len();
+            }
+            if pending_interactions.is_empty() {
+                entry
+                    .pending_interactions
+                    .retain(|p| p.thread_id != thread_id);
+            } else if let Some(ref summary) = summary_snapshot {
+                self.sync_remote_host_pending_for_thread(summary, &pending_interactions);
+            } else {
+                entry.pending_interactions.retain(|p| {
+                    !(p.thread_id == thread_id && p.interaction_id == interaction_id)
+                });
+            }
+        }
+
+        if self.focused_interaction_id.as_deref() == Some(interaction_id) {
+            self.focused_interaction_id = None;
+        }
+
+        let view = self.active_remote_thread.as_mut()?;
+        if view.host_id != host_id || view.summary.thread_id != thread_id {
+            return None;
+        }
+        let mut found_idx = None;
+        if let Some(res) = resolution {
+            for entry in view.items_by_seq.values_mut().rev() {
+                if let TranscriptItem::Interaction { card, .. } = &mut entry.item
+                    && card.id == interaction_id
+                {
+                    card.resolution = Some(res.clone());
+                    break;
+                }
+            }
+            for (idx, item) in view.thread.transcript.iter_mut().enumerate().rev() {
+                if let TranscriptItem::Interaction { card, .. } = item
+                    && card.id == interaction_id
+                {
+                    card.resolution = Some(res.clone());
+                    found_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        view.summary.state = state.clone();
+        view.thread.state = state;
+        view.thread.pending_interactions = pending_interactions;
+        view.summary.pending_interaction_count = view.thread.pending_interactions.len();
+        found_idx
+    }
+
     pub fn apply_remote_thread_opened(
         &mut self,
         host_id: String,
@@ -2531,13 +2852,15 @@ impl WorkbenchStore {
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
         }
-        self.active_remote_thread = Some(ActiveRemoteThreadState::from_opened(
+        let opened = ActiveRemoteThreadState::from_opened(
             host_id,
             display_name,
             summary,
             snapshot,
             subscription_id,
-        ));
+        );
+        self.sync_remote_host_pending_for_thread(&opened.summary, &opened.thread.pending_interactions);
+        self.active_remote_thread = Some(opened);
     }
 
     pub fn apply_remote_thread_updated(
@@ -2551,15 +2874,31 @@ impl WorkbenchStore {
             return None;
         }
         let res = view.apply_update(update);
+        let summary_snapshot = view.summary.clone();
+        let pending_list = view.thread.pending_interactions.clone();
+
         if let Some(host_state) = self.remote_host_states.get_mut(host_id)
             && let Some(row) = host_state
                 .threads
                 .iter_mut()
                 .find(|t| t.thread_id == thread_id)
         {
-            row.state = view.summary.state.clone();
-            row.title = view.summary.title.clone();
-            row.total_transcript_items = view.summary.total_transcript_items;
+            row.state = summary_snapshot.state.clone();
+            row.title = summary_snapshot.title.clone();
+            row.total_transcript_items = summary_snapshot.total_transcript_items;
+            row.pending_interaction_count = summary_snapshot.pending_interaction_count;
+        }
+        match update {
+            RemoteThreadViewUpdate::InteractionRequested { .. } => {
+                self.sync_remote_host_pending_for_thread(&summary_snapshot, &pending_list);
+            }
+            RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } => {
+                if self.focused_interaction_id.as_deref() == Some(interaction_id.as_str()) {
+                    self.focused_interaction_id = None;
+                }
+                self.sync_remote_host_pending_for_thread(&summary_snapshot, &pending_list);
+            }
+            _ => {}
         }
         res
     }
@@ -2578,10 +2917,13 @@ impl WorkbenchStore {
             return false;
         }
         view.apply_resync(items, reason);
+        let summary_snapshot = view.summary.clone();
+        let pending_list = view.thread.pending_interactions.clone();
         if let Some(host_state) = self.remote_host_states.get_mut(host_id) {
             host_state.status = PeerConnectionStatus::Online;
             host_state.last_error = None;
         }
+        self.sync_remote_host_pending_for_thread(&summary_snapshot, &pending_list);
         true
     }
 
@@ -3964,8 +4306,29 @@ impl WorkbenchStore {
     }
 
     /// Toggles collapsed/expanded state for a tool call card and returns its transcript index
-    /// so the virtual list can remeasure only that row.
+    /// so the virtual list can remeasure only that row (supports both local and open remote views).
     pub fn toggle_tool_call(&mut self, thread_id: &str, tool_id: &str) -> Option<usize> {
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.thread.id == thread_id
+        {
+            for entry in view.items_by_seq.values_mut() {
+                if let TranscriptItem::ToolCall(record) = &mut entry.item
+                    && record.id == tool_id
+                {
+                    record.toggle_expanded();
+                    break;
+                }
+            }
+            for (idx, item) in view.thread.transcript.iter_mut().enumerate() {
+                if let TranscriptItem::ToolCall(record) = item
+                    && record.id == tool_id
+                {
+                    record.toggle_expanded();
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
         let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
         for (idx, item) in thread.transcript.iter_mut().enumerate() {
             if let TranscriptItem::ToolCall(record) = item
@@ -3978,13 +4341,35 @@ impl WorkbenchStore {
         None
     }
 
-    /// Toggles a single-select or multi-select option on a pending structured question card.
+    /// Toggles a single-select or multi-select option on a pending structured question card
+    /// (supports both local threads and the currently opened remote thread view, `V3-06`).
     pub fn toggle_question_option(
         &mut self,
         thread_id: &str,
         interaction_id: &str,
         option_id: &str,
     ) -> Option<usize> {
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.thread.id == thread_id
+        {
+            for entry in view.items_by_seq.values_mut() {
+                if let TranscriptItem::Interaction { card, .. } = &mut entry.item
+                    && card.id == interaction_id
+                {
+                    let _ = card.toggle_option(option_id);
+                    break;
+                }
+            }
+            for (idx, item) in view.thread.transcript.iter_mut().enumerate() {
+                if let TranscriptItem::Interaction { card, .. } = item
+                    && card.id == interaction_id
+                    && card.toggle_option(option_id)
+                {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
         let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
         for (idx, item) in thread.transcript.iter_mut().enumerate() {
             if let TranscriptItem::Interaction { card, .. } = item
@@ -3997,13 +4382,34 @@ impl WorkbenchStore {
         None
     }
 
-    /// Updates draft custom text on a pending structured question card.
+    /// Updates draft custom text on a pending structured question card
+    /// (supports both local threads and the currently opened remote thread view, `V3-06`).
     pub fn set_question_free_text(
         &mut self,
         thread_id: &str,
         interaction_id: &str,
         text: String,
     ) -> Option<usize> {
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.thread.id == thread_id
+        {
+            for entry in view.items_by_seq.values_mut() {
+                if let TranscriptItem::Interaction { card, .. } = &mut entry.item
+                    && card.id == interaction_id
+                {
+                    let _ = card.set_free_text(text.clone());
+                    break;
+                }
+            }
+            for (idx, item) in view.thread.transcript.iter_mut().enumerate() {
+                if let TranscriptItem::Interaction { card, .. } = item
+                    && card.id == interaction_id
+                {
+                    return card.set_free_text(text).then_some(idx);
+                }
+            }
+            return None;
+        }
         let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
         for (idx, item) in thread.transcript.iter_mut().enumerate() {
             if let TranscriptItem::Interaction { card, .. } = item

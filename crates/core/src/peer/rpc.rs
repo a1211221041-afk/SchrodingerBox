@@ -12,8 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::PeerError;
 use crate::delegation::{DelegationPhase, DelegationRecord, compute_payload_hash};
 use crate::model::{
-    HarnessKind, SequencedTranscriptItem, ThinkingLevel, ThreadReference, ThreadRunState,
-    ThreadSummary, TranscriptPage, TurnMetrics,
+    HarnessKind, InteractionResolution, PendingInteractionKind, PendingInteractionRef,
+    SequencedTranscriptItem, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSummary,
+    TranscriptPage, TurnMetrics,
 };
 use crate::watch::WatchTerminalOutcome;
 
@@ -33,6 +34,9 @@ pub const METHOD_WATCH_TERMINAL_CALLBACK: &str = "watch_terminal_callback";
 pub const METHOD_SUBSCRIBE_THREAD_VIEW: &str = "subscribe_thread_view";
 pub const METHOD_UNSUBSCRIBE_THREAD_VIEW: &str = "unsubscribe_thread_view";
 pub const METHOD_THREAD_TRANSCRIPT_SNAPSHOT: &str = "thread_transcript_snapshot";
+/// Manual desktop UI-only Peer RPC method resolving a pending approval or question on a remote
+/// shared-workspace thread (`V3-06`). NEVER exposed to Codex `dynamicTools` or `workbench-cli`.
+pub const METHOD_RESOLVE_INTERACTION: &str = "resolve_interaction";
 /// Internal control method invoked by `PeerRpcServer` to authorize `subscribe_thread_view`
 /// against `CoreWorker` and capture the initial snapshot.
 pub(crate) const METHOD_AUTHORIZE_THREAD_VIEW: &str = "__authorize_thread_view";
@@ -196,6 +200,21 @@ pub enum RemoteThreadViewUpdate {
     TurnMetricsUpdated {
         turn_metrics: TurnMetrics,
     },
+    /// New blocking approval or structured question arrived on the subscribed remote thread (`V3-06`).
+    InteractionRequested {
+        item: Box<SequencedTranscriptItem>,
+        state: ThreadRunState,
+        #[serde(default)]
+        pending_interactions: Vec<PendingInteractionRef>,
+    },
+    /// A pending approval or structured question was resolved or settled on the remote thread (`V3-06`).
+    InteractionResolved {
+        interaction_id: String,
+        resolution: InteractionResolution,
+        state: ThreadRunState,
+        #[serde(default)]
+        pending_interactions: Vec<PendingInteractionRef>,
+    },
 }
 
 /// Writes one bounded 4-byte big-endian length-prefixed JSON [`PeerRpcFrame`].
@@ -331,6 +350,69 @@ pub struct ListRemoteThreadsParams {
     pub limit: Option<usize>,
 }
 
+/// Lightweight summary of a pending approval or question on a remote paired host (`V3-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePendingInteraction {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub harness: HarnessKind,
+    pub interaction_id: String,
+    pub kind: PendingInteractionKind,
+    pub summary: String,
+    pub updated_at_ms: i64,
+}
+
+/// Strictly typed resolution payload sent by manual desktop UI clicks over `resolve_interaction` (`V3-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteInteractionAction {
+    Approval {
+        approved: bool,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Question {
+        #[serde(default)]
+        selected_options: Vec<String>,
+        #[serde(default)]
+        free_text: Option<String>,
+        #[serde(default)]
+        cancel: bool,
+    },
+}
+
+/// Strict request parameters for Peer RPC `resolve_interaction` (`V3-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteResolveInteractionParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    pub interaction_id: String,
+    pub action: RemoteInteractionAction,
+}
+
+/// Idempotent response returned by Peer RPC `resolve_interaction` (`V3-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteResolveInteractionResponse {
+    pub host_id: String,
+    pub thread_id: String,
+    pub interaction_id: String,
+    /// `true` when this call performed the state transition; `false` when already resolved.
+    pub resolved: bool,
+    /// `true` when `interaction_id` had already been resolved/settled prior to this call.
+    pub already_resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<InteractionResolution>,
+    pub state: ThreadRunState,
+    #[serde(default)]
+    pub pending_interaction_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_interactions: Vec<PendingInteractionRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRemoteThreadsResponse {
     pub host_id: String,
@@ -338,6 +420,9 @@ pub struct ListRemoteThreadsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub has_more: bool,
+    /// Pending approval/question entries across the returned shared-workspace threads (`V3-06`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_interactions: Vec<RemotePendingInteraction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +600,8 @@ pub struct SubscribeThreadViewResponse {
     pub subscription_id: u64,
     pub thread: RemoteThreadSummary,
     pub snapshot: TranscriptPage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_interactions: Vec<PendingInteractionRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +633,8 @@ pub(crate) struct AuthorizedThreadViewSnapshot {
     pub host_id: String,
     pub thread: RemoteThreadSummary,
     pub snapshot: TranscriptPage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_interactions: Vec<PendingInteractionRef>,
 }
 
 #[cfg(test)]

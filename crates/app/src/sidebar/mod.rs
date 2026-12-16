@@ -23,7 +23,7 @@ use workbench_core::model::{
     DelegationBadge, HarnessKind, PeerConnectionStatus, SidebarNavTab, ThreadReference,
     ThreadRunState, ThreadSummary, WorkbenchStore,
 };
-use workbench_core::peer::RemoteThreadSummary;
+use workbench_core::peer::{RemotePendingInteraction, RemoteThreadSummary};
 use workbench_core::theme::ThemeMode;
 
 pub use peer_panel::{
@@ -948,8 +948,11 @@ fn render_threads_body(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let needs_you = store.needs_you_threads();
+    let remote_inbox = store.remote_inbox_items();
     let groups = store.filtered_workspace_groups();
-    let show_needs_you = !store.filter.inbox_only && !needs_you.is_empty();
+    let show_needs_you =
+        !store.filter.inbox_only && (!needs_you.is_empty() || !remote_inbox.is_empty());
+    let show_remote_inbox_section = store.filter.inbox_only && !remote_inbox.is_empty();
     let local_expanded = !peer_host_groups.local_collapsed;
     let local_host_short = store
         .local_host_identity
@@ -961,6 +964,20 @@ fn render_threads_body(
         .flex()
         .flex_col()
         .gap(px(10.))
+        // Unified "需要你" quick-jump section (local + remote `@主机名`, V3-06)
+        .when(show_needs_you, |col| {
+            col.child(render_needs_you_section(
+                theme,
+                store,
+                &needs_you,
+                &remote_inbox,
+                cx,
+            ))
+        })
+        // Dedicated remote pending interactions section when Inbox filter is active (`@主机名`, V3-06)
+        .when(show_remote_inbox_section, |col| {
+            col.child(render_remote_inbox_section(theme, store, &remote_inbox, cx))
+        })
         // Top-level "本机" host group (default expanded, M6-06)
         .child(
             div()
@@ -1032,10 +1049,7 @@ fn render_threads_body(
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .when(show_needs_you, |inner| {
-                                inner.child(render_needs_you_section(theme, store, &needs_you, cx))
-                            })
-                            .when(groups.is_empty(), |inner| {
+                            .when(groups.is_empty() && !(store.filter.inbox_only && !remote_inbox.is_empty()), |inner| {
                                 inner.child(render_empty_filter_notice(theme, store, cx))
                             })
                             .children(groups.into_iter().map(|group| {
@@ -1202,7 +1216,12 @@ fn render_remote_host_group(
     let has_more = host_state.is_some_and(|s| s.has_more);
     let next_cursor = host_state.and_then(|s| s.next_cursor.clone());
     let filtered_threads: Vec<&RemoteThreadSummary> = host_state
-        .map(|s| filter_remote_threads(&s.threads, &store.filter.search_query))
+        .map(|s| {
+            filter_remote_threads(&s.threads, &store.filter.search_query)
+                .into_iter()
+                .filter(|t| !store.filter.inbox_only || t.pending_interaction_count > 0)
+                .collect()
+        })
         .unwrap_or_default();
 
     div()
@@ -1570,7 +1589,21 @@ fn render_remote_thread_row(
                         })
                         .truncate()
                         .child(remote.title.clone()),
-                ),
+                )
+                .when(has_pending, |row| {
+                    if remote.pending_interaction_count > 1 {
+                        row.child(inbox_count_pill(theme, remote.pending_interaction_count, false))
+                    } else {
+                        row.child(
+                            div()
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(theme.brand)
+                                .flex_shrink_0(),
+                        )
+                    }
+                }),
         )
         .child(
             div()
@@ -1614,9 +1647,14 @@ fn render_needs_you_section(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     needs_you: &[&ThreadSummary],
+    remote_inbox: &[(RemotePendingInteraction, String)],
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let pending_items_total: usize = needs_you.iter().map(|t| t.pending_interactions.len()).sum();
+    let pending_items_total: usize = needs_you
+        .iter()
+        .map(|t| t.pending_interactions.len())
+        .sum::<usize>()
+        + remote_inbox.len();
 
     div()
         .flex()
@@ -1646,6 +1684,16 @@ fn render_needs_you_section(
                 )
                 .child(inbox_count_pill(theme, pending_items_total, false)),
         )
+        .children(remote_inbox.iter().enumerate().map(|(ix, (item, host_name))| {
+            render_remote_inbox_row(
+                theme,
+                store,
+                item,
+                host_name,
+                format!("needs-you-remote-{ix}-{}", item.interaction_id),
+                cx,
+            )
+        }))
         .children(needs_you.iter().map(|thread| {
             let thread_id = thread.id.clone();
             let focus_id = thread.first_pending_interaction().map(|p| p.id.clone());
@@ -1653,7 +1701,8 @@ fn render_needs_you_section(
                 .first_pending_interaction()
                 .map(|p| p.kind.badge())
                 .unwrap_or("待处理");
-            let is_selected = store.active_thread_id.as_deref() == Some(thread.id.as_str())
+            let is_selected = store.active_remote_thread.is_none()
+                && store.active_thread_id.as_deref() == Some(thread.id.as_str())
                 && store.focused_interaction_id.is_some();
 
             div()
@@ -1706,6 +1755,176 @@ fn render_needs_you_section(
                         ),
                 )
         }))
+}
+
+fn render_remote_inbox_section(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    remote_inbox: &[(RemotePendingInteraction, String)],
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .px(px(8.))
+                .h(px(24.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    svg()
+                        .path(IconName::Globe.path())
+                        .size(px(12.))
+                        .text_color(theme.caution_ink),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("远端主机待处理"),
+                )
+                .child(inbox_count_pill(theme, remote_inbox.len(), false)),
+        )
+        .children(remote_inbox.iter().enumerate().map(|(ix, (item, host_name))| {
+            render_remote_inbox_row(
+                theme,
+                store,
+                item,
+                host_name,
+                format!("inbox-remote-{ix}-{}", item.interaction_id),
+                cx,
+            )
+        }))
+}
+
+fn render_remote_inbox_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    item: &RemotePendingInteraction,
+    host_display_name: &str,
+    element_id: String,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let host_id = item.host_id.clone();
+    let thread_id = item.thread_id.clone();
+    let sw_id = item.shared_workspace_id.clone();
+    let interaction_id = item.interaction_id.clone();
+    let host_tag = format!("@{}", format_short_host_tag(host_display_name));
+    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
+        v.host_id == item.host_id && v.summary.thread_id == item.thread_id
+    }) && store.focused_interaction_id.as_deref() == Some(item.interaction_id.as_str());
+
+    div()
+        .id(SharedString::from(element_id))
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(theme.r_sm)
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .border_1()
+        .border_color(if is_selected {
+            theme.brand.opacity(0.45)
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .when(is_selected, |el| el.bg(theme.accent_soft))
+        .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_remote_thread_at_interaction(
+                host_id.clone(),
+                thread_id.clone(),
+                Some(sw_id.clone()),
+                Some(interaction_id.clone()),
+                window,
+                cx,
+            );
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(theme.brand)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(item.thread_title.clone()),
+                )
+                .child(
+                    div()
+                        .px(px(5.))
+                        .h(px(17.))
+                        .rounded(theme.r_xs)
+                        .bg(theme.accent_soft)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.accent_ink)
+                                .child(item.kind.badge()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .pl(px(13.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .px(px(4.))
+                        .h(px(15.))
+                        .rounded(theme.r_xs)
+                        .bg(theme.caution.opacity(0.16))
+                        .border_1()
+                        .border_color(theme.caution.opacity(0.42))
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.caution_ink)
+                                .child(host_tag),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(10.))
+                        .text_color(theme.text_faint)
+                        .truncate()
+                        .child(item.summary.clone()),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_thread_row(
