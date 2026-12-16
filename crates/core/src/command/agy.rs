@@ -1,6 +1,8 @@
 //! agy client lifecycle, catalog/config overrides, prompt dispatch, disconnect handling, event stream processing, and background/wake observation.
 
 use super::*;
+use crate::harness::agy::{extract_agy_plan_from_tool_call, is_agy_plan_tool_call};
+use crate::model::{AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyPlanSnapshot};
 
 impl CoreWorker {
     pub(super) fn touch_agy_activity(&mut self, local_tid: &str) {
@@ -16,14 +18,53 @@ impl CoreWorker {
         local_tid: &str,
         native_status_override: Option<AgyNativeStatus>,
     ) -> AgyBackgroundStatus {
-        let detached_task_count = self
-            .agy_background_trackers
-            .get(local_tid)
-            .map_or(0, AgyBackgroundTracker::active_task_count);
-        let running_subagent_count = self
-            .agy_background_trackers
-            .get(local_tid)
-            .map_or(0, AgyBackgroundTracker::running_subagent_count);
+        let tracker = self.agy_background_trackers.get(local_tid);
+        let detached_task_count = tracker.map_or(0, AgyBackgroundTracker::active_task_count);
+        let running_subagent_count =
+            tracker.map_or(0, AgyBackgroundTracker::running_subagent_count);
+        let tasks: Vec<AgyBackgroundTaskItem> = tracker
+            .map(|t| {
+                t.active_tasks()
+                    .values()
+                    .map(|task| {
+                        let summary = if !task.summary.trim().is_empty() {
+                            task.summary.clone()
+                        } else if let Some(ref cmd) = task.command
+                            && !cmd.trim().is_empty()
+                        {
+                            crate::model::sanitize_single_line_summary(cmd)
+                        } else {
+                            task.tool_name.clone()
+                        };
+                        AgyBackgroundTaskItem {
+                            task_id: task.task_id.clone(),
+                            tool_item_id: task.tool_item_id.clone(),
+                            tool_name: task.tool_name.clone(),
+                            summary,
+                            status: "运行中".to_string(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let subagents: Vec<AgyBackgroundSubagentItem> = tracker
+            .map(|t| {
+                t.running_subagents()
+                    .values()
+                    .map(|sub| AgyBackgroundSubagentItem {
+                        subagent_id: sub.subagent_id.clone(),
+                        tool_item_id: sub.tool_item_id.clone(),
+                        description: if !sub.description.trim().is_empty() {
+                            sub.description.clone()
+                        } else {
+                            sub.subagent_id.clone()
+                        },
+                        role: sub.role.clone(),
+                        status: "运行中".to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let wake_observing = self
             .agy_wake_observers
             .get(local_tid)
@@ -53,6 +94,8 @@ impl CoreWorker {
             native_status: native_status.code().to_string(),
             keepalive_active,
             summary,
+            tasks,
+            subagents,
         }
     }
 
@@ -1133,6 +1176,46 @@ impl CoreWorker {
                         return;
                     }
                     self.touch_agy_activity(&local_tid);
+
+                    // V3-12: Real `agy.EXE v1.5.30` emits `update_steps` as `tool_call`/`tool_call_update`.
+                    // Project it as a single overwritten plan snapshot without spawning transcript
+                    // tool bubbles or arming background/wake Gate-4 blockers.
+                    let is_plan_tool = is_agy_plan_tool_call(&incoming)
+                        || self
+                            .active_agy_turns
+                            .get(&local_tid)
+                            .and_then(|t| t.tools_by_wire_id.get(&incoming.tool_call_id))
+                            .is_some_and(|st| is_agy_plan_tool_call(&st.update));
+                    if is_plan_tool {
+                        let merged_plan_tool =
+                            if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                                if let Some(existing) =
+                                    turn.tools_by_wire_id.get_mut(&incoming.tool_call_id)
+                                {
+                                    existing.update.merge_from(incoming);
+                                    existing.update.clone()
+                                } else {
+                                    let wire_id = incoming.tool_call_id.clone();
+                                    let state = ActiveAgyToolState {
+                                        item_id: String::new(),
+                                        update: incoming.clone(),
+                                        started_at: Instant::now(),
+                                    };
+                                    turn.tools_by_wire_id.insert(wire_id, state);
+                                    incoming
+                                }
+                            } else {
+                                incoming
+                            };
+                        if let Some(entries) = extract_agy_plan_from_tool_call(&merged_plan_tool) {
+                            self.emit(CoreEvent::AgyPlanUpdated {
+                                thread_id: local_tid,
+                                plan: AgyPlanSnapshot { entries },
+                            });
+                        }
+                        return;
+                    }
+
                     if !self.active_agy_turns.contains_key(&local_tid) {
                         self.agy_wake_observers
                             .entry(local_tid.clone())
@@ -1479,6 +1562,16 @@ impl CoreWorker {
                             title,
                         });
                     }
+                }
+                AgySessionUpdate::Plan { entries } => {
+                    if self.is_stale_agy_stream_event(&local_tid) {
+                        return;
+                    }
+                    self.touch_agy_activity(&local_tid);
+                    self.emit(CoreEvent::AgyPlanUpdated {
+                        thread_id: local_tid,
+                        plan: AgyPlanSnapshot { entries },
+                    });
                 }
                 AgySessionUpdate::Other { .. } => {}
             },

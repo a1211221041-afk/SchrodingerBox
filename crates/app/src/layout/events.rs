@@ -321,6 +321,9 @@ impl WorkbenchShell {
                     .apply_agy_background_status_updated(thread_id, status);
                 true
             }
+            CoreEvent::AgyPlanUpdated { thread_id, plan } => {
+                self.store.apply_agy_plan_updated(thread_id, plan)
+            }
             CoreEvent::DisconnectCheckPending {
                 thread_id,
                 native_session_id,

@@ -488,6 +488,11 @@ impl ThreadSummary {
         find_interaction_item_index(&self.transcript, interaction_id)
     }
 
+    /// Finds the visible transcript row index matching `item_id` (e.g. a tool card `tool_item_id`).
+    pub fn find_transcript_item_index(&self, item_id: &str) -> Option<usize> {
+        self.transcript.iter().position(|item| item.id() == item_id)
+    }
+
     /// Aggregates confirmed file diffs produced by confirmed turn snapshots (`turn_changes`)
     /// or succeeded tool calls in this thread.
     ///
@@ -563,8 +568,146 @@ pub struct WorkspaceThreadGroup<'a> {
     pub threads: Vec<&'a ThreadSummary>,
 }
 
+/// Execution status of one step in an agy plan snapshot (`V3-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyPlanStepStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+    Skipped,
+    Failed,
+}
+
+impl AgyPlanStepStatus {
+    /// Normalizes both standard ACP `plan` (`completed`/`in_progress`/`pending`) and real
+    /// `agy.EXE` `update_steps` (`done`/`in_progress`/`pending`/`skipped`/`failed`) status strings.
+    pub fn parse_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "completed" | "done" => Self::Completed,
+            "in_progress" | "inprogress" | "running" | "active" => Self::InProgress,
+            "skipped" => Self::Skipped,
+            "failed" | "error" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "待开始",
+            Self::InProgress => "进行中",
+            Self::Completed => "已完成",
+            Self::Skipped => "已跳过",
+            Self::Failed => "失败",
+        }
+    }
+
+    pub const fn is_completed(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+/// One step entry in an agy execution plan (`V3-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyPlanEntry {
+    pub content: String,
+    pub status: AgyPlanStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+/// Latest read-only execution plan snapshot for an agy thread (`V3-12`).
+///
+/// Always overwritten in place (never generates transcript spam) and strictly decoupled
+/// from Gate-4 idle process reclaim.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgyPlanSnapshot {
+    pub entries: Vec<AgyPlanEntry>,
+}
+
+impl AgyPlanSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.status.is_completed())
+            .count()
+    }
+
+    /// Returns the primary focus entry for the single-line header bar:
+    /// prefers the first `InProgress` entry, then the first `Pending` entry.
+    pub fn focus_entry(&self) -> Option<&AgyPlanEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.status == AgyPlanStepStatus::InProgress)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.status == AgyPlanStepStatus::Pending)
+            })
+    }
+
+    /// Formats the compact single-line header progress summary, e.g. `"计划 2/5 · 正在核对冷续逻辑"`.
+    pub fn header_summary(&self) -> String {
+        let completed = self.completed_count();
+        let total = self.total_count();
+        if let Some(focus) = self.focus_entry() {
+            let text = sanitize_single_line_summary(&focus.content);
+            if !text.is_empty() {
+                return format!("计划 {completed}/{total} · {text}");
+            }
+        }
+        if total > 0 && completed == total {
+            format!("计划 {completed}/{total} · 已全部完成")
+        } else {
+            format!("计划 {completed}/{total}")
+        }
+    }
+}
+
+/// One currently running detached agy background task projected to the right panel (`V3-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyBackgroundTaskItem {
+    pub task_id: String,
+    pub tool_item_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub status: String,
+}
+
+/// One currently running native agy subagent projected to the right panel (`V3-13`).
+///
+/// Strictly read-only observation of agy-owned subagents — never disguised as a Workbench delegation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyBackgroundSubagentItem {
+    pub subagent_id: String,
+    pub tool_item_id: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub status: String,
+}
+
 /// Live detached-background, subagent, wake-observer, and native-status telemetry for an agy
-/// thread (`M3-03` & `M3-04`), surfaced in the thread header and right-panel Info tab.
+/// thread (`M3-03` & `M3-04` & `V3-13`), surfaced in the thread header and right-panel Info tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgyBackgroundStatus {
     pub detached_task_count: usize,
@@ -577,6 +720,12 @@ pub struct AgyBackgroundStatus {
     pub keepalive_active: bool,
     /// Human-readable status summary (e.g. `"后台监听中：1 个后台任务"`).
     pub summary: String,
+    /// Active detached background task details with target `tool_item_id` for right-panel jump (`V3-13`).
+    #[serde(default)]
+    pub tasks: Vec<AgyBackgroundTaskItem>,
+    /// Active native agy subagent details with role & target `tool_item_id` for right-panel jump (`V3-13`).
+    #[serde(default)]
+    pub subagents: Vec<AgyBackgroundSubagentItem>,
 }
 
 impl AgyBackgroundStatus {
@@ -585,6 +734,10 @@ impl AgyBackgroundStatus {
             || self.running_subagent_count > 0
             || self.wake_observing
             || self.native_status == "running"
+    }
+
+    pub fn detail_item_count(&self) -> usize {
+        self.tasks.len() + self.subagents.len()
     }
 }
 
@@ -1031,6 +1184,8 @@ pub struct WorkbenchStore {
     pub harness_reclaim_reports: BTreeMap<HarnessKind, ProcessReclaimReport>,
     /// Per-thread agy detached background task / subagent / wake-observer keepalive telemetry (`M3-03` / `M3-04`).
     pub agy_background_statuses: BTreeMap<String, AgyBackgroundStatus>,
+    /// Per-thread latest read-only agy execution plan snapshot (`V3-12`).
+    pub agy_plans: BTreeMap<String, AgyPlanSnapshot>,
     /// Per-thread disconnect recovery / explicit retry banners shown above the composer dock (`M1-09`).
     pub disconnect_banners: BTreeMap<String, DisconnectBannerState>,
     pub available_models: Vec<ModelOption>,
@@ -1106,6 +1261,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            agy_plans: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1156,6 +1312,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            agy_plans: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -1802,6 +1959,7 @@ impl WorkbenchStore {
             process_reclaim: ProcessReclaimReport::default(),
             harness_reclaim_reports: BTreeMap::new(),
             agy_background_statuses: BTreeMap::new(),
+            agy_plans: BTreeMap::new(),
             disconnect_banners: BTreeMap::new(),
             available_models,
             selected_model_id,
@@ -3811,6 +3969,26 @@ impl WorkbenchStore {
     /// Returns the latest agy background/keepalive status for `thread_id`, if any.
     pub fn agy_background_status_for(&self, thread_id: &str) -> Option<&AgyBackgroundStatus> {
         self.agy_background_statuses.get(thread_id)
+    }
+
+    /// Overwrites the latest read-only agy execution plan snapshot for `thread_id` (`V3-12`).
+    /// Returns `true` when the stored snapshot actually changed.
+    pub fn apply_agy_plan_updated(&mut self, thread_id: String, plan: AgyPlanSnapshot) -> bool {
+        if plan.is_empty() {
+            return self.agy_plans.remove(&thread_id).is_some();
+        }
+        if self.agy_plans.get(&thread_id) == Some(&plan) {
+            return false;
+        }
+        self.agy_plans.insert(thread_id, plan);
+        true
+    }
+
+    /// Returns the latest non-empty agy execution plan snapshot for `thread_id`, if any (`V3-12`).
+    pub fn agy_plan_for(&self, thread_id: &str) -> Option<&AgyPlanSnapshot> {
+        self.agy_plans
+            .get(thread_id)
+            .filter(|plan| !plan.is_empty())
     }
 
     pub fn disconnect_banner_for(&self, thread_id: &str) -> Option<&DisconnectBannerState> {

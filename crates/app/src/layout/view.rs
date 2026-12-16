@@ -417,6 +417,12 @@ impl Render for WorkbenchShell {
         let weak_shell = cx.weak_entity();
         let right_panel_shell = weak_shell.clone();
         let collapsed_diff_files = self.collapsed_diff_files.clone();
+        let active_agy_plan_expanded = self
+            .store
+            .active_thread_id
+            .as_deref()
+            .is_some_and(|tid| self.expanded_agy_plan_threads.contains(tid));
+        let agy_background_expanded = self.agy_background_card_expanded;
         let collapsed_parent_threads = self.collapsed_parent_threads.clone();
         let peer_host_groups = self.peer_host_groups.clone();
         let peer_manager_open = self.peer_manager_open;
@@ -483,6 +489,7 @@ impl Render for WorkbenchShell {
                     show_jump_to_bottom,
                     show_load_earlier,
                     archived_pages_remaining,
+                    agy_plan_expanded: active_agy_plan_expanded,
                     core_error: self.last_core_error.as_deref(),
                     shell: weak_shell,
                 },
@@ -534,6 +541,7 @@ impl Render for WorkbenchShell {
                         viewport_height: vh,
                         store: &store_snapshot,
                         collapsed_diff_files: &collapsed_diff_files,
+                        agy_background_expanded,
                         shell: right_panel_shell,
                     },
                     window,

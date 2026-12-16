@@ -1166,3 +1166,153 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
     assert_eq!(store.remote_pending_interaction_count(), 0);
     assert!(store.remote_inbox_items().is_empty());
 }
+
+#[test]
+fn v3_12_and_v3_13_store_plan_snapshot_and_background_tool_jump_index_resolution() {
+    use workbench_core::model::{
+        AgyBackgroundStatus, AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyPlanEntry,
+        AgyPlanSnapshot, AgyPlanStepStatus, ToolCallRecord, ToolPayload, ToolStatus,
+    };
+    use workbench_core::theme::ToolCategory;
+
+    use crate::layout::transcript::resolve_transcript_tool_item_index;
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let active_tid = store.active_thread_id.clone().expect("active thread");
+
+    // --- V3-12: plan snapshot overwrite, deduplication, and clear ---
+    assert!(store.agy_plan_for(&active_tid).is_none());
+    let snap_v1 = AgyPlanSnapshot {
+        entries: vec![
+            AgyPlanEntry {
+                content: "检查协议".into(),
+                status: AgyPlanStepStatus::Completed,
+                priority: Some("high".into()),
+            },
+            AgyPlanEntry {
+                content: "核对冷续逻辑".into(),
+                status: AgyPlanStepStatus::InProgress,
+                priority: None,
+            },
+            AgyPlanEntry {
+                content: "运行验收".into(),
+                status: AgyPlanStepStatus::Pending,
+                priority: None,
+            },
+        ],
+    };
+    assert!(store.apply_agy_plan_updated(active_tid.clone(), snap_v1.clone()));
+    // Identical snapshot is deduplicated (returns false, no redundant UI refresh).
+    assert!(!store.apply_agy_plan_updated(active_tid.clone(), snap_v1));
+    assert_eq!(
+        store.agy_plan_for(&active_tid).unwrap().header_summary(),
+        "计划 1/3 · 核对冷续逻辑"
+    );
+
+    let snap_v2 = AgyPlanSnapshot {
+        entries: vec![
+            AgyPlanEntry {
+                content: "检查协议".into(),
+                status: AgyPlanStepStatus::Completed,
+                priority: None,
+            },
+            AgyPlanEntry {
+                content: "核对冷续逻辑".into(),
+                status: AgyPlanStepStatus::Completed,
+                priority: None,
+            },
+            AgyPlanEntry {
+                content: "运行验收".into(),
+                status: AgyPlanStepStatus::Completed,
+                priority: None,
+            },
+        ],
+    };
+    assert!(store.apply_agy_plan_updated(active_tid.clone(), snap_v2));
+    assert_eq!(
+        store.agy_plan_for(&active_tid).unwrap().header_summary(),
+        "计划 3/3 · 已全部完成"
+    );
+    assert!(store.apply_agy_plan_updated(active_tid.clone(), AgyPlanSnapshot::default()));
+    assert!(store.agy_plan_for(&active_tid).is_none());
+
+    // --- V3-13: right-panel background task / subagent jump target index resolution ---
+    let task_tool_id = "agy-tool-bg-task-1";
+    let sub_tool_id = "agy-tool-subagent-1";
+    let thread = store
+        .threads
+        .iter_mut()
+        .find(|t| t.id == active_tid)
+        .expect("active thread mut");
+    let expected_task_ix = thread.transcript.len();
+    thread.transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+        id: task_tool_id.into(),
+        category: ToolCategory::Exec,
+        tool_name: "run_command".into(),
+        summary: "cargo test --workspace".into(),
+        status: ToolStatus::Running,
+        line_count: None,
+        duration_ms: None,
+        payload: ToolPayload::Command {
+            command: "cargo test --workspace".into(),
+            output: String::new(),
+            exit_code: None,
+            cwd: None,
+        },
+        expanded: false,
+    }));
+    let expected_sub_ix = thread.transcript.len();
+    thread.transcript.push(TranscriptItem::tool_call(ToolCallRecord {
+        id: sub_tool_id.into(),
+        category: ToolCategory::Agent,
+        tool_name: "invoke_subagent".into(),
+        summary: "Background Auditor".into(),
+        status: ToolStatus::Running,
+        line_count: None,
+        duration_ms: None,
+        payload: ToolPayload::Text {
+            detail: "subagent running".into(),
+        },
+        expanded: false,
+    }));
+
+    let bg = AgyBackgroundStatus {
+        detached_task_count: 1,
+        running_subagent_count: 1,
+        wake_observing: false,
+        native_status: "running".into(),
+        keepalive_active: true,
+        summary: "后台监听中：1 个后台任务 · 1 个子代理".into(),
+        tasks: vec![AgyBackgroundTaskItem {
+            task_id: "sess-1/task-1".into(),
+            tool_item_id: task_tool_id.into(),
+            tool_name: "run_command".into(),
+            summary: "cargo test --workspace".into(),
+            status: "运行中".into(),
+        }],
+        subagents: vec![AgyBackgroundSubagentItem {
+            subagent_id: "sub-1".into(),
+            tool_item_id: sub_tool_id.into(),
+            description: "Audit modules".into(),
+            role: Some("Background Auditor".into()),
+            status: "运行中".into(),
+        }],
+    };
+    store.apply_agy_background_status_updated(active_tid.clone(), bg);
+
+    let stored_bg = store.agy_background_status_for(&active_tid).unwrap();
+    assert_eq!(stored_bg.detail_item_count(), 2);
+    assert_eq!(
+        resolve_transcript_tool_item_index(&store, &stored_bg.tasks[0].tool_item_id),
+        Some(expected_task_ix)
+    );
+    assert_eq!(
+        resolve_transcript_tool_item_index(&store, &stored_bg.subagents[0].tool_item_id),
+        Some(expected_sub_ix)
+    );
+    assert_eq!(resolve_transcript_tool_item_index(&store, ""), None);
+    assert_eq!(
+        resolve_transcript_tool_item_index(&store, "non-existent-tool-id"),
+        None
+    );
+}
