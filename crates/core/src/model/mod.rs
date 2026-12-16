@@ -7,6 +7,7 @@ pub mod attachments;
 pub mod cards;
 pub mod composer;
 pub mod mention;
+pub mod search;
 pub mod slash;
 pub mod transcript;
 
@@ -69,6 +70,12 @@ pub use mention::{
     decide_mention_key_action, detect_mention_trigger, format_file_mention_token,
     fuzzy_match_score, is_ignored_workspace_dir, normalize_workspace_relative_path,
     remove_mention_trigger, replace_mention_trigger, scan_workspace_files, short_thread_token,
+};
+pub use search::{
+    DEFAULT_SEARCH_SNIPPET_MAX_CHARS, SearchHighlightSpan, SearchJumpTarget, SearchMatchRole,
+    ThreadSearchResult, TranscriptSearchHit, build_match_snippet,
+    extract_indexable_transcript_content, find_highlight_spans, match_in_memory_thread,
+    split_search_terms, strip_annotation_wrapper_tags, text_matches_all_terms,
 };
 pub use slash::{
     AgyCommandsSource, AgySlashCommand, ApplySlashTemplateOutcome, DEFAULT_FOLDED_AGY_COMMANDS,
@@ -347,7 +354,8 @@ pub struct TranscriptPage {
     pub payload_blobs: Vec<PayloadBlobMeta>,
 }
 
-/// One page of lightweight thread summaries returned by SQLite title / inbox search.
+/// One page of lightweight thread summaries & optional body match highlights returned by SQLite
+/// full-text / title / inbox search (`V3-16`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSearchPage {
     pub query: String,
@@ -357,6 +365,9 @@ pub struct ThreadSearchPage {
     pub total_matches: usize,
     pub has_more: bool,
     pub threads: Vec<ThreadSummary>,
+    /// Per-thread title & FTS5 body match metadata aligned with `threads` (empty when `query` is blank).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ThreadSearchResult>,
 }
 
 /// Cold-start snapshot loaded asynchronously from SQLite without loading any thread transcripts.
@@ -667,8 +678,7 @@ impl SidebarFilter {
         if query.is_empty() {
             return true;
         }
-        let needle = query.to_lowercase();
-        thread.title.to_lowercase().contains(&needle)
+        match_in_memory_thread(thread, query).is_some()
     }
 }
 
@@ -1435,8 +1445,12 @@ pub struct WorkbenchStore {
     /// When `true`, switching threads automatically evicts non-active transcript/Diff view caches
     /// and relies on `CoreRuntime` + SQLite to load tail pages on demand.
     pub persistence_backed: bool,
-    /// Authoritative paginated thread IDs returned by SQLite title/inbox search when backed by DB.
+    /// Authoritative paginated thread IDs returned by SQLite full-text / title / inbox search when backed by DB.
     pub sqlite_search_result_ids: Option<Vec<String>>,
+    /// Per-thread title & FTS5 body match snippets/highlights returned by the latest SQLite search (`V3-16`).
+    pub search_results_by_thread: BTreeMap<String, ThreadSearchResult>,
+    /// Active in-transcript search jump target recorded when clicking a search result (`V3-16`).
+    pub active_search_jump: Option<SearchJumpTarget>,
     pub search_page: usize,
     pub search_total_matches: usize,
     pub search_has_more: bool,
@@ -1517,6 +1531,8 @@ impl WorkbenchStore {
             thread_worktrees: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
+            search_results_by_thread: BTreeMap::new(),
+            active_search_jump: None,
             search_page: 0,
             search_total_matches: 0,
             search_has_more: false,
@@ -1577,6 +1593,8 @@ impl WorkbenchStore {
             thread_worktrees: BTreeMap::new(),
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
+            search_results_by_thread: BTreeMap::new(),
+            active_search_jump: None,
             search_page: 0,
             search_total_matches: 0,
             search_has_more: false,
@@ -2239,6 +2257,8 @@ impl WorkbenchStore {
             thread_worktrees: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
+            search_results_by_thread: BTreeMap::new(),
+            active_search_jump: None,
             search_page: 0,
             search_total_matches: 0,
             search_has_more: false,
@@ -2717,12 +2737,22 @@ impl WorkbenchStore {
 
     /// Threads that currently need user attention, honoring the active search query.
     pub fn needs_you_threads(&self) -> Vec<&ThreadSummary> {
-        let query = self.filter.search_query.trim().to_lowercase();
+        let query = self.filter.search_query.trim();
+        if let Some(ref matched_ids) = self.sqlite_search_result_ids
+            && !query.is_empty()
+        {
+            let matched_set: BTreeSet<&str> = matched_ids.iter().map(String::as_str).collect();
+            return self
+                .threads
+                .iter()
+                .filter(|t| t.has_pending_interactions() && matched_set.contains(t.id.as_str()))
+                .collect();
+        }
         self.threads
             .iter()
             .filter(|t| {
                 t.has_pending_interactions()
-                    && (query.is_empty() || t.title.to_lowercase().contains(&query))
+                    && (query.is_empty() || match_in_memory_thread(t, query).is_some())
             })
             .collect()
     }
@@ -2778,6 +2808,10 @@ impl WorkbenchStore {
 
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.filter.search_query = query.into();
+        if self.filter.search_query.trim().is_empty() {
+            self.search_results_by_thread.clear();
+            self.active_search_jump = None;
+        }
     }
 
     pub fn toggle_inbox_filter(&mut self) {
@@ -2790,6 +2824,44 @@ impl WorkbenchStore {
     pub fn clear_filters(&mut self) {
         self.filter.search_query.clear();
         self.filter.inbox_only = false;
+        self.search_results_by_thread.clear();
+        self.active_search_jump = None;
+    }
+
+    /// Returns the effective search result metadata (title highlights + body hit snippet/jump seq)
+    /// for `thread` when a non-empty sidebar search query is active (`V3-16`).
+    pub fn effective_search_result_for(&self, thread: &ThreadSummary) -> Option<ThreadSearchResult> {
+        let query = self.filter.search_query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        if self.sqlite_search_result_ids.is_some() {
+            self.search_results_by_thread.get(&thread.id).cloned()
+        } else {
+            match_in_memory_thread(thread, query)
+        }
+    }
+
+    /// Records the active in-transcript search jump target for `thread_id` (`V3-16`).
+    pub fn set_active_search_jump(&mut self, target: Option<SearchJumpTarget>) {
+        self.active_search_jump = target;
+    }
+
+    /// Resolves the 0-based transcript row index of [`Self::active_search_jump`] inside the
+    /// currently active thread's loaded transcript, matching by `item_id` or `item_seq`.
+    pub fn resolve_active_search_jump_index(&self) -> Option<usize> {
+        let jump = self.active_search_jump.as_ref()?;
+        let thread = self.active_display_thread()?;
+        if thread.id != jump.thread_id {
+            return None;
+        }
+        if let Some(idx) = thread.transcript.iter().position(|item| item.id() == jump.item_id) {
+            return Some(idx);
+        }
+        self.active_thread_item_seqs
+            .iter()
+            .find_map(|(item_id, seq)| (*seq == jump.item_seq).then_some(item_id.as_str()))
+            .and_then(|item_id| thread.transcript.iter().position(|item| item.id() == item_id))
     }
 
     /// Switches to the centered empty state, optionally targeting a specific workspace.
@@ -2802,6 +2874,7 @@ impl WorkbenchStore {
         self.active_thread_id = None;
         self.active_remote_thread = None;
         self.focused_interaction_id = None;
+        self.active_search_jump = None;
         // Security invariant (`V3-09`): a brand-new unconfirmed session NEVER inherits `auto`
         // from any previous thread; drop any unsafe preference defensively.
         if self
@@ -2842,6 +2915,13 @@ impl WorkbenchStore {
         self.active_thread_id = Some(thread_id.to_string());
         self.active_remote_thread = None;
         self.focused_interaction_id = resolved_focus;
+        if self
+            .active_search_jump
+            .as_ref()
+            .is_some_and(|jump| jump.thread_id != thread_id)
+        {
+            self.active_search_jump = None;
+        }
         self.ensure_composer_matches_harness(
             thread_harness,
             saved_model_id.as_deref(),
@@ -3899,6 +3979,18 @@ impl WorkbenchStore {
                     || active_id.as_deref() == Some(t.id.as_str())
                     || Self::is_optimistic_thread_id(&t.id)
             });
+        }
+
+        if !append {
+            self.search_results_by_thread.clear();
+        }
+        if !page.query.trim().is_empty() {
+            for result in page.results {
+                self.search_results_by_thread
+                    .insert(result.thread_id.clone(), result);
+            }
+        } else {
+            self.search_results_by_thread.clear();
         }
 
         self.threads

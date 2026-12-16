@@ -237,7 +237,7 @@ impl WorkbenchShell {
 
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("按标题搜索会话…")
+                .placeholder("搜索标题与聊天正文…")
                 .clean_on_escape()
         });
         let workspace_path_input = cx.new(|cx| {

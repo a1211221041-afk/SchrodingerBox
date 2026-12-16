@@ -286,6 +286,22 @@ impl GpuiTheme {
         }
     }
 
+    /// High-visibility highlight tint for full-text search matches in sidebar snippets and transcript (`V3-16`).
+    pub fn search_match_highlight(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => self.caution.opacity(0.34),
+            ThemeMode::Dark => self.caution.opacity(0.42),
+        }
+    }
+
+    /// Accent border color emphasizing a transcript message jumped to from full-text search (`V3-16`).
+    pub fn search_match_border(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => self.caution.opacity(0.70),
+            ThemeMode::Dark => self.caution.opacity(0.75),
+        }
+    }
+
     /// Builds a consistent Oryn-themed [`TextViewStyle`] for transcript Markdown messages.
     pub fn markdown_text_view_style(&self) -> TextViewStyle {
         let mut code_block = StyleRefinement::default()

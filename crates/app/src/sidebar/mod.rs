@@ -12,16 +12,18 @@ pub mod peer_panel;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder as _, px, svg,
+    AnyElement, AppContext as _, Context, Entity, Focusable as _, HighlightStyle,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder as _, px,
+    svg,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{THREAD_HEADER_HEIGHT, WindowChromeMode};
 use workbench_core::model::{
-    DelegationBadge, HarnessKind, PeerConnectionStatus, SidebarNavTab, ThreadReference,
-    ThreadRunState, ThreadSummary, ThreadWorktreeInfo, WorkbenchStore, WorktreePolicy,
+    DelegationBadge, HarnessKind, PeerConnectionStatus, SearchHighlightSpan, SidebarNavTab,
+    ThreadReference, ThreadRunState, ThreadSearchResult, ThreadSummary, ThreadWorktreeInfo,
+    WorkbenchStore, WorktreePolicy,
 };
 use workbench_core::peer::{RemotePendingInteraction, RemoteThreadSummary};
 use workbench_core::theme::ThemeMode;
@@ -1142,10 +1144,13 @@ fn render_threads_body(
                                                 && store.active_thread_id.as_deref()
                                                     == Some(node.thread.id.as_str());
                                             let worktree = store.thread_worktree_for(&node.thread.id);
+                                            let search_result =
+                                                store.effective_search_result_for(node.thread);
                                             render_thread_row(
                                                 theme,
                                                 &node,
                                                 worktree,
+                                                search_result.as_ref(),
                                                 is_selected,
                                                 store.filter.inbox_only,
                                                 cx,
@@ -1738,7 +1743,13 @@ fn render_needs_you_section(
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .truncate()
-                        .child(thread.title.clone()),
+                        .child({
+                            let needs_you_highlights = store
+                                .effective_search_result_for(thread)
+                                .map(|res| res.title_highlights)
+                                .unwrap_or_default();
+                            render_highlighted_text(theme, &thread.title, &needs_you_highlights)
+                        }),
                 )
                 .child(
                     div()
@@ -1929,10 +1940,43 @@ fn render_remote_inbox_row(
         .into_any_element()
 }
 
+fn render_highlighted_text(
+    theme: &GpuiTheme,
+    text: &str,
+    highlights: &[SearchHighlightSpan],
+) -> AnyElement {
+    if highlights.is_empty() {
+        return text.to_string().into_any_element();
+    }
+    let style = HighlightStyle {
+        color: Some(theme.text),
+        background_color: Some(theme.search_match_highlight()),
+        font_weight: Some(gpui::FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> = highlights
+        .iter()
+        .filter(|span| {
+            span.start < span.end
+                && span.end <= text.len()
+                && text.is_char_boundary(span.start)
+                && text.is_char_boundary(span.end)
+        })
+        .map(|span| (span.as_range(), style))
+        .collect();
+    if ranges.is_empty() {
+        return text.to_string().into_any_element();
+    }
+    StyledText::new(text.to_string())
+        .with_highlights(ranges)
+        .into_any_element()
+}
+
 fn render_thread_row(
     theme: &GpuiTheme,
     node: &SidebarTreeNode<'_>,
     worktree: Option<&ThreadWorktreeInfo>,
+    search_result: Option<&ThreadSearchResult>,
     is_selected: bool,
     inbox_only: bool,
     cx: &mut Context<WorkbenchShell>,
@@ -1947,6 +1991,19 @@ fn render_thread_row(
         None
     };
     let focus_id_down = focus_id.clone();
+    let click_body_hit = if focus_id.is_none() {
+        search_result.and_then(|res| res.body_hit.clone())
+    } else {
+        None
+    };
+    let title_highlights: Vec<SearchHighlightSpan> = search_result
+        .map(|res| res.title_highlights.clone())
+        .unwrap_or_default();
+    let body_hit_preview = search_result.and_then(|res| {
+        res.body_hit
+            .as_ref()
+            .map(|hit| (hit.clone(), res.body_match_count))
+    });
     let has_pending = thread.has_pending_interactions();
     let is_running = thread.state.is_running();
     let subtitle = thread.sidebar_subtitle().to_string();
@@ -2004,7 +2061,11 @@ fn render_thread_row(
         )
         .on_click(cx.listener(move |this, _, window, cx| {
             if !this.should_suppress_sidebar_row_click(&thread_id) {
-                this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
+                if let Some(hit) = click_body_hit.clone() {
+                    this.select_thread_at_search_hit(thread_id.clone(), hit, window, cx);
+                } else {
+                    this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
+                }
             }
         }))
         .flex()
@@ -2069,7 +2130,11 @@ fn render_thread_row(
                             theme.text_muted
                         })
                         .truncate()
-                        .child(thread.title.clone()),
+                        .child(render_highlighted_text(
+                            theme,
+                            &thread.title,
+                            &title_highlights,
+                        )),
                 )
                 .when(has_children && node.collapsed, |row| {
                     row.child(
@@ -2196,6 +2261,53 @@ fn render_thread_row(
                     .text_color(theme.text_faint)
                     .truncate()
                     .child(wt.path.clone()),
+            )
+        })
+        .when_some(body_hit_preview, |card, (hit, match_count)| {
+            card.child(
+                div()
+                    .pl(px(if has_children { 21. } else { 13. }))
+                    .pt(px(2.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .h(px(14.))
+                            .rounded(theme.r_xs)
+                            .bg(theme.caution.opacity(0.16))
+                            .border_1()
+                            .border_color(theme.caution.opacity(0.38))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.caution_ink)
+                                    .child(if match_count > 1 {
+                                        format!("{} · {}处", hit.role.label(), match_count)
+                                    } else {
+                                        hit.role.label().to_string()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(render_highlighted_text(
+                                theme,
+                                &hit.snippet,
+                                &hit.snippet_highlights,
+                            )),
+                    ),
             )
         });
 
@@ -2475,13 +2587,13 @@ fn render_empty_filter_notice(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let hint = if store.filter.inbox_only && !store.filter.search_query.trim().is_empty() {
-        "收件箱中没有匹配该标题的待处理会话"
+        "收件箱中没有匹配该关键词的待处理会话"
     } else if store.filter.inbox_only {
         "当前没有待审批或待提问会话"
     } else if !store.filter.is_active() && store.threads.is_empty() {
         "暂无本地会话，选择项目后即可开始"
     } else {
-        "没有找到匹配该标题的会话"
+        "没有找到匹配该关键词的会话或正文"
     };
 
     div()

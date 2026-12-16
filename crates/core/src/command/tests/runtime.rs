@@ -2062,3 +2062,125 @@ fn v3_15_mention_pinned_messages_readonly_query_and_targeted_excerpt_zero_schema
 
     handle.shutdown_sync();
 }
+
+#[test]
+fn v3_16_core_runtime_fts5_search_and_select_thread_at_seq_jump() {
+    let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: r"D:\Projects\v3-16-fts-jump".into(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id,
+            title: "常规对话标题".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let thread_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    // Append 30 messages where item_seq = 3 contains a unique error code + Chinese keyword.
+    for seq in 1..=30 {
+        let item = if seq == 3 {
+            TranscriptItem::assistant(
+                "hit-msg-3",
+                "排查结论：鉴权服务返回 ERR_AUTH_403 导致令牌失效",
+                "刚刚",
+                false,
+            )
+        } else {
+            TranscriptItem::user(format!("pad-msg-{seq}"), format!("常规填充内容 {seq}"), "刚刚")
+        };
+        handle
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: thread_id.clone(),
+                item: Box::new(item),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemAppended { .. } => {}
+            other => panic!("expected TranscriptItemAppended, got {other:?}"),
+        }
+    }
+
+    // Search via CoreRuntime for Chinese + error code.
+    handle
+        .try_send(UiCommand::SearchThreads {
+            query: "鉴权 ERR_AUTH_403".into(),
+            inbox_only: false,
+            page: 0,
+            page_size: 20,
+        })
+        .unwrap();
+    let search_page = match wait_event(&handle, &mut guard).event {
+        CoreEvent::SearchResults(page) => page,
+        other => panic!("expected SearchResults, got {other:?}"),
+    };
+    assert_eq!(search_page.total_matches, 1);
+    assert_eq!(search_page.results.len(), 1);
+    let body_hit = search_page.results[0]
+        .body_hit
+        .clone()
+        .expect("must return body hit with item_seq");
+    assert_eq!(body_hit.item_seq, 3);
+    assert_eq!(body_hit.item_id, "hit-msg-3");
+    assert!(!body_hit.snippet_highlights.is_empty());
+
+    // Jump to `item_seq = 3` using a small `tail_limit = 5` (which would normally miss seq=3).
+    handle
+        .try_send(UiCommand::SelectThreadAtSeq {
+            thread_id: thread_id.clone(),
+            target_seq: body_hit.item_seq,
+            tail_limit: 5,
+        })
+        .unwrap();
+    let (thread_meta, tail_page, draft) = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadSelected {
+            thread,
+            tail_page,
+            draft,
+        } => (thread, tail_page, draft),
+        other => panic!("expected ThreadSelected, got {other:?}"),
+    };
+    assert!(
+        tail_page
+            .items
+            .iter()
+            .any(|it| it.item_seq == 3 && it.item.id() == "hit-msg-3"),
+        "SelectThreadAtSeq must load a window covering target_seq=3"
+    );
+
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.apply_search_page(search_page, false);
+    store.set_active_search_jump(Some(crate::model::SearchJumpTarget {
+        thread_id,
+        item_seq: body_hit.item_seq,
+        item_id: body_hit.item_id,
+        query: "鉴权 ERR_AUTH_403".into(),
+        source_highlight: body_hit.source_highlight,
+    }));
+    store.apply_thread_tail_page(thread_meta, tail_page, draft);
+    let resolved_idx = store
+        .resolve_active_search_jump_index()
+        .expect("store must resolve exact transcript row for item_seq=3");
+    assert_eq!(
+        store.active_thread().unwrap().transcript[resolved_idx].id(),
+        "hit-msg-3"
+    );
+
+    handle.shutdown_sync();
+}

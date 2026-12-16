@@ -8,7 +8,7 @@ use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, InteractionResolution,
     PayloadSliceRange, StreamBatchFlush, ThreadRunState, TranscriptItem, WorkbenchStore,
-    resolve_assistant_annotation_context,
+    find_highlight_spans, resolve_assistant_annotation_context, split_search_terms,
 };
 use workbench_core::peer::RemoteInteractionAction;
 
@@ -585,6 +585,82 @@ impl WorkbenchShell {
         };
         self.transcript.scroll_to_item(row_ix);
         cx.notify();
+        true
+    }
+
+    /// Scrolls the active thread to the currently targeted full-text search hit message and calls
+    /// `TextViewState::reveal_range` on the matched source span (`V3-16`).
+    pub(super) fn reveal_active_search_jump_target(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(row_ix) = self.store.resolve_active_search_jump_index() else {
+            return false;
+        };
+        let lookup = self.store.active_display_thread().and_then(|thread| {
+            let item = thread.transcript.get(row_ix)?;
+            let jump = self.store.active_search_jump.as_ref()?;
+            let (item_id, raw_content, is_streaming, anchor_max) = match item {
+                TranscriptItem::AssistantMessage {
+                    id,
+                    content,
+                    is_streaming,
+                    ..
+                } => {
+                    let max_idx = if *is_streaming {
+                        0
+                    } else {
+                        resolve_assistant_annotation_context(&thread.transcript, id).len()
+                    };
+                    (id.clone(), content.clone(), *is_streaming, max_idx)
+                }
+                TranscriptItem::UserMessage { id, content, .. } => {
+                    (id.clone(), content.clone(), false, 0)
+                }
+                _ => return None,
+            };
+            let source_range = jump
+                .source_highlight
+                .as_ref()
+                .map(|span| span.as_range())
+                .filter(|r| {
+                    r.start < r.end
+                        && r.end <= raw_content.len()
+                        && raw_content.is_char_boundary(r.start)
+                        && raw_content.is_char_boundary(r.end)
+                })
+                .or_else(|| {
+                    let terms = split_search_terms(&jump.query);
+                    find_highlight_spans(&raw_content, &terms)
+                        .into_iter()
+                        .next()
+                        .map(|s| s.as_range())
+                });
+            Some((
+                thread.id.clone(),
+                item_id,
+                raw_content,
+                is_streaming,
+                anchor_max,
+                source_range,
+            ))
+        });
+
+        self.transcript.scroll_to_item(row_ix);
+        if let Some((thread_id, item_id, raw_content, is_streaming, anchor_max, source_range)) =
+            lookup
+        {
+            let _ = self.transcript.text_views.ensure_message(
+                &thread_id,
+                &item_id,
+                &raw_content,
+                is_streaming,
+                anchor_max,
+                cx,
+            );
+            if let Some(range) = source_range {
+                self.transcript
+                    .text_views
+                    .reveal_source_range(&item_id, range, cx);
+            }
+        }
         true
     }
 

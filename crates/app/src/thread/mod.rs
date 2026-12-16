@@ -1754,11 +1754,19 @@ fn render_thread_transcript_body(
                         .store()
                         .active_remote_thread()
                         .map(|r| r.host_display_name.clone());
+                    let is_search_target = shell_ref
+                        .store()
+                        .active_search_jump
+                        .as_ref()
+                        .is_some_and(|jump| {
+                            jump.thread_id == active_thread.id && jump.item_id == item.id()
+                        });
                     (
                         active_thread.id.clone(),
                         item.clone(),
                         shell_ref.store().paired_peers.clone(),
                         shell_ref.store().focused_interaction_id.clone(),
+                        is_search_target,
                         remote_host_label,
                         shell_ref.copied_feedback_key().map(str::to_string),
                         anchor_annotations,
@@ -1774,6 +1782,7 @@ fn render_thread_transcript_body(
                     item,
                     paired_peers,
                     focused_interaction_id,
+                    is_search_target,
                     remote_host_label,
                     copied_key,
                     anchor_annotations,
@@ -1837,6 +1846,7 @@ fn render_thread_transcript_body(
                     &item,
                     &paired_peers,
                     focused_interaction_id.as_deref(),
+                    is_search_target,
                     remote_host_label.as_deref(),
                     copied_key.as_deref(),
                     text_view_state,
@@ -1978,6 +1988,7 @@ fn render_virtual_transcript_row(
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
+    is_search_target: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -2010,6 +2021,7 @@ fn render_virtual_transcript_row(
                     item,
                     paired_peers,
                     focused_interaction_id,
+                    is_search_target,
                     remote_host_label,
                     copied_key,
                     text_view_state,
@@ -2031,6 +2043,7 @@ fn render_transcript_item(
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
+    is_search_target: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -2060,6 +2073,7 @@ fn render_transcript_item(
             user_image_thumbs,
             paired_peers,
             text_view_state,
+            is_search_target,
             copied_key,
             shell,
         )
@@ -2079,6 +2093,7 @@ fn render_transcript_item(
             text_view_state,
             anchor_annotations,
             referenced_anchor_indices,
+            is_search_target,
             copied_key,
             shell,
         )
@@ -2163,6 +2178,7 @@ fn render_user_message(
     image_thumbs: &[Option<Arc<Image>>],
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
+    is_search_target: bool,
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -2180,9 +2196,17 @@ fn render_user_message(
                 .px(px(14.))
                 .py(px(10.))
                 .rounded(theme.r_lg)
-                .bg(theme.raised)
+                .bg(if is_search_target {
+                    theme.caution.opacity(0.09)
+                } else {
+                    theme.raised
+                })
                 .border_1()
-                .border_color(theme.line)
+                .border_color(if is_search_target {
+                    theme.search_match_border()
+                } else {
+                    theme.line
+                })
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -2512,6 +2536,7 @@ fn render_assistant_message(
     text_view_state: Option<Entity<TextViewState>>,
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
+    is_search_target: bool,
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -2523,6 +2548,14 @@ fn render_assistant_message(
 
     div()
         .w_full()
+        .when(is_search_target, |el| {
+            el.px(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_md)
+                .bg(theme.caution.opacity(0.08))
+                .border_1()
+                .border_color(theme.search_match_border())
+        })
         .flex()
         .flex_col()
         .gap(px(8.))

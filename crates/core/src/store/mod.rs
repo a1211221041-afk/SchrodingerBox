@@ -10,6 +10,9 @@
 //! - `drafts` keyed by thread ID (or empty string `""` for the centered empty-state composer)
 
 pub mod schema;
+pub mod search;
+
+use search::{escape_like_pattern, insert_transcript_fts_with_stmt, sync_transcript_fts_row};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,7 +29,7 @@ use crate::model::{
     ImageAttachment, InitialStoreSnapshot, InteractionPayload, InteractionResolution,
     PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSearchPage, ThreadSummary,
+    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSummary,
     ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
     UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
     compact_pinned_message_preview,
@@ -1224,181 +1227,6 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
-    /// Performs paginated SQLite title & inbox search returning lightweight [`ThreadSummary`] rows
-    /// (zero transcript items loaded).
-    pub fn search_threads(
-        &self,
-        query: &str,
-        inbox_only: bool,
-        page: usize,
-        page_size: usize,
-        now_ms: i64,
-    ) -> Result<ThreadSearchPage, StoreError> {
-        let page_size = page_size.max(1);
-        let trimmed = query.trim();
-        let has_query = !trimmed.is_empty();
-        let like_pattern = format!("%{}%", escape_like_pattern(trimmed));
-        let offset = (page.saturating_mul(page_size)) as i64;
-        let limit = page_size as i64;
-
-        let total_matches: usize = match (has_query, inbox_only) {
-            (false, false) => self.conn.query_row("SELECT COUNT(*) FROM threads", [], |r| {
-                Ok(r.get::<_, i64>(0)? as usize)
-            })?,
-            (false, true) => self.conn.query_row(
-                "SELECT COUNT(*) FROM threads WHERE pending_count > 0",
-                [],
-                |r| Ok(r.get::<_, i64>(0)? as usize),
-            )?,
-            (true, false) => self.conn.query_row(
-                "SELECT COUNT(*) FROM threads WHERE title LIKE ?1 ESCAPE '\\' COLLATE NOCASE",
-                params![like_pattern],
-                |r| Ok(r.get::<_, i64>(0)? as usize),
-            )?,
-            (true, true) => self.conn.query_row(
-                "SELECT COUNT(*) FROM threads WHERE pending_count > 0 AND title LIKE ?1 ESCAPE '\\' COLLATE NOCASE",
-                params![like_pattern],
-                |r| Ok(r.get::<_, i64>(0)? as usize),
-            )?,
-        };
-
-        let mut threads = Vec::new();
-        match (has_query, inbox_only) {
-            (false, false) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT
-                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
-                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
-                        t.pending_interactions_json, t.elapsed_secs,
-                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes,
-                        t.parent_thread_id,
-                        t.delegation_request_id,
-                        (SELECT dr.phase
-                         FROM delegation_requests dr
-                         WHERE (t.delegation_request_id IS NOT NULL
-                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-                            OR dr.child_thread_id = t.id
-                         ORDER BY dr.updated_at_ms DESC
-                         LIMIT 1)
-                     FROM threads t
-                     ORDER BY t.updated_at_ms DESC, t.id ASC
-                     LIMIT ?1 OFFSET ?2",
-                )?;
-                let rows =
-                    stmt.query_map(params![limit, offset], |row| parse_thread_summary_row(row, now_ms))?;
-                for r in rows {
-                    threads.push(r?);
-                }
-            }
-            (false, true) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT
-                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
-                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
-                        t.pending_interactions_json, t.elapsed_secs,
-                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes,
-                        t.parent_thread_id,
-                        t.delegation_request_id,
-                        (SELECT dr.phase
-                         FROM delegation_requests dr
-                         WHERE (t.delegation_request_id IS NOT NULL
-                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-                            OR dr.child_thread_id = t.id
-                         ORDER BY dr.updated_at_ms DESC
-                         LIMIT 1)
-                     FROM threads t
-                     WHERE t.pending_count > 0
-                     ORDER BY t.updated_at_ms DESC, t.id ASC
-                     LIMIT ?1 OFFSET ?2",
-                )?;
-                let rows =
-                    stmt.query_map(params![limit, offset], |row| parse_thread_summary_row(row, now_ms))?;
-                for r in rows {
-                    threads.push(r?);
-                }
-            }
-            (true, false) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT
-                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
-                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
-                        t.pending_interactions_json, t.elapsed_secs,
-                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes,
-                        t.parent_thread_id,
-                        t.delegation_request_id,
-                        (SELECT dr.phase
-                         FROM delegation_requests dr
-                         WHERE (t.delegation_request_id IS NOT NULL
-                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-                            OR dr.child_thread_id = t.id
-                         ORDER BY dr.updated_at_ms DESC
-                         LIMIT 1)
-                     FROM threads t
-                     WHERE t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                     ORDER BY t.updated_at_ms DESC, t.id ASC
-                     LIMIT ?2 OFFSET ?3",
-                )?;
-                let rows = stmt.query_map(params![like_pattern, limit, offset], |row| {
-                    parse_thread_summary_row(row, now_ms)
-                })?;
-                for r in rows {
-                    threads.push(r?);
-                }
-            }
-            (true, true) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT
-                        t.id, t.project_id, t.title, t.harness, t.native_session_id,
-                        t.model_id, t.thinking_level, t.status_kind, t.status_summary,
-                        t.pending_interactions_json, t.elapsed_secs,
-                        t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
-                        (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
-                        t.has_unread_changes,
-                        t.parent_thread_id,
-                        t.delegation_request_id,
-                        (SELECT dr.phase
-                         FROM delegation_requests dr
-                         WHERE (t.delegation_request_id IS NOT NULL
-                                AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
-                            OR dr.child_thread_id = t.id
-                         ORDER BY dr.updated_at_ms DESC
-                         LIMIT 1)
-                     FROM threads t
-                     WHERE t.pending_count > 0 AND t.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                     ORDER BY t.updated_at_ms DESC, t.id ASC
-                     LIMIT ?2 OFFSET ?3",
-                )?;
-                let rows = stmt.query_map(params![like_pattern, limit, offset], |row| {
-                    parse_thread_summary_row(row, now_ms)
-                })?;
-                for r in rows {
-                    threads.push(r?);
-                }
-            }
-        }
-
-        let has_more = page
-            .saturating_add(1)
-            .saturating_mul(page_size)
-            < total_matches;
-
-        Ok(ThreadSearchPage {
-            query: query.to_string(),
-            inbox_only,
-            page,
-            page_size,
-            total_matches,
-            has_more,
-            threads,
-        })
-    }
-
     /// Appends one transcript item to `thread_id`, assigning the next monotonic per-thread
     /// `item_seq`. Oversized tool outputs/Diffs are automatically offloaded to `payload_blobs`.
     pub fn append_transcript_item(
@@ -1438,24 +1266,39 @@ impl WorkbenchDb {
         Ok(seqs)
     }
 
-    /// Updates the serialized payload of an existing transcript item by `(thread_id, item_id)`.
+    /// Updates the serialized payload of an existing transcript item by `(thread_id, item_id)` and
+    /// synchronizes its `transcript_fts` index row inside the same transaction.
     pub fn update_transcript_item(
         &mut self,
         thread_id: &str,
         item: &TranscriptItem,
     ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT rowid, item_seq FROM transcript_items WHERE thread_id = ?1 AND item_id = ?2",
+                params![thread_id, item.id()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((rowid, item_seq)) = existing else {
+            return Ok(false);
+        };
         let payload_json = serde_json::to_string(item)?;
-        let rows = self.conn.execute(
+        tx.execute(
             "UPDATE transcript_items
              SET payload_json = ?1
-             WHERE thread_id = ?2 AND item_id = ?3",
-            params![payload_json, thread_id, item.id()],
+             WHERE rowid = ?2",
+            params![payload_json, rowid],
         )?;
-        Ok(rows > 0)
+        sync_transcript_fts_row(&tx, rowid, thread_id, item_seq, item)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Inserts or updates a transcript item by `(thread_id, item_id)` inside a single transaction,
-    /// automatically offloading oversized tool outputs/Diffs into `payload_blobs`.
+    /// automatically offloading oversized tool outputs/Diffs into `payload_blobs` and synchronizing
+    /// `transcript_fts` for clean `user` / finalized `assistant` bodies.
     pub fn upsert_transcript_item(
         &mut self,
         thread_id: &str,
@@ -1463,11 +1306,11 @@ impl WorkbenchDb {
         now_ms: i64,
     ) -> Result<(SequencedTranscriptItem, Option<PayloadBlobMeta>), StoreError> {
         let tx = self.conn.transaction()?;
-        let existing_seq: Option<i64> = tx
+        let existing: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT item_seq FROM transcript_items WHERE thread_id = ?1 AND item_id = ?2",
+                "SELECT rowid, item_seq FROM transcript_items WHERE thread_id = ?1 AND item_id = ?2",
                 params![thread_id, item.id()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
@@ -1475,14 +1318,14 @@ impl WorkbenchDb {
         let item_kind = transcript_item_kind(&stored_item);
         let payload_json = serde_json::to_string(&stored_item)?;
 
-        let item_seq = if let Some(seq) = existing_seq {
+        let (rowid, item_seq) = if let Some((existing_rowid, seq)) = existing {
             tx.execute(
                 "UPDATE transcript_items
                  SET item_kind = ?1, payload_json = ?2
-                 WHERE thread_id = ?3 AND item_seq = ?4",
-                params![item_kind, payload_json, thread_id, seq],
+                 WHERE rowid = ?3",
+                params![item_kind, payload_json, existing_rowid],
             )?;
-            seq
+            (existing_rowid, seq)
         } else {
             let next_seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(item_seq), 0) + 1
@@ -1504,8 +1347,9 @@ impl WorkbenchDb {
                     now_ms,
                 ],
             )?;
-            next_seq
+            (tx.last_insert_rowid(), next_seq)
         };
+        sync_transcript_fts_row(&tx, rowid, thread_id, item_seq, &stored_item)?;
 
         let mut blob_meta = None;
         if let Some((kind, full_content)) = offloaded_blob {
@@ -1669,7 +1513,7 @@ impl WorkbenchDb {
         Ok(page)
     }
 
-    fn build_transcript_page(
+    pub(super) fn build_transcript_page(
         &self,
         thread_id: &str,
         items: Vec<SequencedTranscriptItem>,
@@ -3711,6 +3555,7 @@ impl WorkbenchDb {
         let mut updated_items = Vec::new();
 
         for (idx, seq_item) in tail.items.into_iter().enumerate() {
+            let seq = seq_item.item_seq;
             let mut item = seq_item.item;
             match &mut item {
                 TranscriptItem::AssistantMessage {
@@ -3718,12 +3563,12 @@ impl WorkbenchDb {
                 } => {
                     item.finish_streaming();
                     stopped_streaming_items += 1;
-                    updated_items.push(item);
+                    updated_items.push((seq, item));
                 }
                 TranscriptItem::ToolCall(rec) if rec.status == ToolStatus::Running => {
                     rec.status = ToolStatus::Failed;
                     interrupted_tool_indices.push(idx);
-                    updated_items.push(item);
+                    updated_items.push((seq, item));
                 }
                 _ => {}
             }
@@ -3748,13 +3593,23 @@ impl WorkbenchDb {
         };
 
         let tx = self.conn.transaction()?;
-        for item in &updated_items {
+        for (seq, item) in &updated_items {
             let json = serde_json::to_string(item)?;
             tx.execute(
                 "UPDATE transcript_items SET payload_json = ?1
                  WHERE thread_id = ?2 AND item_id = ?3",
                 params![json, thread_id, item.id()],
             )?;
+            if let Some(rowid) = tx
+                .query_row(
+                    "SELECT rowid FROM transcript_items WHERE thread_id = ?1 AND item_id = ?2",
+                    params![thread_id, item.id()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                sync_transcript_fts_row(&tx, rowid, thread_id, *seq, item)?;
+            }
         }
         let item_seq = insert_transcript_item_in_tx(&tx, thread_id, &notice_item, now_ms)?;
         tx.execute(
@@ -4234,6 +4089,12 @@ impl WorkbenchDb {
             let mut item_stmt = tx.prepare(
                 "INSERT INTO transcript_items (
                     thread_id, item_seq, item_id, item_kind, payload_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 RETURNING rowid",
+            )?;
+            let mut fts_stmt = tx.prepare(
+                "INSERT INTO transcript_fts (
+                    rowid, thread_id, item_seq, item_id, role, content
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut blob_stmt = tx.prepare(
@@ -4244,6 +4105,7 @@ impl WorkbenchDb {
 
             let mut writer = StressBatchWriter {
                 item_stmt: &mut item_stmt,
+                fts_stmt: &mut fts_stmt,
                 blob_stmt: &mut blob_stmt,
             };
             for (idx, thread) in threads.iter().enumerate() {
@@ -4262,6 +4124,7 @@ impl WorkbenchDb {
 /// Prepared-statement writer passed to [`WorkbenchDb::bulk_seed_stress_dataset`].
 pub struct StressBatchWriter<'stmt, 'tx> {
     item_stmt: &'stmt mut rusqlite::Statement<'tx>,
+    fts_stmt: &'stmt mut rusqlite::Statement<'tx>,
     blob_stmt: &'stmt mut rusqlite::Statement<'tx>,
 }
 
@@ -4275,14 +4138,18 @@ impl StressBatchWriter<'_, '_> {
     ) -> Result<(), StoreError> {
         let item_kind = transcript_item_kind(item);
         let payload_json = serde_json::to_string(item)?;
-        self.item_stmt.execute(params![
-            thread_id,
-            item_seq,
-            item.id(),
-            item_kind,
-            payload_json,
-            created_at_ms,
-        ])?;
+        let rowid: i64 = self.item_stmt.query_row(
+            params![
+                thread_id,
+                item_seq,
+                item.id(),
+                item_kind,
+                payload_json,
+                created_at_ms,
+            ],
+            |row| row.get(0),
+        )?;
+        insert_transcript_fts_with_stmt(self.fts_stmt, rowid, thread_id, item_seq, item)?;
         Ok(())
     }
 
@@ -4340,6 +4207,8 @@ fn insert_transcript_item_in_tx(
             now_ms,
         ],
     )?;
+    let rowid = tx.last_insert_rowid();
+    sync_transcript_fts_row(tx, rowid, thread_id, next_seq, &stored_item)?;
 
     if let Some((kind, full_content)) = offloaded_blob {
         let byte_len = full_content.len() as i64;
@@ -4512,7 +4381,7 @@ fn decode_thread_run_state(kind: &str, summary: Option<String>) -> ThreadRunStat
     }
 }
 
-fn parse_thread_summary_row(
+pub(super) fn parse_thread_summary_row(
     row: &rusqlite::Row<'_>,
     now_ms: i64,
 ) -> rusqlite::Result<ThreadSummary> {
@@ -4565,20 +4434,6 @@ fn parse_thread_summary_row(
             .as_deref()
             .and_then(DelegationPhase::from_code),
     })
-}
-
-fn escape_like_pattern(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
-            other => escaped.push(other),
-        }
-    }
-    escaped
 }
 
 fn count_text_lines(text: &str) -> usize {
@@ -6974,7 +6829,8 @@ mod tests {
         // 2. Open with v10 WorkbenchDb -> upgrades v9 -> v10 transactionally & persists attachments.
         {
             let mut db = WorkbenchDb::open(&db_path).expect("migrate v9 -> v10");
-            assert_eq!(db.schema_version(), 10);
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 10);
             assert_eq!(db.attachments_dir(), dir.join("attachments"));
 
             let att = ingest_image_bytes(
@@ -7088,7 +6944,8 @@ mod tests {
         //    deleting the thread cascades `message_attachments`.
         {
             let db = WorkbenchDb::open(&db_path).expect("reopen v10");
-            assert_eq!(db.schema_version(), 10);
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 10);
             let rows = db
                 .list_message_attachments("thr-v9-1", &submitted_item_id)
                 .unwrap();

@@ -316,7 +316,21 @@ impl WorkbenchShell {
                     thread_id,
                     focus_interaction_id,
                 } => {
-                    self.select_thread(thread_id, focus_interaction_id, window, cx);
+                    let body_hit = if focus_interaction_id.is_none() {
+                        self.store
+                            .threads
+                            .iter()
+                            .find(|t| t.id == thread_id)
+                            .and_then(|t| self.store.effective_search_result_for(t))
+                            .and_then(|res| res.body_hit)
+                    } else {
+                        None
+                    };
+                    if let Some(hit) = body_hit {
+                        self.select_thread_at_search_hit(thread_id, hit, window, cx);
+                    } else {
+                        self.select_thread(thread_id, focus_interaction_id, window, cx);
+                    }
                 }
                 SidebarRowPressTarget::Remote {
                     host_id,
@@ -416,16 +430,52 @@ impl Render for WorkbenchShell {
             .store
             .draft_annotations_for(active_draft_key.as_deref())
             .is_empty();
-        // Sync persistent annotation range highlights for the active thread and inspect whether
-        // a finalized-message selection should surface the floating "添加批注" action.
+        // Sync persistent annotation & search jump range highlights for the active thread and
+        // inspect whether a finalized-message selection should surface the floating "添加批注" action.
         let floating_annotation_selection = if let Some(thread) = self.store.active_display_thread()
         {
             let draft_anns = self.store.draft_annotations_for(active_draft_key.as_deref());
+            let search_highlight = self
+                .store
+                .active_search_jump
+                .as_ref()
+                .filter(|jump| jump.thread_id == thread.id)
+                .and_then(|jump| {
+                    let item = thread.transcript.iter().find(|it| it.id() == jump.item_id)?;
+                    let content = match item {
+                        workbench_core::model::TranscriptItem::UserMessage { content, .. }
+                        | workbench_core::model::TranscriptItem::AssistantMessage {
+                            content,
+                            is_streaming: false,
+                            ..
+                        } => content.as_str(),
+                        _ => return None,
+                    };
+                    let range = jump
+                        .source_highlight
+                        .as_ref()
+                        .map(|s| s.as_range())
+                        .filter(|r| {
+                            r.start < r.end
+                                && r.end <= content.len()
+                                && content.is_char_boundary(r.start)
+                                && content.is_char_boundary(r.end)
+                        })
+                        .or_else(|| {
+                            let terms = workbench_core::model::split_search_terms(&jump.query);
+                            workbench_core::model::find_highlight_spans(content, &terms)
+                                .into_iter()
+                                .next()
+                                .map(|s| s.as_range())
+                        })?;
+                    Some((jump.item_id.as_str(), range))
+                });
             self.transcript.text_views.retain_thread_items(thread);
             self.transcript.text_views.sync_range_highlights(
                 thread,
                 draft_anns,
                 self.transcript.focused_annotation_id.as_deref(),
+                search_highlight,
                 &theme,
                 cx,
             );

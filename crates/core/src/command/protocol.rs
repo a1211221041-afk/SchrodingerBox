@@ -293,6 +293,13 @@ pub enum UiCommand {
         thread_id: String,
         tail_limit: usize,
     },
+    /// Selects a local thread and loads a transcript window guaranteed to cover `target_seq`
+    /// (used when jumping from a full-text search hit to an older message, `V3-16`).
+    SelectThreadAtSeq {
+        thread_id: String,
+        target_seq: i64,
+        tail_limit: usize,
+    },
     SearchThreads {
         query: String,
         inbox_only: bool,
@@ -585,6 +592,7 @@ impl UiCommand {
             Self::SetProjectWorktreePolicy { .. } => "SetProjectWorktreePolicy",
             Self::CreateThread { .. } => "CreateThread",
             Self::SelectThread { .. } => "SelectThread",
+            Self::SelectThreadAtSeq { .. } => "SelectThreadAtSeq",
             Self::SearchThreads { .. } => "SearchThreads",
             Self::LoadOlderTranscriptPage { .. } => "LoadOlderTranscriptPage",
             Self::LoadPayloadChunk { .. } => "LoadPayloadChunk",
