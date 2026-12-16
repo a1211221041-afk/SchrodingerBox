@@ -1,6 +1,8 @@
 //! Codex event stream handling and dynamic tool call dispatch/replies.
 
 use super::*;
+use crate::harness::codex::CodexServerRequestKind;
+use crate::model::InteractionResolution;
 
 impl CoreWorker {
     pub(super) fn send_codex_dynamic_tool_reply(
@@ -969,6 +971,59 @@ impl CoreWorker {
                     }
                     return;
                 };
+                if let CodexServerRequestKind::CommandExecutionApproval {
+                    command: Some(cmd),
+                    cwd,
+                    ..
+                } = &req.kind
+                {
+                    let thread_cwd = self
+                        .db
+                        .get_thread_working_dir(&local_tid)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            self.db
+                                .get_thread_metadata(&local_tid, now)
+                                .ok()
+                                .flatten()
+                                .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten())
+                        });
+                    if let Some(reason) =
+                        crate::delegation::detect_forbidden_git_worktree_add_command(
+                            &self.db,
+                            cmd,
+                            cwd.as_deref(),
+                            thread_cwd.as_deref(),
+                        )
+                    {
+                        if let Some(ref client) = self.codex_client {
+                            let reply = req.build_response(&InteractionResolution::Rejected {
+                                note: Some(reason.clone()),
+                            });
+                            let _ = client.reply_server_request(&req.request_key, reply);
+                        }
+                        let _ = self.db.append_journal_event(
+                            Some(&local_tid),
+                            "worktree.policy.blocked",
+                            &serde_json::json!({
+                                "harness": "codex",
+                                "command": cmd,
+                                "cwd": cwd,
+                                "reason": reason,
+                            })
+                            .to_string(),
+                            now,
+                        );
+                        self.persist_and_emit_notice(
+                            &local_tid,
+                            "worktree-policy-blocked",
+                            reason,
+                            now,
+                        );
+                        return;
+                    }
+                }
                 let fallback_previews = req
                     .item_id()
                     .and_then(|iid| {

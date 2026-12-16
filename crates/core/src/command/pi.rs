@@ -197,11 +197,12 @@ impl CoreWorker {
         });
 
         let session_env = self.build_session_control_env(local_tid, HarnessKind::Pi);
+        let instructions = self.build_session_instructions_for_thread(local_tid, workspace_id);
         let req = PiSessionLaunchRequest {
             local_thread_id: local_tid.to_string(),
             cwd: cwd_str.as_deref().map(PathBuf::from),
             session_file: pre_inspection.as_ref().map(|(p, _)| p.clone()),
-            append_system_prompt: Some(workbench_cli_system_instructions().to_string()),
+            append_system_prompt: Some(instructions),
             env: session_env,
         };
         let mut client = match factory(&req) {
@@ -568,6 +569,9 @@ impl CoreWorker {
             return;
         }
 
+        let effective_content =
+            self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
+
         // If Pi already has an active turn on this thread, inject via `steer`.
         if self.active_pi_turns.contains_key(&thread.id)
             && let Some(client) = self.pi_clients.get(&thread.id)
@@ -608,7 +612,7 @@ impl CoreWorker {
                     return;
                 }
             };
-            match client.steer_with_images(content, &pi_images) {
+            match client.steer_with_images(&effective_content, &pi_images) {
                 Ok(res) => {
                     self.touch_pi_activity(&thread.id);
                     let _ = self.db.append_journal_event(
@@ -712,7 +716,7 @@ impl CoreWorker {
                 wake.dispatch_attempted = true;
             }
             client
-                .prompt_with_images(content, &pi_images)
+                .prompt_with_images(&effective_content, &pi_images)
                 .map_err(|err| (err, true))?;
             Ok(())
         })();

@@ -490,6 +490,27 @@ impl CoreWorker {
                     "delegation_id": delegation_id,
                 }));
             };
+            if let Err(err) =
+                crate::delegation::ensure_worktree_allowed_for_path(&self.db, &project_path)
+            {
+                let _ = mark_terminal(
+                    &mut self.db,
+                    &delegation_id,
+                    DelegationPhase::Failed,
+                    None,
+                    Some(&err.to_string()),
+                    now,
+                );
+                return CodexDynamicToolCallResponse::err_json(&serde_json::json!({
+                    "ok": false,
+                    "status_code": err.status_code(),
+                    "error": err.error_code(),
+                    "message": err.to_string(),
+                    "caller_thread_id": caller.thread_id,
+                    "workspace_id": workspace_id,
+                    "delegation_id": delegation_id,
+                }));
+            }
             match provision_managed_worktree(std::path::Path::new(&project_path), spec) {
                 Ok(wt) => Some(wt),
                 Err(err) => {

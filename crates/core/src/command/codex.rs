@@ -249,12 +249,15 @@ impl CoreWorker {
             .as_ref()
             .is_some_and(|id| self.attached_native_threads.contains(id));
 
+        let effective_content =
+            self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
+
         if already_attached && let Some(native_tid) = existing_native {
             self.spawn_codex_turn_start(
                 rpc,
                 thread.clone(),
                 native_tid,
-                content.to_string(),
+                effective_content,
                 images,
                 effective_model,
                 effective_thinking,
@@ -269,7 +272,7 @@ impl CoreWorker {
         // so inbound `item/tool/call`, approvals, and control-plane `oneshot` calls never deadlock.
         let result_tx = self.async_result_tx.clone();
         let thread_owned = thread.clone();
-        let content_owned = content.to_string();
+        let content_owned = effective_content;
         let model_for_rpc = effective_model.clone();
         let cwd_for_rpc = cwd.clone();
         let handle = thread::Builder::new()

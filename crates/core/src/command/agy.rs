@@ -2,9 +2,73 @@
 
 use super::*;
 use crate::harness::agy::{AgyModeEntry, extract_agy_plan_from_tool_call, is_agy_plan_tool_call};
-use crate::model::{AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyPlanSnapshot};
+use crate::model::{
+    AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyPlanSnapshot, InteractionResolution,
+    WorktreePolicy,
+};
 
 impl CoreWorker {
+    pub(super) fn effective_worktree_forbid_dirs(
+        &self,
+        local_tid: &str,
+        workspace_id: &str,
+    ) -> Vec<String> {
+        let mut dirs = Vec::new();
+        let cwd = self
+            .db
+            .get_thread_working_dir(local_tid)
+            .ok()
+            .flatten()
+            .or_else(|| self.db.get_project_path(workspace_id).ok().flatten())
+            .filter(|s| !s.trim().is_empty());
+        if let Some(ref path) = cwd
+            && let Ok(related) = self.db.collect_related_forbid_worktree_dirs(path)
+        {
+            for d in related {
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+        }
+        if self.db.get_project_worktree_policy(workspace_id).ok().flatten()
+            == Some(WorktreePolicy::Forbid)
+            && let Some(proj_path) = self.db.get_project_path(workspace_id).ok().flatten()
+        {
+            let norm = crate::model::normalize_local_workspace_path(&proj_path);
+            if !norm.is_empty() && !dirs.contains(&norm) {
+                dirs.push(norm);
+            }
+        }
+        dirs.sort();
+        dirs
+    }
+
+    pub(super) fn build_session_instructions_for_thread(
+        &self,
+        local_tid: &str,
+        workspace_id: &str,
+    ) -> String {
+        let base = workbench_cli_system_instructions();
+        let forbid_dirs = self.effective_worktree_forbid_dirs(local_tid, workspace_id);
+        match crate::delegation::format_worktree_forbid_instructions(&forbid_dirs) {
+            Some(block) => format!("{base} {block}"),
+            None => base.to_string(),
+        }
+    }
+
+    pub(super) fn apply_worktree_forbid_prompt_prefix(
+        &self,
+        local_tid: &str,
+        workspace_id: &str,
+        content: &str,
+    ) -> String {
+        let forbid_dirs = self.effective_worktree_forbid_dirs(local_tid, workspace_id);
+        match crate::delegation::format_worktree_forbid_instructions(&forbid_dirs) {
+            Some(block) => format!("{block}\n\n{content}"),
+            None => content.to_string(),
+        }
+    }
+
     pub(super) fn touch_agy_activity(&mut self, local_tid: &str) {
         if self.agy_clients.contains_key(local_tid) {
             self.agy_last_activity_at
@@ -281,7 +345,9 @@ impl CoreWorker {
             .insert(local_tid.to_string(), init_res.supports_image_prompt);
 
         let is_cold_resume = saved_native_session_id.is_some();
-        let workbench_instructions = Some(workbench_cli_system_instructions());
+        let workbench_instructions_owned =
+            self.build_session_instructions_for_thread(local_tid, workspace_id);
+        let workbench_instructions = Some(workbench_instructions_owned.as_str());
         let mut open_res = if let Some(ref saved_sid) = saved_native_session_id {
             match client.session_load_with_system_prompt(
                 saved_sid,
@@ -601,6 +667,8 @@ impl CoreWorker {
 
         // Mid-turn concurrent steering (`M3-01`): ACP supports issuing another `session/prompt`
         // while an earlier prompt is still active on the same session.
+        let effective_content =
+            self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
         if self.active_agy_turns.contains_key(&thread.id)
             && let (Some(client), Some(sid)) = (
                 self.agy_clients.get(&thread.id),
@@ -659,10 +727,16 @@ impl CoreWorker {
                     return;
                 }
             };
-            match client.session_prompt_with_images_async(&sid, content, &agy_images) {
+            match client.session_prompt_with_images_async(&sid, &effective_content, &agy_images) {
                 Ok(req_id) => {
                     if let Some(turn) = self.active_agy_turns.get_mut(&thread.id) {
                         turn.in_flight_prompt_ids.insert(req_id);
+                        turn.active_text_item_id = None;
+                        turn.active_text_message_id = None;
+                        turn.last_persisted_text_item_id = None;
+                        turn.in_flight_text.clear();
+                        turn.active_thought_item_id = None;
+                        turn.in_flight_thought.clear();
                     }
                     let _ = self.db.append_journal_event(
                         Some(&thread.id),
@@ -765,7 +839,7 @@ impl CoreWorker {
                 wake.dispatch_attempted = true;
             }
             let req_id = client
-                .session_prompt_with_images_async(&sid, content, &agy_images)
+                .session_prompt_with_images_async(&sid, &effective_content, &agy_images)
                 .map_err(|err| (err, true))?;
             Ok((sid, req_id))
         })();
@@ -1276,6 +1350,18 @@ impl CoreWorker {
                         return;
                     }
                     self.flush_agy_thought_block(&local_tid, now);
+                    let split_by_message_id = match (
+                        self.active_agy_turns
+                            .get(&local_tid)
+                            .and_then(|t| t.active_text_message_id.as_deref()),
+                        message_id.as_deref(),
+                    ) {
+                        (Some(prev), Some(next)) => prev != next,
+                        _ => false,
+                    };
+                    if split_by_message_id {
+                        self.flush_agy_text_block(&local_tid, now);
+                    }
                     let fallback_id = if self
                         .active_agy_turns
                         .get(&local_tid)
@@ -1750,6 +1836,61 @@ impl CoreWorker {
                             AgyPermissionRequest::cancel_response(),
                         );
                     }
+                    return;
+                }
+                let thread_cwd = self
+                    .db
+                    .get_thread_working_dir(&local_tid)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        self.db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten())
+                    });
+                let blocked_reason = [
+                    req.command.as_deref(),
+                    req.description.as_deref(),
+                    req.tool_title.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|cmd| {
+                    crate::delegation::detect_forbidden_git_worktree_add_command(
+                        &self.db,
+                        cmd,
+                        req.cwd.as_deref(),
+                        thread_cwd.as_deref(),
+                    )
+                });
+                if let Some(reason) = blocked_reason {
+                    if let Some(client) = self.agy_clients.get(&local_tid) {
+                        let reply = req.build_response(&InteractionResolution::Rejected {
+                            note: Some(reason.clone()),
+                        });
+                        let _ = client.reply_server_request(&req.request_key, reply);
+                    }
+                    let _ = self.db.append_journal_event(
+                        Some(&local_tid),
+                        "worktree.policy.blocked",
+                        &serde_json::json!({
+                            "harness": "agy",
+                            "tool_name": req.tool_name,
+                            "command": req.command,
+                            "cwd": req.cwd,
+                            "reason": reason,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    self.persist_and_emit_notice(
+                        &local_tid,
+                        "worktree-policy-blocked",
+                        reason,
+                        now,
+                    );
                     return;
                 }
                 self.flush_agy_thought_block(&local_tid, now);

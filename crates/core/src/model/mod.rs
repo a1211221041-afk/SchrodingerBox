@@ -4727,6 +4727,17 @@ impl WorkbenchStore {
             let record_active_seq = self.active_thread_id.as_deref() == Some(thread_id.as_str());
             let user_item_id = user_item.item.id().to_string();
             let user_item_seq = user_item.item_seq;
+            for item in &mut existing.transcript {
+                if matches!(
+                    item,
+                    TranscriptItem::AssistantMessage {
+                        is_streaming: true,
+                        ..
+                    }
+                ) {
+                    item.finish_streaming();
+                }
+            }
             if existing
                 .transcript
                 .last()
@@ -5711,10 +5722,20 @@ impl WorkbenchStore {
             .transcript
             .iter()
             .rposition(|item| item.id() == batch.item_id)
-            && thread.transcript[index].append_assistant_delta(&batch.delta)
         {
-            thread.updated_label = "刚刚".into();
-            return Some(StreamApplyResult::UpdatedExisting { index });
+            let can_append = matches!(
+                &thread.transcript[index],
+                TranscriptItem::AssistantMessage {
+                    is_streaming: true,
+                    ..
+                }
+            ) && !thread.transcript[index + 1..]
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::UserMessage { .. }));
+            if can_append && thread.transcript[index].append_assistant_delta(&batch.delta) {
+                thread.updated_label = "刚刚".into();
+                return Some(StreamApplyResult::UpdatedExisting { index });
+            }
         }
 
         let index = thread.transcript.len();
@@ -7335,5 +7356,67 @@ mod tests {
         store.set_peer_active_transport(&peer.host_id, PeerTransportKind::Relay);
         assert_eq!(store.peer_transport_kind(&peer), PeerTransportKind::Relay);
         assert_eq!(PeerTransportKind::Relay.label(), "Relay 穿透");
+    }
+
+    #[test]
+    fn wo061_apply_stream_batch_never_appends_across_finalized_or_newer_user_turn() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let tid = "thr-m0-layout".to_string();
+        let thread = store.threads.iter_mut().find(|t| t.id == tid).unwrap();
+        thread.transcript.clear();
+        thread.transcript.push(TranscriptItem::user("u-1", "Turn 1", "刚刚"));
+        thread.transcript.push(TranscriptItem::assistant(
+            "msg-turn-1",
+            "Turn 1 reply",
+            "刚刚",
+            false,
+        ));
+
+        // 1. Finalized (`is_streaming == false`) assistant message must NEVER accept late delta.
+        let res_after_final = store
+            .apply_stream_batch(&StreamBatchFlush {
+                thread_id: tid.clone(),
+                item_id: "msg-turn-1".into(),
+                delta: " leaked".into(),
+                merged_chunks: 1,
+            })
+            .expect("must append new item instead of mutating finalized turn 1 reply");
+        assert!(matches!(res_after_final, StreamApplyResult::AppendedNew { index: 2 }));
+        assert_eq!(
+            store.threads.iter().find(|t| t.id == tid).unwrap().transcript[1]
+                .copyable_message_text(),
+            Some("Turn 1 reply")
+        );
+
+        // 2. Streaming assistant message followed by a newer `UserMessage` must NEVER accept delta.
+        let thread = store.threads.iter_mut().find(|t| t.id == tid).unwrap();
+        thread.transcript.clear();
+        thread.transcript.push(TranscriptItem::user("u-1", "Turn 1", "刚刚"));
+        thread.transcript.push(TranscriptItem::assistant(
+            "msg-shared",
+            "Turn 1 partial",
+            "刚刚",
+            true,
+        ));
+        thread.transcript.push(TranscriptItem::user("u-2", "Turn 2", "刚刚"));
+
+        let res_after_user = store
+            .apply_stream_batch(&StreamBatchFlush {
+                thread_id: tid.clone(),
+                item_id: "msg-shared".into(),
+                delta: "Turn 2 first chunk".into(),
+                merged_chunks: 1,
+            })
+            .expect("must append new assistant item after Turn 2 user message");
+        assert!(matches!(res_after_user, StreamApplyResult::AppendedNew { index: 3 }));
+        let updated = store.threads.iter().find(|t| t.id == tid).unwrap();
+        assert_eq!(
+            updated.transcript[1].copyable_message_text(),
+            Some("Turn 1 partial")
+        );
+        assert_eq!(
+            updated.transcript[3].copyable_message_text(),
+            Some("Turn 2 first chunk")
+        );
     }
 }
