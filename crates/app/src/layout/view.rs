@@ -9,7 +9,7 @@ use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, THREAD_HEADER_HEIGHT};
 
-use crate::composer::{ComposerAgyModeState, DraggedThreadRef};
+use crate::composer::{ComposerAgyModeState, ComposerModelSyncState, DraggedThreadRef};
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
 use crate::sidebar::{
@@ -770,6 +770,13 @@ impl Render for WorkbenchShell {
         let theme = cx.global::<GpuiTheme>().clone();
         // Synchronize the local-`agy`-only execution mode snapshot for `render_composer_card` (`V3-09`).
         cx.set_global(self.build_composer_agy_mode_state());
+        let active_harness = self.store.active_harness();
+        cx.set_global(ComposerModelSyncState {
+            syncing_harness: self
+                .model_sync
+                .is_syncing(active_harness, now)
+                .then_some(active_harness),
+        });
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.

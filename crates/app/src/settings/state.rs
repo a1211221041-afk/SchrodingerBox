@@ -5,8 +5,8 @@ use gpui_kit_assets::IconName;
 use workbench_core::command::CoreEvent;
 use workbench_core::lifecycle::ProcessReclaimReport;
 use workbench_core::model::{
-    HarnessKind, MemoryReadings, PeerConnectionStatus, PeerTransportKind, SlashPromptTemplate,
-    WorkbenchStore, WorkspaceProject,
+    HarnessKind, MemoryReadings, ModelOption, PeerConnectionStatus, PeerTransportKind,
+    SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
@@ -388,6 +388,7 @@ pub struct SettingsSnapshot {
     pub shared_workspaces: Vec<SharedWorkspaceRecord>,
     pub slash_templates: Vec<SlashPromptTemplate>,
     pub active_harness: HarnessKind,
+    pub available_models: Vec<ModelOption>,
     pub memory_readings: MemoryReadings,
     pub process_reclaim: BTreeMap<HarnessKind, ProcessReclaimReport>,
 }
@@ -410,6 +411,7 @@ impl SettingsSnapshot {
             shared_workspaces: Vec::new(),
             slash_templates: Vec::new(),
             active_harness: HarnessKind::Codex,
+            available_models: ModelOption::default_catalog(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: BTreeMap::new(),
         }
@@ -454,9 +456,18 @@ impl SettingsSnapshot {
             shared_workspaces: store.shared_workspaces.clone(),
             slash_templates: store.slash_templates.clone(),
             active_harness: store.active_harness(),
+            available_models: store.available_models.clone(),
             memory_readings: store.memory_readings.clone(),
             process_reclaim,
         }
+    }
+
+    pub fn models_for_harness(&self, harness: HarnessKind) -> Vec<ModelOption> {
+        self.available_models
+            .iter()
+            .filter(|m| m.harness == harness)
+            .cloned()
+            .collect()
     }
 
     pub fn peer_status_for(&self, peer: &PairedPeerRecord) -> PeerConnectionStatus {
@@ -617,6 +628,22 @@ impl SettingsSnapshot {
                 self.slash_templates = templates;
                 out.changed = true;
             }
+            SettingsEvent::ModelsLoaded { harness, models } => {
+                if !models.is_empty() {
+                    let others: Vec<ModelOption> = self
+                        .available_models
+                        .iter()
+                        .filter(|m| m.harness != harness)
+                        .cloned()
+                        .collect();
+                    let mut merged = models;
+                    merged.extend(others);
+                    if self.available_models != merged {
+                        self.available_models = merged;
+                        out.changed = true;
+                    }
+                }
+            }
             SettingsEvent::MemoryTelemetryUpdated(readings) => {
                 if self.memory_readings != readings {
                     self.memory_readings = readings;
@@ -695,6 +722,10 @@ pub enum SettingsEvent {
         workspaces: Vec<SharedWorkspaceRecord>,
     },
     SlashTemplatesUpdated(Vec<SlashPromptTemplate>),
+    ModelsLoaded {
+        harness: HarnessKind,
+        models: Vec<ModelOption>,
+    },
     MemoryTelemetryUpdated(MemoryReadings),
     ProcessReclaimUpdated(ProcessReclaimReport),
     OperationError {
@@ -715,6 +746,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::MemoryTelemetryUpdated(_)
         | CoreEvent::ProcessReclaimUpdated(_)
         | CoreEvent::SlashTemplatesUpdated { .. }
+        | CoreEvent::ModelsLoaded { .. }
         | CoreEvent::BackgroundHostModeChanged { .. }
         | CoreEvent::LocalHostIdentityLoaded(_)
         | CoreEvent::PairingCodeGenerated(_)
@@ -781,6 +813,10 @@ pub fn filter_core_event_for_settings(
         CoreEvent::SlashTemplatesUpdated { templates } => {
             Some(SettingsEvent::SlashTemplatesUpdated(templates.clone()))
         }
+        CoreEvent::ModelsLoaded { harness, models } => Some(SettingsEvent::ModelsLoaded {
+            harness: *harness,
+            models: models.clone(),
+        }),
         CoreEvent::BackgroundHostModeChanged { enabled } => {
             Some(SettingsEvent::BackgroundHostModeChanged { enabled: *enabled })
         }
@@ -1553,5 +1589,45 @@ mod tests {
             message: "connected".into(),
         });
         assert!(res_relay_repeat.lock_feedback_keys.is_empty());
+    }
+
+    #[test]
+    fn wo_001_settings_forwards_models_loaded_and_merges_per_harness_catalog() {
+        let store = WorkbenchStore::with_demo_data();
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        let initial_codex_count = snap.models_for_harness(HarnessKind::Codex).len();
+        assert!(initial_codex_count > 0);
+
+        let agy_models = vec![
+            ModelOption {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                harness: HarnessKind::Agy,
+                context_window_tokens: Some(1_000_000),
+                supports_image: Some(true),
+            },
+            ModelOption {
+                id: "claude-sonnet-4".into(),
+                label: "Claude Sonnet 4".into(),
+                harness: HarnessKind::Agy,
+                context_window_tokens: Some(200_000),
+                supports_image: Some(true),
+            },
+        ];
+        let core_ev = CoreEvent::ModelsLoaded {
+            harness: HarnessKind::Agy,
+            models: agy_models.clone(),
+        };
+        assert!(should_forward_core_event(&core_ev));
+        let forwarded = filter_core_event_for_settings(&core_ev, &store, ThemeMode::Dark)
+            .expect("ModelsLoaded must forward to Settings");
+        let res = snap.apply_event(forwarded);
+        assert!(res.changed);
+        assert_eq!(snap.models_for_harness(HarnessKind::Agy), agy_models);
+        assert_eq!(
+            snap.models_for_harness(HarnessKind::Codex).len(),
+            initial_codex_count,
+            "updating Agy models must preserve Codex models"
+        );
     }
 }

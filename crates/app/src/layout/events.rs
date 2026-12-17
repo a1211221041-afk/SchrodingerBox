@@ -120,6 +120,21 @@ impl WorkbenchShell {
                 self.relay_url_input
                     .update(cx, |input, cx| input.set_value(relay_val, window, cx));
                 self.initial_state_loaded = true;
+                if self.is_new_session_draft() {
+                    let harness = if let Some(explicit) = self.app_recent_harness {
+                        explicit
+                    } else {
+                        let active_ws = self.store.active_workspace_id.clone();
+                        self.resolved_default_harness_for(&active_ws, cx)
+                    };
+                    if self.store.selected_new_thread_harness != harness {
+                        self.store.set_new_thread_harness(harness);
+                    }
+                    if self.model_sync.user_picked_in_draft(harness).is_none() {
+                        self.apply_new_session_default_model_policy(harness, cx);
+                    }
+                    let _ = self.auto_sync_new_session_harness_models(harness, cx);
+                }
                 self.sync_composer_from_store_draft(window, cx);
                 self.sync_right_files_workspace_state(cx);
                 true
@@ -466,7 +481,15 @@ impl WorkbenchShell {
                 false
             }
             CoreEvent::ModelsLoaded { harness, models } => {
+                self.model_sync.on_models_loaded(harness);
                 self.store.apply_models_loaded(harness, models);
+                let prefs = crate::theme::current_ui_preferences(cx);
+                let _ = super::reconcile_new_session_model_after_models_loaded(
+                    &mut self.store,
+                    &self.model_sync,
+                    harness,
+                    &prefs,
+                );
                 true
             }
             CoreEvent::ThinkingLevelsLoaded { harness, levels } => {
@@ -921,6 +944,10 @@ impl WorkbenchShell {
                 }
                 if operation == "SetAgySessionMode" {
                     self.pending_agy_mode_switch = None;
+                }
+                if operation == "RefreshModels" {
+                    self.model_sync
+                        .on_refresh_models_error(Some(self.store.active_harness()));
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true

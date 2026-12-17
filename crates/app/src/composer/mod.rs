@@ -165,6 +165,14 @@ pub enum ComposerPopupMenu {
     AgyMode,
 }
 
+/// Render-frame snapshot indicating whether the active harness is currently syncing models (`WO-001`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ComposerModelSyncState {
+    pub syncing_harness: Option<HarnessKind>,
+}
+
+impl Global for ComposerModelSyncState {}
+
 /// Render-frame snapshot of the active local `agy` execution mode state (`V3-09`).
 ///
 /// Populated synchronously in `WorkbenchShell::render` before rendering the thread sheet and read
@@ -2011,6 +2019,14 @@ fn render_model_popover(
         cx,
     );
     let harness_label = active_harness.label();
+    let is_syncing = cx
+        .try_global::<ComposerModelSyncState>()
+        .is_some_and(|st| st.syncing_harness == Some(active_harness));
+    let refresh_label = if is_syncing {
+        format!("同步 {harness_label} 中…")
+    } else {
+        format!("同步 {harness_label}")
+    };
     div()
         .id("composer-model-popover")
         .absolute()
@@ -2070,7 +2086,7 @@ fn render_model_popover(
                             div()
                                 .text_size(px(10.))
                                 .text_color(theme.text_faint)
-                                .child(format!("同步 {harness_label}")),
+                                .child(refresh_label),
                         ),
                 ),
         )

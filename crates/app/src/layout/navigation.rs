@@ -524,6 +524,7 @@ impl WorkbenchShell {
         let harness = self.resolved_default_harness_for(&target_ws_id, cx);
         self.store
             .start_new_thread_with_harness(workspace_id.as_deref(), harness);
+        self.enter_new_session_harness(harness, true, cx);
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
@@ -576,6 +577,7 @@ impl WorkbenchShell {
         }
         self.store
             .start_new_thread_with_harness(workspace_id.as_deref(), harness);
+        self.enter_new_session_harness(harness, true, cx);
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
         self.question_textareas.clear();
@@ -760,7 +762,7 @@ impl WorkbenchShell {
                     self.pending_composer_draft_sync = true;
                 }
                 let harness = self.resolved_default_harness_for(&workspace_id, cx);
-                self.store.set_new_thread_harness(harness);
+                self.enter_new_session_harness(harness, false, cx);
             }
             self.sync_right_files_workspace_state(cx);
             if self.core_handle.is_some()
@@ -837,7 +839,7 @@ impl WorkbenchShell {
             }
             if is_empty_state {
                 let harness = self.resolved_default_harness_for(&new_ws_id, cx);
-                self.store.set_new_thread_harness(harness);
+                self.enter_new_session_harness(harness, false, cx);
             }
             self.sync_right_files_workspace_state(cx);
             self.workspace_path_input

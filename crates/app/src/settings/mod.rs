@@ -38,9 +38,10 @@ pub use state::{
 };
 
 use crate::theme::{
-    CodeFontSize, GpuiTheme, MotionPreference, ProseFontSize, UiDensity, current_ui_preferences,
-    set_code_font_size, set_default_harness_preference, set_harness_binary_override,
-    set_motion_preference, set_prose_font_size, set_ui_density,
+    CodeFontSize, GpuiTheme, MotionPreference, NewSessionModelPolicy, ProseFontSize, UiDensity,
+    current_ui_preferences, set_code_font_size, set_default_harness_preference,
+    set_harness_binary_override, set_manual_default_model_preference, set_motion_preference,
+    set_new_session_model_policy, set_prose_font_size, set_ui_density,
 };
 
 const SETTINGS_NAV_WIDTH: f32 = 212.0;
@@ -233,6 +234,8 @@ pub struct SettingsWindow {
     codex_path_input: Entity<InputState>,
     pi_path_input: Entity<InputState>,
     agy_path_input: Entity<InputState>,
+    default_model_harness: HarnessKind,
+    manual_model_input: Entity<InputState>,
     engine_probes: BTreeMap<HarnessKind, EngineBinaryProbe>,
     tpl_editing_original_name: Option<String>,
     tpl_name_input: Entity<InputState>,
@@ -351,6 +354,20 @@ impl SettingsWindow {
             }
             state
         });
+        let default_model_harness = prefs.default_harness;
+        let initial_manual_model = prefs
+            .manual_default_model(default_model_harness)
+            .unwrap_or("")
+            .to_string();
+        let manual_model_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("输入或点击下方模型 ID（留空则自动回退）")
+                .clean_on_escape();
+            if !initial_manual_model.is_empty() {
+                state.set_value(initial_manual_model, window, cx);
+            }
+            state
+        });
         let tpl_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("如 review / fix-test")
@@ -446,6 +463,17 @@ impl SettingsWindow {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &manual_model_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event
+                        && !state.read(cx).is_composing()
+                    {
+                        this.save_manual_default_model_input(window, cx);
+                    }
+                },
+            ),
             cx.observe_window_activation(window, |_this, window, cx| {
                 if window.is_window_active() {
                     cx.defer(|cx| {
@@ -479,6 +507,8 @@ impl SettingsWindow {
             codex_path_input,
             pi_path_input,
             agy_path_input,
+            default_model_harness,
+            manual_model_input,
             engine_probes,
             tpl_editing_original_name: None,
             tpl_name_input,
@@ -546,6 +576,14 @@ impl SettingsWindow {
             HarnessKind::Pi => &self.pi_path_input,
             HarnessKind::Agy => &self.agy_path_input,
         }
+    }
+
+    pub fn default_model_harness(&self) -> HarnessKind {
+        self.default_model_harness
+    }
+
+    pub fn manual_model_input(&self) -> &Entity<InputState> {
+        &self.manual_model_input
     }
 
     pub fn tpl_editing_original_name(&self) -> Option<&str> {
@@ -1314,6 +1352,98 @@ impl SettingsWindow {
         );
     }
 
+    pub fn select_new_session_model_policy(
+        &mut self,
+        policy: NewSessionModelPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        set_new_session_model_policy(policy, cx);
+        cx.defer(|cx| {
+            crate::layout::apply_main_shell_new_session_model_prefs(None, cx);
+        });
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已将新会话默认模型策略设为「{}」", policy.label()),
+            cx,
+        );
+    }
+
+    pub fn select_default_model_harness(
+        &mut self,
+        harness: HarnessKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.default_model_harness == harness {
+            return;
+        }
+        self.default_model_harness = harness;
+        let saved = current_ui_preferences(cx)
+            .manual_default_model(harness)
+            .unwrap_or("")
+            .to_string();
+        self.manual_model_input
+            .update(cx, |inp, cx| inp.set_value(saved, window, cx));
+        cx.notify();
+    }
+
+    pub fn select_manual_default_model(
+        &mut self,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = set_manual_default_model_preference(harness, model_id, cx);
+        let text = saved.clone().unwrap_or_default();
+        if self.default_model_harness == harness {
+            self.manual_model_input
+                .update(cx, |inp, cx| inp.set_value(text, window, cx));
+        }
+        cx.defer(move |cx| {
+            crate::layout::apply_main_shell_new_session_model_prefs(Some(harness), cx);
+        });
+        self.feedback = None;
+        let msg = match saved {
+            Some(id) => format!("已将 {} 新会话手动默认模型设为 {id}", harness.label()),
+            None => format!("已清空 {} 的手动默认模型（将自动回退）", harness.label()),
+        };
+        self.mark_inline_check("settings-save-manual-model", cx);
+        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+    }
+
+    pub fn save_manual_default_model_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let harness = self.default_model_harness;
+        let raw = self.manual_model_input.read(cx).value().to_string();
+        self.select_manual_default_model(harness, Some(raw), window, cx);
+    }
+
+    pub fn refresh_harness_models_from_settings(
+        &mut self,
+        harness: HarnessKind,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::dispatch_settings_command(UiCommand::RefreshModels { harness }, cx) {
+            self.feedback = None;
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                format!("正在同步 {} 可用模型列表…", harness.label()),
+                cx,
+            );
+        } else {
+            self.feedback = Some((
+                true,
+                format!("回放模式未连接 CoreRuntime，无法同步 {} 模型列表", harness.label()),
+            ));
+            cx.notify();
+        }
+    }
+
     pub fn refresh_engine_probes(&mut self, cx: &mut Context<Self>) {
         self.engine_probes = collect_engine_probes(cx);
         self.feedback = None;
@@ -1736,6 +1866,7 @@ impl SettingsWindow {
             || self.codex_path_input.read(cx).is_composing()
             || self.pi_path_input.read(cx).is_composing()
             || self.agy_path_input.read(cx).is_composing()
+            || self.manual_model_input.read(cx).is_composing()
             || self.tpl_name_input.read(cx).is_composing()
             || self.tpl_desc_input.read(cx).is_composing()
             || self.tpl_model_input.read(cx).is_composing()
@@ -1774,6 +1905,12 @@ impl SettingsWindow {
                 return true;
             }
         }
+        let saved_manual_model = prefs
+            .manual_default_model(self.default_model_harness)
+            .unwrap_or("");
+        if self.manual_model_input.read(cx).value().trim() != saved_manual_model.trim() {
+            return true;
+        }
         let (base_name, base_desc, base_harness, base_model, base_thinking, base_body) =
             self.slash_template_form_baseline();
         if self.tpl_name_input.read(cx).value().as_str() != base_name
@@ -1806,6 +1943,14 @@ impl SettingsWindow {
             if inp.read(cx).value().trim() != saved.trim() {
                 inp.update(cx, |state, cx| state.set_value(saved, window, cx));
             }
+        }
+        let saved_manual_model = prefs
+            .manual_default_model(self.default_model_harness)
+            .unwrap_or("")
+            .to_string();
+        if self.manual_model_input.read(cx).value().trim() != saved_manual_model.trim() {
+            self.manual_model_input
+                .update(cx, |inp, cx| inp.set_value(saved_manual_model, window, cx));
         }
         let (base_name, base_desc, base_harness, base_model, base_thinking, base_body) =
             self.slash_template_form_baseline();

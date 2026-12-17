@@ -139,6 +139,21 @@ pub(crate) fn apply_main_shell_default_harness(_harness: HarnessKind, cx: &mut g
     });
 }
 
+pub(crate) fn apply_main_shell_new_session_model_prefs(
+    changed_harness: Option<HarnessKind>,
+    cx: &mut gpui::App,
+) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.sync_new_session_default_model_prefs(changed_harness, cx);
+    });
+}
+
 pub(crate) fn sync_main_shell_slash_templates(
     templates: Vec<SlashPromptTemplate>,
     cx: &mut gpui::App,
@@ -177,6 +192,172 @@ pub(crate) fn request_main_shell_reclaim_idle(harness: HarnessKind, cx: &mut gpu
     shell.update(cx, |this, cx| {
         this.reclaim_idle_process(harness, cx);
     });
+}
+
+pub(crate) const MODEL_SYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Deduplicates per-harness `RefreshModels` requests and protects explicit user model picks
+/// in new-session draft mode against overwriting when async `ModelsLoaded` arrives (`WO-001`).
+#[derive(Debug, Clone, Default)]
+pub struct HarnessModelSyncState {
+    in_flight: BTreeMap<HarnessKind, Instant>,
+    synced: BTreeSet<HarnessKind>,
+    user_picked_in_draft: BTreeMap<HarnessKind, String>,
+}
+
+impl HarnessModelSyncState {
+    fn expire_stale(&mut self, now: Instant) {
+        self.in_flight
+            .retain(|_, started| now.saturating_duration_since(*started) < MODEL_SYNC_IN_FLIGHT_TIMEOUT);
+    }
+
+    /// Attempts to start an automatic model sync for `harness`.
+    /// Returns `false` if a sync for `harness` is already in flight or already succeeded once.
+    pub fn try_begin_auto_sync(&mut self, harness: HarnessKind, now: Instant) -> bool {
+        self.expire_stale(now);
+        if self.in_flight.contains_key(&harness) || self.synced.contains(&harness) {
+            return false;
+        }
+        self.in_flight.insert(harness, now);
+        true
+    }
+
+    /// Attempts to start a user-initiated manual force refresh for `harness`.
+    /// Allows refreshing an already-synced harness while still preventing concurrent duplicates.
+    pub fn try_begin_manual_sync(&mut self, harness: HarnessKind, now: Instant) -> bool {
+        self.expire_stale(now);
+        if self.in_flight.contains_key(&harness) {
+            return false;
+        }
+        self.in_flight.insert(harness, now);
+        true
+    }
+
+    pub fn on_models_loaded(&mut self, harness: HarnessKind) {
+        self.in_flight.remove(&harness);
+        self.synced.insert(harness);
+    }
+
+    pub fn on_refresh_models_error(&mut self, preferred_harness: Option<HarnessKind>) {
+        if let Some(h) = preferred_harness
+            && self.in_flight.remove(&h).is_some()
+        {
+            return;
+        }
+        if let Some(oldest_harness) = self
+            .in_flight
+            .iter()
+            .min_by_key(|(_, started)| **started)
+            .map(|(h, _)| *h)
+        {
+            self.in_flight.remove(&oldest_harness);
+        }
+    }
+
+    pub fn is_syncing(&self, harness: HarnessKind, now: Instant) -> bool {
+        self.in_flight
+            .get(&harness)
+            .is_some_and(|started| now.saturating_duration_since(*started) < MODEL_SYNC_IN_FLIGHT_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    pub fn is_synced(&self, harness: HarnessKind) -> bool {
+        self.synced.contains(&harness)
+    }
+
+    pub fn mark_user_picked_in_draft(&mut self, harness: HarnessKind, model_id: String) {
+        let trimmed = model_id.trim();
+        if !trimmed.is_empty() {
+            self.user_picked_in_draft
+                .insert(harness, trimmed.to_string());
+        }
+    }
+
+    pub fn user_picked_in_draft(&self, harness: HarnessKind) -> Option<&str> {
+        self.user_picked_in_draft.get(&harness).map(String::as_str)
+    }
+
+    pub fn clear_user_picked_for_harness(&mut self, harness: HarnessKind) {
+        self.user_picked_in_draft.remove(&harness);
+    }
+
+    pub fn clear_all_user_picked_in_draft(&mut self) {
+        self.user_picked_in_draft.clear();
+    }
+}
+
+/// Finds a matching model ID belonging to `harness` (exact match first, then ASCII case-insensitive).
+pub fn resolve_known_model_id_for_harness(
+    store: &WorkbenchStore,
+    harness: HarnessKind,
+    desired_model_id: &str,
+) -> Option<String> {
+    let desired = desired_model_id.trim();
+    if desired.is_empty() {
+        return None;
+    }
+    store
+        .available_models
+        .iter()
+        .find(|m| m.harness == harness && m.id == desired)
+        .or_else(|| {
+            store
+                .available_models
+                .iter()
+                .find(|m| m.harness == harness && m.id.eq_ignore_ascii_case(desired))
+        })
+        .map(|m| m.id.clone())
+}
+
+/// Applies the configured new-session default model strategy to `store` when in new-session draft mode.
+/// Returns `true` if `store.selected_model_id` changed.
+pub fn apply_new_session_default_model_to_store(
+    store: &mut WorkbenchStore,
+    harness: HarnessKind,
+    prefs: &crate::theme::UiPreferences,
+) -> bool {
+    if store.active_thread_id.is_some()
+        || store.active_remote_thread.is_some()
+        || store.selected_new_thread_harness != harness
+    {
+        return false;
+    }
+    let Some(desired) = prefs.desired_new_session_model(harness) else {
+        return false;
+    };
+    let Some(matched_id) = resolve_known_model_id_for_harness(store, harness, desired) else {
+        return false;
+    };
+    if store.selected_model_id == matched_id {
+        return false;
+    }
+    store.select_model(&matched_id)
+}
+
+/// Reconciles the selected model after async `CoreEvent::ModelsLoaded` arrives in new-session draft mode.
+/// Preserves any explicit model the user clicked while the sync was in flight; otherwise selects the
+/// configured default model once it becomes available in the synced catalog.
+pub fn reconcile_new_session_model_after_models_loaded(
+    store: &mut WorkbenchStore,
+    sync_state: &HarnessModelSyncState,
+    harness: HarnessKind,
+    prefs: &crate::theme::UiPreferences,
+) -> bool {
+    if store.active_thread_id.is_some()
+        || store.active_remote_thread.is_some()
+        || store.selected_new_thread_harness != harness
+    {
+        return false;
+    }
+    if let Some(picked) = sync_state.user_picked_in_draft(harness) {
+        if let Some(matched_picked) = resolve_known_model_id_for_harness(store, harness, picked)
+            && store.selected_model_id != matched_picked
+        {
+            return store.select_model(&matched_picked);
+        }
+        return false;
+    }
+    apply_new_session_default_model_to_store(store, harness, prefs)
 }
 
 /// Pure gate deciding whether periodic background memory telemetry polling should run (`V4-01`).
@@ -325,6 +506,7 @@ pub struct WorkbenchShell {
     inline_workspace_path_open: bool,
     app_recent_harness: Option<HarnessKind>,
     project_recent_harnesses: BTreeMap<String, HarnessKind>,
+    model_sync: HarnessModelSyncState,
     empty_drafts: WorkspaceEmptyDraftCache,
     pending_composer_draft_sync: bool,
     drag_tracker: ThreadDragThresholdTracker,
@@ -416,8 +598,9 @@ impl WorkbenchShell {
                 .update_app_private_ws_kib(sample.private_working_set_kib());
         }
         if cx.has_global::<crate::theme::UiPreferencesState>() {
-            let default_harness = crate::theme::current_ui_preferences(cx).default_harness;
-            store.set_new_thread_harness(default_harness);
+            let prefs = crate::theme::current_ui_preferences(cx);
+            store.set_new_thread_harness(prefs.default_harness);
+            apply_new_session_default_model_to_store(&mut store, prefs.default_harness, &prefs);
         }
         let weak_shell = cx.weak_entity();
         cx.set_global(MainShellBridge {
@@ -977,6 +1160,7 @@ impl WorkbenchShell {
             inline_workspace_path_open: false,
             app_recent_harness: None,
             project_recent_harnesses: BTreeMap::new(),
+            model_sync: HarnessModelSyncState::default(),
             empty_drafts: WorkspaceEmptyDraftCache {
                 owner_workspace_id: initial_empty_draft_owner,
                 stashed: BTreeMap::new(),
@@ -1321,9 +1505,72 @@ impl WorkbenchShell {
         }
     }
 
+    pub(super) fn is_new_session_draft(&self) -> bool {
+        self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none()
+    }
+
+    pub(super) fn apply_new_session_default_model_policy(
+        &mut self,
+        harness: HarnessKind,
+        cx: &gpui::App,
+    ) -> bool {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        apply_new_session_default_model_to_store(&mut self.store, harness, &prefs)
+    }
+
+    pub(super) fn auto_sync_new_session_harness_models(
+        &mut self,
+        harness: HarnessKind,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_new_session_draft() || self.core_handle.is_none() || self.is_one_shot_automation
+        {
+            return false;
+        }
+        if !self.model_sync.try_begin_auto_sync(harness, Instant::now()) {
+            return false;
+        }
+        if self
+            .try_dispatch_core_command(UiCommand::RefreshModels { harness })
+            .is_err()
+        {
+            self.model_sync.on_refresh_models_error(Some(harness));
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn enter_new_session_harness(
+        &mut self,
+        harness: HarnessKind,
+        clear_all_draft_picks: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_all_draft_picks {
+            self.model_sync.clear_all_user_picked_in_draft();
+        } else {
+            self.model_sync.clear_user_picked_for_harness(harness);
+        }
+        self.store.set_new_thread_harness(harness);
+        self.apply_new_session_default_model_policy(harness, cx);
+        let _ = self.auto_sync_new_session_harness_models(harness, cx);
+    }
+
     pub fn refresh_active_harness_models(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::RefreshModels { harness });
+            if !self
+                .model_sync
+                .try_begin_manual_sync(harness, Instant::now())
+            {
+                return;
+            }
+            if self
+                .try_dispatch_core_command(UiCommand::RefreshModels { harness })
+                .is_err()
+            {
+                self.model_sync.on_refresh_models_error(Some(harness));
+            }
             cx.notify();
         }
     }
@@ -1333,25 +1580,44 @@ impl WorkbenchShell {
         self.new_thread_menu_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
-        if self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none() {
+        if self.is_new_session_draft() {
             self.app_recent_harness = Some(harness);
             let active_ws = self.store.active_workspace_id.clone();
             if !active_ws.is_empty() {
                 self.project_recent_harnesses.insert(active_ws, harness);
             }
-            self.store.set_new_thread_harness(harness);
+            self.enter_new_session_harness(harness, false, cx);
         }
         cx.notify();
     }
 
     pub(crate) fn sync_global_default_harness(&mut self, cx: &mut Context<Self>) {
         self.app_recent_harness = None;
-        if self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none() {
+        if self.is_new_session_draft() {
             let active_ws = self.store.active_workspace_id.clone();
             let resolved = self.resolved_default_harness_for(&active_ws, cx);
-            self.store.set_new_thread_harness(resolved);
+            self.enter_new_session_harness(resolved, false, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn sync_new_session_default_model_prefs(
+        &mut self,
+        changed_harness: Option<HarnessKind>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_new_session_draft() {
+            return;
+        }
+        let active_harness = self.store.selected_new_thread_harness;
+        if changed_harness.is_some_and(|h| h != active_harness) {
+            return;
+        }
+        self.model_sync
+            .clear_user_picked_for_harness(active_harness);
+        if self.apply_new_session_default_model_policy(active_harness, cx) {
+            cx.notify();
+        }
     }
 
     pub fn reclaim_idle_process(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {

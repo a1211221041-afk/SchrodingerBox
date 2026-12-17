@@ -3531,5 +3531,160 @@ fn r_073_n1_single_point_shortcut_guard_blocks_modals_templates_and_overlays() {
     );
 }
 
+#[test]
+fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
+    use crate::theme::{NewSessionModelPolicy, UiPreferences};
+    use workbench_core::model::ModelOption;
+
+    // 1. HarnessModelSyncState single-flight dedup, synced cache, manual force-refresh, error release, and timeout.
+    let mut sync = HarnessModelSyncState::default();
+    let t0 = Instant::now();
+
+    assert!(sync.try_begin_auto_sync(HarnessKind::Agy, t0));
+    assert!(sync.is_syncing(HarnessKind::Agy, t0));
+    // Duplicate auto or manual sync while in flight is suppressed.
+    assert!(!sync.try_begin_auto_sync(HarnessKind::Agy, t0));
+    assert!(!sync.try_begin_manual_sync(HarnessKind::Agy, t0));
+    // Another harness can sync independently.
+    assert!(sync.try_begin_auto_sync(HarnessKind::Codex, t0));
+
+    // Completing Agy marks it synced: subsequent auto-sync skips, manual force-refresh still allowed.
+    sync.on_models_loaded(HarnessKind::Agy);
+    assert!(!sync.is_syncing(HarnessKind::Agy, t0));
+    assert!(sync.is_synced(HarnessKind::Agy));
+    assert!(!sync.try_begin_auto_sync(HarnessKind::Agy, t0));
+    assert!(sync.try_begin_manual_sync(HarnessKind::Agy, t0));
+    sync.on_models_loaded(HarnessKind::Agy);
+
+    // Refresh error releases in-flight lock without marking synced, allowing retry.
+    sync.on_refresh_models_error(Some(HarnessKind::Codex));
+    assert!(!sync.is_syncing(HarnessKind::Codex, t0));
+    assert!(!sync.is_synced(HarnessKind::Codex));
+    assert!(sync.try_begin_auto_sync(HarnessKind::Codex, t0));
+
+    // Stale in-flight entry expires after MODEL_SYNC_IN_FLIGHT_TIMEOUT.
+    let t_expired = t0 + MODEL_SYNC_IN_FLIGHT_TIMEOUT + Duration::from_secs(1);
+    assert!(!sync.is_syncing(HarnessKind::Codex, t_expired));
+    assert!(sync.try_begin_auto_sync(HarnessKind::Codex, t_expired));
+
+    // 2. Manual default model applies automatically once async ModelsLoaded arrives.
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.set_new_thread_harness(HarnessKind::Agy);
+    let mut prefs = UiPreferences::default();
+    prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+    prefs.set_manual_default_model(HarnessKind::Agy, Some("gemini-4-neon".to_string()));
+    prefs.set_last_used_model(HarnessKind::Pi, Some("pi-sonnet-live".to_string()));
+
+    // Before live models arrive, fallback catalog lacks "gemini-4-neon" -> no-op, no crash.
+    assert!(!apply_new_session_default_model_to_store(
+        &mut store,
+        HarnessKind::Agy,
+        &prefs
+    ));
+
+    let live_agy_models = vec![
+        ModelOption {
+            id: "agy-fallback-1".into(),
+            label: "Agy Fallback".into(),
+            harness: HarnessKind::Agy,
+            context_window_tokens: Some(128_000),
+            supports_image: Some(true),
+        },
+        ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            harness: HarnessKind::Agy,
+            context_window_tokens: Some(1_000_000),
+            supports_image: Some(true),
+        },
+        ModelOption {
+            id: "agy-user-choice".into(),
+            label: "Agy User Choice".into(),
+            harness: HarnessKind::Agy,
+            context_window_tokens: Some(256_000),
+            supports_image: Some(true),
+        },
+    ];
+    store.apply_models_loaded(HarnessKind::Agy, live_agy_models.clone());
+    assert!(reconcile_new_session_model_after_models_loaded(
+        &mut store,
+        &sync,
+        HarnessKind::Agy,
+        &prefs
+    ));
+    assert_eq!(store.selected_model_id, "gemini-4-neon");
+
+    // 3. Explicit user model pick during in-flight sync MUST NOT be overwritten when ModelsLoaded arrives.
+    let mut sync_with_pick = HarnessModelSyncState::default();
+    assert!(store.select_model("agy-user-choice"));
+    sync_with_pick.mark_user_picked_in_draft(HarnessKind::Agy, "agy-user-choice".to_string());
+    store.apply_models_loaded(HarnessKind::Agy, live_agy_models);
+    assert!(!reconcile_new_session_model_after_models_loaded(
+        &mut store,
+        &sync_with_pick,
+        HarnessKind::Agy,
+        &prefs
+    ));
+    assert_eq!(store.selected_model_id, "agy-user-choice");
+
+    // 4. FollowLast policy selects each harness's remembered last-used model on harness switch & async load.
+    prefs.new_session_model_policy = NewSessionModelPolicy::FollowLast;
+    store.set_new_thread_harness(HarnessKind::Pi);
+    let live_pi_models = vec![
+        ModelOption {
+            id: "pi-default".into(),
+            label: "Pi Default".into(),
+            harness: HarnessKind::Pi,
+            context_window_tokens: Some(128_000),
+            supports_image: Some(false),
+        },
+        ModelOption {
+            id: "pi-sonnet-live".into(),
+            label: "Pi Sonnet Live".into(),
+            harness: HarnessKind::Pi,
+            context_window_tokens: Some(200_000),
+            supports_image: Some(true),
+        },
+    ];
+    store.apply_models_loaded(HarnessKind::Pi, live_pi_models);
+    assert!(reconcile_new_session_model_after_models_loaded(
+        &mut store,
+        &sync,
+        HarnessKind::Pi,
+        &prefs
+    ));
+    assert_eq!(store.selected_model_id, "pi-sonnet-live");
+
+    // 5. Existing threads are never overwritten by new-session default model policies.
+    let mut demo = WorkbenchStore::with_demo_data();
+    assert!(demo.active_thread_id.is_some());
+    let demo_harness = demo.active_harness();
+    let original_model = demo.selected_model_id.clone();
+    assert!(!apply_new_session_default_model_to_store(
+        &mut demo,
+        demo_harness,
+        &prefs
+    ));
+    assert!(!reconcile_new_session_model_after_models_loaded(
+        &mut demo,
+        &sync,
+        demo_harness,
+        &prefs
+    ));
+    assert_eq!(demo.selected_model_id, original_model);
+
+    // 6. Verify wiring in layout & settings UI sources.
+    let events_src = include_str!("events.rs");
+    assert!(events_src.contains("auto_sync_new_session_harness_models"));
+    assert!(events_src.contains("reconcile_new_session_model_after_models_loaded"));
+    let composer_src = include_str!("../composer/mod.rs");
+    assert!(composer_src.contains("btn-refresh-harness-models"));
+    let engines_src = include_str!("../settings/pages/engines.rs");
+    assert!(engines_src.contains("新会话默认模型"));
+    assert!(engines_src.contains("settings-default-model-policy"));
+    assert!(engines_src.contains("settings-manual-model-none"));
+    assert!(engines_src.contains("settings-save-manual-model"));
+}
+
 
 

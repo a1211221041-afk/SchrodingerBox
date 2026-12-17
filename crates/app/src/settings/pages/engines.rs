@@ -9,7 +9,7 @@ use workbench_core::model::{HarnessKind, ThinkingLevel};
 use workbench_core::theme::SignalPriority;
 
 use crate::settings::SettingsWindow;
-use crate::theme::{GpuiTheme, current_ui_preferences};
+use crate::theme::{GpuiTheme, NewSessionModelPolicy, current_ui_preferences};
 
 use super::{render_choice_pill, render_field_label, render_kv_row, render_section_card};
 
@@ -133,8 +133,315 @@ pub fn render_page(
                         .child("生效时机说明：默认引擎与自定义可执行路径仅对后续新建任务生效，不影响当前运行中任务。"),
                 ),
         )
+        .child(render_new_session_default_model_card(theme, window_view, cx))
         .child(engine_cards)
         .child(render_slash_template_manager_card(theme, window_view, cx))
+}
+
+fn render_new_session_default_model_card(
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let snap = window_view.snapshot();
+    let prefs = current_ui_preferences(cx);
+    let policy = prefs.new_session_model_policy;
+    let selected_harness = window_view.default_model_harness();
+    let models = snap.models_for_harness(selected_harness);
+    let current_manual = prefs
+        .manual_default_model(selected_harness)
+        .map(str::to_string);
+    let current_last = prefs.last_used_model(selected_harness).map(str::to_string);
+    let has_manual = current_manual.is_some();
+    let manual_saved = window_view.is_inline_checked("settings-save-manual-model");
+    let success_sig = theme.signal(SignalPriority::Success);
+
+    let mut card = render_section_card(theme, "新会话默认模型")
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(NewSessionModelPolicy::ALL.into_iter().enumerate().map(
+                    |(idx, candidate)| {
+                        render_choice_pill(
+                            ("settings-default-model-policy", idx),
+                            candidate.label(),
+                            policy == candidate,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_new_session_model_policy(candidate, cx);
+                        }))
+                    },
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .child(policy.desc()),
+        );
+
+    match policy {
+        NewSessionModelPolicy::FollowLast => {
+            let mut summary_box = div()
+                .p(px(10.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(render_field_label(theme, "各引擎上一次选用模型（自动记录）"));
+            for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+                let recorded = prefs
+                    .last_used_model(harness)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "尚未记录（回退默认首个模型）".to_string());
+                summary_box = summary_box.child(render_kv_row(
+                    theme,
+                    harness.label(),
+                    recorded,
+                    prefs.last_used_model(harness).is_some(),
+                ));
+            }
+            card = card.child(summary_box);
+        }
+        NewSessionModelPolicy::Manual => {
+            let harness_tabs = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(
+                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, harness)| {
+                                    let label = match prefs.manual_default_model(harness) {
+                                        Some(id) => format!("{} · {}", harness.label(), id),
+                                        None => harness.label().to_string(),
+                                    };
+                                    render_choice_pill(
+                                        ("settings-manual-model-harness", idx),
+                                        label,
+                                        selected_harness == harness,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_default_model_harness(harness, window, cx);
+                                    }))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-sync-harness-models")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_harness_models_from_settings(selected_harness, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::RotateCcw.path())
+                                .size(px(11.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text)
+                                .child(format!("同步 {} 模型", selected_harness.label())),
+                        ),
+                );
+
+            let mut model_pills = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    render_choice_pill(
+                        "settings-manual-model-none",
+                        "未指定（自动回退）",
+                        !has_manual,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_manual_default_model(selected_harness, None, window, cx);
+                    })),
+                );
+
+            for (idx, opt) in models.iter().enumerate() {
+                let opt_id = opt.id.clone();
+                let is_selected = current_manual
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&opt.id));
+                let pill_label = if opt.label.eq_ignore_ascii_case(&opt.id) {
+                    opt.label.clone()
+                } else {
+                    format!("{} ({})", opt.label, opt.id)
+                };
+                model_pills = model_pills.child(
+                    render_choice_pill(
+                        ("settings-manual-model-opt", idx),
+                        pill_label,
+                        is_selected,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_manual_default_model(
+                            selected_harness,
+                            Some(opt_id.clone()),
+                            window,
+                            cx,
+                        );
+                    })),
+                );
+            }
+
+            let manual_input_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(window_view.manual_model_input()).small()),
+                )
+                .child(
+                    div()
+                        .id("settings-save-manual-model")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .bg(if manual_saved {
+                            success_sig.bg
+                        } else {
+                            theme.ink
+                        })
+                        .when(manual_saved, |b| {
+                            b.border_1().border_color(success_sig.border)
+                        })
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.bg(theme.press_ink_bg()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_manual_default_model_input(window, cx);
+                        }))
+                        .when(manual_saved, |b| {
+                            b.child(
+                                svg()
+                                    .path(IconName::Check.path())
+                                    .size(px(11.))
+                                    .text_color(success_sig.ink),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if manual_saved {
+                                    success_sig.ink
+                                } else {
+                                    theme.ink_fg
+                                })
+                                .child(if manual_saved { "已应用" } else { "应用模型" }),
+                        ),
+                )
+                .when(has_manual, |row| {
+                    row.child(
+                        div()
+                            .id("settings-clear-manual-model")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_manual_default_model(
+                                    selected_harness,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child("清空"),
+                            ),
+                    )
+                });
+
+            card = card.child(
+                div()
+                    .p(px(10.))
+                    .rounded(theme.r_control)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(harness_tabs)
+                    .child(render_field_label(theme, "从已同步/已知模型中选择"))
+                    .child(model_pills)
+                    .child(render_field_label(theme, "或直接指定模型 ID（留空清空）"))
+                    .child(manual_input_row)
+                    .child(render_kv_row(
+                        theme,
+                        "该引擎最近一次选用模型",
+                        current_last
+                            .clone()
+                            .unwrap_or_else(|| "尚未记录".to_string()),
+                        current_last.is_some(),
+                    )),
+            );
+        }
+    }
+
+    card
 }
 
 fn render_engine_probe_row(
