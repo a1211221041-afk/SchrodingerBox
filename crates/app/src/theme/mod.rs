@@ -365,6 +365,47 @@ impl MotionPreference {
     }
 }
 
+/// New-session default model selection strategy (`WO-001`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewSessionModelPolicy {
+    #[default]
+    FollowLast,
+    Manual,
+}
+
+impl NewSessionModelPolicy {
+    pub const ALL: [Self; 2] = [Self::FollowLast, Self::Manual];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::FollowLast => "follow_last",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "follow_last" | "follow-last" | "last" => Some(Self::FollowLast),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FollowLast => "跟随上一次",
+            Self::Manual => "手动指定",
+        }
+    }
+
+    pub const fn desc(self) -> &'static str {
+        match self {
+            Self::FollowLast => "新建会话或切换引擎时，自动沿用该引擎上一次选用/发起会话的模型",
+            Self::Manual => "新建会话或切换引擎时，优先选中为该引擎手动指定的默认模型",
+        }
+    }
+}
+
 /// Shared UI & engine preferences persisted alongside `theme-preference.txt` (`V4-27`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
@@ -376,6 +417,9 @@ pub struct UiPreferences {
     pub codex_path: Option<String>,
     pub pi_path: Option<String>,
     pub agy_path: Option<String>,
+    pub new_session_model_policy: NewSessionModelPolicy,
+    pub manual_default_models: BTreeMap<HarnessKind, String>,
+    pub last_used_models: BTreeMap<HarnessKind, String>,
 }
 
 impl Default for UiPreferences {
@@ -389,6 +433,9 @@ impl Default for UiPreferences {
             codex_path: None,
             pi_path: None,
             agy_path: None,
+            new_session_model_policy: NewSessionModelPolicy::FollowLast,
+            manual_default_models: BTreeMap::new(),
+            last_used_models: BTreeMap::new(),
         }
     }
 }
@@ -413,6 +460,59 @@ impl UiPreferences {
         }
     }
 
+    pub fn manual_default_model(&self, harness: HarnessKind) -> Option<&str> {
+        self.manual_default_models
+            .get(&harness)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn set_manual_default_model(&mut self, harness: HarnessKind, model_id: Option<String>) {
+        let cleaned = model_id
+            .map(|m| sanitize_single_line(&m))
+            .filter(|m| !m.is_empty());
+        match cleaned {
+            Some(id) => {
+                self.manual_default_models.insert(harness, id);
+            }
+            None => {
+                self.manual_default_models.remove(&harness);
+            }
+        }
+    }
+
+    pub fn last_used_model(&self, harness: HarnessKind) -> Option<&str> {
+        self.last_used_models
+            .get(&harness)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn set_last_used_model(&mut self, harness: HarnessKind, model_id: Option<String>) -> bool {
+        let cleaned = model_id
+            .map(|m| sanitize_single_line(&m))
+            .filter(|m| !m.is_empty());
+        match cleaned {
+            Some(id) => {
+                if self.last_used_models.get(&harness).map(String::as_str) == Some(id.as_str()) {
+                    false
+                } else {
+                    self.last_used_models.insert(harness, id);
+                    true
+                }
+            }
+            None => self.last_used_models.remove(&harness).is_some(),
+        }
+    }
+
+    /// Resolves the desired new-session default model ID for `harness` under the active policy.
+    pub fn desired_new_session_model(&self, harness: HarnessKind) -> Option<&str> {
+        match self.new_session_model_policy {
+            NewSessionModelPolicy::FollowLast => self.last_used_model(harness),
+            NewSessionModelPolicy::Manual => self.manual_default_model(harness),
+        }
+    }
+
     pub fn to_conf_string(&self) -> String {
         format!(
             concat!(
@@ -423,7 +523,14 @@ impl UiPreferences {
                 "default_harness={}\n",
                 "codex_path={}\n",
                 "pi_path={}\n",
-                "agy_path={}\n"
+                "agy_path={}\n",
+                "new_session_model_policy={}\n",
+                "manual_model_codex={}\n",
+                "manual_model_pi={}\n",
+                "manual_model_agy={}\n",
+                "last_model_codex={}\n",
+                "last_model_pi={}\n",
+                "last_model_agy={}\n"
             ),
             self.prose_size.key(),
             self.code_size.key(),
@@ -433,6 +540,13 @@ impl UiPreferences {
             sanitize_single_line(self.codex_path.as_deref().unwrap_or("")),
             sanitize_single_line(self.pi_path.as_deref().unwrap_or("")),
             sanitize_single_line(self.agy_path.as_deref().unwrap_or("")),
+            self.new_session_model_policy.key(),
+            sanitize_single_line(self.manual_default_model(HarnessKind::Codex).unwrap_or("")),
+            sanitize_single_line(self.manual_default_model(HarnessKind::Pi).unwrap_or("")),
+            sanitize_single_line(self.manual_default_model(HarnessKind::Agy).unwrap_or("")),
+            sanitize_single_line(self.last_used_model(HarnessKind::Codex).unwrap_or("")),
+            sanitize_single_line(self.last_used_model(HarnessKind::Pi).unwrap_or("")),
+            sanitize_single_line(self.last_used_model(HarnessKind::Agy).unwrap_or("")),
         )
     }
 
@@ -482,6 +596,29 @@ impl UiPreferences {
                 }
                 "agy_path" => {
                     prefs.agy_path = (!val.is_empty()).then(|| val.to_string());
+                }
+                "new_session_model_policy" => {
+                    if let Some(policy) = NewSessionModelPolicy::from_key(val) {
+                        prefs.new_session_model_policy = policy;
+                    }
+                }
+                "manual_model_codex" => {
+                    prefs.set_manual_default_model(HarnessKind::Codex, Some(val.to_string()));
+                }
+                "manual_model_pi" => {
+                    prefs.set_manual_default_model(HarnessKind::Pi, Some(val.to_string()));
+                }
+                "manual_model_agy" => {
+                    prefs.set_manual_default_model(HarnessKind::Agy, Some(val.to_string()));
+                }
+                "last_model_codex" => {
+                    prefs.set_last_used_model(HarnessKind::Codex, Some(val.to_string()));
+                }
+                "last_model_pi" => {
+                    prefs.set_last_used_model(HarnessKind::Pi, Some(val.to_string()));
+                }
+                "last_model_agy" => {
+                    prefs.set_last_used_model(HarnessKind::Agy, Some(val.to_string()));
                 }
                 _ => {}
             }
@@ -1236,6 +1373,80 @@ pub fn set_default_harness_preference(harness: HarnessKind, cx: &mut App) {
     });
 }
 
+fn update_ui_preferences_if_changed(
+    cx: &mut App,
+    mutate: impl FnOnce(&mut UiPreferences) -> bool,
+) -> bool {
+    let mut prefs = current_ui_preferences(cx);
+    if !mutate(&mut prefs) {
+        return false;
+    }
+    let persist_path = if cx.has_global::<UiPreferencesState>() {
+        let state = cx.global_mut::<UiPreferencesState>();
+        state.prefs = prefs.clone();
+        state.persistence_path.clone()
+    } else {
+        cx.set_global(UiPreferencesState {
+            prefs: prefs.clone(),
+            persistence_path: None,
+            startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
+            startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
+            startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+        });
+        None
+    };
+    if let Some(path) = persist_path {
+        let _ = persist_ui_preferences_to_path(&path, &prefs);
+    }
+    cx.refresh_windows();
+    true
+}
+
+pub fn set_new_session_model_policy(policy: NewSessionModelPolicy, cx: &mut App) {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        if prefs.new_session_model_policy == policy {
+            false
+        } else {
+            prefs.new_session_model_policy = policy;
+            true
+        }
+    });
+}
+
+pub fn set_manual_default_model_preference(
+    harness: HarnessKind,
+    model_id: Option<String>,
+    cx: &mut App,
+) -> Option<String> {
+    let cleaned = model_id
+        .map(|m| sanitize_single_line(&m))
+        .filter(|m| !m.is_empty());
+    let result = cleaned.clone();
+    update_ui_preferences_if_changed(cx, |prefs| {
+        if prefs.manual_default_model(harness) == cleaned.as_deref() {
+            false
+        } else {
+            prefs.set_manual_default_model(harness, cleaned);
+            true
+        }
+    });
+    result
+}
+
+pub fn record_last_used_model_preference(
+    harness: HarnessKind,
+    model_id: String,
+    cx: &mut App,
+) -> bool {
+    let cleaned = sanitize_single_line(&model_id);
+    if cleaned.is_empty() {
+        return false;
+    }
+    update_ui_preferences_if_changed(cx, |prefs| {
+        prefs.set_last_used_model(harness, Some(cleaned))
+    })
+}
+
 /// Validates, applies, and persists an optional custom binary path for `harness`.
 ///
 /// Passing `None` or whitespace clears the override and restores automatic discovery.
@@ -1931,6 +2142,12 @@ mod tests {
             codex_path: Some(r"D:\Tools\codex.exe".to_string()),
             pi_path: Some(r"D:\Tools\pi.cmd".to_string()),
             agy_path: None,
+            new_session_model_policy: NewSessionModelPolicy::Manual,
+            manual_default_models: BTreeMap::from([
+                (HarnessKind::Codex, "gpt-5.3-codex".to_string()),
+                (HarnessKind::Agy, "gemini-4-neon".to_string()),
+            ]),
+            last_used_models: BTreeMap::from([(HarnessKind::Pi, "claude-sonnet-4".to_string())]),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
@@ -2116,6 +2333,139 @@ mod tests {
             *verified.lock().unwrap(),
             "headless motion sync verification must run"
         );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_001_new_session_model_policy_persistence_and_legacy_compat() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Legacy ui-preferences.conf without new-session model fields parses cleanly.
+        let legacy_conf = concat!(
+            "prose_size=large\n",
+            "code_size=standard\n",
+            "density=compact\n",
+            "reduce_motion=reduce\n",
+            "default_harness=agy\n",
+            "codex_path=\n",
+            "pi_path=\n",
+            "agy_path=\n"
+        );
+        let legacy = UiPreferences::from_conf_str(legacy_conf);
+        assert_eq!(legacy.default_harness, HarnessKind::Agy);
+        assert_eq!(
+            legacy.new_session_model_policy,
+            NewSessionModelPolicy::FollowLast
+        );
+        assert_eq!(legacy.desired_new_session_model(HarnessKind::Agy), None);
+        assert!(legacy.manual_default_models.is_empty());
+        assert!(legacy.last_used_models.is_empty());
+
+        // 2. Per-harness manual & last-used model resolution & roundtrip.
+        let mut prefs = UiPreferences::default();
+        prefs.set_last_used_model(HarnessKind::Codex, Some("gpt-5.3-codex\n".to_string()));
+        prefs.set_manual_default_model(HarnessKind::Codex, Some("  o3-pro  ".to_string()));
+        prefs.set_manual_default_model(HarnessKind::Agy, Some("gemini-4-neon".to_string()));
+        assert_eq!(
+            prefs.desired_new_session_model(HarnessKind::Codex),
+            Some("gpt-5.3-codex")
+        );
+        prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+        assert_eq!(
+            prefs.desired_new_session_model(HarnessKind::Codex),
+            Some("o3-pro")
+        );
+        assert_eq!(
+            prefs.desired_new_session_model(HarnessKind::Agy),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(prefs.desired_new_session_model(HarnessKind::Pi), None);
+
+        let serialized = prefs.to_conf_string();
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed, prefs);
+
+        // Clearing manual model with whitespace removes the entry cleanly.
+        prefs.set_manual_default_model(HarnessKind::Agy, Some("   ".to_string()));
+        assert_eq!(prefs.manual_default_model(HarnessKind::Agy), None);
+
+        // 3. Headless GPUI global setters persist immediately to ui-preferences.conf.
+        let unique = format!(
+            "wishing-machine-wo001-model-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let theme_path_for_app = theme_path.clone();
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_for_app), cx);
+            apply_theme_mode(ThemeMode::Dark, cx);
+
+            set_new_session_model_policy(NewSessionModelPolicy::Manual, cx);
+            assert_eq!(
+                current_ui_preferences(cx).new_session_model_policy,
+                NewSessionModelPolicy::Manual
+            );
+
+            let saved = set_manual_default_model_preference(
+                HarnessKind::Agy,
+                Some("gemini-4-neon".to_string()),
+                cx,
+            );
+            assert_eq!(saved.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(
+                current_ui_preferences(cx).desired_new_session_model(HarnessKind::Agy),
+                Some("gemini-4-neon")
+            );
+
+            assert!(record_last_used_model_preference(
+                HarnessKind::Pi,
+                "claude-sonnet-4".to_string(),
+                cx
+            ));
+            // Duplicate record is a no-op (returns false).
+            assert!(!record_last_used_model_preference(
+                HarnessKind::Pi,
+                "claude-sonnet-4".to_string(),
+                cx
+            ));
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless WO-001 model preference verification must run"
+        );
+
+        let reloaded = load_persisted_ui_preferences(Some(&ui_preferences_path_for_theme_path(
+            &theme_path,
+        )))
+        .expect("persisted ui prefs");
+        assert_eq!(
+            reloaded.new_session_model_policy,
+            NewSessionModelPolicy::Manual
+        );
+        assert_eq!(
+            reloaded.manual_default_model(HarnessKind::Agy),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            reloaded.last_used_model(HarnessKind::Pi),
+            Some("claude-sonnet-4")
+        );
+
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
