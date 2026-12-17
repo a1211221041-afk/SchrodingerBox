@@ -407,6 +407,818 @@ pub fn render_tool_call_card(
         })
 }
 
+/// Visual/semantic bucket for one item inside a collapsed or expanded tool-call group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolGroupKind {
+    Reasoning,
+    Exec,
+    Read,
+    Edit,
+    Web,
+    Agent,
+}
+
+impl ToolGroupKind {
+    pub fn from_record(record: &ToolCallRecord) -> Self {
+        if record.tool_name.eq_ignore_ascii_case("reasoning") {
+            Self::Reasoning
+        } else {
+            match record.category {
+                ToolCategory::Read => Self::Read,
+                ToolCategory::Edit => Self::Edit,
+                ToolCategory::Exec => Self::Exec,
+                ToolCategory::Web => Self::Web,
+                ToolCategory::Agent => Self::Agent,
+            }
+        }
+    }
+
+    pub const fn category(self) -> ToolCategory {
+        match self {
+            Self::Reasoning | Self::Agent => ToolCategory::Agent,
+            Self::Exec => ToolCategory::Exec,
+            Self::Read => ToolCategory::Read,
+            Self::Edit => ToolCategory::Edit,
+            Self::Web => ToolCategory::Web,
+        }
+    }
+
+    pub const fn icon(self) -> IconName {
+        match self {
+            Self::Reasoning => IconName::Sparkles,
+            Self::Exec => IconName::Terminal,
+            Self::Read => IconName::FileText,
+            Self::Edit => IconName::Pencil,
+            Self::Web => IconName::Globe,
+            Self::Agent => IconName::Bot,
+        }
+    }
+
+    pub const fn count_noun(self) -> &'static str {
+        match self {
+            Self::Reasoning => "次思考",
+            Self::Exec => "次命令",
+            Self::Read => "次读文件",
+            Self::Edit => "次编辑",
+            Self::Web => "次检索",
+            Self::Agent => "次代理",
+        }
+    }
+}
+
+/// Aggregate execution status for a merged tool-call group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolGroupAggregateStatus {
+    Running,
+    PartialError,
+    AllSucceeded,
+}
+
+/// Precomputed summary & visual metadata for a consecutive group of tool calls (`WO-005`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallGroupSummary {
+    pub total_count: usize,
+    pub running_count: usize,
+    pub failed_count: usize,
+    pub succeeded_count: usize,
+    pub status: ToolGroupAggregateStatus,
+    pub distinct_kinds: Vec<ToolGroupKind>,
+    pub category_breakdown: String,
+    pub headline: String,
+    pub subtitle: String,
+    pub active_tool_name: Option<String>,
+    pub diff_stats: Option<(usize, usize)>,
+    pub total_duration_label: Option<String>,
+}
+
+fn format_group_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{:.1}s", (ms as f64) / 1000.0)
+    }
+}
+
+/// Aggregates counts, category breakdown, latest live/failed action, diff stats, and duration
+/// for a group of consecutive [`ToolCallRecord`]s.
+pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSummary {
+    let total_count = records.len();
+    let mut running_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut succeeded_count = 0usize;
+    let mut distinct_kinds: Vec<ToolGroupKind> = Vec::new();
+    let mut kind_counts: Vec<(ToolGroupKind, usize)> = Vec::new();
+    let mut total_add = 0usize;
+    let mut total_del = 0usize;
+    let mut has_diff = false;
+    let mut total_duration_ms = 0u64;
+    let mut has_duration = false;
+    let mut latest_running: Option<&ToolCallRecord> = None;
+    let mut latest_failed: Option<&ToolCallRecord> = None;
+
+    for record in records {
+        match record.status {
+            ToolStatus::Running => {
+                running_count += 1;
+                latest_running = Some(record);
+            }
+            ToolStatus::Failed => {
+                failed_count += 1;
+                latest_failed = Some(record);
+            }
+            ToolStatus::Succeeded => {
+                succeeded_count += 1;
+            }
+        }
+        let kind = ToolGroupKind::from_record(record);
+        if let Some((_, count)) = kind_counts.iter_mut().find(|(k, _)| *k == kind) {
+            *count += 1;
+        } else {
+            distinct_kinds.push(kind);
+            kind_counts.push((kind, 1));
+        }
+        if let Some((add, del)) = record.diff_stats() {
+            has_diff = true;
+            total_add += add;
+            total_del += del;
+        }
+        if let Some(ms) = record.duration_ms {
+            has_duration = true;
+            total_duration_ms = total_duration_ms.saturating_add(ms);
+        }
+    }
+
+    let status = if running_count > 0 {
+        ToolGroupAggregateStatus::Running
+    } else if failed_count > 0 {
+        ToolGroupAggregateStatus::PartialError
+    } else {
+        ToolGroupAggregateStatus::AllSucceeded
+    };
+
+    let category_breakdown = kind_counts
+        .iter()
+        .map(|(kind, count)| format!("{count} {}", kind.count_noun()))
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+    let (headline, subtitle, active_tool_name) = match status {
+        ToolGroupAggregateStatus::Running => {
+            let active = latest_running.expect("running_count > 0");
+            let active_summary = active.collapsed_summary();
+            let sub = if !active_summary.is_empty() && !category_breakdown.is_empty() {
+                format!("{active_summary} · {category_breakdown}")
+            } else if !active_summary.is_empty() {
+                active_summary
+            } else {
+                category_breakdown.clone()
+            };
+            (
+                format!("正在执行 {total_count} 项工具调用"),
+                sub,
+                Some(active.tool_name.clone()),
+            )
+        }
+        ToolGroupAggregateStatus::PartialError => {
+            let failed = latest_failed.expect("failed_count > 0");
+            let failed_summary = failed.collapsed_summary();
+            let sub = if !failed_summary.is_empty() {
+                format!(
+                    "失败：{} {} · {category_breakdown}",
+                    failed.tool_name, failed_summary
+                )
+            } else {
+                format!("失败：{} · {category_breakdown}", failed.tool_name)
+            };
+            (
+                format!("{total_count} 项工具调用 · {failed_count} 项失败"),
+                sub,
+                None,
+            )
+        }
+        ToolGroupAggregateStatus::AllSucceeded => {
+            let latest_hint = records
+                .last()
+                .map(ToolCallRecord::collapsed_summary)
+                .filter(|s| !s.is_empty());
+            let sub = if kind_counts.len() == 1
+                && let Some(hint) = latest_hint
+            {
+                format!("{category_breakdown} · {hint}")
+            } else {
+                category_breakdown.clone()
+            };
+            (format!("已执行 {total_count} 项工具调用"), sub, None)
+        }
+    };
+
+    ToolCallGroupSummary {
+        total_count,
+        running_count,
+        failed_count,
+        succeeded_count,
+        status,
+        distinct_kinds,
+        category_breakdown,
+        headline,
+        subtitle,
+        active_tool_name,
+        diff_stats: has_diff.then_some((total_add, total_del)),
+        total_duration_label: has_duration.then(|| format_group_duration_ms(total_duration_ms)),
+    }
+}
+
+/// Renders a merged group of >= 2 adjacent tool calls (`WO-005`).
+///
+/// - **Collapsed (default)**: compact stacked activity-group capsule with overlapping category
+///   icon cluster, count badge, live/category breakdown summary, aggregate status pill, and
+///   subtle stacked-deck bottom edge (distinct from standalone tool cards).
+/// - **Expanded**: lightweight framed group container with top collapse strip, left timeline rail,
+///   and the full stack of existing standalone [`render_tool_call_card`] widgets preserving all
+///   per-card detail expand/collapse & preview interactions.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tool_call_group_card(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    group_key: &str,
+    records: &[ToolCallRecord],
+    expanded: bool,
+    search_target_item_id: Option<&str>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> AnyElement {
+    if let [single] = records {
+        return render_tool_call_card(theme, thread_id, single, shell).into_any_element();
+    }
+
+    let summary = summarize_tool_call_group(records);
+    let has_search_hit = search_target_item_id.is_some();
+    let border_color = if has_search_hit {
+        theme.search_match_border()
+    } else {
+        match summary.status {
+            ToolGroupAggregateStatus::Running => theme.signal_running.opacity(0.48),
+            ToolGroupAggregateStatus::PartialError => theme.signal_error.opacity(0.48),
+            ToolGroupAggregateStatus::AllSucceeded => theme.line,
+        }
+    };
+    let accent_bar_color = match summary.status {
+        ToolGroupAggregateStatus::Running => theme.signal_running,
+        ToolGroupAggregateStatus::PartialError => theme.signal_error,
+        ToolGroupAggregateStatus::AllSucceeded => theme.line_strong,
+    };
+
+    let toggle_thread = thread_id.to_string();
+    let toggle_group = group_key.to_string();
+    let toggle_shell = shell.clone();
+
+    if !expanded {
+        let deck_bg = match theme.mode {
+            ThemeMode::Light => theme.inset.opacity(0.82),
+            ThemeMode::Dark => theme.inset.opacity(0.68),
+        };
+        let secondary_duration = if summary.diff_stats.is_none() {
+            summary.total_duration_label.clone()
+        } else {
+            None
+        };
+        return div()
+            .id(SharedString::from(format!("tool-group-{group_key}")))
+            .w_full()
+            .flex()
+            .flex_col()
+            // Primary compact activity-group capsule
+            .child(
+                div()
+                    .id(SharedString::from(format!("tool-group-hdr-{group_key}")))
+                    .w_full()
+                    .min_h(px(46.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(theme.r_shell)
+                    .bg(if has_search_hit {
+                        theme.caution.opacity(0.08)
+                    } else {
+                        theme.inset
+                    })
+                    .border_1()
+                    .border_color(border_color)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .on_click(move |_, _window, cx| {
+                        cx.stop_propagation();
+                        let _ = toggle_shell.update(cx, |this, cx| {
+                            this.toggle_tool_group(toggle_thread.clone(), toggle_group.clone(), cx);
+                        });
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(9.))
+                    // Left 3px semantic activity indicator bar
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .h(px(24.))
+                            .rounded_full()
+                            .bg(accent_bar_color)
+                            .flex_shrink_0(),
+                    )
+                    // Overlapping category icon cluster + numeric count pill
+                    .child(render_tool_group_icon_stack(
+                        theme,
+                        &summary.distinct_kinds,
+                        summary.total_count,
+                    ))
+                    // Two-line compact summary: headline (+ active tool chip) & breakdown
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(summary.headline.clone()),
+                                    )
+                                    .when_some(summary.active_tool_name.clone(), |row, tool_name| {
+                                        let sig = theme.signal(SignalPriority::Running);
+                                        row.child(
+                                            div()
+                                                .px(px(5.))
+                                                .h(px(17.))
+                                                .rounded(theme.r_chip)
+                                                .bg(sig.bg)
+                                                .border_1()
+                                                .border_color(sig.border)
+                                                .flex()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .font(theme.fonts.mono_font.clone())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(sig.ink)
+                                                        .child(tool_name),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .when(!summary.subtitle.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_muted)
+                                        .child(summary.subtitle.clone()),
+                                )
+                            }),
+                    )
+                    // Aggregate diff stats or total duration
+                    .when_some(summary.diff_stats, |row, (add, del)| {
+                        row.child(render_diff_stat_pair(theme, add, del))
+                    })
+                    .when_some(secondary_duration, |row, dur| {
+                        row.child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0()
+                                .child(dur),
+                        )
+                    })
+                    // Aggregate status indicator
+                    .child(render_tool_group_status_badge(theme, &summary))
+                    // Expand action chip
+                    .child(
+                        div()
+                            .h(px(22.))
+                            .px(px(7.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child("展开"),
+                            )
+                            .child(
+                                svg()
+                                    .path(IconName::ChevronRight.path())
+                                    .size(px(12.))
+                                    .text_color(theme.text_faint),
+                            ),
+                    ),
+            )
+            // Subtle stacked-deck edge underneath signifying grouped cards
+            .child(
+                div()
+                    .mx(px(12.))
+                    .h(px(4.))
+                    .rounded_b(theme.r_control)
+                    .bg(deck_bg)
+                    .border_l_1()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(border_color.opacity(0.65)),
+            )
+            .into_any_element();
+    }
+
+    // Expanded state: framed container with top collapse bar, left timeline rail, and
+    // the full existing standalone tool-call cards.
+    let container_bg = match theme.mode {
+        ThemeMode::Light => theme.inset.opacity(0.55),
+        ThemeMode::Dark => theme.inset.opacity(0.45),
+    };
+    let show_bottom_collapse = records.len() >= 5;
+    let bottom_thread = thread_id.to_string();
+    let bottom_group = group_key.to_string();
+    let bottom_shell = shell.clone();
+    let total_count = records.len();
+
+    div()
+        .id(SharedString::from(format!("tool-group-{group_key}")))
+        .w_full()
+        .rounded(theme.r_shell)
+        .bg(container_bg)
+        .border_1()
+        .border_color(border_color)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Lightweight top collapse bar
+        .child(
+            div()
+                .id(SharedString::from(format!("tool-group-hdr-{group_key}")))
+                .w_full()
+                .h(px(34.))
+                .px(px(10.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
+                .on_click(move |_, _window, cx| {
+                    cx.stop_propagation();
+                    let _ = toggle_shell.update(cx, |this, cx| {
+                        this.toggle_tool_group(toggle_thread.clone(), toggle_group.clone(), cx);
+                    });
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(IconName::Layers.path())
+                                .size(px(12.5))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .font_features(theme.tabular_nums())
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .flex_shrink_0()
+                                .child(format!("工具调用组 · {total_count} 项")),
+                        )
+                        .when(!summary.category_breakdown.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_faint)
+                                    .child(summary.category_breakdown.clone()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .when_some(summary.diff_stats, |row, (add, del)| {
+                            row.child(render_diff_stat_pair(theme, add, del))
+                        })
+                        .child(render_tool_group_status_badge(theme, &summary))
+                        .child(
+                            div()
+                                .h(px(20.))
+                                .px(px(6.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("收起"),
+                                )
+                                .child(
+                                    svg()
+                                        .path(IconName::ChevronUp.path())
+                                        .size(px(11.5))
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
+                ),
+        )
+        // Timeline rail + standalone tool call cards (all per-card interactions preserved)
+        .child(
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(theme.line)
+                .p(px(10.))
+                .flex()
+                .flex_row()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(2.))
+                        .my(px(4.))
+                        .rounded_full()
+                        .bg(accent_bar_color.opacity(0.55))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .children(records.iter().map(|record| {
+                            let is_hit = search_target_item_id == Some(record.id.as_str());
+                            let card =
+                                render_tool_call_card(theme, thread_id, record, shell.clone());
+                            if is_hit {
+                                div()
+                                    .w_full()
+                                    .rounded(theme.r_shell)
+                                    .border_1()
+                                    .border_color(theme.search_match_border())
+                                    .child(card)
+                                    .into_any_element()
+                            } else {
+                                card.into_any_element()
+                            }
+                        })),
+                ),
+        )
+        // Optional bottom collapse footer for long groups (>= 5 items)
+        .when(show_bottom_collapse, |container| {
+            container.child(
+                div()
+                    .id(SharedString::from(format!("tool-group-ftr-{group_key}")))
+                    .w_full()
+                    .h(px(26.))
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .on_click(move |_, _window, cx| {
+                        cx.stop_propagation();
+                        let _ = bottom_shell.update(cx, |this, cx| {
+                            this.toggle_tool_group(bottom_thread.clone(), bottom_group.clone(), cx);
+                        });
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(
+                        svg()
+                            .path(IconName::ChevronUp.path())
+                            .size(px(11.5))
+                            .text_color(theme.text_faint),
+                    )
+                    .child(
+                        div()
+                            .font_features(theme.tabular_nums())
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(format!("收起以上 {total_count} 项工具调用")),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_tool_group_icon_stack(
+    theme: &GpuiTheme,
+    kinds: &[ToolGroupKind],
+    total_count: usize,
+) -> impl IntoElement {
+    let shown = kinds.iter().take(4);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .flex_shrink_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .children(shown.enumerate().map(|(idx, kind)| {
+                    let cat = kind.category();
+                    let icon_color = theme.category_color(cat);
+                    let tile_bg = theme.category_tile_bg(cat);
+                    div()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .when(idx > 0, |el| el.ml(px(-5.)))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(px(4.))
+                                .bg(tile_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path(kind.icon().path())
+                                        .size(px(11.5))
+                                        .text_color(icon_color),
+                                ),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .px(px(5.5))
+                .h(px(19.))
+                .rounded(theme.r_chip)
+                .bg(theme.panel)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(total_count.to_string()),
+                ),
+        )
+}
+
+fn render_tool_group_status_badge(
+    theme: &GpuiTheme,
+    summary: &ToolCallGroupSummary,
+) -> AnyElement {
+    match summary.status {
+        ToolGroupAggregateStatus::Running => {
+            let sig = theme.signal(SignalPriority::Running);
+            let label = if summary.running_count > 1 {
+                format!("运行中 {}", summary.running_count)
+            } else {
+                "运行中".to_string()
+            };
+            div()
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(theme.r_chip)
+                .bg(sig.bg)
+                .border_1()
+                .border_color(sig.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(sig.dot)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(3.)).h(px(3.)).rounded_full().bg(sig.dot)),
+                )
+                .child(
+                    div()
+                        .font_features(theme.tabular_nums())
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(sig.ink)
+                        .child(label),
+                )
+                .into_any_element()
+        }
+        ToolGroupAggregateStatus::PartialError => {
+            let sig = theme.signal(SignalPriority::Error);
+            div()
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(theme.r_chip)
+                .bg(sig.bg)
+                .border_1()
+                .border_color(sig.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .child(
+                    svg()
+                        .path(IconName::CircleX.path())
+                        .size(px(11.5))
+                        .text_color(sig.dot),
+                )
+                .child(
+                    div()
+                        .font_features(theme.tabular_nums())
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(sig.ink)
+                        .child(format!("{} 项失败", summary.failed_count)),
+                )
+                .into_any_element()
+        }
+        ToolGroupAggregateStatus::AllSucceeded => svg()
+            .path(IconName::CircleCheck.path())
+            .size(px(14.))
+            .flex_shrink_0()
+            .text_color(theme.signal_success)
+            .into_any_element(),
+    }
+}
+
 fn render_tool_status_cluster(
     theme: &GpuiTheme,
     status: ToolStatus,
@@ -1668,4 +2480,171 @@ fn render_resolution_audit_strip(
                 .text_color(sig.ink)
                 .child(summary.to_string()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::model::UnifiedDiffFile;
+
+    fn sample_tool(
+        id: &str,
+        category: ToolCategory,
+        tool_name: &str,
+        summary: &str,
+        status: ToolStatus,
+        duration_ms: Option<u64>,
+    ) -> ToolCallRecord {
+        ToolCallRecord {
+            id: id.to_string(),
+            category,
+            tool_name: tool_name.to_string(),
+            summary: summary.to_string(),
+            status,
+            line_count: None,
+            duration_ms,
+            payload: ToolPayload::Text {
+                detail: String::new(),
+            },
+            expanded: false,
+        }
+    }
+
+    #[test]
+    fn summarize_tool_call_group_aggregates_mixed_categories_and_reasoning() {
+        let mut edit_rec = sample_tool(
+            "t-edit",
+            ToolCategory::Edit,
+            "edit_file",
+            "crates/app/src/cards/mod.rs",
+            ToolStatus::Succeeded,
+            Some(320),
+        );
+        edit_rec.payload = ToolPayload::Diff {
+            files: vec![UnifiedDiffFile {
+                path: "crates/app/src/cards/mod.rs".to_string(),
+                additions: 24,
+                deletions: 6,
+                hunks: Vec::new(),
+                confirmed: true,
+            }],
+        };
+
+        let records = vec![
+            sample_tool(
+                "t-reason",
+                ToolCategory::Agent,
+                "reasoning",
+                "规划工具卡片合并方案",
+                ToolStatus::Succeeded,
+                Some(450),
+            ),
+            sample_tool(
+                "t-read-1",
+                ToolCategory::Read,
+                "read_file",
+                "crates/app/src/thread/mod.rs",
+                ToolStatus::Succeeded,
+                Some(120),
+            ),
+            sample_tool(
+                "t-read-2",
+                ToolCategory::Read,
+                "read_file",
+                "crates/app/src/cards/mod.rs",
+                ToolStatus::Succeeded,
+                Some(110),
+            ),
+            edit_rec,
+        ];
+
+        let summary = summarize_tool_call_group(&records);
+        assert_eq!(summary.total_count, 4);
+        assert_eq!(summary.succeeded_count, 4);
+        assert_eq!(summary.running_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.status, ToolGroupAggregateStatus::AllSucceeded);
+        assert_eq!(
+            summary.distinct_kinds,
+            vec![
+                ToolGroupKind::Reasoning,
+                ToolGroupKind::Read,
+                ToolGroupKind::Edit,
+            ]
+        );
+        assert_eq!(summary.category_breakdown, "1 次思考 · 2 次读文件 · 1 次编辑");
+        assert_eq!(summary.headline, "已执行 4 项工具调用");
+        assert_eq!(summary.diff_stats, Some((24, 6)));
+        assert_eq!(summary.total_duration_label.as_deref(), Some("1s"));
+    }
+
+    #[test]
+    fn summarize_tool_call_group_prioritizes_running_then_failed_status() {
+        let records = vec![
+            sample_tool(
+                "t-1",
+                ToolCategory::Exec,
+                "run_command",
+                "cargo check",
+                ToolStatus::Failed,
+                Some(800),
+            ),
+            sample_tool(
+                "t-2",
+                ToolCategory::Exec,
+                "run_command",
+                "cargo test -p gpui-harness-workbench",
+                ToolStatus::Running,
+                None,
+            ),
+        ];
+
+        let running_summary = summarize_tool_call_group(&records);
+        assert_eq!(running_summary.status, ToolGroupAggregateStatus::Running);
+        assert_eq!(running_summary.running_count, 1);
+        assert_eq!(running_summary.failed_count, 1);
+        assert_eq!(
+            running_summary.active_tool_name.as_deref(),
+            Some("run_command")
+        );
+        assert!(
+            running_summary
+                .subtitle
+                .contains("cargo test -p gpui-harness-workbench")
+        );
+
+        let failed_only = vec![
+            sample_tool(
+                "t-1",
+                ToolCategory::Read,
+                "read_file",
+                "Cargo.toml",
+                ToolStatus::Succeeded,
+                Some(50),
+            ),
+            sample_tool(
+                "t-2",
+                ToolCategory::Exec,
+                "run_command",
+                "cargo test",
+                ToolStatus::Failed,
+                Some(900),
+            ),
+        ];
+        let error_summary = summarize_tool_call_group(&failed_only);
+        assert_eq!(error_summary.status, ToolGroupAggregateStatus::PartialError);
+        assert_eq!(error_summary.headline, "2 项工具调用 · 1 项失败");
+        assert!(error_summary.subtitle.contains("失败：run_command"));
+    }
+
+    #[test]
+    fn summarize_tool_call_group_handles_empty_slice_safely() {
+        let empty = summarize_tool_call_group(&[]);
+        assert_eq!(empty.total_count, 0);
+        assert_eq!(empty.status, ToolGroupAggregateStatus::AllSucceeded);
+        assert!(empty.distinct_kinds.is_empty());
+        assert!(empty.category_breakdown.is_empty());
+        assert_eq!(empty.diff_stats, None);
+        assert_eq!(empty.total_duration_label, None);
+    }
 }
