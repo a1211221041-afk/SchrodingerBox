@@ -137,12 +137,18 @@ impl WorkbenchShell {
                 }
                 self.sync_composer_from_store_draft(window, cx);
                 self.sync_right_files_workspace_state(cx);
+                if !self.is_one_shot_automation {
+                    self.ensure_slash_sources_loaded(cx);
+                }
                 true
             }
             CoreEvent::WorkspaceOpened { project, projects } => {
                 self.store.apply_workspace_opened(project, projects);
                 self.mention_pinned_loaded_key = None;
                 self.sync_right_files_workspace_state(cx);
+                if !self.is_one_shot_automation {
+                    self.ensure_slash_sources_loaded(cx);
+                }
                 true
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {

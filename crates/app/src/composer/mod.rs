@@ -1759,7 +1759,7 @@ fn render_plus_popover(
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text)
-                                .child("指令与模板"),
+                                .child("指令、Skills 与模板"),
                         ),
                 )
                 .child(

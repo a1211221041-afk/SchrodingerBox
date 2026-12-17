@@ -95,10 +95,14 @@ pub use search::{
 };
 pub use slash::{
     AgyCommandsSource, AgySlashCommand, ApplySlashTemplateOutcome, DEFAULT_FOLDED_AGY_COMMANDS,
-    SlashKeyAction, SlashMenuItem, SlashMenuProjection, SlashPromptTemplate, SlashTriggerMatch,
-    decide_slash_key_action, detect_slash_trigger, format_slash_template_markdown,
-    is_folded_agy_command, normalize_agy_slash_commands, normalize_slash_command_name,
+    DEFAULT_MAX_DISCOVERED_SKILLS, HarnessSlashCommand, SlashKeyAction, SlashMenuItem,
+    SlashMenuProjection, SlashPromptTemplate, SlashSkillEntry, SlashSkillSource,
+    SlashTriggerMatch, builtin_slash_commands_for_harness, decide_slash_key_action,
+    default_skill_scan_roots, detect_slash_trigger, format_skill_invocation_text,
+    format_slash_template_markdown, is_folded_agy_command, normalize_agy_slash_commands,
+    normalize_slash_command_name, normalize_slash_skills, parse_skill_markdown,
     parse_slash_template_json, parse_slash_template_markdown, replace_slash_trigger,
+    resolve_user_home_dir, scan_installed_skills, scan_skills_in_roots,
     validate_slash_template_name,
 };
 pub use transcript::{
@@ -3393,6 +3397,69 @@ impl WorkbenchStore {
             &self.slash_templates,
             agy_cmds,
             agy_source,
+            folded_manually_expanded,
+        )
+    }
+
+    /// Builds the unified `/` completion projection for both new-session drafts and existing
+    /// threads, aggregating local 3-field templates, discovered workspace/user skills, and active
+    /// harness built-in/protocol commands (`WO-009`).
+    pub fn build_unified_slash_menu_projection(
+        &self,
+        query: &str,
+        discovered_skills: &[SlashSkillEntry],
+        is_scanning_skills: bool,
+        folded_manually_expanded: bool,
+    ) -> SlashMenuProjection {
+        let is_remote = self.active_remote_thread.is_some();
+        let active_harness = self.active_harness();
+        if is_remote {
+            return SlashMenuProjection::build_unified(
+                query,
+                Some(active_harness),
+                &self.slash_templates,
+                &[],
+                &[],
+                &[],
+                AgyCommandsSource::Empty,
+                false,
+                folded_manually_expanded,
+            );
+        }
+
+        let (agy_cmds, agy_source, harness_cmds): (
+            &[AgySlashCommand],
+            AgyCommandsSource,
+            Vec<HarnessSlashCommand>,
+        ) = match active_harness {
+            HarnessKind::Agy => {
+                let (cmds, src) = self.effective_agy_commands();
+                if !cmds.is_empty() {
+                    (cmds, src, Vec::new())
+                } else {
+                    (
+                        &[],
+                        AgyCommandsSource::Empty,
+                        builtin_slash_commands_for_harness(HarnessKind::Agy),
+                    )
+                }
+            }
+            HarnessKind::Codex | HarnessKind::Pi => (
+                &[],
+                AgyCommandsSource::Empty,
+                builtin_slash_commands_for_harness(active_harness),
+            ),
+        };
+
+        SlashMenuProjection::build_unified(
+            query,
+            Some(active_harness),
+            &self.slash_templates,
+            discovered_skills,
+            &harness_cmds,
+            agy_cmds,
+            agy_source,
+            is_scanning_skills,
             folded_manually_expanded,
         )
     }

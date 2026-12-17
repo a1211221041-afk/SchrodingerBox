@@ -462,6 +462,11 @@ pub struct WorkbenchShell {
     slash_menu_scroll: ScrollHandle,
     slash_menu_scroll_to_selected: bool,
     slash_folded_expanded: bool,
+    slash_skills_scanned_key: Option<Option<String>>,
+    slash_discovered_skills: Vec<workbench_core::model::SlashSkillEntry>,
+    slash_skills_scan_in_flight: bool,
+    slash_skills_scan_task: Option<Task<()>>,
+    slash_agy_cache_loaded_ws: Option<String>,
     confirmed_slash_commands: BTreeMap<Option<String>, crate::composer::slash::ConfirmedSlashCommand>,
     slash_template_modal_open: bool,
     slash_template_editing_original_name: Option<String>,
@@ -1123,6 +1128,11 @@ impl WorkbenchShell {
             slash_menu_scroll: ScrollHandle::new(),
             slash_menu_scroll_to_selected: false,
             slash_folded_expanded: false,
+            slash_skills_scanned_key: None,
+            slash_discovered_skills: Vec::new(),
+            slash_skills_scan_in_flight: false,
+            slash_skills_scan_task: None,
+            slash_agy_cache_loaded_ws: None,
             confirmed_slash_commands: BTreeMap::new(),
             slash_template_modal_open: false,
             slash_template_editing_original_name: None,
@@ -1236,6 +1246,10 @@ impl WorkbenchShell {
                 automation.bench_tokens,
                 cx,
             );
+        }
+
+        if shell.core_handle.is_none() && !shell.is_one_shot_automation {
+            shell.ensure_slash_sources_loaded(cx);
         }
 
         shell
@@ -1594,6 +1608,9 @@ impl WorkbenchShell {
                 self.project_recent_harnesses.insert(active_ws, harness);
             }
             self.enter_new_session_harness(harness, false, cx);
+            if !self.is_one_shot_automation {
+                self.ensure_slash_sources_loaded(cx);
+            }
         }
         cx.notify();
     }
