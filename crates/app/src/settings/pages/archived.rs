@@ -192,7 +192,7 @@ fn render_archived_row(
                                     row.child(
                                         div()
                                             .font(theme.fonts.mono_font.clone())
-                                            .text_size(px(11.0))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_faint)
                                             .flex_shrink_0()
                                             .child("↳"),
@@ -338,7 +338,7 @@ fn meta_chip(
 ) -> impl IntoElement {
     div()
         .px(px(6.))
-        .h(px(18.))
+        .h(px(24.))
         .rounded(theme.r_chip)
         .bg(if emphasized { theme.panel } else { theme.raised })
         .border_1()
@@ -351,7 +351,7 @@ fn meta_chip(
         .items_center()
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(if emphasized {
                     gpui::FontWeight::MEDIUM
                 } else {

@@ -162,18 +162,24 @@ impl SettingsSection {
     }
 }
 
+/// Layout constants shared between `settings-nav-rail` rendering and [`settings_nav_indicator_y`].
+pub const SETTINGS_NAV_GROUP_HEADER_HEIGHT: f32 = 26.0;
+pub const SETTINGS_NAV_GROUP_INNER_GAP: f32 = 4.0;
+pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 32.0;
+pub const SETTINGS_NAV_GROUP_OUTER_GAP: f32 = 14.0;
+
 /// Exact Y offset (DIP) of each section item inside `settings-nav-rail`'s inner container (`V4-12`).
 ///
-/// Layout constants: group header `20 DIP`, group internal gap `4 DIP`, item `32 DIP`, inter-group gap `14 DIP`.
+/// Layout constants: group header `26 DIP`, group internal gap `4 DIP`, item `32 DIP`, inter-group gap `14 DIP`.
 pub const fn settings_nav_indicator_y(section: SettingsSection) -> f32 {
     match section {
-        SettingsSection::Appearance => 24.0,
-        SettingsSection::Engines => 60.0,
-        SettingsSection::Background => 96.0,
-        SettingsSection::Workspaces => 166.0,
-        SettingsSection::Archived => 202.0,
-        SettingsSection::Peers => 238.0,
-        SettingsSection::Monitor => 308.0,
+        SettingsSection::Appearance => 30.0,
+        SettingsSection::Engines => 66.0,
+        SettingsSection::Background => 102.0,
+        SettingsSection::Workspaces => 178.0,
+        SettingsSection::Archived => 214.0,
+        SettingsSection::Peers => 250.0,
+        SettingsSection::Monitor => 326.0,
     }
 }
 
@@ -1569,14 +1575,44 @@ mod tests {
 
     #[test]
     fn v4_12_and_v4_13_settings_nav_offsets_and_peer_lock_triggers() {
-        // 1. All 6 Settings nav items have strictly increasing non-overlapping Y positions (32 DIP each).
+        // 1. All 7 Settings nav items match exact computed layout coordinates and never overlap.
+        let expected_exact = [
+            (SettingsSection::Appearance, 30.0),
+            (SettingsSection::Engines, 66.0),
+            (SettingsSection::Background, 102.0),
+            (SettingsSection::Workspaces, 178.0),
+            (SettingsSection::Archived, 214.0),
+            (SettingsSection::Peers, 250.0),
+            (SettingsSection::Monitor, 326.0),
+        ];
+        let mut cursor_y = 0.0_f32;
+        let mut derived = Vec::new();
+        for (group_idx, group) in SettingsGroup::ALL.into_iter().enumerate() {
+            if group_idx > 0 {
+                cursor_y += SETTINGS_NAV_GROUP_OUTER_GAP;
+            }
+            cursor_y += SETTINGS_NAV_GROUP_HEADER_HEIGHT;
+            for &section in group.sections() {
+                cursor_y += SETTINGS_NAV_GROUP_INNER_GAP;
+                derived.push((section, cursor_y));
+                cursor_y += SETTINGS_NAV_ITEM_HEIGHT;
+            }
+        }
+        assert_eq!(derived.as_slice(), expected_exact.as_slice());
+        for (section, expected_y) in expected_exact {
+            assert_eq!(
+                settings_nav_indicator_y(section),
+                expected_y,
+                "settings_nav_indicator_y({section:?}) must stay aligned with nav rail layout"
+            );
+        }
         let ys: Vec<f32> = SettingsSection::ALL
             .into_iter()
             .map(settings_nav_indicator_y)
             .collect();
         for pair in ys.windows(2) {
             assert!(
-                pair[1] - pair[0] >= 36.0,
+                pair[1] - pair[0] >= SETTINGS_NAV_ITEM_HEIGHT + SETTINGS_NAV_GROUP_INNER_GAP,
                 "nav items must not overlap: {} -> {}",
                 pair[0],
                 pair[1]

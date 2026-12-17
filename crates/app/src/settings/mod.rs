@@ -2199,7 +2199,7 @@ impl Render for SettingsWindow {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(state::SETTINGS_NAV_GROUP_OUTER_GAP))
             .child(
                 div()
                     .id("settings-nav-sliding-ruler")
@@ -2207,7 +2207,7 @@ impl Render for SettingsWindow {
                     .top(px(indicator_y))
                     .left_0()
                     .right_0()
-                    .h(px(32.))
+                    .h(px(state::SETTINGS_NAV_ITEM_HEIGHT))
                     .rounded(theme.r_control)
                     .bg(theme.active)
                     .border_1()
@@ -2225,17 +2225,21 @@ impl Render for SettingsWindow {
             );
 
         for group in SettingsGroup::ALL {
-            let mut group_box = div().flex().flex_col().gap(px(4.)).child(
-                div()
-                    .h(px(20.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text_faint)
-                    .child(group.label()),
-            );
+            let mut group_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(state::SETTINGS_NAV_GROUP_INNER_GAP))
+                .child(
+                    div()
+                        .h(px(state::SETTINGS_NAV_GROUP_HEADER_HEIGHT))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_faint)
+                        .child(group.label()),
+                );
 
             for &section in group.sections() {
                 let selected = section == active_section;
@@ -2246,7 +2250,7 @@ impl Render for SettingsWindow {
                         div()
                             .id(section.nav_element_id())
                             .relative()
-                            .h(px(32.))
+                            .h(px(state::SETTINGS_NAV_ITEM_HEIGHT))
                             .px(px(8.))
                             .rounded(theme.r_control)
                             .cursor_pointer()

@@ -92,8 +92,8 @@ impl Render for ThreadDragPreview {
             .when_some(remote_tag, |row, tag| {
                 row.child(
                     div()
-                        .px(px(4.))
-                        .h(px(16.))
+                        .px(px(5.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -103,7 +103,7 @@ impl Render for ThreadDragPreview {
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .child(tag),
@@ -112,8 +112,8 @@ impl Render for ThreadDragPreview {
             })
             .child(
                 div()
-                    .px(px(4.))
-                    .h(px(16.))
+                    .px(px(5.))
+                    .h(px(24.))
                     .rounded(theme.r_chip)
                     .bg(theme.inset)
                     .border_1()
@@ -123,7 +123,7 @@ impl Render for ThreadDragPreview {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(theme.typo.caption_size))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text_muted)
                             .child(self.reference.harness.label()),
@@ -546,6 +546,8 @@ pub fn render_composer_card(
                                     Textarea::new(props.textarea)
                                         .appearance(false)
                                         .bordered(false)
+                                        .text_size(px(theme.typo.ui_size))
+                                        .line_height(px(theme.typo.ui_line_height))
                                         .on_paste(move |clipboard, _window, cx| {
                                             paste_shell
                                                 .update(cx, |this, cx| {
@@ -1008,11 +1010,11 @@ pub fn render_composer_card(
                                 ),
                         ),
                 )
-                // Bottom status strip (exact 11 DIP Oryn placement & typography)
+                // Bottom status strip
                 .child(
                     div()
                         .px(px(16.))
-                        .h(px(30.))
+                        .h(px(34.))
                         .border_t_1()
                         .border_color(theme.line)
                         .flex()
@@ -1159,8 +1161,8 @@ fn render_annotation_cards_slot(
                                                 .id(SharedString::from(format!(
                                                     "btn-jump-draft-ann-{idx}"
                                                 )))
-                                                .px(px(5.))
-                                                .h(px(17.))
+                                                .px(px(6.))
+                                                .h(px(24.))
                                                 .rounded(theme.r_chip)
                                                 .bg(theme.signal_pending.opacity(0.16))
                                                 .border_1()
@@ -1177,7 +1179,7 @@ fn render_annotation_cards_slot(
                                                 .child(
                                                     div()
                                                         .font_features(theme.tabular_nums())
-                                                        .text_size(px(10.))
+                                                        .text_size(px(theme.typo.caption_size))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(theme.signal_pending_ink)
                                                         .child(format!("#{num}")),
@@ -1334,7 +1336,7 @@ fn render_image_chips_slot(
                                 .child(
                                     div()
                                         .font_features(theme.tabular_nums())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_faint)
                                         .truncate()
                                         .child(meta_label),
@@ -1386,10 +1388,10 @@ fn render_confirmed_slash_chip_slot(
                 .child(
                     div()
                         .id("composer-confirmed-slash-chip")
-                        .h(px(26.))
+                        .h(px(30.))
                         .pl(px(8.))
                         .pr(px(5.))
-                        .max_w(px(460.))
+                        .max_w(px(520.))
                         .rounded(theme.r_control)
                         .bg(theme.active)
                         .border_1()
@@ -1400,8 +1402,8 @@ fn render_confirmed_slash_chip_slot(
                         .gap(px(6.))
                         .child(
                             div()
-                                .px(px(4.))
-                                .h(px(16.))
+                                .px(px(5.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
                                 .border_1()
@@ -1411,7 +1413,7 @@ fn render_confirmed_slash_chip_slot(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text_muted)
                                         .child(kind_badge),
@@ -1429,8 +1431,8 @@ fn render_confirmed_slash_chip_slot(
                         .when_some(summary, |chip, cfg| {
                             chip.child(
                                 div()
-                                    .px(px(5.))
-                                    .h(px(16.))
+                                    .px(px(6.))
+                                    .h(px(24.))
                                     .rounded(theme.r_chip)
                                     .bg(theme.inset)
                                     .border_1()
@@ -1440,7 +1442,7 @@ fn render_confirmed_slash_chip_slot(
                                     .min_w(px(0.))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_muted)
                                             .truncate()
                                             .child(cfg),
@@ -1497,10 +1499,10 @@ fn render_reference_chips_slot(
                     let pinned_badge = reference.pinned_badge_label();
                     div()
                         .id(SharedString::from(format!("composer-ref-chip-{idx}")))
-                        .h(px(24.))
+                        .h(px(30.))
                         .pl(px(6.))
                         .pr(px(4.))
-                        .max_w(px(360.))
+                        .max_w(px(440.))
                         .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
@@ -1512,8 +1514,8 @@ fn render_reference_chips_slot(
                         .when_some(remote_host_tag, |chip, host_tag| {
                             chip.child(
                                 div()
-                                    .px(px(4.))
-                                    .h(px(15.))
+                                    .px(px(5.))
+                                    .h(px(24.))
                                     .rounded(theme.r_chip)
                                     .bg(theme.panel)
                                     .border_1()
@@ -1523,7 +1525,7 @@ fn render_reference_chips_slot(
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text_muted)
                                             .child(host_tag),
@@ -1532,8 +1534,8 @@ fn render_reference_chips_slot(
                         })
                         .child(
                             div()
-                                .px(px(4.))
-                                .h(px(15.))
+                                .px(px(5.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
                                 .border_1()
@@ -1543,7 +1545,7 @@ fn render_reference_chips_slot(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text_muted)
                                         .child(reference.harness.label()),
@@ -1562,8 +1564,8 @@ fn render_reference_chips_slot(
                         .when_some(pinned_badge, |chip, seq_label| {
                             chip.child(
                                 div()
-                                    .px(px(4.))
-                                    .h(px(15.))
+                                    .px(px(5.))
+                                    .h(px(24.))
                                     .rounded(theme.r_chip)
                                     .bg(theme.panel)
                                     .border_1()
@@ -1575,7 +1577,7 @@ fn render_reference_chips_slot(
                                         div()
                                             .font(theme.fonts.mono_font.clone())
                                             .font_features(theme.tabular_nums())
-                                            .text_size(px(9.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text_muted)
                                             .child(seq_label),
@@ -1585,8 +1587,8 @@ fn render_reference_chips_slot(
                         .child(
                             div()
                                 .id(SharedString::from(format!("btn-insert-ref-excerpt-{idx}")))
-                                .px(px(5.))
-                                .h(px(16.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
                                 .border_1()
@@ -1607,7 +1609,7 @@ fn render_reference_chips_slot(
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
                                         .child("插入摘录"),
@@ -1739,8 +1741,8 @@ fn render_plus_popover(
                         .gap(px(7.))
                         .child(
                             div()
-                                .w(px(18.))
-                                .h(px(18.))
+                                .w(px(24.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -1749,7 +1751,7 @@ fn render_plus_popover(
                                 .items_center()
                                 .justify_center()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .child("/"),
@@ -1765,7 +1767,7 @@ fn render_plus_popover(
                 .child(
                     div()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child("/"),
                 ),
@@ -1795,8 +1797,8 @@ fn render_plus_popover(
                         .gap(px(7.))
                         .child(
                             div()
-                                .w(px(18.))
-                                .h(px(18.))
+                                .w(px(24.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -1805,7 +1807,7 @@ fn render_plus_popover(
                                 .items_center()
                                 .justify_center()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .child("@"),
@@ -1821,7 +1823,7 @@ fn render_plus_popover(
                 .child(
                     div()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child("@"),
                 ),
@@ -1875,7 +1877,7 @@ fn render_plus_popover(
                 .pb(px(3.))
                 .border_t_1()
                 .border_color(theme.line)
-                .text_size(px(10.5))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child(if is_remote {
                     "远端会话仅支持文字与会话引用"
@@ -1986,7 +1988,7 @@ fn render_harness_popover(
                                 .child(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_faint)
                                         .child(subtitle),
                                 ),
@@ -2066,7 +2068,7 @@ fn render_model_popover(
                     div()
                         .id("btn-refresh-harness-models")
                         .px(px(6.))
-                        .h(px(20.))
+                        .h(px(26.))
                         .rounded(theme.r_chip)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
@@ -2086,7 +2088,7 @@ fn render_model_popover(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(refresh_label),
                         ),
@@ -2135,7 +2137,7 @@ fn render_model_popover(
                         .child(
                             div()
                                 .font_features(theme.tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(meta),
                         ),
@@ -2236,7 +2238,7 @@ fn render_thinking_popover(
                         .child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(level.code()),
                         ),
@@ -2322,7 +2324,7 @@ fn render_agy_mode_popover(
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(if current_is_skip_perms {
                             theme.signal_error_ink
                         } else if state.is_confirmed {
@@ -2405,7 +2407,7 @@ fn render_agy_mode_popover(
                                 .child(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(if is_skip_perms {
                                             theme.signal_error_ink.opacity(0.85)
                                         } else {
@@ -2417,7 +2419,7 @@ fn render_agy_mode_popover(
                         .when(!desc.is_empty(), |col| {
                             col.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(if is_skip_perms {
                                         theme.signal_error_ink.opacity(0.8)
                                     } else {
