@@ -317,6 +317,20 @@ impl WorkbenchShell {
         }
     }
 
+    /// Lazily obtains or syncs the line-break-preserving `Entity<TextViewState>` for one visible
+    /// `TranscriptItem::UserMessage` (`WO-013`).
+    pub fn ensure_user_message_text_view(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        raw_content: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<gpui_component::text::TextViewState> {
+        self.transcript
+            .text_views
+            .ensure_user_message(thread_id, item_id, raw_content, cx)
+    }
+
     pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
         let interrupted_ignition = self.cold_start_ignition.interrupt();
         if self.slash_menu_dismissed_text.as_deref() != Some(text.as_str()) {

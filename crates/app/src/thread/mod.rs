@@ -4452,8 +4452,8 @@ fn render_thread_transcript_body(
                                 } => {
                                     let (tv, thumbs) = shell_entity.update(cx, |this, cx| {
                                         let tv = if !content.is_empty() {
-                                            Some(this.ensure_message_text_view(
-                                                &thread_id, id, content, false, 0, cx,
+                                            Some(this.ensure_user_message_text_view(
+                                                &thread_id, id, content, cx,
                                             ))
                                         } else {
                                             None
