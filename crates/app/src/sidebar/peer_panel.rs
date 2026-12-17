@@ -688,7 +688,7 @@ fn render_relay_config_card(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(30.))
+                        .h(px(34.))
                         .px(px(8.))
                         .rounded(theme.r_control)
                         .bg(theme.inset)
@@ -700,17 +700,18 @@ fn render_relay_config_card(
                         })
                         .flex()
                         .items_center()
-                        .text_size(px(theme.typo.caption_size))
+                        .text_size(px(theme.typo.ui_size))
                         .child(
                             Input::new(relay_url_input)
                                 .appearance(false)
-                                .bordered(false),
+                                .bordered(false)
+                                .text_size(px(theme.typo.ui_size)),
                         ),
                 )
                 .child(
                     div()
                         .id("btn-save-peer-relay-url")
-                        .h(px(30.))
+                        .h(px(34.))
                         .px(px(11.))
                         .rounded(theme.r_control)
                         .bg(theme.panel)
@@ -777,7 +778,7 @@ fn render_consume_pairing_card(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(30.))
+                        .h(px(34.))
                         .px(px(8.))
                         .rounded(theme.r_control)
                         .bg(theme.inset)
@@ -789,17 +790,18 @@ fn render_consume_pairing_card(
                         })
                         .flex()
                         .items_center()
-                        .text_size(px(theme.typo.caption_size))
+                        .text_size(px(theme.typo.ui_size))
                         .child(
                             Input::new(pairing_code_input)
                                 .appearance(false)
-                                .bordered(false),
+                                .bordered(false)
+                                .text_size(px(theme.typo.ui_size)),
                         ),
                 )
                 .child(
                     div()
                         .id("btn-consume-pairing-code")
-                        .h(px(30.))
+                        .h(px(34.))
                         .px(px(12.))
                         .rounded(theme.r_control)
                         .bg(if has_code_input {

@@ -4963,7 +4963,8 @@ fn render_user_message(
                                 TextView::new(&tv_state)
                                     .selectable(true)
                                     .scrollable(false)
-                                    .style(theme.markdown_text_view_style()),
+                                    .style(theme.markdown_text_view_style())
+                                    .inline_code_style(theme.inline_code_text_view_style()),
                             ),
                     )
                 })
@@ -5299,6 +5300,7 @@ fn render_assistant_message(
                             .selectable(true)
                             .scrollable(false)
                             .style(theme.markdown_text_view_style())
+                            .inline_code_style(theme.inline_code_text_view_style())
                             .code_block_actions(move |block, _window, cx| {
                                 let theme = cx.global::<GpuiTheme>();
                                 let code_text = block.code().to_string();
@@ -5559,6 +5561,7 @@ fn render_process_assistant_note(
                             .selectable(true)
                             .scrollable(false)
                             .style(theme.markdown_text_view_style())
+                            .inline_code_style(theme.inline_code_text_view_style())
                             .on_link_click(move |url, _event, _window, cx| {
                                 if let Some((assistant_id, anchor_idx)) =
                                     parse_workbench_anchor_url(url.as_ref())

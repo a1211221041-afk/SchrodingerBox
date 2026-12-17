@@ -1059,7 +1059,8 @@ fn render_file_preview_pane(
                                         TextView::new(tv_state)
                                             .selectable(true)
                                             .scrollable(false)
-                                            .style(theme.markdown_text_view_style()),
+                                            .style(theme.markdown_text_view_style())
+                                            .inline_code_style(theme.inline_code_text_view_style()),
                                     )
                                     .into_any_element()
                             } else {
@@ -1077,7 +1078,8 @@ fn render_file_preview_pane(
                                         TextView::new(tv_state)
                                             .selectable(true)
                                             .scrollable(false)
-                                            .style(theme.code_preview_text_view_style()),
+                                            .style(theme.code_preview_text_view_style())
+                                            .inline_code_style(theme.inline_code_text_view_style()),
                                     )
                                     .into_any_element()
                             } else {

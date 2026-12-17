@@ -331,7 +331,10 @@ fn render_new_session_default_model_card(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(Input::new(window_view.manual_model_input())),
+                        .child(
+                            Input::new(window_view.manual_model_input())
+                                .text_size(px(theme.typo.ui_size)),
+                        ),
                 )
                 .child(
                     div()
@@ -550,7 +553,11 @@ fn render_engine_probe_row(
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .child(div().flex_1().min_w(px(0.)).child(Input::new(path_input)))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Input::new(path_input).text_size(px(theme.typo.ui_size)),
+                    ),
+                )
                 .child({
                     let path_saved = window_view
                         .is_inline_checked(&format!("settings-save-path-{key}"));
@@ -790,7 +797,10 @@ fn render_slash_template_manager_card(
                                         .flex_col()
                                         .gap(px(4.))
                                         .child(render_field_label(theme, "命令名（不含 /）"))
-                                        .child(Input::new(window_view.tpl_name_input())),
+                                        .child(
+                                            Input::new(window_view.tpl_name_input())
+                                                .text_size(px(theme.typo.ui_size)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -800,7 +810,10 @@ fn render_slash_template_manager_card(
                                         .flex_col()
                                         .gap(px(4.))
                                         .child(render_field_label(theme, "简介（可选）"))
-                                        .child(Input::new(window_view.tpl_desc_input())),
+                                        .child(
+                                            Input::new(window_view.tpl_desc_input())
+                                                .text_size(px(theme.typo.ui_size)),
+                                        ),
                                 ),
                         )
                         .child(
@@ -844,7 +857,10 @@ fn render_slash_template_manager_card(
                                 .flex_col()
                                 .gap(px(4.))
                                 .child(render_field_label(theme, "2/3 · model（可选模型 ID）"))
-                                .child(Input::new(window_view.tpl_model_input())),
+                                .child(
+                                    Input::new(window_view.tpl_model_input())
+                                        .text_size(px(theme.typo.ui_size)),
+                                ),
                         )
                         .child(
                             div()
@@ -902,7 +918,8 @@ fn render_slash_template_manager_card(
                                         .child(
                                             Textarea::new(window_view.tpl_body_textarea())
                                                 .appearance(false)
-                                                .bordered(false),
+                                                .bordered(false)
+                                                .text_size(px(theme.typo.ui_size)),
                                         ),
                                 ),
                         )

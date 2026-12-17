@@ -127,6 +127,8 @@ impl ProseFontSize {
         }
     }
 
+    /// Parses persisted keys; numeric pixel strings are retained strictly for legacy config compatibility
+    /// while named keys (`small` / `standard` / `large` / `xlarge`) remain authoritative.
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "small" | "13.5" | "15" | "15.0" => Some(Self::Small),
@@ -178,6 +180,8 @@ impl CodeFontSize {
         }
     }
 
+    /// Parses persisted keys; numeric pixel strings are retained strictly for legacy config compatibility
+    /// while named keys (`small` / `standard` / `large` / `xlarge`) remain authoritative.
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "small" | "11.5" => Some(Self::Small),
@@ -1078,14 +1082,24 @@ impl GpuiTheme {
         TextViewMotion::default()
     }
 
+    /// Inline code typography refinement passed to `TextView::inline_code_style(...)` (`WO-003`),
+    /// overriding `gpui-base`'s `0.875x` body shrink so inline code stays `>= 15.0 DIP`.
+    pub fn inline_code_text_view_style(&self) -> StyleRefinement {
+        StyleRefinement::default().text_size(px(self.typo.code_size.max(MIN_FONT_SIZE_DIP)))
+    }
+
     /// Builds a consistent Zinc-themed [`TextViewStyle`] for transcript Markdown messages.
     pub fn markdown_text_view_style(&self) -> TextViewStyle {
+        let code_px = self.typo.code_size.max(MIN_FONT_SIZE_DIP);
+        let heading_base_px = self.typo.prose_size.max(MIN_FONT_SIZE_DIP);
+        let table_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
             .border_1()
             .border_color(self.line)
             .p(px(12.))
-            .text_size(px(self.typo.code_size));
+            .text_size(px(code_px));
         code_block.corner_radii.top_left = Some(self.r_lg.into());
         code_block.corner_radii.top_right = Some(self.r_lg.into());
         code_block.corner_radii.bottom_left = Some(self.r_lg.into());
@@ -1093,16 +1107,31 @@ impl GpuiTheme {
 
         let mut table = StyleRefinement::default();
         table.overflow.x = Some(gpui::Overflow::Scroll);
+        let table_head = StyleRefinement::default().text_size(px(table_px));
+        let table_cell = StyleRefinement::default().text_size(px(table_px));
 
         let mut style = TextViewStyle::default()
             .paragraph_gap(rems(0.65))
+            .heading_font_size(move |level, _base| {
+                let scale = match level {
+                    1 => 1.65,
+                    2 => 1.35,
+                    3 => 1.15,
+                    4 => 1.05,
+                    _ => 1.0,
+                };
+                px((heading_base_px * scale).max(MIN_FONT_SIZE_DIP))
+            })
             .code_block(code_block)
             .table(table)
+            .table_head(table_head)
+            .table_cell(table_cell)
             .inline_code(HighlightStyle {
                 color: Some(self.accent_fg),
                 background_color: Some(self.accent),
                 ..Default::default()
             });
+        style.heading_base_font_size = px(heading_base_px);
         style.highlight_theme = match self.mode {
             ThemeMode::Dark => HighlightTheme::default_dark(),
             ThemeMode::Light => HighlightTheme::default_light(),
@@ -1114,23 +1143,42 @@ impl GpuiTheme {
     /// Builds a compact Zinc-themed [`TextViewStyle`] for read-only right-panel code previews
     /// highlighted by `gpui-component`'s lightweight `syntect` backend (`V3-17`).
     pub fn code_preview_text_view_style(&self) -> TextViewStyle {
+        let code_px = self.typo.code_size.max(MIN_FONT_SIZE_DIP);
+        let heading_base_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+        let table_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
             .p(px(10.))
-            .text_size(px(self.typo.code_size));
+            .text_size(px(code_px));
         code_block.corner_radii.top_left = Some(self.r_md.into());
         code_block.corner_radii.top_right = Some(self.r_md.into());
         code_block.corner_radii.bottom_left = Some(self.r_md.into());
         code_block.corner_radii.bottom_right = Some(self.r_md.into());
 
+        let table_head = StyleRefinement::default().text_size(px(table_px));
+        let table_cell = StyleRefinement::default().text_size(px(table_px));
+
         let mut style = TextViewStyle::default()
             .paragraph_gap(rems(0.25))
+            .heading_font_size(move |level, _base| {
+                let scale = match level {
+                    1 => 1.5,
+                    2 => 1.25,
+                    3 => 1.1,
+                    _ => 1.0,
+                };
+                px((heading_base_px * scale).max(MIN_FONT_SIZE_DIP))
+            })
             .code_block(code_block)
+            .table_head(table_head)
+            .table_cell(table_cell)
             .inline_code(HighlightStyle {
                 color: Some(self.accent_fg),
                 background_color: Some(self.accent),
                 ..Default::default()
             });
+        style.heading_base_font_size = px(heading_base_px);
         style.highlight_theme = match self.mode {
             ThemeMode::Dark => HighlightTheme::default_dark(),
             ThemeMode::Light => HighlightTheme::default_light(),
@@ -2566,6 +2614,66 @@ mod tests {
                     assert!(theme.typo.ui_size >= MIN_FONT_SIZE_DIP);
                     assert!(theme.typo.prose_size >= MIN_FONT_SIZE_DIP);
                     assert!(theme.typo.code_size >= MIN_FONT_SIZE_DIP);
+
+                    // B3 guard: Markdown & code preview TextView styles pin headings (h1..h6),
+                    // tables, code blocks, and inline code to >= 15.0 DIP.
+                    let md_style = theme.markdown_text_view_style();
+                    assert!(md_style.heading_base_font_size >= px(MIN_FONT_SIZE_DIP));
+                    let md_heading = md_style
+                        .heading_font_size
+                        .as_ref()
+                        .expect("markdown heading_font_size must be pinned");
+                    for level in 1..=6u8 {
+                        assert!(
+                            md_heading(level, md_style.heading_base_font_size)
+                                >= px(MIN_FONT_SIZE_DIP),
+                            "markdown h{level} fell below {MIN_FONT_SIZE_DIP}px for {density:?} x {prose:?}"
+                        );
+                    }
+                    assert_eq!(
+                        md_style.code_block.text.font_size,
+                        Some(px(theme.typo.code_size).into())
+                    );
+                    assert_eq!(
+                        md_style.table_head.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+                    assert_eq!(
+                        md_style.table_cell.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+
+                    let preview_style = theme.code_preview_text_view_style();
+                    assert!(preview_style.heading_base_font_size >= px(MIN_FONT_SIZE_DIP));
+                    let preview_heading = preview_style
+                        .heading_font_size
+                        .as_ref()
+                        .expect("code preview heading_font_size must be pinned");
+                    for level in 1..=6u8 {
+                        assert!(
+                            preview_heading(level, preview_style.heading_base_font_size)
+                                >= px(MIN_FONT_SIZE_DIP),
+                            "code preview h{level} fell below {MIN_FONT_SIZE_DIP}px for {density:?} x {prose:?}"
+                        );
+                    }
+                    assert_eq!(
+                        preview_style.code_block.text.font_size,
+                        Some(px(theme.typo.code_size).into())
+                    );
+                    assert_eq!(
+                        preview_style.table_head.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+                    assert_eq!(
+                        preview_style.table_cell.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+
+                    let inline_code_style = theme.inline_code_text_view_style();
+                    assert_eq!(
+                        inline_code_style.text.font_size,
+                        Some(px(theme.typo.code_size).into())
+                    );
                 }
             }
         }
@@ -2653,6 +2761,60 @@ mod tests {
         prod
     }
 
+    fn extract_method_chain(source: &str, start: usize) -> &str {
+        let bytes = source.as_bytes();
+        let mut i = start;
+        let mut paren_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'(' => paren_depth += 1,
+                b'{' => brace_depth += 1,
+                b'[' => bracket_depth += 1,
+                b')' => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                b'}' => {
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    brace_depth -= 1;
+                }
+                b']' => {
+                    if bracket_depth == 0 {
+                        break;
+                    }
+                    bracket_depth -= 1;
+                }
+                b',' | b';' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        &source[start..i]
+    }
+
     fn find_sub_15px_font_violations(source: &str, label: &str) -> Vec<String> {
         let mut violations = Vec::new();
         let forbidden_helpers = [
@@ -2697,12 +2859,45 @@ mod tests {
                         ));
                     }
                 }
-            } else if rest.starts_with("rems(") {
+            } else if rest.starts_with("rems(") || rest.starts_with("relative(") {
                 violations.push(format!(
-                    "{label}:{line_no}: .text_size(rems(...)) bypasses {MIN_FONT_SIZE_DIP}px floor"
+                    "{label}:{line_no}: relative/rem .text_size(...) bypasses {MIN_FONT_SIZE_DIP}px floor"
                 ));
             }
             search_from = after_open;
+        }
+
+        // B2 guard: gpui-component Input & Textarea default to `text_sm()` (0.875rem < 15px);
+        // every constructor chain must explicitly override `.text_size(...)`.
+        for ctor in ["Input::new(", "Textarea::new("] {
+            let mut from = 0usize;
+            while let Some(rel) = source[from..].find(ctor) {
+                let abs_pos = from + rel;
+                let line_no = source[..abs_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+                let chain = extract_method_chain(source, abs_pos);
+                if !chain.contains(".text_size(") {
+                    violations.push(format!(
+                        "{label}:{line_no}: `{ctor}...)` must explicitly set `.text_size(...)` >= {MIN_FONT_SIZE_DIP}px"
+                    ));
+                }
+                from = abs_pos + ctor.len();
+            }
+        }
+
+        // B3 guard: every TextView::new(...) chain must attach `.inline_code_style(...)` so inline
+        // code overrides gpui-base's 0.875x shrink.
+        let tv_ctor = "TextView::new(";
+        let mut tv_from = 0usize;
+        while let Some(rel) = source[tv_from..].find(tv_ctor) {
+            let abs_pos = tv_from + rel;
+            let line_no = source[..abs_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let chain = extract_method_chain(source, abs_pos);
+            if !chain.contains(".inline_code_style(") {
+                violations.push(format!(
+                    "{label}:{line_no}: `TextView::new(...)` must set `.inline_code_style(...)` >= {MIN_FONT_SIZE_DIP}px"
+                ));
+            }
+            tv_from = abs_pos + tv_ctor.len();
         }
 
         violations
@@ -2716,15 +2911,22 @@ mod tests {
         assert!(!find_sub_15px_font_violations("div().text_xs()", "self").is_empty());
         assert!(!find_sub_15px_font_violations("div().text_sm()", "self").is_empty());
         assert!(!find_sub_15px_font_violations("div().text_size(rems(0.75))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_size(relative(0.85))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations(".child(Input::new(inp))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations(".child(Textarea::new(ta).bordered(false))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations(".child(TextView::new(tv).style(s))", "self").is_empty());
         assert!(find_sub_15px_font_violations("div().text_size(px(15.0))", "self").is_empty());
         assert!(find_sub_15px_font_violations("div().text_size(px(theme.typo.caption_size))", "self").is_empty());
+        assert!(find_sub_15px_font_violations(".child(Input::new(inp).text_size(px(theme.typo.ui_size)))", "self").is_empty());
+        assert!(find_sub_15px_font_violations(".child(Textarea::new(ta).bordered(false).text_size(px(theme.typo.ui_size)))", "self").is_empty());
+        assert!(find_sub_15px_font_violations(".child(TextView::new(tv).style(s).inline_code_style(ic))", "self").is_empty());
 
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         collect_app_prod_rs_files(&src_dir, &mut files);
         files.sort();
         assert!(
-            files.len() >= 15,
+            files.len() >= 30,
             "expected to scan all crates/app/src production files, found {}",
             files.len()
         );

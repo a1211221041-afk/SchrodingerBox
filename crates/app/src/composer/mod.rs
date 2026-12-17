@@ -546,6 +546,8 @@ pub fn render_composer_card(
                                     Textarea::new(props.textarea)
                                         .appearance(false)
                                         .bordered(false)
+                                        .text_size(px(theme.typo.ui_size))
+                                        .line_height(px(theme.typo.ui_line_height))
                                         .on_paste(move |clipboard, _window, cx| {
                                             paste_shell
                                                 .update(cx, |this, cx| {

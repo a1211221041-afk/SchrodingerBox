@@ -566,7 +566,8 @@ pub fn render_command_palette_modal(
                                 .child(
                                     Input::new(&palette_input_clone)
                                         .appearance(false)
-                                        .bordered(false),
+                                        .bordered(false)
+                                        .text_size(px(theme.typo.ui_size)),
                                 ),
                         )
                         .child(

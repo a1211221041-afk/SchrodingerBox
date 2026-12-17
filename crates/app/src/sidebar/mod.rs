@@ -1063,7 +1063,7 @@ pub fn render_sidebar(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .h(px(32.))
+                                .h(px(34.))
                                 .px(px(9.))
                                 .rounded(theme.r_control)
                                 .bg(theme.inset)
@@ -1092,11 +1092,12 @@ pub fn render_sidebar(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_size(px(theme.typo.ui_size))
                                         .child(
                                             Input::new(props.search_input)
                                                 .appearance(false)
-                                                .bordered(false),
+                                                .bordered(false)
+                                                .text_size(px(theme.typo.ui_size)),
                                         ),
                                 )
                                 .when(has_search, |row| {
@@ -1137,8 +1138,8 @@ pub fn render_sidebar(
                             crate::theme::with_neutral_focus(
                                 div()
                                     .id("btn-sidebar-inbox-filter")
-                                    .w(px(32.))
-                                    .h(px(32.))
+                                    .w(px(34.))
+                                    .h(px(34.))
                                     .rounded(theme.r_control)
                                     .cursor_pointer()
                                     .flex()
@@ -1834,7 +1835,7 @@ fn render_threads_body(
                                                     div()
                                                         .flex_1()
                                                         .min_w(px(0.))
-                                                        .h(px(26.))
+                                                        .h(px(34.))
                                                         .px(px(7.))
                                                         .rounded(theme.r_chip)
                                                         .bg(theme.panel)
@@ -1842,17 +1843,18 @@ fn render_threads_body(
                                                         .border_color(theme.line)
                                                         .flex()
                                                         .items_center()
-                                                        .text_size(px(theme.typo.caption_size))
+                                                        .text_size(px(theme.typo.ui_size))
                                                         .child(
                                                             Input::new(workspace_path_input)
                                                                 .appearance(false)
-                                                                .bordered(false),
+                                                                .bordered(false)
+                                                                .text_size(px(theme.typo.ui_size)),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
                                                         .id("btn-add-local-workspace")
-                                                        .h(px(26.))
+                                                        .h(px(34.))
                                                         .px(px(9.))
                                                         .rounded(theme.r_chip)
                                                         .bg(if has_path {
@@ -2951,7 +2953,7 @@ fn render_depth_pill(theme: &GpuiTheme, depth: usize, compact_title_badge: bool)
     };
     div()
         .px(px(if compact_title_badge { 5. } else { 4.5 }))
-        .h(px(22.))
+        .h(px(24.))
         .rounded(theme.r_chip)
         .bg(accent.opacity(bg_alpha))
         .border_1()
@@ -3964,8 +3966,13 @@ pub fn render_rename_thread_modal(
                         .border_color(theme.line_strong)
                         .flex()
                         .items_center()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .child(Input::new(rename_input).appearance(false).bordered(false)),
+                        .text_size(px(theme.typo.ui_size))
+                        .child(
+                            Input::new(rename_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(px(theme.typo.ui_size)),
+                        ),
                 )
                 .child(
                     div()

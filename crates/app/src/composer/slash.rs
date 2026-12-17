@@ -1185,7 +1185,10 @@ pub fn render_slash_template_modal(
                                                 .flex_col()
                                                 .gap(px(4.))
                                                 .child(field_label(theme, "命令名（不含 /）"))
-                                                .child(Input::new(props.name_input)),
+                                                .child(
+                                                    Input::new(props.name_input)
+                                                        .text_size(px(theme.typo.ui_size)),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -1195,7 +1198,10 @@ pub fn render_slash_template_modal(
                                                 .flex_col()
                                                 .gap(px(4.))
                                                 .child(field_label(theme, "简介（可选）"))
-                                                .child(Input::new(props.desc_input)),
+                                                .child(
+                                                    Input::new(props.desc_input)
+                                                        .text_size(px(theme.typo.ui_size)),
+                                                ),
                                         ),
                                 )
                                 // Header field 1/3: harness
@@ -1274,7 +1280,10 @@ pub fn render_slash_template_modal(
                                         .flex_col()
                                         .gap(px(4.))
                                         .child(field_label(theme, "2/3 · model（可选模型 ID）"))
-                                        .child(Input::new(props.model_input)),
+                                        .child(
+                                            Input::new(props.model_input)
+                                                .text_size(px(theme.typo.ui_size)),
+                                        ),
                                 )
                                 // Header field 3/3: thinking
                                 .child(
@@ -1367,7 +1376,8 @@ pub fn render_slash_template_modal(
                                                 .child(
                                                     Textarea::new(props.body_textarea)
                                                         .appearance(false)
-                                                        .bordered(false),
+                                                        .bordered(false)
+                                                        .text_size(px(theme.typo.ui_size)),
                                                 ),
                                         ),
                                 )

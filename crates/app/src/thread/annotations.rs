@@ -650,8 +650,13 @@ pub fn render_annotation_popover(
                 .bg(theme.inset)
                 .border_1()
                 .border_color(theme.line_strong)
-                .text_size(px(theme.typo.ui_sm_size))
-                .child(Input::new(input).appearance(false).bordered(false)),
+                .text_size(px(theme.typo.ui_size))
+                .child(
+                    Input::new(input)
+                        .appearance(false)
+                        .bordered(false)
+                        .text_size(px(theme.typo.ui_size)),
+                ),
         )
         .child(
             div()

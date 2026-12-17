@@ -2789,7 +2789,7 @@ fn render_question_options_list(
 fn render_question_input_box(theme: &GpuiTheme, input_entity: Entity<InputState>) -> impl IntoElement {
     div()
         .w_full()
-        .h(px(32.))
+        .h(px(34.))
         .px(px(10.))
         .rounded(theme.r_control)
         .bg(theme.panel)
@@ -2797,11 +2797,12 @@ fn render_question_input_box(theme: &GpuiTheme, input_entity: Entity<InputState>
         .border_color(theme.line)
         .flex()
         .items_center()
-        .text_size(px(theme.typo.ui_sm_size))
+        .text_size(px(theme.typo.ui_size))
         .child(
             Input::new(&input_entity)
                 .appearance(false)
-                .bordered(false),
+                .bordered(false)
+                .text_size(px(theme.typo.ui_size)),
         )
 }
 
@@ -2818,12 +2819,13 @@ fn render_question_textarea_box(
         .border_1()
         .border_color(theme.line)
         .font(theme.fonts.mono_font.clone())
-        .text_size(px(theme.typo.code_size))
-        .line_height(px(theme.typo.code_line_height))
+        .text_size(px(theme.typo.ui_size))
+        .line_height(px(theme.typo.ui_line_height))
         .child(
             Textarea::new(&textarea_entity)
                 .appearance(false)
-                .bordered(false),
+                .bordered(false)
+                .text_size(px(theme.typo.ui_size)),
         )
 }
 

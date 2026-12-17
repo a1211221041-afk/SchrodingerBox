@@ -561,7 +561,10 @@ fn render_pairing_actions_card(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(Input::new(pairing_input)),
+                                    .child(
+                                        Input::new(pairing_input)
+                                            .text_size(px(theme.typo.ui_size)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -695,7 +698,7 @@ fn render_relay_card(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(Input::new(relay_input)),
+                        .child(Input::new(relay_input).text_size(px(theme.typo.ui_size))),
                 )
                 .child(
                     div()

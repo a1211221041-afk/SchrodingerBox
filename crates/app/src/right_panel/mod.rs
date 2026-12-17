@@ -684,7 +684,7 @@ fn tab_button(
                 row.child(
                     div()
                         .px(px(5.))
-                        .h(px(22.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
                         .border_1()

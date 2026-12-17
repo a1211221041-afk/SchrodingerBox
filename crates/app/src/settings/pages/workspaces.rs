@@ -151,7 +151,11 @@ fn render_add_workspace_card(
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .child(div().flex_1().min_w(px(0.)).child(Input::new(workspace_input)))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Input::new(workspace_input).text_size(px(theme.typo.ui_size)),
+                    ),
+                )
                 .child(
                     div()
                         .id("settings-btn-submit-workspace-path")

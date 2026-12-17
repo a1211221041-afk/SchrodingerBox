@@ -444,18 +444,31 @@ impl TypographyScale {
         }
     }
 
+    const fn clamp_line_height(line_height: f32, font_size: f32) -> f32 {
+        if line_height < font_size {
+            font_size
+        } else {
+            line_height
+        }
+    }
+
     pub const fn clamped(self) -> Self {
+        let caption_size = Self::clamp_min_font_size(self.caption_size);
+        let ui_sm_size = Self::clamp_min_font_size(self.ui_sm_size);
+        let ui_size = Self::clamp_min_font_size(self.ui_size);
+        let prose_size = Self::clamp_min_font_size(self.prose_size);
+        let code_size = Self::clamp_min_font_size(self.code_size);
         Self {
-            caption_size: Self::clamp_min_font_size(self.caption_size),
-            caption_line_height: self.caption_line_height,
-            ui_sm_size: Self::clamp_min_font_size(self.ui_sm_size),
-            ui_sm_line_height: self.ui_sm_line_height,
-            ui_size: Self::clamp_min_font_size(self.ui_size),
-            ui_line_height: self.ui_line_height,
-            prose_size: Self::clamp_min_font_size(self.prose_size),
+            caption_size,
+            caption_line_height: Self::clamp_line_height(self.caption_line_height, caption_size),
+            ui_sm_size,
+            ui_sm_line_height: Self::clamp_line_height(self.ui_sm_line_height, ui_sm_size),
+            ui_size,
+            ui_line_height: Self::clamp_line_height(self.ui_line_height, ui_size),
+            prose_size,
             prose_line_height_ratio: self.prose_line_height_ratio,
-            code_size: Self::clamp_min_font_size(self.code_size),
-            code_line_height: self.code_line_height,
+            code_size,
+            code_line_height: Self::clamp_line_height(self.code_line_height, code_size),
         }
     }
 
