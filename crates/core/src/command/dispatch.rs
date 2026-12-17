@@ -328,6 +328,22 @@ impl CoreWorker {
         images: Vec<ImageAttachment>,
         now: i64,
     ) {
+        // B-2 defense-in-depth: never allow submitting prompts into an already-archived thread.
+        if let Some(ref tid) = thread_id
+            && self
+                .db
+                .get_thread_archived_at_ms(tid)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message: "已归档会话仅支持查看，请先取消归档再继续对话".to_string(),
+            });
+            return;
+        }
+
         // V3-14: Pre-flight validation when image attachments are present — NEVER silently drop
         // images (reject missing files, over-limit payloads, or known non-vision models upfront).
         if !images.is_empty() {
@@ -1742,6 +1758,16 @@ impl CoreWorker {
                     Err(e) => Err(e.to_string()),
                 }
             }
+            UiCommand::CountThreadDescendants { thread_id } => self
+                .db
+                .count_active_descendant_threads(&thread_id)
+                .map(|active_descendant_count| {
+                    Some(CoreEvent::ThreadDescendantCount {
+                        thread_id,
+                        active_descendant_count,
+                    })
+                })
+                .map_err(|e| e.to_string()),
             UiCommand::ArchiveThread { thread_id } => {
                 if self
                     .db

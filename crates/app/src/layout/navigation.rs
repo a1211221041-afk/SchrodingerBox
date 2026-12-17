@@ -183,6 +183,7 @@ impl WorkbenchShell {
     ) {
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
+        self.pending_archive_confirm = None;
         self.archive_thread_confirm = None;
         let resolved_title = self
             .store
@@ -252,6 +253,10 @@ impl WorkbenchShell {
     }
 
     /// Opens the mandatory secondary confirmation dialog before cascadingly archiving a thread (`WO-007`).
+    ///
+    /// In persistence-backed mode, queries SQLite via `UiCommand::CountThreadDescendants` first so
+    /// the confirmation prompt always displays the authoritative active (`archived_at_ms IS NULL`)
+    /// descendant count regardless of active sidebar filters or pagination (`B-1`).
     pub fn open_archive_thread_confirm(
         &mut self,
         thread_id: String,
@@ -268,7 +273,15 @@ impl WorkbenchShell {
             .find(|t| t.id == thread_id)
             .map(|t| t.title.clone())
             .unwrap_or(title);
+        if self.core_handle.is_some() {
+            self.archive_thread_confirm = None;
+            self.pending_archive_confirm = Some((thread_id.clone(), resolved_title));
+            self.dispatch_core_command(UiCommand::CountThreadDescendants { thread_id });
+            cx.notify();
+            return;
+        }
         let descendant_count = self.store.count_descendant_threads(&thread_id);
+        self.pending_archive_confirm = None;
         self.archive_thread_confirm = Some(ArchiveThreadConfirmState {
             thread_id,
             title: resolved_title,
@@ -278,7 +291,9 @@ impl WorkbenchShell {
     }
 
     pub fn dismiss_archive_thread_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.archive_thread_confirm.take().is_some() {
+        let cleared_pending = self.pending_archive_confirm.take().is_some();
+        let cleared_modal = self.archive_thread_confirm.take().is_some();
+        if cleared_pending || cleared_modal {
             cx.notify();
         }
     }

@@ -4974,6 +4974,20 @@ impl WorkbenchStore {
             existing.total_transcript_items = existing
                 .total_transcript_items
                 .max(updated_thread.total_transcript_items);
+        } else if self.is_thread_archived(&thread_id) {
+            // B-2 guard: never re-insert an archived thread into `self.threads`.
+            if let Some(ref mut viewing) = self.viewing_archived_thread
+                && viewing.id == thread_id
+            {
+                viewing.state = updated_thread.state;
+                viewing.updated_label = updated_thread.updated_label;
+                viewing.updated_at_ms = updated_thread.updated_at_ms;
+                viewing.pending_interactions = updated_thread.pending_interactions;
+                viewing.total_transcript_items = viewing
+                    .total_transcript_items
+                    .max(updated_thread.total_transcript_items);
+            }
+            return None;
         } else {
             self.threads.insert(0, updated_thread);
         }
@@ -5096,6 +5110,16 @@ impl WorkbenchStore {
             .any(|rec| rec.thread.id == thread_id)
     }
 
+    /// Returns `true` when the currently active local view is a read-only preview of an archived
+    /// thread (`WO-007`, B-2).
+    pub fn is_viewing_archived_thread(&self) -> bool {
+        self.active_remote_thread.is_none()
+            && self
+                .viewing_archived_thread
+                .as_ref()
+                .is_some_and(|t| Some(t.id.as_str()) == self.active_thread_id.as_deref())
+    }
+
     /// Collects all recursive descendant thread IDs beneath `root_thread_id` in `self.threads`
     /// (children, grandchildren, great-grandchildren, ...) with cycle protection (`WO-007`).
     pub fn collect_descendant_thread_ids(&self, root_thread_id: &str) -> Vec<String> {
@@ -5162,6 +5186,22 @@ impl WorkbenchStore {
     /// Replaces the cached list of archived threads loaded from SQLite (`WO-007`).
     pub fn apply_archived_threads_loaded(&mut self, archived_threads: Vec<ArchivedThreadRecord>) {
         self.archived_threads = archived_threads;
+        if let Some(ref viewing) = self.viewing_archived_thread {
+            let still_archived = self
+                .archived_threads
+                .iter()
+                .any(|rec| rec.thread.id == viewing.id);
+            if !still_archived {
+                let stale_id = viewing.id.clone();
+                self.viewing_archived_thread = None;
+                if self.active_thread_id.as_deref() == Some(stale_id.as_str())
+                    && !self.threads.iter().any(|t| t.id == stale_id)
+                {
+                    let ws = self.active_workspace_id.clone();
+                    self.start_new_thread(Some(&ws));
+                }
+            }
+        }
     }
 
     /// Applies an authoritative cascade archive result from `CoreRuntime`:
@@ -7990,5 +8030,47 @@ mod tests {
         assert!(store.archived_threads.is_empty());
         assert!(store.threads.iter().any(|t| t.id == root_id));
         assert!(store.threads.iter().any(|t| t.id == great_id));
+    }
+
+    #[test]
+    fn wo007_archived_preview_is_read_only_and_never_leaks_back_into_threads() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let target_id = store.threads[0].id.clone();
+        assert!(!store.is_viewing_archived_thread());
+
+        // Archive target thread and open its read-only preview.
+        let (archived_ids, _) = store.archive_thread_local(&target_id, 1_766_600_000_000);
+        assert!(archived_ids.contains(&target_id));
+        assert!(!store.is_viewing_archived_thread());
+        assert!(!store.threads.iter().any(|t| t.id == target_id));
+
+        assert!(store.select_archived_thread_preview(&target_id));
+        assert!(store.is_viewing_archived_thread());
+        assert!(!store.threads.iter().any(|t| t.id == target_id));
+
+        // B-2 guard: an incoming `apply_interaction_requested` for an archived thread must NEVER
+        // re-insert it into `store.threads` (prevents ghost sidebar leak).
+        let mut stale_thread = store.active_thread().cloned().unwrap();
+        stale_thread.state = ThreadRunState::NeedsAttention;
+        stale_thread.pending_interactions.push(PendingInteractionRef {
+            id: "int-stale-archived".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "陈旧审批请求".into(),
+        });
+        let seq_item = SequencedTranscriptItem {
+            item_seq: 99,
+            item: TranscriptItem::system_notice("n-stale", "stale notice", "刚刚"),
+        };
+        assert!(store.apply_interaction_requested(stale_thread, seq_item).is_none());
+        assert!(
+            !store.threads.iter().any(|t| t.id == target_id),
+            "archived thread must never leak back into active `self.threads`"
+        );
+        assert!(store.is_viewing_archived_thread());
+
+        // Refreshing archived list without `target_id` clears stale preview cleanly.
+        store.apply_archived_threads_loaded(Vec::new());
+        assert!(!store.is_viewing_archived_thread());
+        assert!(store.viewing_archived_thread.is_none());
     }
 }

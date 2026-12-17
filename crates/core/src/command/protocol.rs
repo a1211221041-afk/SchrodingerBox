@@ -598,6 +598,11 @@ pub enum UiCommand {
         thread_id: String,
         title: String,
     },
+    /// Queries the authoritative SQLite count of active (`archived_at_ms IS NULL`) recursive
+    /// descendant sub-threads beneath `thread_id` for the archive confirmation dialog (`WO-007`, B-1).
+    CountThreadDescendants {
+        thread_id: String,
+    },
     /// Recursively archives a local thread together with all descendant sub-threads (`WO-007`).
     ArchiveThread {
         thread_id: String,
@@ -675,6 +680,7 @@ impl UiCommand {
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
             Self::ForkThread { .. } => "ForkThread",
             Self::RenameThread { .. } => "RenameThread",
+            Self::CountThreadDescendants { .. } => "CountThreadDescendants",
             Self::ArchiveThread { .. } => "ArchiveThread",
             Self::UnarchiveThread { .. } => "UnarchiveThread",
             Self::ListArchivedThreads => "ListArchivedThreads",
@@ -995,6 +1001,12 @@ pub enum CoreEvent {
         fork_info: ThreadForkInfo,
         excerpt_draft_text: Option<String>,
         worktree: Option<ThreadWorktreeInfo>,
+    },
+    /// Authoritative SQLite count of active (`archived_at_ms IS NULL`) recursive descendant
+    /// sub-threads beneath `thread_id` (`WO-007`, B-1).
+    ThreadDescendantCount {
+        thread_id: String,
+        active_descendant_count: usize,
     },
     /// A local thread and all of its recursive descendant sub-threads were archived (`WO-007`).
     ThreadArchived {

@@ -3971,7 +3971,7 @@ pub fn render_rename_thread_modal(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.text_faint)
-                        .child("按 Enter 确认保存，Esc 取消；手动命名后不会被自动标题覆盖。"),
+                        .child("按 Enter 确认保存，Esc 取消；修改标题后不会被自动标题覆盖。"),
                 )
                 .child(
                     div()

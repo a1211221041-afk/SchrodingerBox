@@ -1087,15 +1087,25 @@ impl WorkbenchDb {
         }
         let final_title: String = trimmed.chars().take(160).collect();
         let tx = self.conn.transaction()?;
-        let rows = tx.execute(
+        let existing_title: Option<String> = tx
+            .query_row(
+                "SELECT title FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_title) = existing_title else {
+            return Ok(None);
+        };
+        if current_title == final_title {
+            return Ok(Some(current_title));
+        }
+        tx.execute(
             "UPDATE threads
              SET title = ?1, title_locked = 1, updated_at_ms = ?2
              WHERE id = ?3",
             params![final_title, now_ms, thread_id],
         )?;
-        if rows == 0 {
-            return Ok(None);
-        }
         tx.execute(
             "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1151,6 +1161,45 @@ impl WorkbenchDb {
             }
         }
         Ok(descendants)
+    }
+
+    /// Recursively counts currently active (`archived_at_ms IS NULL`) descendant threads beneath
+    /// `root_thread_id` across the full SQLite table using cycle-safe BFS (`WO-007`, B-1).
+    ///
+    /// Traverses through all `parent_thread_id` edges (even if an intermediate descendant is
+    /// already archived) so active deeper descendants that will be newly archived by
+    /// [`Self::archive_thread_cascade`] are counted accurately without double-counting already
+    /// archived nodes.
+    pub fn count_active_descendant_threads(
+        &self,
+        root_thread_id: &str,
+    ) -> Result<usize, StoreError> {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        visited.insert(root_thread_id.to_string());
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(root_thread_id.to_string());
+        let mut active_count = 0usize;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, archived_at_ms
+             FROM threads
+             WHERE parent_thread_id = ?1
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        while let Some(curr) = queue.pop_front() {
+            let rows = stmt.query_map(params![curr], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?;
+            for row in rows {
+                let (kid, archived_at) = row?;
+                if visited.insert(kid.clone()) {
+                    if archived_at.is_none() {
+                        active_count += 1;
+                    }
+                    queue.push_back(kid);
+                }
+            }
+        }
+        Ok(active_count)
     }
 
     /// Returns the persisted `archived_at_ms` timestamp for `thread_id`, or `None` when active (`WO-007`).
@@ -8393,6 +8442,13 @@ mod tests {
             // Empty/whitespace manual rename is rejected.
             assert!(db.rename_thread(&thread_id, "   \t\n ", t0 + 4).is_err());
 
+            // Submitting the exact unchanged title MUST NOT lock `title_locked = 1` (P3-1).
+            let unchanged = db
+                .rename_thread(&thread_id, "  Harness 推导标题  ", t0 + 4)
+                .unwrap();
+            assert_eq!(unchanged.as_deref(), Some("Harness 推导标题"));
+            assert!(!db.is_thread_title_locked(&thread_id).unwrap());
+
             // Manual rename succeeds, normalizes internal whitespace, and locks the title.
             let renamed = db
                 .rename_thread(&thread_id, "  核心架构   重构任务  ", t0 + 5)
@@ -8569,5 +8625,65 @@ mod tests {
             .unwrap();
         assert_eq!(fts_after.threads.len(), 1);
         assert_eq!(fts_after.threads[0].id, great_grandchild.id);
+    }
+
+    #[test]
+    fn wo007_count_active_descendant_threads_handles_mixed_archived_and_active_tree() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_766_350_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\repo-mixed-tree", t0).unwrap();
+
+        // Tree structure:
+        // root (active)
+        //  ├─ child_a (active)
+        //  │   └─ grand_a (archived)
+        //  │       └─ great_a (active)   <-- active beneath an archived intermediate!
+        //  └─ child_b (archived)
+        //      └─ grand_b (archived)
+        let root = db
+            .create_thread(&ws.id, "根任务", HarnessKind::Codex, None, None, None, t0 + 1)
+            .unwrap();
+        let child_a = db
+            .create_thread(&ws.id, "子任务A", HarnessKind::Pi, None, None, None, t0 + 2)
+            .unwrap();
+        let grand_a = db
+            .create_thread(&ws.id, "孙任务A", HarnessKind::Agy, None, None, None, t0 + 3)
+            .unwrap();
+        let great_a = db
+            .create_thread(&ws.id, "曾孙任务A", HarnessKind::Codex, None, None, None, t0 + 4)
+            .unwrap();
+        let child_b = db
+            .create_thread(&ws.id, "子任务B", HarnessKind::Codex, None, None, None, t0 + 5)
+            .unwrap();
+        let grand_b = db
+            .create_thread(&ws.id, "孙任务B", HarnessKind::Codex, None, None, None, t0 + 6)
+            .unwrap();
+
+        assert!(db.set_thread_lineage(&child_a.id, Some(&root.id), None, t0 + 10).unwrap());
+        assert!(db.set_thread_lineage(&grand_a.id, Some(&child_a.id), None, t0 + 11).unwrap());
+        assert!(db.set_thread_lineage(&great_a.id, Some(&grand_a.id), None, t0 + 12).unwrap());
+        assert!(db.set_thread_lineage(&child_b.id, Some(&root.id), None, t0 + 13).unwrap());
+        assert!(db.set_thread_lineage(&grand_b.id, Some(&child_b.id), None, t0 + 14).unwrap());
+
+        // Initially all 5 descendants are active.
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 5);
+
+        // Archive `child_b` subtree (archives child_b + grand_b) -> 3 active descendants remain.
+        let _ = db.archive_thread_cascade(&child_b.id, t0 + 20).unwrap();
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 3);
+
+        // Archive `grand_a` subtree, then restore ONLY `great_a` -> `grand_a` stays archived while `great_a` is active!
+        let _ = db.archive_thread_cascade(&grand_a.id, t0 + 30).unwrap();
+        let _ = db.unarchive_thread(&great_a.id, false, t0 + 40).unwrap();
+
+        // Authoritative count must be 2 (`child_a` + `great_a`), never double-counting archived nodes
+        // and never losing `great_a` hidden beneath archived `grand_a`.
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 2);
+        assert_eq!(db.count_active_descendant_threads(&child_a.id).unwrap(), 1);
+        assert_eq!(db.count_active_descendant_threads(&child_b.id).unwrap(), 0);
+
+        // After cascadingly archiving `root`, active descendant count drops to 0.
+        let _ = db.archive_thread_cascade(&root.id, t0 + 50).unwrap();
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 0);
     }
 }

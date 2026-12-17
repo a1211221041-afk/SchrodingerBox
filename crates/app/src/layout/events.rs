@@ -954,6 +954,32 @@ impl WorkbenchShell {
                     .update(cx, |textarea, cx| textarea.focus(window, cx));
                 true
             }
+            CoreEvent::ThreadDescendantCount {
+                thread_id,
+                active_descendant_count,
+            } => {
+                if self
+                    .pending_archive_confirm
+                    .as_ref()
+                    .is_some_and(|(pending_tid, _)| pending_tid == &thread_id)
+                {
+                    if let Some((tid, title)) = self.pending_archive_confirm.take() {
+                        self.archive_thread_confirm =
+                            Some(crate::sidebar::ArchiveThreadConfirmState {
+                                thread_id: tid,
+                                title,
+                                descendant_count: active_descendant_count,
+                            });
+                        return true;
+                    }
+                } else if let Some(ref mut confirm) = self.archive_thread_confirm
+                    && confirm.thread_id == thread_id
+                {
+                    confirm.descendant_count = active_descendant_count;
+                    return true;
+                }
+                false
+            }
             CoreEvent::ThreadArchived {
                 root_thread_id,
                 archived_thread_ids,
@@ -1045,6 +1071,9 @@ impl WorkbenchShell {
                 if operation == "RefreshModels" {
                     self.model_sync
                         .on_refresh_models_error(Some(self.store.active_harness()));
+                }
+                if operation == "CountThreadDescendants" {
+                    self.pending_archive_confirm = None;
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
