@@ -22,13 +22,805 @@ use workbench_core::model::{
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
+/// One non-identity replacement `(raw_range -> display_range)` recorded while transforming a
+/// user message into line-break-preserving Markdown (`WO-013`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplayReplacement {
+    raw_start: usize,
+    raw_end: usize,
+    display_start: usize,
+    display_end: usize,
+}
+
+/// Line-break-preserving Markdown projection for a `TranscriptItem::UserMessage`, retaining exact
+/// bidirectional UTF-8 byte-offset mapping between the original `raw` user text and the `display`
+/// Markdown passed to `TextViewState` (`WO-013`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMessageMarkdown {
+    pub display: String,
+    replacements: Vec<DisplayReplacement>,
+}
+
+impl UserMessageMarkdown {
+    pub fn unchanged(raw: &str) -> Self {
+        Self {
+            display: raw.to_string(),
+            replacements: Vec::new(),
+        }
+    }
+
+    /// Maps a UTF-8 byte offset in the original raw user message to the corresponding offset in
+    /// `display`. When `prefer_end` is `true` and `raw_offset` lands strictly inside a replaced
+    /// line-ending span, returns the end of the replacement so range endpoints stay monotonic.
+    fn raw_to_display_offset_inner(&self, raw_offset: usize, prefer_end: bool) -> usize {
+        let mut last_raw_end = 0usize;
+        let mut last_display_end = 0usize;
+        for rep in &self.replacements {
+            if raw_offset <= rep.raw_start {
+                return (last_display_end + (raw_offset - last_raw_end)).min(self.display.len());
+            }
+            if raw_offset < rep.raw_end {
+                let target = if prefer_end {
+                    rep.display_end
+                } else {
+                    rep.display_start
+                };
+                return target.min(self.display.len());
+            }
+            last_raw_end = rep.raw_end;
+            last_display_end = rep.display_end;
+        }
+        (last_display_end + raw_offset.saturating_sub(last_raw_end)).min(self.display.len())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn raw_to_display_offset(&self, raw_offset: usize) -> usize {
+        self.raw_to_display_offset_inner(raw_offset, false)
+    }
+
+    fn display_to_raw_offset_inner(
+        &self,
+        display_offset: usize,
+        raw_len: usize,
+        prefer_end: bool,
+    ) -> usize {
+        let mut last_raw_end = 0usize;
+        let mut last_display_end = 0usize;
+        for rep in &self.replacements {
+            if display_offset <= rep.display_start {
+                return (last_raw_end + (display_offset - last_display_end)).min(raw_len);
+            }
+            if display_offset < rep.display_end {
+                let target = if prefer_end {
+                    rep.raw_end
+                } else {
+                    rep.raw_start
+                };
+                return target.min(raw_len);
+            }
+            last_raw_end = rep.raw_end;
+            last_display_end = rep.display_end;
+        }
+        (last_raw_end + display_offset.saturating_sub(last_display_end)).min(raw_len)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn display_to_raw_offset(&self, display_offset: usize, raw_len: usize) -> usize {
+        self.display_to_raw_offset_inner(display_offset, raw_len, false)
+    }
+
+    pub fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
+        let start = self.raw_to_display_offset_inner(raw_range.start, false);
+        let end = self.raw_to_display_offset_inner(raw_range.end, true);
+        start..end.max(start)
+    }
+
+    pub fn display_to_raw_range(&self, display_range: Range<usize>, raw_len: usize) -> Range<usize> {
+        let start = self.display_to_raw_offset_inner(display_range.start, raw_len, false);
+        let end = self.display_to_raw_offset_inner(display_range.end, raw_len, true);
+        start..end.max(start)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawLineSpan {
+    content_start: usize,
+    content_end: usize,
+    eol_start: usize,
+    eol_end: usize,
+}
+
+fn split_raw_lines(raw: &str) -> Vec<RawLineSpan> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut lines = Vec::new();
+    let mut i = 0usize;
+    let mut line_start = 0usize;
+
+    while i < len {
+        if bytes[i] == b'\r' {
+            let eol_end = if i + 1 < len && bytes[i + 1] == b'\n' {
+                i + 2
+            } else {
+                i + 1
+            };
+            lines.push(RawLineSpan {
+                content_start: line_start,
+                content_end: i,
+                eol_start: i,
+                eol_end,
+            });
+            i = eol_end;
+            line_start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(RawLineSpan {
+                content_start: line_start,
+                content_end: i,
+                eol_start: i,
+                eol_end: i + 1,
+            });
+            i += 1;
+            line_start = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    if line_start < len {
+        lines.push(RawLineSpan {
+            content_start: line_start,
+            content_end: len,
+            eol_start: len,
+            eol_end: len,
+        });
+    }
+
+    lines
+}
+
+fn is_blank_line(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t'))
+}
+
+fn leading_indent_columns(line: &str) -> usize {
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols = (cols / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    cols
+}
+
+fn strip_up_to_3_spaces(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] == b' ' && i < 3 {
+        i += 1;
+    }
+    if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        return None;
+    }
+    Some(&line[i..])
+}
+
+/// Strips leading CommonMark blockquote markers (`>`) and returns `(depth, remainder)`.
+fn strip_blockquote_markers(mut line: &str) -> (usize, &str) {
+    let mut depth = 0usize;
+    loop {
+        let Some(rest) = strip_up_to_3_spaces(line) else {
+            break;
+        };
+        let Some(after_gt) = rest.strip_prefix('>') else {
+            break;
+        };
+        depth += 1;
+        line = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+    }
+    (depth, line)
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+    let rest = strip_up_to_3_spaces(line)?;
+    let bytes = rest.as_bytes();
+    let ch = *bytes.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let count = bytes.iter().take_while(|&&b| b == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &rest[count..];
+    if ch == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_fence_close(line: &str, fence_ch: u8, fence_len: usize) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let count = bytes.iter().take_while(|&&b| b == fence_ch).count();
+    if count < fence_len {
+        return false;
+    }
+    rest[count..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    hashes == bytes.len() || matches!(bytes[hashes], b' ' | b'\t')
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let Some(&ch) = rest.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(ch, b'-' | b'_' | b'*') {
+        return false;
+    }
+    let mut count = 0usize;
+    for b in rest.bytes() {
+        if b == ch {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let trimmed = rest.trim_end_matches([' ', '\t']);
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    matches!(first, b'=' | b'-') && trimmed.bytes().all(|b| b == first)
+}
+
+fn is_list_item_start(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if matches!(first, b'-' | b'+' | b'*') {
+        return bytes.len() == 1 || matches!(bytes[1], b' ' | b'\t');
+    }
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=9).contains(&digits)
+        && digits < bytes.len()
+        && matches!(bytes[digits], b'.' | b')')
+    {
+        return digits + 1 == bytes.len() || matches!(bytes[digits + 1], b' ' | b'\t');
+    }
+    false
+}
+
+fn is_blockquote_line(line: &str) -> bool {
+    strip_up_to_3_spaces(line).is_some_and(|rest| rest.starts_with('>'))
+}
+
+fn is_blank_blockquote_line(line: &str) -> bool {
+    strip_up_to_3_spaces(line).is_some_and(|rest| {
+        rest.starts_with('>') && rest.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t'))
+    })
+}
+
+fn is_table_delimiter_row(line: &str) -> bool {
+    let trimmed = line.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+}
+
+fn is_link_reference_definition(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let Some(after_open) = rest.strip_prefix('[') else {
+        return false;
+    };
+    let bytes = after_open.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b']' {
+            return i > 0 && bytes.get(i + 1) == Some(&b':');
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_html_block_line(line: &str) -> bool {
+    strip_up_to_3_spaces(line).is_some_and(|rest| rest.starts_with('<'))
+}
+
+fn is_non_paragraph_line(line: &str) -> bool {
+    is_atx_heading(line)
+        || is_thematic_break(line)
+        || is_link_reference_definition(line)
+        || is_html_block_line(line)
+}
+
+fn starts_markdown_block(line: &str) -> bool {
+    parse_fence_open(line).is_some()
+        || is_atx_heading(line)
+        || is_thematic_break(line)
+        || is_setext_underline(line)
+        || is_list_item_start(line)
+        || is_blockquote_line(line)
+        || is_link_reference_definition(line)
+        || is_html_block_line(line)
+        || leading_indent_columns(line) >= 4
+}
+
+/// Returns the minimal ASCII spaces needed at the end of `line` to form a CommonMark hard break
+/// (`  \n`), reusing any trailing ASCII spaces already present on `line`.
+fn hard_break_spaces(line: &str) -> &'static str {
+    let trailing_spaces = line.bytes().rev().take_while(|&b| b == b' ').count();
+    match trailing_spaces {
+        0 => "  ",
+        1 => " ",
+        _ => "",
+    }
+}
+
+/// Checks whether a backtick run of exact length `ticks` appears on `lines[idx]` (starting at byte
+/// `offset_in_line`) or on any subsequent line within the same paragraph (before a blank line or
+/// fenced code block).
+fn has_matching_inline_code_close(
+    lines: &[RawLineSpan],
+    raw: &str,
+    start_idx: usize,
+    start_offset_in_line: usize,
+    ticks: usize,
+) -> bool {
+    for (rel, line) in lines[start_idx..].iter().enumerate() {
+        let text = &raw[line.content_start..line.content_end];
+        if rel > 0 && (is_blank_line(text) || parse_fence_open(text).is_some()) {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        let mut j = if rel == 0 { start_offset_in_line } else { 0 };
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                if run == ticks {
+                    return true;
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    false
+}
+
+fn update_inline_code_ticks(
+    lines: &[RawLineSpan],
+    raw: &str,
+    idx: usize,
+    open_ticks: &mut Option<usize>,
+) {
+    let text = &raw[lines[idx].content_start..lines[idx].content_end];
+    let bytes = text.as_bytes();
+    let mut j = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            j += run;
+            match *open_ticks {
+                Some(expected) if run == expected => {
+                    *open_ticks = None;
+                }
+                None if has_matching_inline_code_close(lines, raw, idx, j, run) => {
+                    *open_ticks = Some(run);
+                }
+                _ => {}
+            }
+        } else {
+            j += 1;
+        }
+    }
+}
+
+fn emit_replacement(
+    display: &mut String,
+    replacements: &mut Vec<DisplayReplacement>,
+    raw: &str,
+    raw_start: usize,
+    raw_end: usize,
+    replacement: &str,
+) {
+    let display_start = display.len();
+    display.push_str(replacement);
+    let display_end = display.len();
+    if &raw[raw_start..raw_end] != replacement {
+        replacements.push(DisplayReplacement {
+            raw_start,
+            raw_end,
+            display_start,
+            display_end,
+        });
+    }
+}
+
+/// Formats a user message for `TextViewState::markdown` so single `\n` line breaks, empty lines,
+/// and CRLF endings render faithfully as typed while keeping fenced/indented code blocks, lists,
+/// tables, links, inline code, and plain-text copy clean (`WO-013`).
+pub fn format_user_message_markdown(raw: &str) -> UserMessageMarkdown {
+    if raw.is_empty() || !raw.bytes().any(|b| matches!(b, b'\n' | b'\r')) {
+        return UserMessageMarkdown::unchanged(raw);
+    }
+
+    let lines = split_raw_lines(raw);
+    if lines.is_empty() {
+        return UserMessageMarkdown::unchanged(raw);
+    }
+
+    let mut display = String::with_capacity(raw.len() + lines.len() * 3);
+    let mut replacements = Vec::new();
+    // Active fenced code block: `(blockquote_depth, fence_byte, fence_len)`.
+    let mut active_fence: Option<(usize, u8, usize)> = None;
+    let mut in_indented_code = false;
+    let mut in_table = false;
+    let mut in_list_context = false;
+    let mut can_start_indented_code = true;
+    let mut inline_code_ticks: Option<usize> = None;
+
+    let is_table_header_at = |line_ix: usize| -> bool {
+        let cur = &raw[lines[line_ix].content_start..lines[line_ix].content_end];
+        cur.contains('|')
+            && line_ix + 1 < lines.len()
+            && is_table_delimiter_row(
+                &raw[lines[line_ix + 1].content_start..lines[line_ix + 1].content_end],
+            )
+    };
+
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let text = &raw[line.content_start..line.content_end];
+        let has_eol = line.eol_start < line.eol_end;
+
+        // 1. Inside an active fenced code block (top-level or inside a blockquote): preserve exact
+        //    code lines and only normalize CRLF/CR to LF.
+        if let Some((fence_bq_depth, fch, flen)) = active_fence {
+            let (cur_bq_depth, inner) = strip_blockquote_markers(text);
+            if fence_bq_depth > 0 && cur_bq_depth < fence_bq_depth {
+                // Blockquote ended; close the blockquoted fence and reprocess this line normally.
+                active_fence = None;
+                can_start_indented_code = true;
+                continue;
+            }
+            display.push_str(text);
+            if has_eol {
+                emit_replacement(&mut display, &mut replacements, raw, line.eol_start, line.eol_end, "\n");
+            }
+            if is_fence_close(inner, fch, flen) {
+                active_fence = None;
+                can_start_indented_code = true;
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 2. Standalone blank line (e.g., leading blank line, blank line inside indented code,
+        //    or blank line(s) immediately following a closing code fence).
+        if is_blank_line(text) {
+            if !in_indented_code && idx > 0 {
+                let mut next_non_blank = idx + 1;
+                while next_non_blank < lines.len()
+                    && is_blank_line(
+                        &raw[lines[next_non_blank].content_start..lines[next_non_blank].content_end],
+                    )
+                {
+                    next_non_blank += 1;
+                }
+                let blank_count = next_non_blank - idx;
+                if blank_count >= 2 && next_non_blank < lines.len() {
+                    let next_text = &raw
+                        [lines[next_non_blank].content_start..lines[next_non_blank].content_end];
+                    if !starts_markdown_block(next_text) && !is_table_header_at(next_non_blank) {
+                        let sep_start = line.content_start;
+                        let sep_end = lines[next_non_blank - 1].eol_end;
+                        let extra = blank_count - 1;
+                        let mut rep = String::with_capacity(1 + extra * 4);
+                        rep.push('\n');
+                        for _ in 0..extra {
+                            rep.push_str("<br>");
+                        }
+                        emit_replacement(
+                            &mut display,
+                            &mut replacements,
+                            raw,
+                            sep_start,
+                            sep_end,
+                            &rep,
+                        );
+                        inline_code_ticks = None;
+                        in_table = false;
+                        in_list_context = false;
+                        can_start_indented_code = true;
+                        idx = next_non_blank;
+                        continue;
+                    }
+                }
+            }
+            display.push_str(text);
+            if has_eol {
+                emit_replacement(&mut display, &mut replacements, raw, line.eol_start, line.eol_end, "\n");
+            }
+            inline_code_ticks = None;
+            in_table = false;
+            if !in_indented_code {
+                in_list_context = false;
+                can_start_indented_code = true;
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 3. Indented code block continuation / start (4+ leading columns after blank/block).
+        if leading_indent_columns(text) >= 4 && (in_indented_code || can_start_indented_code) {
+            in_indented_code = true;
+            in_table = false;
+            in_list_context = false;
+            inline_code_ticks = None;
+            display.push_str(text);
+            if has_eol {
+                emit_replacement(&mut display, &mut replacements, raw, line.eol_start, line.eol_end, "\n");
+            }
+            idx += 1;
+            continue;
+        }
+        in_indented_code = false;
+
+        // 4. Opening a fenced code block (top-level or inside a blockquote).
+        let (bq_depth, bq_inner) = strip_blockquote_markers(text);
+        if let Some((fch, flen)) = parse_fence_open(bq_inner) {
+            active_fence = Some((bq_depth, fch, flen));
+            in_table = false;
+            in_list_context = false;
+            inline_code_ticks = None;
+            can_start_indented_code = false;
+            display.push_str(text);
+            if has_eol {
+                emit_replacement(&mut display, &mut replacements, raw, line.eol_start, line.eol_end, "\n");
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 5. Track GFM tables and list context.
+        if !in_table && is_table_header_at(idx) {
+            in_table = true;
+            in_list_context = false;
+            inline_code_ticks = None;
+        } else if in_table && !text.contains('|') {
+            in_table = false;
+        }
+
+        let line_is_list_start = !in_table && is_list_item_start(text);
+        if line_is_list_start {
+            in_list_context = true;
+        }
+        let line_is_blockquote = !in_table && is_blockquote_line(text);
+        let line_is_non_paragraph = in_table || is_non_paragraph_line(text);
+        let line_is_plain_paragraph = !line_is_non_paragraph
+            && !line_is_blockquote
+            && !in_list_context
+            && !is_setext_underline(text);
+
+        if !in_table && !line_is_non_paragraph {
+            update_inline_code_ticks(&lines, raw, idx, &mut inline_code_ticks);
+        } else {
+            inline_code_ticks = None;
+        }
+
+        // Emit this non-blank line's content verbatim.
+        display.push_str(text);
+
+        // Look ahead to see if one or more blank lines immediately follow `lines[idx]`.
+        let mut next_non_blank = idx + 1;
+        while next_non_blank < lines.len()
+            && is_blank_line(&raw[lines[next_non_blank].content_start..lines[next_non_blank].content_end])
+        {
+            next_non_blank += 1;
+        }
+        let blank_count = next_non_blank - (idx + 1);
+
+        if blank_count > 0 {
+            let sep_start = line.eol_start;
+            let sep_end = lines[next_non_blank - 1].eol_end;
+            inline_code_ticks = None;
+            in_table = false;
+
+            if next_non_blank == lines.len() {
+                // Trailing blank lines at EOF: normalize each line ending to `\n`.
+                let mut normalized = String::with_capacity(blank_count + 1);
+                for span in &lines[idx..next_non_blank] {
+                    if span.eol_start < span.eol_end {
+                        normalized.push('\n');
+                    }
+                }
+                emit_replacement(&mut display, &mut replacements, raw, sep_start, sep_end, &normalized);
+                idx = next_non_blank;
+                continue;
+            }
+
+            let next_text = &raw[lines[next_non_blank].content_start..lines[next_non_blank].content_end];
+            let next_is_plain_paragraph =
+                !starts_markdown_block(next_text) && !is_table_header_at(next_non_blank);
+
+            if line_is_plain_paragraph && next_is_plain_paragraph {
+                // Keep both paragraphs inside one Markdown paragraph with exact hard break +
+                // inline `<br>` nodes so visual blank lines and plain-text copy match the raw
+                // newline count 1:1 without introducing spaces or `&nbsp;`.
+                let spaces = hard_break_spaces(text);
+                let mut rep = String::with_capacity(spaces.len() + 1 + blank_count * 5);
+                rep.push_str(spaces);
+                rep.push('\n');
+                for _ in 0..blank_count {
+                    rep.push_str("<br>\n");
+                }
+                emit_replacement(&mut display, &mut replacements, raw, sep_start, sep_end, &rep);
+                in_list_context = false;
+                can_start_indented_code = false;
+            } else if blank_count == 1 {
+                // Preserve clean standard Markdown block separation around headings, lists,
+                // code fences, blockquotes, tables, and rules.
+                emit_replacement(&mut display, &mut replacements, raw, sep_start, sep_end, "\n\n");
+                in_list_context = false;
+                can_start_indented_code = true;
+            } else if next_is_plain_paragraph {
+                // Extra blank lines after a non-paragraph block (e.g. closing code fence) before
+                // a plain paragraph: keep `\n\n` plus `(blank_count - 1)` inline `<br>` tags
+                // prefixed directly onto the next paragraph line (so CommonMark parses them
+                // inline rather than as a zero-height standalone HTML block).
+                let extra = blank_count - 1;
+                let mut rep = String::with_capacity(2 + extra * 4);
+                rep.push_str("\n\n");
+                for _ in 0..extra {
+                    rep.push_str("<br>");
+                }
+                emit_replacement(&mut display, &mut replacements, raw, sep_start, sep_end, &rep);
+                in_list_context = false;
+                can_start_indented_code = true;
+            } else if line_is_plain_paragraph && !text.ends_with('\\') {
+                // Extra blank lines after a plain paragraph before a Markdown block (e.g. code
+                // fence): attach `(blank_count - 1)` inline `<br>` tags to the preceding paragraph
+                // before `\n\n`.
+                let extra = blank_count - 1;
+                let mut rep = String::with_capacity(extra * 4 + 2);
+                for _ in 0..extra {
+                    rep.push_str("<br>");
+                }
+                rep.push_str("\n\n");
+                emit_replacement(&mut display, &mut replacements, raw, sep_start, sep_end, &rep);
+                in_list_context = false;
+                can_start_indented_code = true;
+            } else {
+                // Both sides are block constructs (e.g. two code fences): preserve normalized LF
+                // count without mutating block syntax.
+                let normalized = "\n".repeat(blank_count + 1);
+                emit_replacement(&mut display, &mut replacements, raw, sep_start, sep_end, &normalized);
+                in_list_context = false;
+                can_start_indented_code = true;
+            }
+
+            idx = next_non_blank;
+            continue;
+        }
+
+        // No blank line follows: check whether a single line break to the next non-blank line
+        // should become a CommonMark hard break (`  \n`).
+        if has_eol && idx + 1 < lines.len() {
+            let next_text = &raw[lines[idx + 1].content_start..lines[idx + 1].content_end];
+            let (_, next_bq_inner) = strip_blockquote_markers(next_text);
+            let next_opens_fence = parse_fence_open(next_bq_inner).is_some();
+            let next_is_blockquote = is_blockquote_line(next_text);
+            let should_hard_break = inline_code_ticks.is_none()
+                && !in_table
+                && !line_is_non_paragraph
+                && !is_blank_blockquote_line(text)
+                && !next_opens_fence
+                && !is_atx_heading(next_text)
+                && !is_thematic_break(next_text)
+                && !is_setext_underline(next_text)
+                && !is_list_item_start(next_text)
+                && !is_link_reference_definition(next_text)
+                && !is_html_block_line(next_text)
+                && !is_blank_blockquote_line(next_text)
+                && !is_table_header_at(idx + 1)
+                && (line_is_blockquote || !next_is_blockquote);
+
+            if should_hard_break {
+                let rep = match hard_break_spaces(text) {
+                    "" => "\n",
+                    " " => " \n",
+                    _ => "  \n",
+                };
+                emit_replacement(&mut display, &mut replacements, raw, line.eol_start, line.eol_end, rep);
+            } else {
+                emit_replacement(&mut display, &mut replacements, raw, line.eol_start, line.eol_end, "\n");
+            }
+        } else if has_eol {
+            emit_replacement(&mut display, &mut replacements, raw, line.eol_start, line.eol_end, "\n");
+        }
+
+        can_start_indented_code = line_is_non_paragraph;
+        idx += 1;
+    }
+
+    UserMessageMarkdown {
+        display,
+        replacements,
+    }
+}
+
 /// Cached `TextViewState` and source-to-display offset map for one message in the active thread.
 pub struct CachedMessageTextView {
     pub state: Entity<TextViewState>,
     pub raw_content: String,
     pub linkified: AnchorLinkifiedMarkdown,
+    pub user_markdown: Option<UserMessageMarkdown>,
     pub is_streaming: bool,
     pub applied_highlight_sig: Vec<(usize, usize, u8)>,
+}
+
+impl CachedMessageTextView {
+    pub fn display_text(&self) -> &str {
+        match &self.user_markdown {
+            Some(user_md) => &user_md.display,
+            None => &self.linkified.display,
+        }
+    }
+
+    pub fn raw_to_display_range(&self, raw_range: Range<usize>) -> Range<usize> {
+        match &self.user_markdown {
+            Some(user_md) => user_md.raw_to_display_range(raw_range),
+            None => self.linkified.raw_to_display_range(raw_range),
+        }
+    }
+
+    pub fn display_to_raw_range(&self, display_range: Range<usize>) -> Range<usize> {
+        match &self.user_markdown {
+            Some(user_md) => user_md.display_to_raw_range(display_range, self.raw_content.len()),
+            None => self
+                .linkified
+                .display_to_raw_range(display_range, self.raw_content.len()),
+        }
+    }
 }
 
 /// Snapshot of a completed-message selection eligible for creating a new inline annotation.
@@ -107,6 +899,9 @@ impl TranscriptTextViewCache {
         let Some(entry) = self.entries.get_mut(item_id) else {
             return false;
         };
+        if entry.user_markdown.is_some() {
+            return false;
+        }
         entry.raw_content.push_str(delta);
         entry.linkified.display.push_str(delta);
         entry.is_streaming = true;
@@ -116,11 +911,69 @@ impl TranscriptTextViewCache {
         true
     }
 
+    /// Lazily creates or updates the line-break-preserving `Entity<TextViewState>` for one
+    /// `TranscriptItem::UserMessage` in the active thread (`WO-013`).
+    pub fn ensure_user_message(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        raw_content: &str,
+        cx: &mut App,
+    ) -> Entity<TextViewState> {
+        if self.active_thread_id.as_deref() != Some(thread_id) {
+            self.entries.clear();
+            self.active_thread_id = Some(thread_id.to_string());
+        }
+
+        if let Some(entry) = self.entries.get_mut(item_id) {
+            if entry.raw_content == raw_content && !entry.is_streaming && entry.user_markdown.is_some()
+            {
+                return entry.state.clone();
+            }
+            let next_user_md = format_user_message_markdown(raw_content);
+            let display_changed = next_user_md.display != entry.display_text();
+            let next_display = next_user_md.display.clone();
+            entry.raw_content = raw_content.to_string();
+            entry.is_streaming = false;
+            entry.linkified = AnchorLinkifiedMarkdown::unchanged("");
+            entry.user_markdown = Some(next_user_md);
+            if display_changed {
+                entry.applied_highlight_sig.clear();
+                entry.state.update(cx, |tv, cx| {
+                    tv.set_text(&next_display, cx);
+                });
+            }
+            return entry.state.clone();
+        }
+
+        let user_md = format_user_message_markdown(raw_content);
+        let initial_display = user_md.display.clone();
+        let state = cx.new(|cx| {
+            TextViewState::markdown(&initial_display, cx)
+                .selectable(true)
+                .hit_testable(true)
+        });
+        self.entries.insert(
+            item_id.to_string(),
+            CachedMessageTextView {
+                state: state.clone(),
+                raw_content: raw_content.to_string(),
+                linkified: AnchorLinkifiedMarkdown::unchanged(""),
+                user_markdown: Some(user_md),
+                is_streaming: false,
+                applied_highlight_sig: Vec::new(),
+            },
+        );
+        state
+    }
+
     /// Lazily creates or updates the `Entity<TextViewState>` for one message in the active thread.
     ///
     /// - Streaming appends call `TextViewState::push_str` (zero full rebuild).
     /// - Finalized assistant messages with valid `[#N]` anchors rewrite only prose anchor tokens
     ///   while keeping exact bidirectional byte-offset mapping for highlights and selections.
+    /// - Existing `UserMessage` entries created via [`Self::ensure_user_message`] keep their
+    ///   line-break-preserving formatting when touched by generic jump/reveal callers.
     pub fn ensure_message(
         &mut self,
         thread_id: &str,
@@ -135,11 +988,24 @@ impl TranscriptTextViewCache {
             self.active_thread_id = Some(thread_id.to_string());
         }
 
+        if !is_streaming
+            && anchor_max_index == 0
+            && self
+                .entries
+                .get(item_id)
+                .is_some_and(|entry| entry.user_markdown.is_some())
+        {
+            return self.ensure_user_message(thread_id, item_id, raw_content, cx);
+        }
+
         let effective_anchor_max = if is_streaming { 0 } else { anchor_max_index };
 
         if let Some(entry) = self.entries.get_mut(item_id) {
             // Fast path: unchanged raw content and streaming/anchor status.
-            if entry.raw_content == raw_content && entry.is_streaming == is_streaming {
+            if entry.user_markdown.is_none()
+                && entry.raw_content == raw_content
+                && entry.is_streaming == is_streaming
+            {
                 if effective_anchor_max == 0 && entry.linkified.edits.is_empty() {
                     return entry.state.clone();
                 }
@@ -159,6 +1025,7 @@ impl TranscriptTextViewCache {
 
             // Streaming append fast path: extend incrementally via `push_str`.
             if is_streaming
+                && entry.user_markdown.is_none()
                 && entry.linkified.edits.is_empty()
                 && !entry.raw_content.is_empty()
                 && let Some(delta) = raw_content.strip_prefix(entry.raw_content.as_str())
@@ -175,9 +1042,10 @@ impl TranscriptTextViewCache {
             // Full update (e.g., stream finished and anchors became eligible, or text replaced).
             let next_linkified =
                 linkify_annotation_anchors_markdown(raw_content, item_id, effective_anchor_max);
-            let display_changed = next_linkified.display != entry.linkified.display;
+            let display_changed = next_linkified.display != entry.display_text();
             entry.raw_content = raw_content.to_string();
             entry.is_streaming = is_streaming;
+            entry.user_markdown = None;
             entry.linkified = next_linkified;
             if display_changed {
                 entry.applied_highlight_sig.clear();
@@ -203,6 +1071,7 @@ impl TranscriptTextViewCache {
                 state: state.clone(),
                 raw_content: raw_content.to_string(),
                 linkified,
+                user_markdown: None,
                 is_streaming,
                 applied_highlight_sig: Vec::new(),
             },
@@ -298,11 +1167,15 @@ impl TranscriptTextViewCache {
 
             let desired = desired.expect("non-empty signature implies desired list");
             let linkified = &entry.linkified;
+            let user_markdown = entry.user_markdown.as_ref();
             let applied = entry.state.update(cx, |tv, cx| {
                 let rendered = tv.rendered_text();
                 let mut highlights = Vec::with_capacity(desired.len());
                 for (raw_range, _kind, color) in desired {
-                    let display_range = linkified.raw_to_display_range(raw_range.clone());
+                    let display_range = match user_markdown {
+                        Some(umd) => umd.raw_to_display_range(raw_range.clone()),
+                        None => linkified.raw_to_display_range(raw_range.clone()),
+                    };
                     if let Some(rendered_range) = rendered.range_for_source(display_range) {
                         highlights.push(RangeHighlight::new(rendered_range, *color));
                     }
@@ -333,7 +1206,7 @@ impl TranscriptTextViewCache {
         let Some(entry) = self.entries.get(item_id) else {
             return false;
         };
-        let display_range = entry.linkified.raw_to_display_range(raw_source_range);
+        let display_range = entry.raw_to_display_range(raw_source_range);
         entry.state.update(cx, |tv, cx| {
             let rendered = tv.rendered_text();
             if let Some(rendered_range) = rendered.range_for_source(display_range) {
@@ -407,9 +1280,7 @@ impl TranscriptTextViewCache {
                     let b = tv.bounds();
                     (!b.is_empty()).then_some(b)
                 });
-            let raw_range = entry
-                .linkified
-                .display_to_raw_range(display_range, entry.raw_content.len());
+            let raw_range = entry.display_to_raw_range(display_range);
             if raw_range.start >= raw_range.end {
                 continue;
             }
@@ -947,10 +1818,288 @@ mod tests {
                 .child("批注框")
                 .keep_text_selection("keep-floating-annotation-popover");
 
+            // 7. WO-013: UserMessage line-break preservation, blank lines, CRLF, fenced code blocks,
+            //    plain copy without trailing spaces, and annotation highlight/reveal alignment.
+            verify_wo_013_user_message_linebreaks_headless(&theme, cx);
+
             *verified_flag.lock().unwrap() = true;
             cx.quit();
         });
 
         assert!(*verified.lock().unwrap(), "headless GPUI verification must execute");
+    }
+
+    fn verify_wo_013_user_message_linebreaks_headless(theme: &GpuiTheme, cx: &mut App) {
+        let mut cache = TranscriptTextViewCache::default();
+
+        // Single newline (exact bug repro: Latin -> CJK soft break must NOT collapse into space).
+        let raw_single = "feat\n需要在设置中支持每个harness设置默认模型";
+        let tv_single = cache.ensure_user_message("thr-wo013", "user-1", raw_single, cx);
+        let rendered_single = tv_single.read(cx).rendered_text();
+        assert_eq!(
+            rendered_single.as_str(),
+            "feat\n需要在设置中支持每个harness设置默认模型\n",
+            "single newline in UserMessage must render as a real line break without trailing spaces"
+        );
+        // Generic `ensure_message` (used by jump/search helpers) must NOT clobber cached UserMessage formatting.
+        let tv_after_generic =
+            cache.ensure_message("thr-wo013", "user-1", raw_single, false, 0, cx);
+        assert_eq!(tv_after_generic.entity_id(), tv_single.entity_id());
+        assert_eq!(
+            tv_after_generic.read(cx).rendered_text().as_str(),
+            "feat\n需要在设置中支持每个harness设置默认模型\n"
+        );
+
+        // CJK-to-CJK single newline must NOT be joined with zero space by gpui-base's join_soft_breaks.
+        let raw_cjk = "第一行中文\n第二行中文\n第三行中文";
+        let tv_cjk = cache.ensure_user_message("thr-wo013", "user-cjk", raw_cjk, cx);
+        assert_eq!(
+            tv_cjk.read(cx).rendered_text().as_str(),
+            "第一行中文\n第二行中文\n第三行中文\n"
+        );
+
+        // Single & multiple blank lines must preserve exact newline counts without `&nbsp;` or spaces.
+        let raw_blanks = "第一段\n\n第二段\n\n\n第三段";
+        let tv_blanks = cache.ensure_user_message("thr-wo013", "user-blanks", raw_blanks, cx);
+        assert_eq!(
+            tv_blanks.read(cx).rendered_text().as_str(),
+            "第一段\n\n第二段\n\n\n第三段\n"
+        );
+
+        // CRLF normalization must not leave `\r` or collapse line breaks.
+        let raw_crlf = "feat\r\n第二行\r\n\r\n第三行";
+        let tv_crlf = cache.ensure_user_message("thr-wo013", "user-crlf", raw_crlf, cx);
+        assert_eq!(
+            tv_crlf.read(cx).rendered_text().as_str(),
+            "feat\n第二行\n\n第三行\n"
+        );
+
+        // Fenced code blocks must keep internal line breaks verbatim without extra trailing spaces.
+        let raw_code = "说明\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n结束";
+        let tv_code = cache.ensure_user_message("thr-wo013", "user-code", raw_code, cx);
+        assert_eq!(
+            tv_code.read(cx).rendered_text().as_str(),
+            "说明\nfn main() {\n    println!(\"hi\");\n}\n结束\n"
+        );
+
+        // Annotation range highlight + reveal on a multi-line UserMessage (mapping raw -> display).
+        let target_phrase = "第三行";
+        let phrase_start = raw_crlf.find(target_phrase).expect("phrase present");
+        let phrase_range = phrase_start..phrase_start + target_phrase.len();
+        let ann = DraftAnnotation::new(
+            "ann-user-wo013",
+            "user-crlf",
+            phrase_range.clone(),
+            target_phrase,
+            "检查第三行",
+        );
+        let thread = sample_thread(
+            "thr-wo013",
+            vec![TranscriptItem::user("user-crlf", raw_crlf, "10:00")],
+        );
+        cache.sync_range_highlights(
+            &thread,
+            std::slice::from_ref(&ann),
+            Some("ann-user-wo013"),
+            None,
+            theme,
+            cx,
+        );
+        assert_eq!(
+            cache
+                .get("user-crlf")
+                .expect("cached user-crlf")
+                .applied_highlight_sig
+                .len(),
+            1,
+            "highlight on line after CRLF and blank line must map and apply cleanly"
+        );
+        assert!(cache.reveal_source_range("user-crlf", phrase_range, cx));
+
+        // Select-all plain copy must produce exact clean lines with zero injected trailing spaces or `<br>`.
+        tv_single.update(cx, |tv, cx| tv.select_all(cx));
+        assert_eq!(
+            tv_single.read(cx).selected_text(),
+            "feat\n需要在设置中支持每个harness设置默认模型\n"
+        );
+        tv_blanks.update(cx, |tv, cx| tv.select_all(cx));
+        assert_eq!(
+            tv_blanks.read(cx).selected_text(),
+            "第一段\n\n第二段\n\n\n第三段\n"
+        );
+    }
+
+    #[test]
+    fn wo_013_format_user_message_preserves_single_newlines_and_reuses_trailing_spaces() {
+        let formatted =
+            format_user_message_markdown("feat\n需要在设置中支持每个harness设置默认模型");
+        assert_eq!(
+            formatted.display,
+            "feat  \n需要在设置中支持每个harness设置默认模型"
+        );
+
+        // Single trailing space only adds one space; two+ trailing spaces add zero.
+        assert_eq!(
+            format_user_message_markdown("line1 \nline2").display,
+            "line1  \nline2"
+        );
+        assert_eq!(
+            format_user_message_markdown("line1  \nline2").display,
+            "line1  \nline2"
+        );
+        assert_eq!(
+            format_user_message_markdown("单行无换行").display,
+            "单行无换行"
+        );
+        assert!(format_user_message_markdown("单行无换行").replacements.is_empty());
+    }
+
+    #[test]
+    fn wo_013_format_user_message_preserves_single_and_multiple_blank_lines() {
+        assert_eq!(
+            format_user_message_markdown("第一段\n\n第二段").display,
+            "第一段  \n<br>\n第二段"
+        );
+        assert_eq!(
+            format_user_message_markdown("第一段\n\n\n第二段").display,
+            "第一段  \n<br>\n<br>\n第二段"
+        );
+        assert_eq!(
+            format_user_message_markdown("第一段\n   \n\t\n第二段").display,
+            "第一段  \n<br>\n<br>\n第二段"
+        );
+        // Trailing backslash before blank line must NOT escape `<br>`.
+        assert_eq!(
+            format_user_message_markdown("C:\\Users\\demo\\\n\n下一段").display,
+            "C:\\Users\\demo\\  \n<br>\n下一段"
+        );
+        // Trailing backslash before single newline must still break cleanly.
+        assert_eq!(
+            format_user_message_markdown("C:\\Users\\demo\\\n下一行").display,
+            "C:\\Users\\demo\\  \n下一行"
+        );
+    }
+
+    #[test]
+    fn wo_013_format_user_message_normalizes_crlf_and_cr() {
+        assert_eq!(
+            format_user_message_markdown("feat\r\n第二行\r\n\r\n第三行").display,
+            "feat  \n第二行  \n<br>\n第三行"
+        );
+        assert_eq!(
+            format_user_message_markdown("a\rb\r\rc").display,
+            "a  \nb  \n<br>\nc"
+        );
+        assert!(
+            !format_user_message_markdown("```rust\r\nfn main() {}\r\n```")
+                .display
+                .contains('\r')
+        );
+    }
+
+    #[test]
+    fn wo_013_format_user_message_does_not_corrupt_code_blocks_or_inline_code() {
+        let fenced_backticks = "请看代码：\n```rust\nfn main() {\n    let a = 1;\n\n    let b = 2;\n}\n```\n结束";
+        assert_eq!(
+            format_user_message_markdown(fenced_backticks).display,
+            fenced_backticks,
+            "fenced code block lines and internal blank lines must remain untouched"
+        );
+
+        let fenced_tildes = "~~~python\ndef f():\n    return 1\n~~~\n\n\n后续";
+        assert_eq!(
+            format_user_message_markdown(fenced_tildes).display,
+            "~~~python\ndef f():\n    return 1\n~~~\n\n<br>后续"
+        );
+
+        // Unclosed fence must still protect all following code lines.
+        let unclosed = "```sh\necho a\necho b";
+        assert_eq!(format_user_message_markdown(unclosed).display, unclosed);
+
+        // Indented code block after blank line must remain untouched.
+        let indented = "示例：\n\n    let x = 1;\n    let y = 2;";
+        assert_eq!(format_user_message_markdown(indented).display, indented);
+
+        // Multi-line inline code span must NOT get injected trailing spaces inside backticks.
+        let multiline_inline = "检查 `foo\nbar` 完成\n下一行";
+        assert_eq!(
+            format_user_message_markdown(multiline_inline).display,
+            "检查 `foo\nbar` 完成  \n下一行"
+        );
+
+        // Unclosed single backtick is literal text and must NOT suppress subsequent line breaks.
+        let stray_backtick = "这里有个反引号 `\n第二行仍然换行";
+        assert_eq!(
+            format_user_message_markdown(stray_backtick).display,
+            "这里有个反引号 `  \n第二行仍然换行"
+        );
+    }
+
+    #[test]
+    fn wo_013_format_user_message_preserves_markdown_blocks_and_links() {
+        // Lists: separate items keep `\n`, continuation line inside item gets hard break,
+        // blank line after list terminates the list cleanly.
+        let list_msg = "- 第一项\n  延续行\n- 第二项\n\n列表后的正文";
+        assert_eq!(
+            format_user_message_markdown(list_msg).display,
+            "- 第一项  \n  延续行\n- 第二项\n\n列表后的正文"
+        );
+
+        // Blockquotes preserve single newlines inside quote, keep blank quote separator.
+        let quote_msg = "> 引用第一行\n> 引用第二行\n>\n> 引用第二段";
+        assert_eq!(
+            format_user_message_markdown(quote_msg).display,
+            "> 引用第一行  \n> 引用第二行\n>\n> 引用第二段"
+        );
+
+        // GFM table stays intact without trailing spaces injected onto rows.
+        let table_msg = "| 列1 | 列2 |\n| --- | --- |\n| a | b |\n\n表后说明";
+        assert_eq!(format_user_message_markdown(table_msg).display, table_msg);
+
+        // Headings and URLs stay clean (trailing spaces terminate autolink cleanly).
+        let heading_and_link = "# 标题\nhttps://example.com/path\n下一行";
+        assert_eq!(
+            format_user_message_markdown(heading_and_link).display,
+            "# 标题\nhttps://example.com/path  \n下一行"
+        );
+    }
+
+    #[test]
+    fn wo_013_user_message_markdown_bidirectional_offset_mapping_roundtrips_utf8_and_crlf() {
+        let raw = "feat\r\n需要在设置中支持默认模型\r\n\r\n第三段正文\n```rust\nlet x = 1;\n```\n尾部";
+        let mapped = format_user_message_markdown(raw);
+
+        for needle in [
+            "feat",
+            "需要在设置中支持默认模型",
+            "第三段正文",
+            "let x = 1;",
+            "尾部",
+        ] {
+            let raw_start = raw.find(needle).expect("needle in raw");
+            let raw_range = raw_start..raw_start + needle.len();
+            let disp_range = mapped.raw_to_display_range(raw_range.clone());
+            assert_eq!(
+                &mapped.display[disp_range.clone()],
+                needle,
+                "raw_to_display_range must locate exact slice for {needle:?}"
+            );
+            assert_eq!(
+                mapped.display_to_raw_range(disp_range, raw.len()),
+                raw_range,
+                "display_to_raw_range must round-trip exact raw range for {needle:?}"
+            );
+            assert_eq!(
+                mapped.raw_to_display_offset(raw_start),
+                mapped.display.find(needle).expect("needle in display")
+            );
+            assert_eq!(
+                mapped.display_to_raw_offset(
+                    mapped.display.find(needle).expect("needle in display"),
+                    raw.len()
+                ),
+                raw_start
+            );
+        }
     }
 }
