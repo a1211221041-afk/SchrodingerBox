@@ -25,8 +25,52 @@ use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 use crate::layout::{WorkbenchShell, question_input_key};
 use crate::theme::GpuiTheme;
 
+/// Default per-file rendered diff line cap to keep GPUI main-thread layout responsive
+/// when inspecting large diffs (`WO-011`).
+pub const DEFAULT_DIFF_MAX_RENDER_LINES: usize = 400;
+
+/// Line-budget rendering plan for a single [`UnifiedDiffFile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRenderPlan {
+    /// Ordered `(hunk_index, visible_line_count)` pairs included within the line budget.
+    pub visible_hunks: Vec<(usize, usize)>,
+    pub total_lines: usize,
+    pub shown_lines: usize,
+    pub omitted_lines: usize,
+}
+
+/// Computes which hunks and how many lines of each hunk should be rendered within `max_lines`.
+pub fn plan_diff_render_lines(
+    file: &UnifiedDiffFile,
+    max_lines: Option<usize>,
+) -> DiffRenderPlan {
+    let total_lines: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let limit = max_lines.unwrap_or(usize::MAX);
+    let mut remaining = limit;
+    let mut visible_hunks = Vec::new();
+    let mut shown_lines = 0usize;
+
+    for (hunk_ix, hunk) in file.hunks.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let take = hunk.lines.len().min(remaining);
+        visible_hunks.push((hunk_ix, take));
+        shown_lines += take;
+        remaining -= take;
+    }
+
+    DiffRenderPlan {
+        visible_hunks,
+        total_lines,
+        shown_lines,
+        omitted_lines: total_lines.saturating_sub(shown_lines),
+    }
+}
+
 /// Shared read-only inline unified Diff file block reused by M0-08 expanded edit tool cards,
 /// M0-09 file-change approval previews, and M0-11 right-panel "改动" grouped diffs.
+#[allow(clippy::too_many_arguments)]
 pub fn render_unified_diff_file(
     theme: &GpuiTheme,
     element_id: SharedString,
@@ -34,6 +78,8 @@ pub fn render_unified_diff_file(
     collapsed: bool,
     collapsible_toggle: Option<(WeakEntity<WorkbenchShell>, String)>,
     compact: bool,
+    show_all_lines: bool,
+    expand_all_toggle: Option<(WeakEntity<WorkbenchShell>, String)>,
 ) -> impl IntoElement {
     let added_bg = match theme.mode {
         ThemeMode::Light => theme.good.opacity(0.11),
@@ -50,9 +96,11 @@ pub fn render_unified_diff_file(
         _ => file.path.clone(),
     };
     let is_clickable = collapsible_toggle.is_some();
+    let header_id = SharedString::from(format!("{element_id}-hdr"));
+    let expand_btn_id = SharedString::from(format!("{element_id}-expand-toggle"));
 
     let header = div()
-        .id(SharedString::from(format!("{element_id}-hdr")))
+        .id(header_id)
         .h(px(32.))
         .px(px(10.))
         .bg(theme.raised)
@@ -119,6 +167,137 @@ pub fn render_unified_diff_file(
         .flex_col()
         .child(header)
         .when(!collapsed, |card| {
+            let plan = plan_diff_render_lines(
+                file,
+                (!show_all_lines).then_some(DEFAULT_DIFF_MAX_RENDER_LINES),
+            );
+            let truncation_footer: Option<AnyElement> = if plan.omitted_lines > 0 {
+                let summary_text = format!(
+                    "已默认仅显示前 {} 行，剩余 {} 行已折叠（共 {} 行）",
+                    plan.shown_lines, plan.omitted_lines, plan.total_lines
+                );
+                let expand_label = format!("显示全部 {} 行", plan.total_lines);
+                Some(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .bg(theme.raised.opacity(0.75))
+                        .font(theme.fonts.ui_font.clone())
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .font_features(theme.tabular_nums())
+                                .text_color(theme.text_muted)
+                                .child(summary_text),
+                        )
+                        .when_some(expand_all_toggle, |row, (shell, full_key)| {
+                            row.child(
+                                div()
+                                    .id(expand_btn_id)
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .flex_shrink_0()
+                                    .on_click(move |_, _window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = shell.update(cx, |this, cx| {
+                                            this.toggle_diff_file_full_expand(
+                                                full_key.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .line_height(px(theme.typo.ui_sm_line_height))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .font_features(theme.tabular_nums())
+                                            .text_color(theme.text)
+                                            .child(expand_label),
+                                    ),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            } else if show_all_lines && plan.total_lines > DEFAULT_DIFF_MAX_RENDER_LINES {
+                expand_all_toggle.map(|(shell, full_key)| {
+                    let summary_text = format!("已展开全部 {} 行", plan.total_lines);
+                    let collapse_label =
+                        format!("收起至前 {} 行", DEFAULT_DIFF_MAX_RENDER_LINES);
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .bg(theme.raised.opacity(0.75))
+                        .font(theme.fonts.ui_font.clone())
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .font_features(theme.tabular_nums())
+                                .text_color(theme.text_muted)
+                                .child(summary_text),
+                        )
+                        .child(
+                            div()
+                                .id(expand_btn_id)
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex_shrink_0()
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = shell.update(cx, |this, cx| {
+                                        this.toggle_diff_file_full_expand(full_key.clone(), cx);
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .line_height(px(theme.typo.ui_sm_line_height))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .font_features(theme.tabular_nums())
+                                        .text_color(theme.text)
+                                        .child(collapse_label),
+                                ),
+                        )
+                        .into_any_element()
+                })
+            } else {
+                None
+            };
+
             card.child(
                 div()
                     .w_full()
@@ -130,90 +309,99 @@ pub fn render_unified_diff_file(
                     .line_height(px(line_height))
                     .flex()
                     .flex_col()
-                    .children(file.hunks.iter().enumerate().map(|(hunk_ix, hunk)| {
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .when(hunk_ix > 0, |el| el.border_t_1().border_color(theme.line))
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(3.))
-                                    .bg(theme.raised.opacity(0.65))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_faint)
-                                    .truncate()
-                                    .child(hunk.header.clone()),
-                            )
-                            .children(hunk.lines.iter().map(|line| {
-                                let (row_bg, marker, marker_color, text_color) = match line.kind {
-                                    DiffLineKind::Added => {
-                                        (Some(added_bg), "+", theme.good_ink, theme.text)
-                                    }
-                                    DiffLineKind::Removed => {
-                                        (Some(removed_bg), "-", theme.bad, theme.text)
-                                    }
-                                    DiffLineKind::Context => {
-                                        (None, " ", theme.text_ghost, theme.text_muted)
-                                    }
-                                };
-                                let line_no = match line.kind {
-                                    DiffLineKind::Removed => line
-                                        .old_line
-                                        .map(|n| format!("{n:>4}"))
-                                        .unwrap_or_else(|| "    ".to_string()),
-                                    DiffLineKind::Added | DiffLineKind::Context => line
-                                        .new_line
-                                        .or(line.old_line)
-                                        .map(|n| format!("{n:>4}"))
-                                        .unwrap_or_else(|| "    ".to_string()),
-                                };
-                                let code_text = if line.content.is_empty() {
-                                    " ".to_string()
-                                } else {
-                                    line.content.clone()
-                                };
+                    .children(plan.visible_hunks.into_iter().enumerate().map(
+                        |(vis_ix, (hunk_ix, line_limit))| {
+                            let hunk = &file.hunks[hunk_ix];
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .when(vis_ix > 0, |el| el.border_t_1().border_color(theme.line))
+                                .child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(3.))
+                                        .bg(theme.raised.opacity(0.65))
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                        .child(hunk.header.clone()),
+                                )
+                                .children(hunk.lines.iter().take(line_limit).map(|line| {
+                                    let (row_bg, marker, marker_color, text_color) =
+                                        match line.kind {
+                                            DiffLineKind::Added => {
+                                                (Some(added_bg), "+", theme.good_ink, theme.text)
+                                            }
+                                            DiffLineKind::Removed => {
+                                                (Some(removed_bg), "-", theme.bad, theme.text)
+                                            }
+                                            DiffLineKind::Context => {
+                                                (None, " ", theme.text_ghost, theme.text_muted)
+                                            }
+                                        };
+                                    let line_no = match line.kind {
+                                        DiffLineKind::Removed => line
+                                            .old_line
+                                            .map(|n| format!("{n:>4}"))
+                                            .unwrap_or_else(|| "    ".to_string()),
+                                        DiffLineKind::Added | DiffLineKind::Context => line
+                                            .new_line
+                                            .or(line.old_line)
+                                            .map(|n| format!("{n:>4}"))
+                                            .unwrap_or_else(|| "    ".to_string()),
+                                    };
+                                    let code_text = if line.content.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        line.content.clone()
+                                    };
 
-                                div()
-                                    .w_full()
-                                    .px(px(8.))
-                                    .py(px(1.))
-                                    .when_some(row_bg, |r, bg| r.bg(bg))
-                                    .flex()
-                                    .flex_row()
-                                    .items_start()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .w(px(34.))
-                                            .flex_shrink_0()
-                                            .font_features(theme.tabular_nums())
-                                            .text_size(px(10.5))
-                                            .text_color(match line.kind {
-                                                DiffLineKind::Added => theme.good_ink.opacity(0.85),
-                                                DiffLineKind::Removed => theme.bad.opacity(0.85),
-                                                DiffLineKind::Context => theme.text_faint,
-                                            })
-                                            .child(line_no),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(10.))
-                                            .flex_shrink_0()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(marker_color)
-                                            .child(marker),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_color(text_color)
-                                            .child(code_text),
-                                    )
-                            }))
-                    })),
+                                    div()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(1.))
+                                        .when_some(row_bg, |r, bg| r.bg(bg))
+                                        .flex()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(34.))
+                                                .flex_shrink_0()
+                                                .font_features(theme.tabular_nums())
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(match line.kind {
+                                                    DiffLineKind::Added => {
+                                                        theme.good_ink.opacity(0.85)
+                                                    }
+                                                    DiffLineKind::Removed => {
+                                                        theme.bad.opacity(0.85)
+                                                    }
+                                                    DiffLineKind::Context => theme.text_faint,
+                                                })
+                                                .child(line_no),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(10.))
+                                                .flex_shrink_0()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(marker_color)
+                                                .child(marker),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_color(text_color)
+                                                .child(code_text),
+                                        )
+                                }))
+                        },
+                    ))
+                    .when_some(truncation_footer, |body, footer| body.child(footer)),
             )
         })
 }
@@ -1832,6 +2020,8 @@ fn render_tool_expanded_body(
                     false,
                     None,
                     false,
+                    false,
+                    None,
                 )
             }))
             .into_any_element(),
@@ -2203,6 +2393,8 @@ fn render_approval_body(
                     false,
                     None,
                     true,
+                    false,
+                    None,
                 )
             }))
         })
@@ -3158,5 +3350,35 @@ mod tests {
         assert!(empty.breakdown.is_empty());
         assert_eq!(empty.diff_stats, None);
         assert_eq!(empty.total_duration_label, None);
+    }
+
+    #[test]
+    fn plan_diff_render_lines_truncates_large_multi_hunk_diff_and_supports_full_expand() {
+        let mut raw = String::from("@@ -1,250 +1,250 @@");
+        for i in 1..=250 {
+            raw.push_str(&format!("\n+hunk1-line-{i}"));
+        }
+        raw.push_str("\n@@ -500,250 +500,250 @@");
+        for i in 1..=250 {
+            raw.push_str(&format!("\n+hunk2-line-{i}"));
+        }
+        raw.push_str("\n@@ -900,50 +900,50 @@");
+        for i in 1..=50 {
+            raw.push_str(&format!("\n+hunk3-line-{i}"));
+        }
+
+        let file = UnifiedDiffFile::from_unified_diff("src/large.rs", &raw, true);
+
+        let capped = plan_diff_render_lines(&file, Some(DEFAULT_DIFF_MAX_RENDER_LINES));
+        assert_eq!(capped.total_lines, 550);
+        assert_eq!(capped.shown_lines, 400);
+        assert_eq!(capped.omitted_lines, 150);
+        assert_eq!(capped.visible_hunks, vec![(0, 250), (1, 150)]);
+
+        let full = plan_diff_render_lines(&file, None);
+        assert_eq!(full.total_lines, 550);
+        assert_eq!(full.shown_lines, 550);
+        assert_eq!(full.omitted_lines, 0);
+        assert_eq!(full.visible_hunks, vec![(0, 250), (1, 250), (2, 50)]);
     }
 }
