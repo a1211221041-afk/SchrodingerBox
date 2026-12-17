@@ -1517,6 +1517,9 @@ fn render_changes_tab(
         })
         .children(confirmed_files.iter().enumerate().map(|(ix, file)| {
             let collapsed = collapsed_diff_files.contains(&file.path);
+            let thread_scope = active_thread.map_or("active", |t| t.id.as_str());
+            let full_key = crate::layout::diff_full_expand_key(thread_scope, &file.path);
+            let show_all_lines = collapsed_diff_files.contains(&full_key);
             render_unified_diff_file(
                 theme,
                 SharedString::from(format!("right-diff-file-{ix}")),
@@ -1524,6 +1527,8 @@ fn render_changes_tab(
                 collapsed,
                 Some((shell.clone(), file.path.clone())),
                 true,
+                show_all_lines,
+                Some((shell.clone(), full_key)),
             )
         }))
 }
