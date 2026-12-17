@@ -40,8 +40,9 @@ pub use state::{
 use crate::theme::{
     CodeFontSize, GpuiTheme, MotionPreference, NewSessionModelPolicy, ProseFontSize, UiDensity,
     current_ui_preferences, set_code_font_size, set_default_harness_preference,
-    set_harness_binary_override, set_manual_default_model_preference, set_motion_preference,
-    set_new_session_model_policy, set_prose_font_size, set_ui_density,
+    set_default_thinking_level_preference, set_harness_binary_override,
+    set_manual_default_model_preference, set_motion_preference, set_new_session_model_policy,
+    set_prose_font_size, set_ui_density,
 };
 
 const SETTINGS_NAV_WIDTH: f32 = 212.0;
@@ -1398,12 +1399,18 @@ impl SettingsWindow {
         );
     }
 
+    fn sync_all_harness_defaults_to_core(cx: &mut gpui::App) {
+        let defaults = current_ui_preferences(cx).to_core_harness_defaults();
+        let _ = crate::dispatch_settings_command(UiCommand::SyncAllHarnessDefaults { defaults }, cx);
+    }
+
     pub fn select_new_session_model_policy(
         &mut self,
         policy: NewSessionModelPolicy,
         cx: &mut Context<Self>,
     ) {
         set_new_session_model_policy(policy, cx);
+        Self::sync_all_harness_defaults_to_core(cx);
         cx.defer(|cx| {
             crate::layout::apply_main_shell_new_session_model_prefs(None, cx);
         });
@@ -1447,15 +1454,52 @@ impl SettingsWindow {
             self.manual_model_input
                 .update(cx, |inp, cx| inp.set_value(text, window, cx));
         }
+        Self::sync_all_harness_defaults_to_core(cx);
         cx.defer(move |cx| {
             crate::layout::apply_main_shell_new_session_model_prefs(Some(harness), cx);
         });
         self.feedback = None;
         let msg = match saved {
-            Some(id) => format!("已将 {} 新会话手动默认模型设为 {id}", harness.label()),
+            Some(id) => format!("已将 {} 默认模型设为 {id}（同步作用于新会话与子会话派发）", harness.label()),
             None => format!("已清空 {} 的手动默认模型（将自动回退）", harness.label()),
         };
         self.mark_inline_check("settings-save-manual-model", cx);
+        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+    }
+
+    pub fn select_default_thinking_level(
+        &mut self,
+        harness: HarnessKind,
+        level: Option<ThinkingLevel>,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = set_default_thinking_level_preference(harness, level, cx);
+        let effective_model = current_ui_preferences(cx)
+            .desired_new_session_model(harness)
+            .map(str::to_string);
+        let _ = crate::dispatch_settings_command(
+            UiCommand::SetHarnessDefaults {
+                harness,
+                model_id: effective_model,
+                thinking_level: saved,
+            },
+            cx,
+        );
+        cx.defer(move |cx| {
+            crate::layout::apply_main_shell_new_session_thinking_pref(Some(harness), cx);
+        });
+        self.feedback = None;
+        let msg = match saved {
+            Some(lvl) => format!(
+                "已将 {} 默认思考档位设为「{}」（同步作用于新会话与子会话派发）",
+                harness.label(),
+                lvl.label()
+            ),
+            None => format!(
+                "已清除 {} 的默认思考档位（将回退默认档位）",
+                harness.label()
+            ),
+        };
         self.show_toast(crate::theme::ToastTone::Success, msg, cx);
     }
 

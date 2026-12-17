@@ -155,6 +155,21 @@ pub(crate) fn apply_main_shell_new_session_model_prefs(
     });
 }
 
+pub(crate) fn apply_main_shell_new_session_thinking_pref(
+    changed_harness: Option<HarnessKind>,
+    cx: &mut gpui::App,
+) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.sync_new_session_default_thinking_pref(changed_harness, cx);
+    });
+}
+
 pub(crate) fn sync_main_shell_slash_templates(
     templates: Vec<SlashPromptTemplate>,
     cx: &mut gpui::App,
@@ -237,13 +252,15 @@ pub(crate) fn unarchive_thread_in_main_window(
 
 pub(crate) const MODEL_SYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Deduplicates per-harness `RefreshModels` requests and protects explicit user model picks
-/// in new-session draft mode against overwriting when async `ModelsLoaded` arrives (`WO-001`).
+/// Deduplicates per-harness `RefreshModels` requests and protects explicit user model/thinking
+/// picks in new-session draft mode against overwriting when async `ModelsLoaded` or
+/// `ThinkingLevelsLoaded` arrives (`WO-001` / `WO-012`).
 #[derive(Debug, Clone, Default)]
 pub struct HarnessModelSyncState {
     in_flight: BTreeMap<HarnessKind, Instant>,
     synced: BTreeSet<HarnessKind>,
     user_picked_in_draft: BTreeMap<HarnessKind, String>,
+    user_picked_thinking_in_draft: BTreeMap<HarnessKind, ThinkingLevel>,
 }
 
 impl HarnessModelSyncState {
@@ -318,12 +335,34 @@ impl HarnessModelSyncState {
         self.user_picked_in_draft.get(&harness).map(String::as_str)
     }
 
+    pub fn mark_user_picked_thinking_in_draft(
+        &mut self,
+        harness: HarnessKind,
+        level: ThinkingLevel,
+    ) {
+        self.user_picked_thinking_in_draft.insert(harness, level);
+    }
+
+    pub fn user_picked_thinking_in_draft(&self, harness: HarnessKind) -> Option<ThinkingLevel> {
+        self.user_picked_thinking_in_draft.get(&harness).copied()
+    }
+
+    pub fn clear_user_picked_model_for_harness(&mut self, harness: HarnessKind) {
+        self.user_picked_in_draft.remove(&harness);
+    }
+
+    pub fn clear_user_picked_thinking_for_harness(&mut self, harness: HarnessKind) {
+        self.user_picked_thinking_in_draft.remove(&harness);
+    }
+
     pub fn clear_user_picked_for_harness(&mut self, harness: HarnessKind) {
         self.user_picked_in_draft.remove(&harness);
+        self.user_picked_thinking_in_draft.remove(&harness);
     }
 
     pub fn clear_all_user_picked_in_draft(&mut self) {
         self.user_picked_in_draft.clear();
+        self.user_picked_thinking_in_draft.clear();
     }
 }
 
@@ -399,6 +438,79 @@ pub fn reconcile_new_session_model_after_models_loaded(
         return false;
     }
     apply_new_session_default_model_to_store(store, harness, prefs)
+}
+
+/// Applies the configured per-harness default thinking level to `store` when in new-session draft
+/// mode (`WO-012`). Falls back to `ThinkingLevel::default()` (`High`, clamped to supported levels)
+/// when `harness` has no explicit default thinking level configured so switching away from another
+/// harness never leaks its thinking level.
+pub fn apply_new_session_default_thinking_to_store(
+    store: &mut WorkbenchStore,
+    harness: HarnessKind,
+    prefs: &crate::theme::UiPreferences,
+) -> bool {
+    if store.active_thread_id.is_some()
+        || store.active_remote_thread.is_some()
+        || store.selected_new_thread_harness != harness
+    {
+        return false;
+    }
+    let allowed = store.available_thinking_levels_for(harness);
+    let desired = prefs
+        .desired_new_session_thinking(harness)
+        .unwrap_or_default();
+    let target = if allowed.contains(&desired) {
+        desired
+    } else if allowed.contains(&ThinkingLevel::High) {
+        ThinkingLevel::High
+    } else if let Some(&first) = allowed.first() {
+        first
+    } else {
+        desired
+    };
+    if store.thinking_level == target {
+        return false;
+    }
+    store.set_thinking_level(target);
+    true
+}
+
+/// Applies both per-harness default model and default thinking level to `store` when in
+/// new-session draft mode (`WO-012`).
+pub fn apply_new_session_defaults_to_store(
+    store: &mut WorkbenchStore,
+    harness: HarnessKind,
+    prefs: &crate::theme::UiPreferences,
+) -> bool {
+    let model_changed = apply_new_session_default_model_to_store(store, harness, prefs);
+    let thinking_changed = apply_new_session_default_thinking_to_store(store, harness, prefs);
+    model_changed || thinking_changed
+}
+
+/// Reconciles the selected thinking level after async `CoreEvent::ThinkingLevelsLoaded` arrives
+/// in new-session draft mode (`WO-012`). Preserves any explicit thinking level picked by the user
+/// in the draft; otherwise applies the configured per-harness default if supported.
+pub fn reconcile_new_session_thinking_after_levels_loaded(
+    store: &mut WorkbenchStore,
+    sync_state: &HarnessModelSyncState,
+    harness: HarnessKind,
+    prefs: &crate::theme::UiPreferences,
+) -> bool {
+    if store.active_thread_id.is_some()
+        || store.active_remote_thread.is_some()
+        || store.selected_new_thread_harness != harness
+    {
+        return false;
+    }
+    if let Some(picked) = sync_state.user_picked_thinking_in_draft(harness) {
+        let allowed = store.available_thinking_levels_for(harness);
+        if allowed.contains(&picked) && store.thinking_level != picked {
+            store.set_thinking_level(picked);
+            return true;
+        }
+        return false;
+    }
+    apply_new_session_default_thinking_to_store(store, harness, prefs)
 }
 
 /// Pure gate deciding whether periodic background memory telemetry polling should run (`V4-01`).
@@ -630,9 +742,19 @@ impl WorkbenchShell {
                     std::process::id()
                 ))
             });
+        let initial_harness_defaults = if cx.has_global::<crate::theme::UiPreferencesState>() {
+            crate::theme::current_ui_preferences(cx).to_core_harness_defaults()
+        } else {
+            BTreeMap::new()
+        };
         let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
             let mut st = WorkbenchStore::empty_for_persistence();
             st.set_background_host_mode(initial_background_host_mode);
+            if !initial_harness_defaults.is_empty() {
+                let _ = handle.try_send(UiCommand::SyncAllHarnessDefaults {
+                    defaults: initial_harness_defaults,
+                });
+            }
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
@@ -660,7 +782,7 @@ impl WorkbenchShell {
         if cx.has_global::<crate::theme::UiPreferencesState>() {
             let prefs = crate::theme::current_ui_preferences(cx);
             store.set_new_thread_harness(prefs.default_harness);
-            apply_new_session_default_model_to_store(&mut store, prefs.default_harness, &prefs);
+            apply_new_session_defaults_to_store(&mut store, prefs.default_harness, &prefs);
         }
         let weak_shell = cx.weak_entity();
         cx.set_global(MainShellBridge {
@@ -1617,6 +1739,40 @@ impl WorkbenchShell {
         apply_new_session_default_model_to_store(&mut self.store, harness, &prefs)
     }
 
+    pub(super) fn apply_new_session_default_thinking_policy(
+        &mut self,
+        harness: HarnessKind,
+        cx: &gpui::App,
+    ) -> bool {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        apply_new_session_default_thinking_to_store(&mut self.store, harness, &prefs)
+    }
+
+    pub(super) fn apply_new_session_defaults(
+        &mut self,
+        harness: HarnessKind,
+        cx: &gpui::App,
+    ) -> bool {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        apply_new_session_defaults_to_store(&mut self.store, harness, &prefs)
+    }
+
+    pub(super) fn sync_harness_default_to_core_if_needed(
+        &mut self,
+        harness: HarnessKind,
+        cx: &gpui::App,
+    ) {
+        if self.core_handle.is_none() || !cx.has_global::<crate::theme::UiPreferencesState>() {
+            return;
+        }
+        let prefs = crate::theme::current_ui_preferences(cx);
+        self.dispatch_core_command(UiCommand::SetHarnessDefaults {
+            harness,
+            model_id: prefs.desired_new_session_model(harness).map(str::to_string),
+            thinking_level: prefs.default_thinking_level(harness),
+        });
+    }
+
     pub(super) fn auto_sync_new_session_harness_models(
         &mut self,
         harness: HarnessKind,
@@ -1652,7 +1808,7 @@ impl WorkbenchShell {
             self.model_sync.clear_user_picked_for_harness(harness);
         }
         self.store.set_new_thread_harness(harness);
-        self.apply_new_session_default_model_policy(harness, cx);
+        self.apply_new_session_defaults(harness, cx);
         let _ = self.auto_sync_new_session_harness_models(harness, cx);
     }
 
@@ -1716,8 +1872,27 @@ impl WorkbenchShell {
             return;
         }
         self.model_sync
-            .clear_user_picked_for_harness(active_harness);
+            .clear_user_picked_model_for_harness(active_harness);
         if self.apply_new_session_default_model_policy(active_harness, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_new_session_default_thinking_pref(
+        &mut self,
+        changed_harness: Option<HarnessKind>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_new_session_draft() {
+            return;
+        }
+        let active_harness = self.store.selected_new_thread_harness;
+        if changed_harness.is_some_and(|h| h != active_harness) {
+            return;
+        }
+        self.model_sync
+            .clear_user_picked_thinking_for_harness(active_harness);
+        if self.apply_new_session_default_thinking_policy(active_harness, cx) {
             cx.notify();
         }
     }
