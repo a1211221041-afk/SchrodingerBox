@@ -26,7 +26,7 @@ use workbench_core::model::{
     ThreadWorktreeInfo, WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::{RemotePendingInteraction, RemoteThreadSummary};
-use workbench_core::theme::{SignalPriority, ThemeMode};
+use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 
 pub use peer_panel::{
     PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, filter_remote_threads,
@@ -452,21 +452,129 @@ pub fn build_needs_you_projection(store: &WorkbenchStore, expanded: bool) -> Nee
     }
 }
 
-/// One visible node in the flattened sidebar parent-child thread tree (`M4-07`).
+/// Maximum tree depth rendered with full dedicated guide columns (`1=child`, `2=grandchild`,
+/// `3=great-grandchild`). Deeper nodes (`depth >= 4`) keep a capped indent and render an explicit
+/// `L{depth}` badge so titles stay readable in compact sidebars (`WO-004`).
+pub const TREE_MAX_FULL_DEPTH: usize = 3;
+const TREE_LANE_START_X: f32 = 12.0;
+const TREE_LANE_STEP_PX: f32 = 12.0;
+const TREE_BRANCH_ARM_PX: f32 = 8.0;
+const TREE_DEEP_BRANCH_X: f32 = 46.0;
+const TREE_DEEP_INDENT_PX: f32 = 54.0;
+const TREE_RAIL_THICKNESS_PX: f32 = 1.5;
+const TREE_BRANCH_Y_PX: f32 = 16.0;
+
+/// One visible node in the flattened sidebar parent-child thread tree (`M4-07`, `WO-004`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarTreeNode<'a> {
     pub thread: &'a ThreadSummary,
+    /// True nesting depth (`0` = root, `1` = child, `2` = grandchild, `3` = great-grandchild, `4+` = deeper).
     pub depth: usize,
+    /// Number of direct child threads attached to this node.
     pub child_count: usize,
+    /// Total number of descendant threads beneath this node (children + grandchildren + deeper).
+    pub descendant_count: usize,
+    /// Number of descendant threads currently in a running state.
+    pub running_descendant_count: usize,
+    /// Number of descendant threads that have pending user interactions.
+    pub pending_descendant_count: usize,
     pub collapsed: bool,
     pub is_last_sibling: bool,
+    /// One entry per ancestor level `1..depth` (`len == depth.saturating_sub(1)`).
+    /// `true` indicates that ancestor still has following siblings and requires a continuing
+    /// vertical guide rail `│`; empty for roots and direct children (`depth <= 1`) because
+    /// top-level sibling roots are visually separated.
+    pub ancestor_continuations: Vec<bool>,
 }
 
-/// Organizes a workspace's threads into a deterministic parent-child hierarchy tree (`M4-07`).
+/// Deterministic horizontal guide geometry for one sidebar tree row (`WO-004`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarTreeGuideLayout {
+    pub indent_px: f32,
+    pub branch_rail_x: f32,
+    pub branch_arm_px: f32,
+    /// `(rail_x, ancestor_depth, continues)` for each rendered ancestor continuation lane.
+    pub ancestor_rails: Vec<(f32, usize, bool)>,
+    pub compact_overflow: bool,
+}
+
+/// Computes pixel-aligned guide rail positions for a node at `depth` (`WO-004`).
+///
+/// Depths 1..=3 get full dedicated 12 DIP lanes (`indent = 20 / 32 / 44 DIP`).
+/// Depths 4+ cap indentation at `54 DIP` and fold ancestor levels `3..depth` into the
+/// 3rd lane (`x = 36 DIP`) so deep hierarchies never crush titles in 256 DIP sidebars.
+pub fn compute_tree_guide_layout(
+    depth: usize,
+    ancestor_continuations: &[bool],
+) -> SidebarTreeGuideLayout {
+    if depth == 0 {
+        return SidebarTreeGuideLayout {
+            indent_px: 0.0,
+            branch_rail_x: 0.0,
+            branch_arm_px: 0.0,
+            ancestor_rails: Vec::new(),
+            compact_overflow: false,
+        };
+    }
+
+    if depth <= TREE_MAX_FULL_DEPTH {
+        let mut ancestor_rails = Vec::with_capacity(depth.saturating_sub(1));
+        for (idx, &continues) in ancestor_continuations
+            .iter()
+            .take(depth.saturating_sub(1))
+            .enumerate()
+        {
+            let rail_x = TREE_LANE_START_X + (idx as f32) * TREE_LANE_STEP_PX;
+            ancestor_rails.push((rail_x, idx + 1, continues));
+        }
+        let branch_rail_x = TREE_LANE_START_X + ((depth - 1) as f32) * TREE_LANE_STEP_PX;
+        SidebarTreeGuideLayout {
+            indent_px: branch_rail_x + TREE_BRANCH_ARM_PX,
+            branch_rail_x,
+            branch_arm_px: TREE_BRANCH_ARM_PX,
+            ancestor_rails,
+            compact_overflow: false,
+        }
+    } else {
+        let mut ancestor_rails = Vec::with_capacity(TREE_MAX_FULL_DEPTH);
+        for idx in 0..2 {
+            let continues = ancestor_continuations.get(idx).copied().unwrap_or(false);
+            let rail_x = TREE_LANE_START_X + (idx as f32) * TREE_LANE_STEP_PX;
+            ancestor_rails.push((rail_x, idx + 1, continues));
+        }
+        let deep_ancestor_continues = ancestor_continuations
+            .get(2..)
+            .is_some_and(|tail| tail.iter().any(|&c| c));
+        let folded_rail_x = TREE_LANE_START_X + 2.0 * TREE_LANE_STEP_PX;
+        ancestor_rails.push((folded_rail_x, 3, deep_ancestor_continues));
+
+        SidebarTreeGuideLayout {
+            indent_px: TREE_DEEP_INDENT_PX,
+            branch_rail_x: TREE_DEEP_BRANCH_X,
+            branch_arm_px: TREE_BRANCH_ARM_PX,
+            ancestor_rails,
+            compact_overflow: true,
+        }
+    }
+}
+
+/// Returns the branch rail `x` coordinate used by direct children of a node at `parent_depth`.
+fn child_branch_rail_x(parent_depth: usize) -> f32 {
+    let child_depth = parent_depth + 1;
+    if child_depth <= TREE_MAX_FULL_DEPTH {
+        TREE_LANE_START_X + ((child_depth - 1) as f32) * TREE_LANE_STEP_PX
+    } else {
+        TREE_DEEP_BRANCH_X
+    }
+}
+
+/// Organizes a workspace's threads into a deterministic parent-child hierarchy tree (`M4-07`, `WO-004`).
 ///
 /// - Children whose `parent_thread_id` is present in `threads` nest directly beneath their parent.
 /// - Threads whose parent is absent (e.g. filtered out by search/inbox) remain visible as roots.
-/// - Collapsed parents hide their descendants while reporting `collapsed = true` and `child_count`.
+/// - Computes true `depth`, `is_last_sibling`, `ancestor_continuations`, `descendant_count`,
+///   `running_descendant_count`, and `pending_descendant_count` across arbitrarily deep trees.
+/// - Collapsed parents hide their descendants while preserving accurate descendant metrics.
 /// - Cycle-safe against malformed `parent_thread_id` graphs.
 pub fn build_sidebar_thread_tree<'a>(
     threads: &[&'a ThreadSummary],
@@ -492,10 +600,58 @@ pub fn build_sidebar_thread_tree<'a>(
     let mut out = Vec::with_capacity(threads.len());
     let mut visited: BTreeSet<&str> = BTreeSet::new();
 
+    fn collect_descendant_stats<'a>(
+        parent_id: &str,
+        children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
+        already_visited: &BTreeSet<&'a str>,
+        counted: &mut BTreeSet<&'a str>,
+    ) -> (usize, usize, usize) {
+        let mut total = 0usize;
+        let mut running = 0usize;
+        let mut pending = 0usize;
+        if let Some(children) = children_by_parent.get(parent_id) {
+            for child in children {
+                let cid = child.id.as_str();
+                if already_visited.contains(cid) || !counted.insert(cid) {
+                    continue;
+                }
+                total += 1;
+                if child.state.is_running() {
+                    running += 1;
+                }
+                if child.has_pending_interactions() {
+                    pending += 1;
+                }
+                let (sub_total, sub_running, sub_pending) =
+                    collect_descendant_stats(cid, children_by_parent, already_visited, counted);
+                total += sub_total;
+                running += sub_running;
+                pending += sub_pending;
+            }
+        }
+        (total, running, pending)
+    }
+
+    fn mark_descendants_visited<'a>(
+        parent_id: &str,
+        children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
+        visited: &mut BTreeSet<&'a str>,
+    ) {
+        if let Some(children) = children_by_parent.get(parent_id) {
+            for child in children {
+                if visited.insert(child.id.as_str()) {
+                    mark_descendants_visited(child.id.as_str(), children_by_parent, visited);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_subtree<'a>(
         thread: &'a ThreadSummary,
         depth: usize,
         is_last_sibling: bool,
+        ancestor_continuations: &mut Vec<bool>,
         children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
         collapsed_parents: &BTreeSet<String>,
         visited: &mut BTreeSet<&'a str>,
@@ -504,55 +660,73 @@ pub fn build_sidebar_thread_tree<'a>(
         if !visited.insert(thread.id.as_str()) {
             return;
         }
-        let children = children_by_parent
+        let effective_children: Vec<&'a ThreadSummary> = children_by_parent
             .get(thread.id.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let collapsed = !children.is_empty() && collapsed_parents.contains(&thread.id);
+            .map(|kids| {
+                kids.iter()
+                    .copied()
+                    .filter(|c| !visited.contains(c.id.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut counted = BTreeSet::new();
+        let (descendant_count, running_descendant_count, pending_descendant_count) =
+            collect_descendant_stats(
+                thread.id.as_str(),
+                children_by_parent,
+                visited,
+                &mut counted,
+            );
+        let child_count = effective_children.len();
+        let collapsed = child_count > 0 && collapsed_parents.contains(&thread.id);
+
         out.push(SidebarTreeNode {
             thread,
             depth,
-            child_count: children.len(),
+            child_count,
+            descendant_count,
+            running_descendant_count,
+            pending_descendant_count,
             collapsed,
             is_last_sibling,
+            ancestor_continuations: ancestor_continuations.clone(),
         });
+
         if collapsed {
-            fn mark_descendants_visited<'a>(
-                parent_id: &str,
-                children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
-                visited: &mut BTreeSet<&'a str>,
-            ) {
-                if let Some(children) = children_by_parent.get(parent_id) {
-                    for child in children {
-                        if visited.insert(child.id.as_str()) {
-                            mark_descendants_visited(child.id.as_str(), children_by_parent, visited);
-                        }
-                    }
-                }
-            }
             mark_descendants_visited(thread.id.as_str(), children_by_parent, visited);
             return;
         }
-        let len = children.len();
-        for (idx, child) in children.iter().enumerate() {
+
+        if depth >= 1 {
+            ancestor_continuations.push(!is_last_sibling);
+        }
+        let len = effective_children.len();
+        for (idx, child) in effective_children.into_iter().enumerate() {
             push_subtree(
                 child,
                 depth + 1,
                 idx + 1 == len,
+                ancestor_continuations,
                 children_by_parent,
                 collapsed_parents,
                 visited,
                 out,
             );
         }
+        if depth >= 1 {
+            ancestor_continuations.pop();
+        }
     }
 
+    let mut ancestor_continuations = Vec::new();
     let root_len = roots.len();
     for (idx, root) in roots.into_iter().enumerate() {
         push_subtree(
             root,
             0,
             idx + 1 == root_len,
+            &mut ancestor_continuations,
             &children_by_parent,
             collapsed_parents,
             &mut visited,
@@ -568,6 +742,7 @@ pub fn build_sidebar_thread_tree<'a>(
                     thread,
                     0,
                     true,
+                    &mut ancestor_continuations,
                     &children_by_parent,
                     collapsed_parents,
                     &mut visited,
@@ -1417,31 +1592,59 @@ fn render_threads_body(
                                                         .child("暂无会话"),
                                                 )
                                             })
-                                            .children({
+                                            .when(!group.threads.is_empty(), |tree_col| {
                                                 let tree_nodes = build_sidebar_thread_tree(
                                                     &group.threads,
                                                     collapsed_parents,
                                                 );
-                                                tree_nodes.into_iter().map(|node| {
-                                                    let is_selected = store
-                                                        .active_remote_thread
-                                                        .is_none()
-                                                        && store.active_thread_id.as_deref()
-                                                            == Some(node.thread.id.as_str());
-                                                    let worktree =
-                                                        store.thread_worktree_for(&node.thread.id);
-                                                    let search_result = store
-                                                        .effective_search_result_for(node.thread);
-                                                    render_thread_row(
-                                                        theme,
-                                                        &node,
-                                                        worktree,
-                                                        search_result.as_ref(),
-                                                        is_selected,
-                                                        store.filter.inbox_only,
-                                                        cx,
-                                                    )
-                                                })
+                                                let prev_depths: Vec<Option<usize>> = tree_nodes
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(i, _)| {
+                                                        i.checked_sub(1).map(|p| tree_nodes[p].depth)
+                                                    })
+                                                    .collect();
+                                                tree_col.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .children(
+                                                            tree_nodes
+                                                                .into_iter()
+                                                                .zip(prev_depths)
+                                                                .map(|(node, prev_depth)| {
+                                                                    let is_selected = store
+                                                                        .active_remote_thread
+                                                                        .is_none()
+                                                                        && store
+                                                                            .active_thread_id
+                                                                            .as_deref()
+                                                                            == Some(
+                                                                                node.thread
+                                                                                    .id
+                                                                                    .as_str(),
+                                                                            );
+                                                                    let worktree = store
+                                                                        .thread_worktree_for(
+                                                                            &node.thread.id,
+                                                                        );
+                                                                    let search_result = store
+                                                                        .effective_search_result_for(
+                                                                            node.thread,
+                                                                        );
+                                                                    render_thread_row(
+                                                                        theme,
+                                                                        &node,
+                                                                        prev_depth,
+                                                                        worktree,
+                                                                        search_result.as_ref(),
+                                                                        is_selected,
+                                                                        store.filter.inbox_only,
+                                                                        cx,
+                                                                    )
+                                                                }),
+                                                        ),
+                                                )
                                             })
                                     })
                             }))
@@ -2651,9 +2854,176 @@ fn render_highlighted_text(
         .into_any_element()
 }
 
+/// Returns the restrained per-depth semantic accent used for delegation tree rails, left edge bars,
+/// and depth pills across Zinc Dark and Zinc Light (`WO-004`).
+fn tree_depth_accent(theme: &GpuiTheme, depth: usize) -> gpui::Hsla {
+    match depth {
+        0 => theme.line_strong,
+        1 => theme.category_color(ToolCategory::Agent),
+        2 => theme.category_color(ToolCategory::Web),
+        3 => theme.category_color(ToolCategory::Edit),
+        _ => theme.category_color(ToolCategory::Exec),
+    }
+}
+
+/// Returns a readable, restrained guide rail stroke color for `depth` calibrated for Dark & Light.
+fn tree_guide_rail_color(theme: &GpuiTheme, depth: usize) -> gpui::Hsla {
+    let base = tree_depth_accent(theme, depth);
+    let alpha = match (theme.mode, depth) {
+        (ThemeMode::Dark, 1) => 0.56,
+        (ThemeMode::Dark, 2) => 0.52,
+        (ThemeMode::Dark, 3) => 0.50,
+        (ThemeMode::Dark, _) => 0.48,
+        (ThemeMode::Light, 1) => 0.48,
+        (ThemeMode::Light, 2) => 0.44,
+        (ThemeMode::Light, 3) => 0.44,
+        (ThemeMode::Light, _) => 0.42,
+    };
+    base.opacity(alpha)
+}
+
+/// Formats the compact descendant count badge displayed on parent nodes (`WO-004`).
+///
+/// - Collapsed parents surface total descendant scale plus live pending/running descendant counts.
+/// - Expanded parents show a restrained descendant count indicator so delegation groups stand out
+///   clearly from plain leaf threads.
+pub fn format_tree_parent_badge(node: &SidebarTreeNode<'_>) -> Option<(String, Option<SignalPriority>)> {
+    if node.child_count == 0 {
+        return None;
+    }
+    let total = node.descendant_count.max(node.child_count);
+    if node.collapsed {
+        if node.pending_descendant_count > 0 {
+            Some((
+                format!("+{total} · {}待", node.pending_descendant_count),
+                Some(SignalPriority::Pending),
+            ))
+        } else if node.running_descendant_count > 0 {
+            Some((
+                format!("+{total} · {}运行", node.running_descendant_count),
+                Some(SignalPriority::Running),
+            ))
+        } else {
+            Some((format!("+{total}"), None))
+        }
+    } else if node.pending_descendant_count > 0 {
+        Some((
+            format!("{total} · {}待", node.pending_descendant_count),
+            Some(SignalPriority::Pending),
+        ))
+    } else if node.running_descendant_count > 0 {
+        Some((
+            format!("{total} · {}运行", node.running_descendant_count),
+            Some(SignalPriority::Running),
+        ))
+    } else {
+        Some((format!("{total}子"), None))
+    }
+}
+
+fn render_depth_pill(theme: &GpuiTheme, depth: usize, compact_title_badge: bool) -> AnyElement {
+    let accent = tree_depth_accent(theme, depth);
+    let (bg_alpha, border_alpha) = match theme.mode {
+        ThemeMode::Dark => (0.16, 0.42),
+        ThemeMode::Light => (0.11, 0.36),
+    };
+    div()
+        .px(px(if compact_title_badge { 4. } else { 3.5 }))
+        .h(px(if compact_title_badge { 15. } else { 14. }))
+        .rounded(theme.r_chip)
+        .bg(accent.opacity(bg_alpha))
+        .border_1()
+        .border_color(accent.opacity(border_alpha))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(
+            div()
+                .font(theme.fonts.mono_font.clone())
+                .font_features(theme.tabular_nums())
+                .text_size(px(if compact_title_badge { 9. } else { 8.5 }))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(format!("L{depth}")),
+        )
+        .into_any_element()
+}
+
+fn render_parent_descendant_badge(
+    theme: &GpuiTheme,
+    node: &SidebarTreeNode<'_>,
+) -> Option<AnyElement> {
+    let (label, priority) = format_tree_parent_badge(node)?;
+    let (bg, border, ink, dot_color) = match priority {
+        Some(p) => {
+            let sig = theme.signal(p);
+            (sig.bg, sig.border, sig.ink, Some(sig.dot))
+        }
+        None if node.collapsed => {
+            let child_accent = tree_depth_accent(theme, node.depth + 1);
+            let bg_alpha = match theme.mode {
+                ThemeMode::Dark => 0.14,
+                ThemeMode::Light => 0.10,
+            };
+            let border_alpha = match theme.mode {
+                ThemeMode::Dark => 0.38,
+                ThemeMode::Light => 0.34,
+            };
+            (
+                child_accent.opacity(bg_alpha),
+                child_accent.opacity(border_alpha),
+                child_accent,
+                None,
+            )
+        }
+        None => (theme.inset, theme.line, theme.text_faint, None),
+    };
+
+    Some(
+        div()
+            .px(px(4.5))
+            .h(px(16.))
+            .rounded(theme.r_chip)
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.5))
+            .flex_shrink_0()
+            .when_some(dot_color, |pill, dot| {
+                pill.child(
+                    div()
+                        .w(px(5.))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(dot)
+                        .flex_shrink_0(),
+                )
+            })
+            .child(
+                div()
+                    .font_features(theme.tabular_nums())
+                    .text_size(px(9.5))
+                    .font_weight(if node.collapsed || priority.is_some() {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(ink)
+                    .child(label),
+            )
+            .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_thread_row(
     theme: &GpuiTheme,
     node: &SidebarTreeNode<'_>,
+    prev_depth: Option<usize>,
     worktree: Option<&ThreadWorktreeInfo>,
     search_result: Option<&ThreadSearchResult>,
     is_selected: bool,
@@ -2691,25 +3061,77 @@ fn render_thread_row(
     let ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let weak_shell = cx.weak_entity();
-    let depth = node.depth.min(3);
-    let indent_px = (depth as f32) * 14.0;
+    let depth = node.depth;
     let has_children = node.child_count > 0;
+    let is_expanded_parent = has_children && !node.collapsed;
+    let guide = compute_tree_guide_layout(depth, &node.ancestor_continuations);
+    let depth_accent = tree_depth_accent(theme, depth);
+    let child_accent = tree_depth_accent(theme, depth + 1);
+    let parent_badge = render_parent_descendant_badge(theme, node);
+
+    // Subtle nested card surface + left depth accent bar distinguish subagent subtrees
+    // cleanly from sibling root sessions in both Zinc Dark and Zinc Light (`WO-004`).
+    let card_bg = if is_selected {
+        Some(theme.active)
+    } else if depth > 0 {
+        let nested_alpha = match theme.mode {
+            ThemeMode::Dark => match depth {
+                1 => 0.62,
+                2 => 0.74,
+                _ => 0.84,
+            },
+            ThemeMode::Light => match depth {
+                1 => 0.68,
+                2 => 0.82,
+                _ => 0.92,
+            },
+        };
+        Some(theme.inset.opacity(nested_alpha))
+    } else if is_expanded_parent {
+        Some(match theme.mode {
+            ThemeMode::Dark => theme.raised.opacity(0.60),
+            ThemeMode::Light => theme.raised.opacity(0.90),
+        })
+    } else {
+        None
+    };
+
+    let card_border = if is_selected {
+        theme.line_strong
+    } else if depth > 0 {
+        match theme.mode {
+            ThemeMode::Dark => theme.line.opacity(0.75),
+            ThemeMode::Light => theme.line.opacity(0.95),
+        }
+    } else if is_expanded_parent {
+        theme.line.opacity(0.85)
+    } else {
+        theme.panel.opacity(0.0)
+    };
+
+    let left_accent_bar_color = depth_accent.opacity(if is_selected {
+        0.95
+    } else {
+        match theme.mode {
+            ThemeMode::Dark => 0.70,
+            ThemeMode::Light => 0.62,
+        }
+    });
 
     let row_card = div()
         .id(SharedString::from(format!("thread-row-{}", thread.id)))
+        .relative()
         .flex_1()
         .min_w(px(0.))
-        .px(px(if depth > 0 { 8. } else { 10. }))
-        .py(px(if depth > 0 { 6.5 } else { 8. }))
+        .overflow_hidden()
+        .pl(px(9.))
+        .pr(px(if depth > 0 { 7. } else { 9. }))
+        .py(px(if depth > 0 { 5.5 } else { 7.5 }))
         .rounded(theme.r_control)
         .cursor_pointer()
         .border_1()
-        .border_color(if is_selected {
-            theme.line_strong
-        } else {
-            theme.panel.opacity(0.0)
-        })
-        .when(is_selected, |el| el.bg(theme.active))
+        .border_color(card_border)
+        .when_some(card_bg, |el, bg| el.bg(bg))
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
         .active(|s| s.bg(theme.active))
         .on_mouse_down(
@@ -2751,6 +3173,18 @@ fn render_thread_row(
         .flex()
         .flex_col()
         .gap(px(3.))
+        // Crisp 2px per-depth accent stripe on the left inner edge of subagent cards
+        .when(depth > 0, |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .w(px(2.))
+                    .bg(left_accent_bar_color),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -2776,6 +3210,14 @@ fn render_thread_row(
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
+                            .bg(if is_expanded_parent {
+                                child_accent.opacity(match theme.mode {
+                                    ThemeMode::Dark => 0.14,
+                                    ThemeMode::Light => 0.10,
+                                })
+                            } else {
+                                theme.panel.opacity(0.0)
+                            })
                             .hover(|s| s.bg(theme.hover))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -2788,23 +3230,27 @@ fn render_thread_row(
                                 svg()
                                     .path(chevron.path())
                                     .size(px(11.))
-                                    .text_color(theme.text_faint),
+                                    .text_color(if is_expanded_parent {
+                                        child_accent
+                                    } else {
+                                        theme.text_muted
+                                    }),
                             ),
                     )
                 })
-                // State indicator: pending (teal dot) / running (good dot) / completed (subtle check)
+                // State indicator: pending (amber dot) / running (cyan dot) / completed (subtle check)
                 .child(render_thread_state_dot(theme, &thread.state, has_pending))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(if is_selected || has_pending {
+                        .font_weight(if is_selected || has_pending || is_expanded_parent {
                             gpui::FontWeight::MEDIUM
                         } else {
                             gpui::FontWeight::NORMAL
                         })
-                        .text_color(if is_selected {
+                        .text_color(if is_selected || is_expanded_parent {
                             theme.text
                         } else {
                             theme.text_muted
@@ -2816,27 +3262,11 @@ fn render_thread_row(
                             &title_highlights,
                         )),
                 )
-                .when(has_children && node.collapsed, |row| {
-                    row.child(
-                        div()
-                            .px(px(4.))
-                            .h(px(15.))
-                            .rounded(theme.r_chip)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .font_features(theme.tabular_nums())
-                                    .text_size(px(9.5))
-                                    .text_color(theme.text_faint)
-                                    .child(format!("+{}", node.child_count)),
-                            ),
-                    )
+                // Explicit generation tag in the title row whenever indentation is compacted (depth >= 4)
+                .when(guide.compact_overflow, |row| {
+                    row.child(render_depth_pill(theme, depth, true))
                 })
+                .when_some(parent_badge, |row, badge| row.child(badge))
                 .when(has_pending, |row| {
                     let count = thread.pending_interactions.len();
                     if count > 1 {
@@ -2855,11 +3285,15 @@ fn render_thread_row(
         )
         .child(
             div()
-                .pl(px(if has_children { 21. } else { 13. }))
+                .pl(px(if has_children { 21. } else { 12. }))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(5.))
+                // Subtle generation pill for grandchild (L2) and great-grandchild (L3)
+                .when(depth >= 2 && !guide.compact_overflow, |row| {
+                    row.child(render_depth_pill(theme, depth, false))
+                })
                 .child(
                     div()
                         .px(px(4.))
@@ -2925,7 +3359,7 @@ fn render_thread_row(
         .when_some(worktree, |card, wt| {
             card.child(
                 div()
-                    .pl(px(if has_children { 21. } else { 13. }))
+                    .pl(px(if has_children { 21. } else { 12. }))
                     .font(theme.fonts.mono_font.clone())
                     .text_size(px(9.5))
                     .text_color(theme.text_faint)
@@ -2936,7 +3370,7 @@ fn render_thread_row(
         .when_some(body_hit_preview, |card, (hit, match_count)| {
             card.child(
                 div()
-                    .pl(px(if has_children { 21. } else { 13. }))
+                    .pl(px(if has_children { 21. } else { 12. }))
                     .pt(px(2.))
                     .flex()
                     .flex_row()
@@ -2983,41 +3417,119 @@ fn render_thread_row(
         });
 
     if depth == 0 {
-        return row_card.into_any_element();
+        let after_expanded_subtree = prev_depth.is_some_and(|d| d > 0);
+        let after_root = prev_depth == Some(0);
+        let root_stem_x = child_branch_rail_x(0);
+        let root_stem_color = tree_guide_rail_color(theme, 1);
+
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            // Clear boundary separator between a finished delegation subtree and the next sibling root
+            .when(after_expanded_subtree, |el| {
+                el.mt(px(8.))
+                    .pt(px(7.))
+                    .border_t_1()
+                    .border_color(theme.line.opacity(0.75))
+            })
+            .when(after_root, |el| el.mt(px(4.)))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .when(is_expanded_parent, |el| el.pb(px(3.)))
+                    // Downward connector stem linking an expanded root directly into its child guide rail
+                    .when(is_expanded_parent, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(root_stem_x))
+                                .bottom(px(0.))
+                                .w(px(TREE_RAIL_THICKNESS_PX))
+                                .h(px(3.5))
+                                .bg(root_stem_color),
+                        )
+                    })
+                    .child(row_card),
+            )
+            .into_any_element();
     }
 
-    // Indented child row with subtle vertical + horizontal Oryn hairline tree connector
-    div()
+    // Continuous multi-depth tree row: zero outer gap keeps vertical rails seamlessly joined
+    // across siblings and nested descendants while inner vertical padding separates cards.
+    let branch_color = tree_guide_rail_color(theme, depth);
+    let child_stem_x = child_branch_rail_x(depth);
+    let child_stem_color = tree_guide_rail_color(theme, depth + 1);
+    let continue_own_branch_to_bottom =
+        !node.is_last_sibling || (guide.compact_overflow && is_expanded_parent);
+
+    let mut row = div()
         .relative()
         .w_full()
-        .pl(px(indent_px))
+        .pl(px(guide.indent_px))
+        .pt(px(2.))
+        .pb(px(if is_expanded_parent { 2.5 } else { 1.5 }))
         .flex()
         .flex_row()
-        .items_stretch()
-        .child(
+        .items_stretch();
+
+    // 1. Ancestor continuation rails (`│`) — drawn full-height only for ancestors with following siblings.
+    for &(rail_x, ancestor_depth, continues) in &guide.ancestor_rails {
+        if continues {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(rail_x))
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .w(px(TREE_RAIL_THICKNESS_PX))
+                    .bg(tree_guide_rail_color(theme, ancestor_depth)),
+            );
+        }
+    }
+
+    // 2. Current node's vertical trunk (`├` full-height, or `└` terminating cleanly at branch elbow).
+    row = row.child(
+        div()
+            .absolute()
+            .left(px(guide.branch_rail_x))
+            .top(px(0.))
+            .when(continue_own_branch_to_bottom, |el| el.bottom(px(0.)))
+            .when(!continue_own_branch_to_bottom, |el| {
+                el.h(px(TREE_BRANCH_Y_PX + TREE_RAIL_THICKNESS_PX))
+            })
+            .w(px(TREE_RAIL_THICKNESS_PX))
+            .bg(branch_color),
+    );
+
+    // 3. Horizontal branch arm connecting the vertical rail cleanly into the card's left accent bar.
+    row = row.child(
+        div()
+            .absolute()
+            .left(px(guide.branch_rail_x))
+            .top(px(TREE_BRANCH_Y_PX))
+            .w(px(guide.branch_arm_px))
+            .h(px(TREE_RAIL_THICKNESS_PX))
+            .bg(branch_color),
+    );
+
+    // 4. Downward stem beneath an expanded intermediate parent (depth 1..=3) into its child rail.
+    if is_expanded_parent && !guide.compact_overflow {
+        row = row.child(
             div()
                 .absolute()
-                .left(px(indent_px - 8.0))
-                .top(px(0.))
-                .bottom(if node.is_last_sibling {
-                    px(18.)
-                } else {
-                    px(0.)
-                })
-                .w(px(1.))
-                .bg(theme.line_strong),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(indent_px - 8.0))
-                .top(px(16.))
-                .w(px(7.))
-                .h(px(1.))
-                .bg(theme.line_strong),
-        )
-        .child(row_card)
-        .into_any_element()
+                .left(px(child_stem_x))
+                .bottom(px(0.))
+                .w(px(TREE_RAIL_THICKNESS_PX))
+                .h(px(3.0))
+                .bg(child_stem_color),
+        );
+    }
+
+    row.child(row_card).into_any_element()
 }
 
 fn render_delegation_badge(theme: &GpuiTheme, badge: DelegationBadge) -> impl IntoElement {
@@ -3691,7 +4203,7 @@ fn inbox_count_pill(theme: &GpuiTheme, count: usize, emphasized: bool) -> impl I
 mod tests {
     use super::*;
     use workbench_core::delegation::DelegationPhase;
-    use workbench_core::model::{TurnMetrics, WorkbenchStore};
+    use workbench_core::model::{PendingInteractionRef, TurnMetrics, WorkbenchStore};
 
     fn make_thread(
         id: &str,
@@ -3736,49 +4248,353 @@ mod tests {
 
         // Expanded: parent(0) -> c1(1) -> g1(2), c2(1), orphan(0).
         let expanded = build_sidebar_thread_tree(&refs, &BTreeSet::new());
-        let shape: Vec<(&str, usize, usize, bool, bool)> = expanded
+        let shape: Vec<(&str, usize, usize, usize, bool, bool, Vec<bool>)> = expanded
             .iter()
             .map(|n| {
                 (
                     n.thread.id.as_str(),
                     n.depth,
                     n.child_count,
+                    n.descendant_count,
                     n.collapsed,
                     n.is_last_sibling,
+                    n.ancestor_continuations.clone(),
                 )
             })
             .collect();
         assert_eq!(
             shape,
             vec![
-                ("thr-p", 0, 2, false, false),
-                ("thr-c1", 1, 1, false, false),
-                ("thr-g1", 2, 0, false, true),
-                ("thr-c2", 1, 0, false, true),
-                ("thr-orphan", 0, 0, false, true),
+                ("thr-p", 0, 2, 3, false, false, vec![]),
+                ("thr-c1", 1, 1, 1, false, false, vec![]),
+                ("thr-g1", 2, 0, 0, false, true, vec![true]),
+                ("thr-c2", 1, 0, 0, false, true, vec![]),
+                ("thr-orphan", 0, 0, 0, false, true, vec![]),
             ]
         );
 
-        // Collapsing parent hides c1, g1, c2 while preserving child_count=2 and orphan root.
+        // Collapsing parent hides c1, g1, c2 while preserving child_count=2, descendant_count=3 and orphan root.
         let mut collapsed_set = BTreeSet::new();
         collapsed_set.insert("thr-p".to_string());
         let collapsed = build_sidebar_thread_tree(&refs, &collapsed_set);
-        let collapsed_ids: Vec<(&str, usize, bool)> = collapsed
+        let collapsed_ids: Vec<(&str, usize, usize, bool)> = collapsed
             .iter()
-            .map(|n| (n.thread.id.as_str(), n.child_count, n.collapsed))
+            .map(|n| {
+                (
+                    n.thread.id.as_str(),
+                    n.child_count,
+                    n.descendant_count,
+                    n.collapsed,
+                )
+            })
             .collect();
         assert_eq!(
             collapsed_ids,
-            vec![("thr-p", 2, true), ("thr-orphan", 0, false)]
+            vec![("thr-p", 2, 3, true), ("thr-orphan", 0, 0, false)]
         );
     }
 
     #[test]
-    fn sidebar_tree_handles_cycles_safely() {
+    fn sidebar_tree_computes_five_level_topology_metadata_and_continuations() {
+        let root_a = make_thread("root-a", None, None);
+        let child_a1 = make_thread("child-a1", Some("root-a"), Some(DelegationPhase::Accepted));
+        let grand_a1a = make_thread("grand-a1a", Some("child-a1"), Some(DelegationPhase::Accepted));
+        let great_a1a1 = make_thread(
+            "great-a1a1",
+            Some("grand-a1a"),
+            Some(DelegationPhase::Accepted),
+        );
+        let mut deep_a1a1x = make_thread(
+            "deep-a1a1x",
+            Some("great-a1a1"),
+            Some(DelegationPhase::Accepted),
+        );
+        deep_a1a1x.state = ThreadRunState::Running {
+            action_summary: "运行深度子代理".into(),
+        };
+        let mut great_a1a2 = make_thread(
+            "great-a1a2",
+            Some("grand-a1a"),
+            Some(DelegationPhase::Accepted),
+        );
+        great_a1a2.pending_interactions.push(PendingInteractionRef {
+            id: "int-deep-1".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "审批命令".into(),
+        });
+        let grand_a1b = make_thread("grand-a1b", Some("child-a1"), Some(DelegationPhase::Succeeded));
+        let great_a1b1 = make_thread(
+            "great-a1b1",
+            Some("grand-a1b"),
+            Some(DelegationPhase::Succeeded),
+        );
+        let child_a2 = make_thread("child-a2", Some("root-a"), Some(DelegationPhase::Succeeded));
+        let grand_a2a = make_thread("grand-a2a", Some("child-a2"), Some(DelegationPhase::Succeeded));
+        let root_b = make_thread("root-b", None, None);
+
+        let refs = vec![
+            &root_a,
+            &child_a1,
+            &grand_a1a,
+            &great_a1a1,
+            &deep_a1a1x,
+            &great_a1a2,
+            &grand_a1b,
+            &great_a1b1,
+            &child_a2,
+            &grand_a2a,
+            &root_b,
+        ];
+
+        let nodes = build_sidebar_thread_tree(&refs, &BTreeSet::new());
+        let snapshot: Vec<(&str, usize, usize, usize, usize, usize, bool, Vec<bool>)> = nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.thread.id.as_str(),
+                    n.depth,
+                    n.child_count,
+                    n.descendant_count,
+                    n.running_descendant_count,
+                    n.pending_descendant_count,
+                    n.is_last_sibling,
+                    n.ancestor_continuations.clone(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            snapshot,
+            vec![
+                ("root-a", 0, 2, 9, 1, 1, false, vec![]),
+                ("child-a1", 1, 2, 6, 1, 1, false, vec![]),
+                ("grand-a1a", 2, 2, 3, 1, 1, false, vec![true]),
+                ("great-a1a1", 3, 1, 1, 1, 0, false, vec![true, true]),
+                ("deep-a1a1x", 4, 0, 0, 0, 0, true, vec![true, true, true]),
+                ("great-a1a2", 3, 0, 0, 0, 0, true, vec![true, true]),
+                ("grand-a1b", 2, 1, 1, 0, 0, true, vec![true]),
+                // grand-a1b is last child of child-a1 => ancestor level 2 stops continuing (false)
+                ("great-a1b1", 3, 0, 0, 0, 0, true, vec![true, false]),
+                ("child-a2", 1, 1, 1, 0, 0, true, vec![]),
+                // child-a2 is last child of root-a => ancestor level 1 stops continuing (false)
+                ("grand-a2a", 2, 0, 0, 0, 0, true, vec![false]),
+                ("root-b", 0, 0, 0, 0, 0, true, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn sidebar_tree_collapsing_intermediate_and_root_preserves_descendant_metrics() {
+        let root_a = make_thread("root-a", None, None);
+        let child_a1 = make_thread("child-a1", Some("root-a"), Some(DelegationPhase::Accepted));
+        let grand_a1a = make_thread("grand-a1a", Some("child-a1"), Some(DelegationPhase::Accepted));
+        let great_a1a1 = make_thread(
+            "great-a1a1",
+            Some("grand-a1a"),
+            Some(DelegationPhase::Accepted),
+        );
+        let mut deep_a1a1x = make_thread(
+            "deep-a1a1x",
+            Some("great-a1a1"),
+            Some(DelegationPhase::Accepted),
+        );
+        deep_a1a1x.state = ThreadRunState::Running {
+            action_summary: "运行中".into(),
+        };
+        let grand_a1b = make_thread("grand-a1b", Some("child-a1"), Some(DelegationPhase::Succeeded));
+        let great_a1b1 = make_thread(
+            "great-a1b1",
+            Some("grand-a1b"),
+            Some(DelegationPhase::Succeeded),
+        );
+        let root_b = make_thread("root-b", None, None);
+        let refs = vec![
+            &root_a,
+            &child_a1,
+            &grand_a1a,
+            &great_a1a1,
+            &deep_a1a1x,
+            &grand_a1b,
+            &great_a1b1,
+            &root_b,
+        ];
+
+        // Collapse only intermediate grandchild `grand-a1a` (depth=2).
+        let mut collapsed_mid = BTreeSet::new();
+        collapsed_mid.insert("grand-a1a".to_string());
+        let mid_nodes = build_sidebar_thread_tree(&refs, &collapsed_mid);
+        let mid_shape: Vec<(&str, usize, usize, usize, usize, bool, Vec<bool>)> = mid_nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.thread.id.as_str(),
+                    n.depth,
+                    n.child_count,
+                    n.descendant_count,
+                    n.running_descendant_count,
+                    n.collapsed,
+                    n.ancestor_continuations.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            mid_shape,
+            vec![
+                ("root-a", 0, 1, 6, 1, false, vec![]),
+                ("child-a1", 1, 2, 5, 1, false, vec![]),
+                ("grand-a1a", 2, 1, 2, 1, true, vec![false]),
+                ("grand-a1b", 2, 1, 1, 0, false, vec![false]),
+                ("great-a1b1", 3, 0, 0, 0, false, vec![false, false]),
+                ("root-b", 0, 0, 0, 0, false, vec![]),
+            ]
+        );
+        assert_eq!(
+            format_tree_parent_badge(&mid_nodes[2]),
+            Some(("+2 · 1运行".to_string(), Some(SignalPriority::Running)))
+        );
+
+        // Collapse root-a: hides entire 5-level subtree while keeping descendant & running counts.
+        let mut collapsed_root = BTreeSet::new();
+        collapsed_root.insert("root-a".to_string());
+        let root_nodes = build_sidebar_thread_tree(&refs, &collapsed_root);
+        assert_eq!(root_nodes.len(), 2);
+        assert_eq!(root_nodes[0].thread.id, "root-a");
+        assert!(root_nodes[0].collapsed);
+        assert_eq!(root_nodes[0].child_count, 1);
+        assert_eq!(root_nodes[0].descendant_count, 6);
+        assert_eq!(root_nodes[0].running_descendant_count, 1);
+        assert_eq!(root_nodes[1].thread.id, "root-b");
+        assert_eq!(root_nodes[1].depth, 0);
+        assert!(root_nodes[1].is_last_sibling);
+        assert!(root_nodes[1].ancestor_continuations.is_empty());
+    }
+
+    #[test]
+    fn sidebar_tree_handles_orphans_self_parent_and_cycles() {
+        // Orphan whose parent is missing becomes depth 0, while its own children stay nested beneath it.
+        let orphan_parent = make_thread("orphan-p", Some("missing-root"), None);
+        let orphan_child = make_thread("orphan-c", Some("orphan-p"), None);
+        let orphan_grand = make_thread("orphan-g", Some("orphan-c"), None);
+        let self_parent = make_thread("self-p", Some("self-p"), None);
+        let blank_parent = make_thread("blank-p", Some("   "), None);
+
+        let nodes = build_sidebar_thread_tree(
+            &[
+                &orphan_parent,
+                &orphan_child,
+                &orphan_grand,
+                &self_parent,
+                &blank_parent,
+            ],
+            &BTreeSet::new(),
+        );
+        let shape: Vec<(&str, usize, usize, usize, bool, Vec<bool>)> = nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.thread.id.as_str(),
+                    n.depth,
+                    n.child_count,
+                    n.descendant_count,
+                    n.is_last_sibling,
+                    n.ancestor_continuations.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("orphan-p", 0, 1, 2, false, vec![]),
+                ("orphan-c", 1, 1, 1, true, vec![]),
+                ("orphan-g", 2, 0, 0, true, vec![false]),
+                ("self-p", 0, 0, 0, false, vec![]),
+                ("blank-p", 0, 0, 0, true, vec![]),
+            ]
+        );
+
+        // Pure 2-node cycle emits both nodes without infinite recursion and keeps invariants valid.
         let a = make_thread("thr-a", Some("thr-b"), None);
         let b = make_thread("thr-b", Some("thr-a"), None);
-        let nodes = build_sidebar_thread_tree(&[&a, &b], &BTreeSet::new());
-        assert_eq!(nodes.len(), 2);
+        let cycle_nodes = build_sidebar_thread_tree(&[&a, &b], &BTreeSet::new());
+        assert_eq!(cycle_nodes.len(), 2);
+        assert_eq!(cycle_nodes[0].depth, 0);
+        assert_eq!(cycle_nodes[0].child_count, 1);
+        assert_eq!(cycle_nodes[0].descendant_count, 1);
+        assert_eq!(cycle_nodes[1].depth, 1);
+        assert_eq!(cycle_nodes[1].child_count, 0);
+        assert_eq!(cycle_nodes[1].descendant_count, 0);
+    }
+
+    #[test]
+    fn sidebar_tree_guide_layout_and_badge_formatting_protect_compact_widths() {
+        let g0 = compute_tree_guide_layout(0, &[]);
+        assert_eq!(g0.indent_px, 0.0);
+        assert!(!g0.compact_overflow);
+
+        let g1 = compute_tree_guide_layout(1, &[]);
+        let g2 = compute_tree_guide_layout(2, &[true]);
+        let g3 = compute_tree_guide_layout(3, &[true, false]);
+        assert_eq!(g1.indent_px, 20.0);
+        assert_eq!(g2.indent_px, 32.0);
+        assert_eq!(g3.indent_px, 44.0);
+        assert!(!g1.compact_overflow && !g2.compact_overflow && !g3.compact_overflow);
+        assert_eq!(g3.ancestor_rails, vec![(12.0, 1, true), (24.0, 2, false)]);
+
+        // Depths 4 and 5 clamp indentation at 54 DIP and fold ancestor levels 3..depth cleanly.
+        let g4 = compute_tree_guide_layout(4, &[true, false, true]);
+        let g5 = compute_tree_guide_layout(5, &[false, true, false, true]);
+        assert!(g4.compact_overflow && g5.compact_overflow);
+        assert_eq!(g4.indent_px, TREE_DEEP_INDENT_PX);
+        assert_eq!(g5.indent_px, TREE_DEEP_INDENT_PX);
+        assert_eq!(
+            g4.ancestor_rails,
+            vec![(12.0, 1, true), (24.0, 2, false), (36.0, 3, true)]
+        );
+        assert_eq!(
+            g5.ancestor_rails,
+            vec![(12.0, 1, false), (24.0, 2, true), (36.0, 3, true)]
+        );
+
+        // Parent downward stems for depths 0..=3 align strictly inside/beneath their parent card.
+        assert!(child_branch_rail_x(0) > g0.indent_px);
+        assert!(child_branch_rail_x(1) > g1.indent_px);
+        assert!(child_branch_rail_x(2) > g2.indent_px);
+        assert!(child_branch_rail_x(3) > g3.indent_px);
+
+        // Badge formatting prioritizes pending > running > neutral count.
+        let root = make_thread("r", None, None);
+        let pending_collapsed = SidebarTreeNode {
+            thread: &root,
+            depth: 0,
+            child_count: 2,
+            descendant_count: 5,
+            running_descendant_count: 2,
+            pending_descendant_count: 1,
+            collapsed: true,
+            is_last_sibling: true,
+            ancestor_continuations: vec![],
+        };
+        assert_eq!(
+            format_tree_parent_badge(&pending_collapsed),
+            Some(("+5 · 1待".to_string(), Some(SignalPriority::Pending)))
+        );
+        let idle_collapsed = SidebarTreeNode {
+            running_descendant_count: 0,
+            pending_descendant_count: 0,
+            ..pending_collapsed.clone()
+        };
+        assert_eq!(
+            format_tree_parent_badge(&idle_collapsed),
+            Some(("+5".to_string(), None))
+        );
+        let idle_expanded = SidebarTreeNode {
+            collapsed: false,
+            ..idle_collapsed
+        };
+        assert_eq!(
+            format_tree_parent_badge(&idle_expanded),
+            Some(("5子".to_string(), None))
+        );
     }
 
     #[test]
