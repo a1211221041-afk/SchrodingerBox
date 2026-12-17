@@ -9,7 +9,9 @@ use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, THREAD_HEADER_HEIGHT};
 
-use crate::composer::{ComposerAgyModeState, ComposerModelSyncState, DraggedThreadRef};
+use crate::composer::{
+    ComposerAgyModeState, ComposerModelSyncState, ComposerPopoverViewportState, DraggedThreadRef,
+};
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
 use crate::sidebar::{
@@ -792,6 +794,11 @@ impl Render for WorkbenchShell {
                 .model_sync
                 .is_syncing(active_harness, now)
                 .then_some(active_harness),
+        });
+        cx.set_global(ComposerPopoverViewportState {
+            main_width: metrics.main_width,
+            viewport_height: vh,
+            is_drawer_mode: metrics.is_drawer_mode,
         });
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;

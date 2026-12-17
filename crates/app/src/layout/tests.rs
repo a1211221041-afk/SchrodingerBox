@@ -3220,7 +3220,7 @@ fn v4_19_header_composer_status_workspace_switch_and_review_followup_guards() {
         format_composer_status_strip(&measured, Some("远端运行中"), Some("办公室"), false);
     assert_eq!(l_remote, "远端运行中 · 运行 9s · 上下文 40.0k / 200k (20%)");
     assert_eq!(r_remote, "@办公室");
-    assert_eq!(COMPOSER_PRIMARY_BTN_WIDTH, 74.0);
+    assert_eq!(COMPOSER_PRIMARY_BTN_WIDTH, 32.0);
 
     // 2. Empty-state workspace switch preserves drafts via `WorkspaceEmptyDraftCache`, while a
     //    historical thread keeps its original `workspace_id` & `harness` when starting a new thread
