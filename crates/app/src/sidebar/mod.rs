@@ -501,8 +501,9 @@ pub struct SidebarTreeGuideLayout {
 /// Computes pixel-aligned guide rail positions for a node at `depth` (`WO-004`).
 ///
 /// Depths 1..=3 get full dedicated 12 DIP lanes (`indent = 20 / 32 / 44 DIP`).
-/// Depths 4+ cap indentation at `54 DIP` and fold ancestor levels `3..depth` into the
-/// 3rd lane (`x = 36 DIP`) so deep hierarchies never crush titles in 256 DIP sidebars.
+/// Depths 4+ cap indentation at `54 DIP`: ancestor lanes 1..=3 stay aligned at `x = 12 / 24 / 36 DIP`,
+/// and ancestor continuations at depth `>= 4` fold onto their true `x = 46 DIP` rail so deep
+/// hierarchies stay connected without crushing titles in 256 DIP sidebars.
 pub fn compute_tree_guide_layout(
     depth: usize,
     ancestor_continuations: &[bool],
@@ -536,17 +537,22 @@ pub fn compute_tree_guide_layout(
             compact_overflow: false,
         }
     } else {
-        let mut ancestor_rails = Vec::with_capacity(TREE_MAX_FULL_DEPTH);
+        let mut ancestor_rails = Vec::with_capacity(TREE_MAX_FULL_DEPTH + 1);
         for idx in 0..2 {
             let continues = ancestor_continuations.get(idx).copied().unwrap_or(false);
             let rail_x = TREE_LANE_START_X + (idx as f32) * TREE_LANE_STEP_PX;
             ancestor_rails.push((rail_x, idx + 1, continues));
         }
+        let depth3_continues = ancestor_continuations.get(2).copied().unwrap_or(false);
+        let depth3_rail_x = TREE_LANE_START_X + 2.0 * TREE_LANE_STEP_PX;
+        ancestor_rails.push((depth3_rail_x, 3, depth3_continues));
+
         let deep_ancestor_continues = ancestor_continuations
-            .get(2..)
+            .get(3..)
             .is_some_and(|tail| tail.iter().any(|&c| c));
-        let folded_rail_x = TREE_LANE_START_X + 2.0 * TREE_LANE_STEP_PX;
-        ancestor_rails.push((folded_rail_x, 3, deep_ancestor_continues));
+        if deep_ancestor_continues {
+            ancestor_rails.push((TREE_DEEP_BRANCH_X, 4, true));
+        }
 
         SidebarTreeGuideLayout {
             indent_px: TREE_DEEP_INDENT_PX,
@@ -2866,18 +2872,19 @@ fn tree_depth_accent(theme: &GpuiTheme, depth: usize) -> gpui::Hsla {
     }
 }
 
-/// Returns a readable, restrained guide rail stroke color for `depth` calibrated for Dark & Light.
+/// Returns a readable, restrained guide rail stroke color for `depth` calibrated for >= 3:1
+/// visual contrast across both Zinc Dark and Zinc Light (`WO-004`).
 fn tree_guide_rail_color(theme: &GpuiTheme, depth: usize) -> gpui::Hsla {
     let base = tree_depth_accent(theme, depth);
     let alpha = match (theme.mode, depth) {
-        (ThemeMode::Dark, 1) => 0.56,
-        (ThemeMode::Dark, 2) => 0.52,
-        (ThemeMode::Dark, 3) => 0.50,
-        (ThemeMode::Dark, _) => 0.48,
-        (ThemeMode::Light, 1) => 0.48,
-        (ThemeMode::Light, 2) => 0.44,
-        (ThemeMode::Light, 3) => 0.44,
-        (ThemeMode::Light, _) => 0.42,
+        (ThemeMode::Dark, 1) => 0.64,
+        (ThemeMode::Dark, 2) => 0.68,
+        (ThemeMode::Dark, 3) => 0.62,
+        (ThemeMode::Dark, _) => 0.64,
+        (ThemeMode::Light, 1) => 0.72,
+        (ThemeMode::Light, 2) => 0.68,
+        (ThemeMode::Light, 3) => 0.72,
+        (ThemeMode::Light, _) => 0.72,
     };
     base.opacity(alpha)
 }
@@ -3113,8 +3120,8 @@ fn render_thread_row(
         0.95
     } else {
         match theme.mode {
-            ThemeMode::Dark => 0.70,
-            ThemeMode::Light => 0.62,
+            ThemeMode::Dark => 0.78,
+            ThemeMode::Light => 0.76,
         }
     });
 
@@ -4312,6 +4319,16 @@ mod tests {
         deep_a1a1x.state = ThreadRunState::Running {
             action_summary: "运行深度子代理".into(),
         };
+        let l5_a1a1x1 = make_thread(
+            "l5-a1a1x1",
+            Some("deep-a1a1x"),
+            Some(DelegationPhase::Accepted),
+        );
+        let deep_a1a1y = make_thread(
+            "deep-a1a1y",
+            Some("great-a1a1"),
+            Some(DelegationPhase::Succeeded),
+        );
         let mut great_a1a2 = make_thread(
             "great-a1a2",
             Some("grand-a1a"),
@@ -4338,6 +4355,8 @@ mod tests {
             &grand_a1a,
             &great_a1a1,
             &deep_a1a1x,
+            &l5_a1a1x1,
+            &deep_a1a1y,
             &great_a1a2,
             &grand_a1b,
             &great_a1b1,
@@ -4366,11 +4385,14 @@ mod tests {
         assert_eq!(
             snapshot,
             vec![
-                ("root-a", 0, 2, 9, 1, 1, false, vec![]),
-                ("child-a1", 1, 2, 6, 1, 1, false, vec![]),
-                ("grand-a1a", 2, 2, 3, 1, 1, false, vec![true]),
-                ("great-a1a1", 3, 1, 1, 1, 0, false, vec![true, true]),
-                ("deep-a1a1x", 4, 0, 0, 0, 0, true, vec![true, true, true]),
+                ("root-a", 0, 2, 11, 1, 1, false, vec![]),
+                ("child-a1", 1, 2, 8, 1, 1, false, vec![]),
+                ("grand-a1a", 2, 2, 5, 1, 1, false, vec![true]),
+                ("great-a1a1", 3, 2, 3, 1, 0, false, vec![true, true]),
+                ("deep-a1a1x", 4, 1, 1, 0, 0, false, vec![true, true, true]),
+                // depth=5 leaf beneath non-last depth=4 parent preserves all 4 ancestor continuations
+                ("l5-a1a1x1", 5, 0, 0, 0, 0, true, vec![true, true, true, true]),
+                ("deep-a1a1y", 4, 0, 0, 0, 0, true, vec![true, true, true]),
                 ("great-a1a2", 3, 0, 0, 0, 0, true, vec![true, true]),
                 ("grand-a1b", 2, 1, 1, 0, 0, true, vec![true]),
                 // grand-a1b is last child of child-a1 => ancestor level 2 stops continuing (false)
@@ -4379,6 +4401,16 @@ mod tests {
                 // child-a2 is last child of root-a => ancestor level 1 stops continuing (false)
                 ("grand-a2a", 2, 0, 0, 0, 0, true, vec![false]),
                 ("root-b", 0, 0, 0, 0, 0, true, vec![]),
+            ]
+        );
+        let l5_guide = compute_tree_guide_layout(nodes[5].depth, &nodes[5].ancestor_continuations);
+        assert_eq!(
+            l5_guide.ancestor_rails,
+            vec![
+                (12.0, 1, true),
+                (24.0, 2, true),
+                (36.0, 3, true),
+                (46.0, 4, true),
             ]
         );
     }
@@ -4540,19 +4572,41 @@ mod tests {
         assert!(!g1.compact_overflow && !g2.compact_overflow && !g3.compact_overflow);
         assert_eq!(g3.ancestor_rails, vec![(12.0, 1, true), (24.0, 2, false)]);
 
-        // Depths 4 and 5 clamp indentation at 54 DIP and fold ancestor levels 3..depth cleanly.
+        // Depths 4+ clamp indentation at 54 DIP: x=36 strictly reflects depth-3 ancestor,
+        // while depth >= 4 ancestor continuations fold onto their true x=46 rail without ghost lines.
         let g4 = compute_tree_guide_layout(4, &[true, false, true]);
         let g5 = compute_tree_guide_layout(5, &[false, true, false, true]);
-        assert!(g4.compact_overflow && g5.compact_overflow);
+        let g5_no_deep = compute_tree_guide_layout(5, &[false, true, true, false]);
+        let g6 = compute_tree_guide_layout(6, &[true, false, false, false, true]);
+        assert!(g4.compact_overflow && g5.compact_overflow && g5_no_deep.compact_overflow && g6.compact_overflow);
         assert_eq!(g4.indent_px, TREE_DEEP_INDENT_PX);
         assert_eq!(g5.indent_px, TREE_DEEP_INDENT_PX);
+        assert_eq!(g6.indent_px, TREE_DEEP_INDENT_PX);
         assert_eq!(
             g4.ancestor_rails,
             vec![(12.0, 1, true), (24.0, 2, false), (36.0, 3, true)]
         );
         assert_eq!(
             g5.ancestor_rails,
+            vec![
+                (12.0, 1, false),
+                (24.0, 2, true),
+                (36.0, 3, false),
+                (46.0, 4, true),
+            ]
+        );
+        assert_eq!(
+            g5_no_deep.ancestor_rails,
             vec![(12.0, 1, false), (24.0, 2, true), (36.0, 3, true)]
+        );
+        assert_eq!(
+            g6.ancestor_rails,
+            vec![
+                (12.0, 1, true),
+                (24.0, 2, false),
+                (36.0, 3, false),
+                (46.0, 4, true),
+            ]
         );
 
         // Parent downward stems for depths 0..=3 align strictly inside/beneath their parent card.
