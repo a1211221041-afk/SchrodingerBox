@@ -2,7 +2,6 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Window, div, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::Sizable as _;
 use gpui_component::input::Input;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{HarnessKind, WorkspaceProject, WorktreePolicy};
@@ -152,7 +151,7 @@ fn render_add_workspace_card(
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .child(div().flex_1().min_w(px(0.)).child(Input::new(workspace_input).small()))
+                .child(div().flex_1().min_w(px(0.)).child(Input::new(workspace_input)))
                 .child(
                     div()
                         .id("settings-btn-submit-workspace-path")
@@ -303,8 +302,8 @@ fn render_workspace_list_pane(
                         .when(is_shared, |row| {
                             row.child(
                                 div()
-                                    .px(px(4.))
-                                    .h(px(15.))
+                                    .px(px(5.))
+                                    .h(px(24.))
                                     .rounded(theme.r_chip)
                                     .bg(theme.panel)
                                     .border_1()
@@ -314,7 +313,7 @@ fn render_workspace_list_pane(
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_muted)
                                             .child("共享"),
                                     ),
@@ -324,7 +323,7 @@ fn render_workspace_list_pane(
                 .child(
                     div()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .truncate()
                         .child(ws.path.clone()),
@@ -339,8 +338,8 @@ fn render_workspace_list_pane(
                             .when(is_main_active, |row| {
                                 row.child(
                                     div()
-                                        .px(px(5.))
-                                        .h(px(15.))
+                                        .px(px(6.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.panel)
                                         .border_1()
@@ -349,7 +348,7 @@ fn render_workspace_list_pane(
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_size(px(9.))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(theme.text_muted)
                                                 .child("主窗当前项目"),
                                         ),
@@ -359,8 +358,8 @@ fn render_workspace_list_pane(
                                 let sig = theme.signal(SignalPriority::Pending);
                                 row.child(
                                     div()
-                                        .px(px(5.))
-                                        .h(px(15.))
+                                        .px(px(6.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(sig.bg)
                                         .border_1()
@@ -369,7 +368,7 @@ fn render_workspace_list_pane(
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_size(px(9.))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(sig.ink)
                                                 .child("Unity"),
                                         ),
@@ -451,7 +450,7 @@ fn render_workspace_detail_pane(
                                             row.child(
                                                 div()
                                                     .px(px(6.))
-                                                    .h(px(17.))
+                                                    .h(px(24.))
                                                     .rounded(theme.r_chip)
                                                     .bg(theme.inset)
                                                     .border_1()
@@ -460,7 +459,7 @@ fn render_workspace_detail_pane(
                                                     .items_center()
                                                     .child(
                                                         div()
-                                                            .text_size(px(9.5))
+                                                            .text_size(px(theme.typo.caption_size))
                                                             .text_color(theme.text_muted)
                                                             .child("主窗当前"),
                                                     ),
@@ -654,7 +653,7 @@ fn render_workspace_detail_pane(
                                 banner.child(
                                     div()
                                         .id("settings-ws-unity-forbid")
-                                        .h(px(24.))
+                                        .h(px(28.))
                                         .px(px(8.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.ink)
@@ -673,7 +672,7 @@ fn render_workspace_detail_pane(
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.ink_fg)
                                                 .child("一键禁用"),

@@ -354,7 +354,7 @@ pub fn render_slash_autocomplete_popover(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child("↑↓ 选择 · Enter/Tab 确认 · Esc 关闭"),
                         ),
@@ -362,8 +362,8 @@ pub fn render_slash_autocomplete_popover(
                 .child(
                     div()
                         .id("btn-open-slash-template-manager")
-                        .px(px(7.))
-                        .h(px(22.))
+                        .px(px(8.))
+                        .h(px(26.))
                         .rounded(theme.r_control)
                         .bg(theme.inset)
                         .border_1()
@@ -385,7 +385,7 @@ pub fn render_slash_autocomplete_popover(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
                                 .child("管理模板"),
@@ -454,8 +454,8 @@ pub fn render_slash_autocomplete_popover(
                                                 .when_some(summary, |row, cfg| {
                                                     row.child(
                                                         div()
-                                                            .px(px(5.))
-                                                            .h(px(16.))
+                                                            .px(px(6.))
+                                                            .h(px(24.))
                                                             .rounded(theme.r_chip)
                                                             .bg(theme.inset)
                                                             .border_1()
@@ -464,7 +464,7 @@ pub fn render_slash_autocomplete_popover(
                                                             .items_center()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(9.5))
+                                                                    .text_size(px(theme.typo.caption_size))
                                                                     .text_color(theme.text_muted)
                                                                     .child(cfg),
                                                             ),
@@ -483,7 +483,7 @@ pub fn render_slash_autocomplete_popover(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_ghost)
                                         .flex_shrink_0()
                                         .child("模板"),
@@ -600,8 +600,8 @@ pub fn render_slash_autocomplete_popover(
                             .child({
                                 let sig = theme.signal(SignalPriority::Pending);
                                 div()
-                                    .px(px(5.))
-                                    .h(px(16.))
+                                    .px(px(6.))
+                                    .h(px(24.))
                                     .rounded(theme.r_chip)
                                     .bg(sig.bg)
                                     .border_1()
@@ -610,7 +610,7 @@ pub fn render_slash_autocomplete_popover(
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(sig.ink)
                                             .child("冲突/高耗"),
                                     )
@@ -662,7 +662,7 @@ fn section_header(
         .gap(px(6.))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_faint)
                 .child(title.to_string()),
@@ -671,8 +671,8 @@ fn section_header(
             let live_sig = theme.signal(SignalPriority::Success);
             row.child(
                 div()
-                    .px(px(5.))
-                    .h(px(16.))
+                    .px(px(6.))
+                    .h(px(24.))
                     .rounded(theme.r_chip)
                     .bg(if badge_live {
                         live_sig.bg
@@ -689,7 +689,7 @@ fn section_header(
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(theme.typo.caption_size))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(if badge_live {
                                 live_sig.ink
@@ -756,8 +756,8 @@ fn render_skill_row(
         )
         .child(
             div()
-                .px(px(5.))
-                .h(px(16.))
+                .px(px(6.))
+                .h(px(24.))
                 .rounded(theme.r_chip)
                 .bg(if is_workspace { ws_sig.bg } else { theme.inset })
                 .border_1()
@@ -771,7 +771,7 @@ fn render_skill_row(
                 .flex_shrink_0()
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(if is_workspace {
                             ws_sig.ink
@@ -831,7 +831,7 @@ fn render_harness_command_row(
                         .when_some(cmd.input_hint.as_ref(), |row, hint| {
                             row.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_ghost)
                                     .truncate()
                                     .child(hint.clone()),
@@ -850,7 +850,7 @@ fn render_harness_command_row(
         )
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_ghost)
                 .flex_shrink_0()
                 .child(badge_label),
@@ -905,7 +905,7 @@ fn render_agy_command_row(
                         .when_some(cmd.input_hint.as_ref(), |row, hint| {
                             row.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_ghost)
                                     .truncate()
                                     .child(hint.clone()),
@@ -926,8 +926,8 @@ fn render_agy_command_row(
             let sig = theme.signal(SignalPriority::Pending);
             row.child(
                 div()
-                    .px(px(5.))
-                    .h(px(16.))
+                    .px(px(6.))
+                    .h(px(24.))
                     .rounded(theme.r_chip)
                     .bg(sig.bg)
                     .flex()
@@ -935,7 +935,7 @@ fn render_agy_command_row(
                     .flex_shrink_0()
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(sig.ink)
                             .child("高耗"),
                     ),
@@ -1005,7 +1005,7 @@ pub fn render_slash_template_modal(
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(14.))
+                                        .text_size(px(theme.typo.ui_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
                                         .child("本地 / 提示词模板（轻量 3 字段）"),
@@ -1151,7 +1151,7 @@ pub fn render_slash_template_modal(
                                                     .when_some(cfg, |row, summary| {
                                                         row.child(
                                                             div()
-                                                                .text_size(px(10.))
+                                                                .text_size(px(theme.typo.caption_size))
                                                                 .text_color(theme.text_faint)
                                                                 .truncate()
                                                                 .child(summary),

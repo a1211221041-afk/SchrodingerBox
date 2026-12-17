@@ -758,7 +758,7 @@ pub fn render_anchor_jump_pills(
                     .id(SharedString::from(format!(
                         "btn-anchor-jump-{assistant_item_id}-{num}"
                     )))
-                    .h(px(20.))
+                    .h(px(26.))
                     .px(px(7.))
                     .rounded(theme.r_chip)
                     .bg(theme.inset)
@@ -781,7 +781,7 @@ pub fn render_anchor_jump_pills(
                     .child(
                         div()
                             .font_features(theme.tabular_nums())
-                            .text_size(px(10.5))
+                            .text_size(px(theme.typo.caption_size))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_muted)
                             .child(label),

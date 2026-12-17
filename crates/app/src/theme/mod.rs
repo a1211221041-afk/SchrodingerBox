@@ -23,8 +23,8 @@ use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{AgyModeOption, HarnessKind};
 use workbench_core::theme::{
-    ArchitecturalRadii, ColorPalette, MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory,
-    TypographyScale, UI_FONT_STACK,
+    ArchitecturalRadii, ColorPalette, MIN_FONT_SIZE_DIP, MONO_FONT_STACK, SignalPriority,
+    ThemeMode, ToolCategory, TypographyScale, UI_FONT_STACK,
 };
 
 pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
@@ -129,29 +129,29 @@ impl ProseFontSize {
 
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "small" | "13.5" => Some(Self::Small),
+            "small" | "13.5" | "15" | "15.0" => Some(Self::Small),
             "standard" | "14.5" => Some(Self::Standard),
             "large" | "16" | "16.0" => Some(Self::Large),
-            "xlarge" | "17.5" => Some(Self::ExtraLarge),
+            "xlarge" | "17.5" | "19" | "19.0" => Some(Self::ExtraLarge),
             _ => None,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Small => "紧凑 13.5",
-            Self::Standard => "标准 14.5",
-            Self::Large => "舒适 16.0",
-            Self::ExtraLarge => "大号 17.5",
+            Self::Small => "紧凑 15.0",
+            Self::Standard => "标准 16.0",
+            Self::Large => "舒适 17.5",
+            Self::ExtraLarge => "大号 19.0",
         }
     }
 
     pub const fn px_size(self) -> f32 {
         match self {
-            Self::Small => 13.5,
-            Self::Standard => 14.5,
-            Self::Large => 16.0,
-            Self::ExtraLarge => 17.5,
+            Self::Small => 15.0,
+            Self::Standard => 16.0,
+            Self::Large => 17.5,
+            Self::ExtraLarge => 19.0,
         }
     }
 }
@@ -181,37 +181,37 @@ impl CodeFontSize {
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "small" | "11.5" => Some(Self::Small),
-            "standard" | "12.5" => Some(Self::Standard),
-            "large" | "13.5" => Some(Self::Large),
-            "xlarge" | "15" | "15.0" => Some(Self::ExtraLarge),
+            "standard" | "12.5" | "15.5" => Some(Self::Standard),
+            "large" | "13.5" | "16.5" => Some(Self::Large),
+            "xlarge" | "15" | "15.0" | "18" | "18.0" => Some(Self::ExtraLarge),
             _ => None,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Small => "11.5 px",
-            Self::Standard => "12.5 px",
-            Self::Large => "13.5 px",
-            Self::ExtraLarge => "15.0 px",
+            Self::Small => "15.0 px",
+            Self::Standard => "15.5 px",
+            Self::Large => "16.5 px",
+            Self::ExtraLarge => "18.0 px",
         }
     }
 
     pub const fn px_size(self) -> f32 {
         match self {
-            Self::Small => 11.5,
-            Self::Standard => 12.5,
-            Self::Large => 13.5,
-            Self::ExtraLarge => 15.0,
+            Self::Small => 15.0,
+            Self::Standard => 15.5,
+            Self::Large => 16.5,
+            Self::ExtraLarge => 18.0,
         }
     }
 
     pub const fn line_height(self) -> f32 {
         match self {
-            Self::Small => 17.5,
-            Self::Standard => 19.0,
-            Self::Large => 20.5,
-            Self::ExtraLarge => 22.5,
+            Self::Small => 22.5,
+            Self::Standard => 23.5,
+            Self::Large => 25.0,
+            Self::ExtraLarge => 27.0,
         }
     }
 }
@@ -287,9 +287,9 @@ impl UiDensity {
 
     pub const fn control_height(self) -> f32 {
         match self {
-            Self::Compact => 26.0,
-            Self::Standard => 30.0,
-            Self::Comfortable => 34.0,
+            Self::Compact => 28.0,
+            Self::Standard => 32.0,
+            Self::Comfortable => 36.0,
         }
     }
 
@@ -300,9 +300,9 @@ impl UiDensity {
     ) -> TypographyScale {
         let (caption_size, caption_line_height, ui_sm_size, ui_sm_line_height, ui_size, ui_line_height) =
             match self {
-                Self::Compact => (10.5, 15.0, 11.5, 17.0, 12.5, 19.0),
-                Self::Standard => (11.0, 16.0, 12.0, 18.0, 13.0, 20.0),
-                Self::Comfortable => (12.0, 17.5, 13.0, 19.5, 14.0, 21.5),
+                Self::Compact => (15.0, 20.5, 15.0, 21.0, 15.0, 22.0),
+                Self::Standard => (15.0, 21.0, 15.0, 22.0, 15.5, 23.0),
+                Self::Comfortable => (15.5, 22.0, 16.0, 23.5, 16.5, 24.5),
             };
         TypographyScale {
             caption_size,
@@ -316,6 +316,7 @@ impl UiDensity {
             code_size: code.px_size(),
             code_line_height: code.line_height(),
         }
+        .clamped()
     }
 }
 
@@ -832,7 +833,21 @@ impl GpuiTheme {
             sh_md,
             sh_floating,
             sh_dock,
-            typo: prefs.density.typography_scale(prefs.prose_size, prefs.code_size),
+            typo: {
+                let raw = prefs.density.typography_scale(prefs.prose_size, prefs.code_size);
+                TypographyScale {
+                    caption_size: raw.caption_size.max(MIN_FONT_SIZE_DIP),
+                    caption_line_height: raw.caption_line_height,
+                    ui_sm_size: raw.ui_sm_size.max(MIN_FONT_SIZE_DIP),
+                    ui_sm_line_height: raw.ui_sm_line_height,
+                    ui_size: raw.ui_size.max(MIN_FONT_SIZE_DIP),
+                    ui_line_height: raw.ui_line_height,
+                    prose_size: raw.prose_size.max(MIN_FONT_SIZE_DIP),
+                    prose_line_height_ratio: raw.prose_line_height_ratio,
+                    code_size: raw.code_size.max(MIN_FONT_SIZE_DIP),
+                    code_line_height: raw.code_line_height,
+                }
+            },
             fonts,
             density: prefs.density,
             density_scale: prefs.density.scale(),
@@ -1102,7 +1117,7 @@ impl GpuiTheme {
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
             .p(px(10.))
-            .text_size(px(12.0));
+            .text_size(px(self.typo.code_size));
         code_block.corner_radii.top_left = Some(self.r_md.into());
         code_block.corner_radii.top_right = Some(self.r_md.into());
         code_block.corner_radii.bottom_left = Some(self.r_md.into());
@@ -1910,7 +1925,7 @@ where
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .flex_shrink_0()
                         .child("Esc"),
@@ -2180,12 +2195,12 @@ mod tests {
             },
         };
         let themed = GpuiTheme::with_preferences(ThemeMode::Dark, fonts, &reloaded, true);
-        assert_eq!(themed.typo.prose_size, 17.5);
-        assert_eq!(themed.typo.code_size, 13.5);
-        assert_eq!(themed.typo.ui_size, 12.5);
+        assert_eq!(themed.typo.prose_size, 19.0);
+        assert_eq!(themed.typo.code_size, 16.5);
+        assert_eq!(themed.typo.ui_size, 15.0);
         assert_eq!(themed.density, UiDensity::Compact);
         assert_eq!(themed.space_card_pad, px(11.0));
-        assert_eq!(themed.space_control_h, px(26.0));
+        assert_eq!(themed.space_control_h, px(28.0));
         assert!(themed.reduce_motion);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2224,11 +2239,11 @@ mod tests {
             assert!(cx.reduce_motion());
             let theme = cx.global::<GpuiTheme>();
             assert!(theme.reduce_motion);
-            assert_eq!(theme.typo.prose_size, 16.0);
-            assert_eq!(theme.typo.code_size, 15.0);
-            assert_eq!(theme.typo.ui_size, 14.0);
-            assert_eq!(gpui_component::Theme::global(cx).mono_font_size, px(15.0));
-            assert_eq!(gpui_component::Theme::global(cx).font_size, px(14.0));
+            assert_eq!(theme.typo.prose_size, 17.5);
+            assert_eq!(theme.typo.code_size, 18.0);
+            assert_eq!(theme.typo.ui_size, 16.5);
+            assert_eq!(gpui_component::Theme::global(cx).mono_font_size, px(18.0));
+            assert_eq!(gpui_component::Theme::global(cx).font_size, px(16.5));
 
             set_motion_preference(MotionPreference::Allow, cx);
             assert!(!cx.reduce_motion());
@@ -2477,5 +2492,260 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_003_all_typography_presets_and_density_combinations_meet_15px_floor() {
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+
+        let default_typo = TypographyScale::DEFAULT;
+        assert!(default_typo.caption_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.ui_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.prose_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.code_size >= MIN_FONT_SIZE_DIP);
+
+        for prose in ProseFontSize::ALL {
+            assert!(
+                prose.px_size() >= MIN_FONT_SIZE_DIP,
+                "ProseFontSize::{prose:?} px_size {} < {MIN_FONT_SIZE_DIP}",
+                prose.px_size()
+            );
+            for code in CodeFontSize::ALL {
+                assert!(
+                    code.px_size() >= MIN_FONT_SIZE_DIP,
+                    "CodeFontSize::{code:?} px_size {} < {MIN_FONT_SIZE_DIP}",
+                    code.px_size()
+                );
+                assert!(code.line_height() > code.px_size());
+                for density in UiDensity::ALL {
+                    let scale = density.typography_scale(prose, code);
+                    for (field, val) in [
+                        ("caption_size", scale.caption_size),
+                        ("ui_sm_size", scale.ui_sm_size),
+                        ("ui_size", scale.ui_size),
+                        ("prose_size", scale.prose_size),
+                        ("code_size", scale.code_size),
+                    ] {
+                        assert!(
+                            val >= MIN_FONT_SIZE_DIP,
+                            "UiDensity::{density:?} x {prose:?} x {code:?} produced {field}={val} < {MIN_FONT_SIZE_DIP}"
+                        );
+                    }
+                    assert!(scale.caption_line_height > scale.caption_size);
+                    assert!(scale.ui_sm_line_height > scale.ui_sm_size);
+                    assert!(scale.ui_line_height > scale.ui_size);
+                    assert!(scale.prose_line_height_dip() > scale.prose_size);
+                    assert!(scale.code_line_height > scale.code_size);
+
+                    let prefs = UiPreferences {
+                        prose_size: prose,
+                        code_size: code,
+                        density,
+                        ..UiPreferences::default()
+                    };
+                    let theme =
+                        GpuiTheme::with_preferences(ThemeMode::Dark, fonts.clone(), &prefs, false);
+                    assert!(theme.typo.caption_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.ui_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.prose_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.code_size >= MIN_FONT_SIZE_DIP);
+                }
+            }
+        }
+
+        // Legacy & updated key compatibility for persisted config files.
+        assert_eq!(ProseFontSize::from_key("13.5"), Some(ProseFontSize::Small));
+        assert_eq!(ProseFontSize::from_key("15.0"), Some(ProseFontSize::Small));
+        assert_eq!(
+            ProseFontSize::from_key("14.5"),
+            Some(ProseFontSize::Standard)
+        );
+        assert_eq!(ProseFontSize::from_key("16.0"), Some(ProseFontSize::Large));
+        assert_eq!(
+            ProseFontSize::from_key("17.5"),
+            Some(ProseFontSize::ExtraLarge)
+        );
+        assert_eq!(
+            ProseFontSize::from_key("19.0"),
+            Some(ProseFontSize::ExtraLarge)
+        );
+
+        assert_eq!(CodeFontSize::from_key("11.5"), Some(CodeFontSize::Small));
+        assert_eq!(
+            CodeFontSize::from_key("12.5"),
+            Some(CodeFontSize::Standard)
+        );
+        assert_eq!(
+            CodeFontSize::from_key("15.5"),
+            Some(CodeFontSize::Standard)
+        );
+        assert_eq!(CodeFontSize::from_key("13.5"), Some(CodeFontSize::Large));
+        assert_eq!(CodeFontSize::from_key("16.5"), Some(CodeFontSize::Large));
+        assert_eq!(
+            CodeFontSize::from_key("15.0"),
+            Some(CodeFontSize::ExtraLarge)
+        );
+        assert_eq!(
+            CodeFontSize::from_key("18.0"),
+            Some(CodeFontSize::ExtraLarge)
+        );
+    }
+
+    fn collect_app_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_app_prod_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if file_name == "tests.rs" || file_name.ends_with("_tests.rs") {
+                    continue;
+                }
+                out.push(path);
+            }
+        }
+    }
+
+    fn extract_prod_source(raw: &str) -> String {
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut prod = String::with_capacity(raw.len());
+        for (idx, line) in lines.iter().enumerate() {
+            if line.trim() == "#[cfg(test)]" {
+                let next_non_empty = lines[idx + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty());
+                if let Some(next) = next_non_empty
+                    && next.starts_with("mod ")
+                    && next.contains('{')
+                {
+                    break;
+                }
+            }
+            if !line.trim_start().starts_with("//") {
+                prod.push_str(line);
+            }
+            prod.push('\n');
+        }
+        prod
+    }
+
+    fn find_sub_15px_font_violations(source: &str, label: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        let forbidden_helpers = [
+            ".text_3xs(",
+            ".text_2xs(",
+            ".text_xs(",
+            ".text_sm(",
+            ".xsmall()",
+            ".small()",
+        ];
+
+        for (line_idx, line) in source.lines().enumerate() {
+            let line_no = line_idx + 1;
+            for helper in forbidden_helpers {
+                if line.contains(helper) {
+                    violations.push(format!("{label}:{line_no}: forbidden small text helper `{helper}`"));
+                }
+            }
+        }
+
+        let needle = ".text_size(";
+        let mut search_from = 0usize;
+        while let Some(rel) = source[search_from..].find(needle) {
+            let abs_pos = search_from + rel;
+            let after_open = abs_pos + needle.len();
+            let line_no = source[..abs_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let rest = source[after_open..].trim_start();
+            if let Some(after_px) = rest.strip_prefix("px(") {
+                let arg = after_px.trim_start();
+                let num_len = arg
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'.' || *b == b'_')
+                    .count();
+                if num_len > 0 && arg.as_bytes()[0].is_ascii_digit() {
+                    let raw_num = &arg[..num_len];
+                    let cleaned: String = raw_num.chars().filter(|&c| c != '_').collect();
+                    if let Ok(val) = cleaned.parse::<f32>()
+                        && val < MIN_FONT_SIZE_DIP
+                    {
+                        violations.push(format!(
+                            "{label}:{line_no}: .text_size(px({raw_num})) < {MIN_FONT_SIZE_DIP}"
+                        ));
+                    }
+                }
+            } else if rest.starts_with("rems(") {
+                violations.push(format!(
+                    "{label}:{line_no}: .text_size(rems(...)) bypasses {MIN_FONT_SIZE_DIP}px floor"
+                ));
+            }
+            search_from = after_open;
+        }
+
+        violations
+    }
+
+    #[test]
+    fn wo_003_app_source_contains_no_sub_15px_font_sizes() {
+        // Self-check that the scanner catches real regressions and allows >= 15.0px.
+        assert!(!find_sub_15px_font_violations("div().text_size(px(14.5))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_size(px(10.))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_xs()", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_sm()", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_size(rems(0.75))", "self").is_empty());
+        assert!(find_sub_15px_font_violations("div().text_size(px(15.0))", "self").is_empty());
+        assert!(find_sub_15px_font_violations("div().text_size(px(theme.typo.caption_size))", "self").is_empty());
+
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_app_prod_rs_files(&src_dir, &mut files);
+        files.sort();
+        assert!(
+            files.len() >= 15,
+            "expected to scan all crates/app/src production files, found {}",
+            files.len()
+        );
+
+        let mut all_violations = Vec::new();
+        for path in files {
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = extract_prod_source(&raw);
+            let rel = path
+                .strip_prefix(&src_dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            all_violations.extend(find_sub_15px_font_violations(&prod, &rel));
+        }
+
+        assert!(
+            all_violations.is_empty(),
+            "Found sub-15px font size usages in crates/app/src:\n{}",
+            all_violations.join("\n")
+        );
     }
 }

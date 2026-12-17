@@ -43,8 +43,16 @@ pub fn render_unified_diff_file(
         ThemeMode::Light => theme.bad.opacity(0.11),
         ThemeMode::Dark => theme.bad.opacity(0.16),
     };
-    let line_font_size = if compact { 11.5 } else { theme.typo.code_size };
-    let line_height = if compact { 17.5 } else { theme.typo.code_line_height };
+    let line_font_size = if compact {
+        theme.typo.caption_size
+    } else {
+        theme.typo.code_size
+    };
+    let line_height = if compact {
+        theme.typo.caption_line_height
+    } else {
+        theme.typo.code_line_height
+    };
     let path_display = match file.first_line_hint() {
         Some(line) if !compact => format!("{}:{line}", file.path),
         _ => file.path.clone(),
@@ -141,7 +149,7 @@ pub fn render_unified_diff_file(
                                     .px(px(10.))
                                     .py(px(3.))
                                     .bg(theme.raised.opacity(0.65))
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .truncate()
                                     .child(hunk.header.clone()),
@@ -186,10 +194,10 @@ pub fn render_unified_diff_file(
                                     .gap(px(6.))
                                     .child(
                                         div()
-                                            .w(px(34.))
+                                            .w(px(42.))
                                             .flex_shrink_0()
                                             .font_features(theme.tabular_nums())
-                                            .text_size(px(10.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(match line.kind {
                                                 DiffLineKind::Added => theme.good_ink.opacity(0.85),
                                                 DiffLineKind::Removed => theme.bad.opacity(0.85),
@@ -363,7 +371,7 @@ pub fn render_tool_call_card(
                     row.child(
                         div()
                             .id(btn_id)
-                            .h(px(22.))
+                            .h(px(26.))
                             .px(px(8.))
                             .rounded(theme.r_chip)
                             .bg(theme.panel)
@@ -391,7 +399,7 @@ pub fn render_tool_call_card(
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child("预览"),
@@ -762,8 +770,8 @@ pub fn render_tool_call_group_card(
                                         let sig = theme.signal(SignalPriority::Running);
                                         row.child(
                                             div()
-                                                .px(px(5.))
-                                                .h(px(17.))
+                                                .px(px(6.))
+                                                .h(px(24.))
                                                 .rounded(theme.r_chip)
                                                 .bg(sig.bg)
                                                 .border_1()
@@ -774,7 +782,7 @@ pub fn render_tool_call_group_card(
                                                 .child(
                                                     div()
                                                         .font(theme.fonts.mono_font.clone())
-                                                        .text_size(px(10.5))
+                                                        .text_size(px(theme.typo.caption_size))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(sig.ink)
                                                         .child(tool_name),
@@ -816,7 +824,7 @@ pub fn render_tool_call_group_card(
                     // Expand action chip
                     .child(
                         div()
-                            .h(px(22.))
+                            .h(px(26.))
                             .px(px(7.))
                             .rounded(theme.r_chip)
                             .bg(theme.panel)
@@ -829,7 +837,7 @@ pub fn render_tool_call_group_card(
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
                                     .child("展开"),
@@ -951,7 +959,7 @@ pub fn render_tool_call_group_card(
                         .child(render_tool_group_status_badge(theme, &summary))
                         .child(
                             div()
-                                .h(px(20.))
+                                .h(px(26.))
                                 .px(px(6.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
@@ -963,7 +971,7 @@ pub fn render_tool_call_group_card(
                                 .gap(px(3.))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
                                         .child("收起"),
@@ -1026,7 +1034,7 @@ pub fn render_tool_call_group_card(
                 div()
                     .id(SharedString::from(format!("tool-group-ftr-{group_key}")))
                     .w_full()
-                    .h(px(26.))
+                    .h(px(30.))
                     .border_t_1()
                     .border_color(theme.line)
                     .cursor_pointer()
@@ -1052,7 +1060,7 @@ pub fn render_tool_call_group_card(
                     .child(
                         div()
                             .font_features(theme.tabular_nums())
-                            .text_size(px(10.5))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_muted)
                             .child(format!("收起以上 {total_count} 项工具调用")),
                     ),
@@ -1113,8 +1121,8 @@ fn render_tool_group_icon_stack(
         )
         .child(
             div()
-                .px(px(5.5))
-                .h(px(19.))
+                .px(px(6.))
+                .h(px(24.))
                 .rounded(theme.r_chip)
                 .bg(theme.panel)
                 .border_1()
@@ -1126,7 +1134,7 @@ fn render_tool_group_icon_stack(
                     div()
                         .font(theme.fonts.mono_font.clone())
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_muted)
                         .child(total_count.to_string()),
@@ -1147,7 +1155,7 @@ fn render_tool_group_status_badge(
                 "运行中".to_string()
             };
             div()
-                .h(px(20.))
+                .h(px(26.))
                 .px(px(6.))
                 .rounded(theme.r_chip)
                 .bg(sig.bg)
@@ -1173,7 +1181,7 @@ fn render_tool_group_status_badge(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(sig.ink)
                         .child(label),
@@ -1183,7 +1191,7 @@ fn render_tool_group_status_badge(
         ToolGroupAggregateStatus::PartialError => {
             let sig = theme.signal(SignalPriority::Error);
             div()
-                .h(px(20.))
+                .h(px(26.))
                 .px(px(6.))
                 .rounded(theme.r_chip)
                 .bg(sig.bg)
@@ -1203,7 +1211,7 @@ fn render_tool_group_status_badge(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(sig.ink)
                         .child(format!("{} 项失败", summary.failed_count)),
@@ -1433,7 +1441,7 @@ pub fn render_turn_process_card(
                 // "已结束" status badge
                 .child(
                     div()
-                        .h(px(18.))
+                        .h(px(24.))
                         .px(px(6.))
                         .rounded(theme.r_chip)
                         .bg(success_sig.bg)
@@ -1445,7 +1453,7 @@ pub fn render_turn_process_card(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(success_sig.ink)
                                 .child("已结束"),
@@ -1454,8 +1462,8 @@ pub fn render_turn_process_card(
                 .when(has_failed, |row| {
                     row.child(
                         div()
-                            .h(px(18.))
-                            .px(px(5.5))
+                            .h(px(24.))
+                            .px(px(6.))
                             .rounded(theme.r_chip)
                             .bg(error_sig.bg)
                             .border_1()
@@ -1468,7 +1476,7 @@ pub fn render_turn_process_card(
                             .child(
                                 div()
                                     .font_features(theme.tabular_nums())
-                                    .text_size(px(10.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(error_sig.ink)
                                     .child(format!("{} 项失败", summary.failed_count)),
@@ -1512,7 +1520,7 @@ pub fn render_turn_process_card(
                 })
                 .child(
                     div()
-                        .h(px(21.))
+                        .h(px(26.))
                         .px(px(7.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
@@ -1524,7 +1532,7 @@ pub fn render_turn_process_card(
                         .gap(px(3.))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
                                 .child(if expanded { "收起" } else { "展开" }),
@@ -1609,7 +1617,7 @@ pub fn render_turn_process_card(
             div()
                 .id(SharedString::from(format!("turn-process-ftr-{turn_key}")))
                 .w_full()
-                .h(px(27.))
+                .h(px(30.))
                 .border_t_1()
                 .border_color(theme.line)
                 .cursor_pointer()
@@ -1635,7 +1643,7 @@ pub fn render_turn_process_card(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
                         .child(format!("收起思考与执行过程（共 {total_steps} 项）")),
                 ),
@@ -1774,7 +1782,7 @@ fn render_tool_expanded_body(
                                 row.child(
                                     div()
                                         .px(px(6.))
-                                        .h(px(18.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(sig.bg)
                                         .flex()
@@ -1784,7 +1792,7 @@ fn render_tool_expanded_body(
                                             div()
                                                 .font(theme.fonts.mono_font.clone())
                                                 .font_features(theme.tabular_nums())
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(sig.ink)
                                                 .child(format!("exit {code}")),
                                         ),
@@ -1795,7 +1803,7 @@ fn render_tool_expanded_body(
                         col.child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .truncate()
                                 .child(format!("cwd: {dir}")),
@@ -1808,8 +1816,8 @@ fn render_tool_expanded_body(
                     div()
                         .w_full()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(11.5))
-                        .line_height(px(17.5))
+                        .text_size(px(theme.typo.code_size))
+                        .line_height(px(theme.typo.code_line_height))
                         .text_color(theme.text_muted)
                         .child(output.clone()),
                 )
@@ -1868,7 +1876,7 @@ fn render_tool_expanded_body(
                         row.child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .flex_shrink_0()
                                 .child(range.to_string()),
@@ -1882,8 +1890,8 @@ fn render_tool_expanded_body(
                     .border_t_1()
                     .border_color(theme.line)
                     .font(theme.fonts.mono_font.clone())
-                    .text_size(px(11.5))
-                    .line_height(px(17.5))
+                    .text_size(px(theme.typo.code_size))
+                    .line_height(px(theme.typo.code_line_height))
                     .text_color(theme.text_muted)
                     .child(preview.clone()),
             )
@@ -1895,8 +1903,8 @@ fn render_tool_expanded_body(
             .bg(theme.inset)
             .p(px(12.))
             .font(theme.fonts.mono_font.clone())
-            .text_size(px(11.5))
-            .line_height(px(17.5))
+            .text_size(px(theme.typo.code_size))
+            .line_height(px(theme.typo.code_line_height))
             .text_color(theme.text_muted)
             .child(detail.clone())
             .into_any_element(),
@@ -2035,7 +2043,7 @@ pub fn render_interaction_card(
                                     row.child(
                                         div()
                                             .px(px(6.))
-                                            .h(px(18.))
+                                            .h(px(24.))
                                             .rounded(theme.r_chip)
                                             .bg(theme.inset)
                                             .border_1()
@@ -2044,7 +2052,7 @@ pub fn render_interaction_card(
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme.text_muted)
                                                     .child(format!("@{host_label}")),
@@ -2055,7 +2063,7 @@ pub fn render_interaction_card(
                                     row.child(
                                         div()
                                             .px(px(6.))
-                                            .h(px(18.))
+                                            .h(px(24.))
                                             .rounded(theme.r_chip)
                                             .bg(pending_sig.bg)
                                             .border_1()
@@ -2064,7 +2072,7 @@ pub fn render_interaction_card(
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(pending_sig.ink)
                                                     .child("已从收件箱定位"),
@@ -2575,8 +2583,8 @@ fn render_prompt_section(
                         .min_w(px(0.))
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(17.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
                                 .border_1()
@@ -2588,7 +2596,7 @@ fn render_prompt_section(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
                                         .font_features(theme.tabular_nums())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
                                         .child(format!("Q{}", prompt_index + 1)),
@@ -2607,8 +2615,8 @@ fn render_prompt_section(
                 )
                 .child(
                     div()
-                        .px(px(5.))
-                        .h(px(16.))
+                        .px(px(6.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
                         .border_1()
@@ -2618,7 +2626,7 @@ fn render_prompt_section(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(mode_badge),
                         ),

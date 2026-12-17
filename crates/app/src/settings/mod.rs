@@ -2227,11 +2227,11 @@ impl Render for SettingsWindow {
         for group in SettingsGroup::ALL {
             let mut group_box = div().flex().flex_col().gap(px(4.)).child(
                 div()
-                    .h(px(20.))
+                    .h(px(26.))
                     .px(px(8.))
                     .flex()
                     .items_center()
-                    .text_size(px(11.))
+                    .text_size(px(theme.typo.caption_size))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.text_faint)
                     .child(group.label()),

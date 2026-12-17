@@ -572,7 +572,7 @@ pub fn render_command_palette_modal(
                         .child(
                             div()
                                 .px(px(6.))
-                                .h(px(20.))
+                                .h(px(26.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -582,7 +582,7 @@ pub fn render_command_palette_modal(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_faint)
                                         .child(if is_composing {
@@ -637,7 +637,7 @@ pub fn render_command_palette_modal(
                 .child(
                     div()
                         .px(px(12.))
-                        .h(px(30.))
+                        .h(px(34.))
                         .border_t_1()
                         .border_color(theme.line)
                         .bg(theme.inset)
@@ -645,7 +645,7 @@ pub fn render_command_palette_modal(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child(if command_mode {
                             "命令模式 · 严格本地执行（不触达远端）"
@@ -753,7 +753,7 @@ fn render_palette_command_row(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .truncate()
                                 .child(spec.description),
@@ -764,7 +764,7 @@ fn render_palette_command_row(
             row.child(
                 div()
                     .px(px(6.))
-                    .h(px(18.))
+                    .h(px(24.))
                     .rounded(theme.r_chip)
                     .bg(theme.inset)
                     .border_1()
@@ -775,7 +775,7 @@ fn render_palette_command_row(
                     .child(
                         div()
                             .font(theme.fonts.mono_font.clone())
-                            .text_size(px(10.))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_muted)
                             .child(sc),
                     ),
@@ -842,8 +842,8 @@ fn render_palette_thread_row(
                         .gap(px(6.))
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(16.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -853,7 +853,7 @@ fn render_palette_thread_row(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
                                         .child(ws_name.to_string()),
@@ -861,8 +861,8 @@ fn render_palette_thread_row(
                         )
                         .child(
                             div()
-                                .px(px(4.))
-                                .h(px(16.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .flex()
@@ -870,7 +870,7 @@ fn render_palette_thread_row(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_faint)
                                         .child(harness_badge_label(thread.harness)),
                                 ),
@@ -887,7 +887,7 @@ fn render_palette_thread_row(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .flex_shrink_0()
                         .child(thread.updated_label.clone()),
@@ -903,8 +903,8 @@ fn render_palette_thread_row(
                     .gap(px(5.))
                     .child(
                         div()
-                            .px(px(4.))
-                            .h(px(15.))
+                            .px(px(5.))
+                            .h(px(24.))
                             .rounded(theme.r_chip)
                             .bg(theme.inset)
                             .flex()
@@ -912,7 +912,7 @@ fn render_palette_thread_row(
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .child(hit.role.label()),
                             ),
@@ -922,7 +922,7 @@ fn render_palette_thread_row(
                         &hit.snippet,
                         &hit.snippet_highlights,
                         theme.text_muted,
-                        11.5,
+                        theme.typo.caption_size,
                         gpui::FontWeight::NORMAL,
                     )),
             )
@@ -945,6 +945,7 @@ fn render_highlighted_line(
     font_size: f32,
     weight: gpui::FontWeight,
 ) -> impl IntoElement {
+    let font_size = font_size.max(workbench_core::theme::MIN_FONT_SIZE_DIP);
     if spans.is_empty() {
         return div()
             .flex_1()

@@ -2,7 +2,6 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Window, div, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::Sizable as _;
 use gpui_component::input::Input;
 use gpui_kit_assets::IconName;
 use workbench_core::model::PeerConnectionStatus;
@@ -252,8 +251,8 @@ fn render_local_identity_and_tailscale_card(
                         )
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(17.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(ts_sig.bg)
                                 .border_1()
@@ -263,7 +262,7 @@ fn render_local_identity_and_tailscale_card(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(ts_sig.ink)
                                         .child(ts_pill_label),
@@ -281,7 +280,7 @@ fn render_local_identity_and_tailscale_card(
                 .child(
                     div()
                         .id("settings-btn-refresh-tailnet")
-                        .h(px(24.))
+                        .h(px(26.))
                         .px(px(8.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
@@ -306,7 +305,7 @@ fn render_local_identity_and_tailscale_card(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_muted)
                                 .child("刷新状态"),
                         ),
@@ -378,7 +377,7 @@ fn render_pairing_actions_card(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(if generate_expanded { "收起" } else { "展开签发" }),
                         ),
@@ -476,7 +475,7 @@ fn render_pairing_actions_card(
                                             .flex_1()
                                             .min_w(px(0.))
                                             .font(theme.fonts.mono_font.clone())
-                                            .text_size(px(10.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text)
                                             .truncate()
                                             .child(preview),
@@ -546,7 +545,7 @@ fn render_pairing_actions_card(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(if consume_expanded { "收起" } else { "展开粘贴" }),
                         ),
@@ -562,7 +561,7 @@ fn render_pairing_actions_card(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(Input::new(pairing_input).small()),
+                                    .child(Input::new(pairing_input)),
                             )
                             .child(
                                 div()
@@ -665,8 +664,8 @@ fn render_relay_card(
                 .child(
                     div()
                         .id("settings-relay-status-badge")
-                        .w(px(124.))
-                        .h(px(20.))
+                        .min_w(px(136.))
+                        .h(px(26.))
                         .px(px(6.))
                         .rounded(theme.r_chip)
                         .bg(badge_bg)
@@ -678,7 +677,7 @@ fn render_relay_card(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(badge_fg)
                                 .truncate()
@@ -696,7 +695,7 @@ fn render_relay_card(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(Input::new(relay_input).small()),
+                        .child(Input::new(relay_input)),
                 )
                 .child(
                     div()
@@ -848,7 +847,7 @@ fn render_paired_peers_card(
                                     actions.child(
                                         div()
                                             .id(("settings-refresh-peer", idx))
-                                            .h(px(24.))
+                                            .h(px(28.))
                                             .px(px(8.))
                                             .rounded(theme.r_chip)
                                             .bg(theme.panel)
@@ -864,7 +863,7 @@ fn render_paired_peers_card(
                                             }))
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .text_color(theme.text)
                                                     .child("连接 / 刷新"),
                                             ),
@@ -899,7 +898,7 @@ fn render_paired_peers_card(
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(if peer.revoked {
                                                     theme.text
@@ -934,7 +933,7 @@ fn render_paired_peers_card(
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.signal_error_ink)
                                                 .child("解除配对"),
@@ -945,7 +944,7 @@ fn render_paired_peers_card(
                 .child(
                     div()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .truncate()
                         .child(format!("{} · {}", peer.host_id, short_fp)),
@@ -953,7 +952,7 @@ fn render_paired_peers_card(
                 .when_some(last_error.map(str::to_string), |col, err| {
                     col.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(theme.signal_error_ink)
                             .truncate()
                             .child(format!("连接异常：{err}")),
@@ -1080,9 +1079,9 @@ fn render_fixed_peer_status_badge(
 
     div()
         .id(SharedString::from(format!("settings-peer-status-badge-{idx}")))
-        .w(px(72.))
-        .h(px(18.))
-        .px(px(5.))
+        .w(px(86.))
+        .h(px(24.))
+        .px(px(6.))
         .rounded(theme.r_chip)
         .bg(bg)
         .border_1()
@@ -1103,7 +1102,7 @@ fn render_fixed_peer_status_badge(
         })
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(fg)
                 .truncate()

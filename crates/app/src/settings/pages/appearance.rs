@@ -70,7 +70,7 @@ pub fn render_page(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
-                        .child("调整对话正文、代码块及界面留白密度，立即刷新主/副双窗并自动持久化。"),
+                        .child("调整对话正文、代码块及界面留白密度（全局最小字号不小于 15.0 px），立即刷新主/副双窗并自动持久化。"),
                 )
                 .child(
                     div()

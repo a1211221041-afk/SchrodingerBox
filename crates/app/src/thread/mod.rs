@@ -2131,7 +2131,7 @@ fn render_agy_plan_strip(
                             div()
                                 .font(theme.fonts.mono_font.clone())
                                 .font_features(theme.tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(format!("{completed}/{total}")),
                         ),
@@ -2242,8 +2242,8 @@ fn render_agy_plan_strip(
                                     .when_some(priority, |row, prio| {
                                         row.child(
                                             div()
-                                                .px(px(4.))
-                                                .h(px(15.))
+                                                .px(px(5.))
+                                                .h(px(24.))
                                                 .rounded(theme.r_chip)
                                                 .bg(theme.inset)
                                                 .flex()
@@ -2251,7 +2251,7 @@ fn render_agy_plan_strip(
                                                 .child(
                                                     div()
                                                         .font(theme.fonts.mono_font.clone())
-                                                        .text_size(px(9.5))
+                                                        .text_size(px(theme.typo.caption_size))
                                                         .text_color(theme.text_faint)
                                                         .child(prio),
                                                 ),
@@ -2259,8 +2259,8 @@ fn render_agy_plan_strip(
                                     })
                                     .child(
                                         div()
-                                            .px(px(5.))
-                                            .h(px(15.))
+                                            .px(px(6.))
+                                            .h(px(24.))
                                             .rounded(theme.r_chip)
                                             .bg(badge_bg)
                                             .flex()
@@ -2268,7 +2268,7 @@ fn render_agy_plan_strip(
                                             .child(
                                                 div()
                                                     .font(theme.fonts.mono_font.clone())
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .text_color(badge_fg)
                                                     .child(entry.status.code()),
                                             ),
@@ -2473,7 +2473,7 @@ fn render_thread_worktree_strip(
         .child(
             div()
                 .px(px(6.))
-                .h(px(17.))
+                .h(px(24.))
                 .rounded(theme.r_chip)
                 .bg(theme.panel)
                 .border_1()
@@ -2484,7 +2484,7 @@ fn render_thread_worktree_strip(
                 .child(
                     div()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
                         .child(branch_label),
@@ -2538,7 +2538,7 @@ fn render_thread_fork_strip(
                     div()
                         .id("thread-fork-mode-pill")
                         .px(px(6.))
-                        .h(px(18.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(pill_bg)
                         .border_1()
@@ -2556,7 +2556,7 @@ fn render_thread_fork_strip(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(pill_fg)
                                 .child(fork.fork_mode.label()),
@@ -2567,7 +2567,7 @@ fn render_thread_fork_strip(
                         div()
                             .id("btn-jump-fork-origin")
                             .px(px(7.))
-                            .h(px(20.))
+                            .h(px(26.))
                             .rounded(theme.r_chip)
                             .bg(theme.panel)
                             .border_1()
@@ -2584,14 +2584,14 @@ fn render_thread_fork_strip(
                             }))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(origin_summary.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_muted)
                                     .child("· 回看原会话"),
                             ),
@@ -2600,7 +2600,7 @@ fn render_thread_fork_strip(
                 .when(source_tid.is_none(), |row| {
                     row.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_muted)
                             .child(format!("{origin_summary}（原会话已删除）")),
                     )
@@ -2618,7 +2618,7 @@ fn render_thread_fork_strip(
         .when_some(fallback_reason, |col, reason| {
             col.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(theme.typo.caption_size))
                     .text_color(theme.text_faint)
                     .child(reason),
             )
@@ -2780,7 +2780,7 @@ fn render_thread_header(
                         div()
                             .id("thread-header-remote-host-badge")
                             .px(px(7.))
-                            .h(px(20.))
+                            .h(px(26.))
                             .max_w(px(136.))
                             .rounded(theme.r_chip)
                             .bg(theme.inset)
@@ -2814,7 +2814,7 @@ fn render_thread_header(
                     div()
                         .id("thread-header-harness-badge")
                         .px(px(7.))
-                        .h(px(20.))
+                        .h(px(26.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -3336,7 +3336,7 @@ pub fn render_workspace_quick_menu(
                     div()
                         .px(px(8.))
                         .py(px(4.))
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_faint)
                         .child("最近工作区"),
@@ -3429,7 +3429,7 @@ pub fn render_workspace_quick_menu(
                                         .flex_shrink_0()
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(theme.text_faint)
                                                 .child(ws.last_active_label.clone()),
                                         )
@@ -3587,7 +3587,7 @@ pub fn render_header_more_menu(
                     div()
                         .px(px(8.))
                         .py(px(4.))
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_faint)
                         .child(if active_thread.is_some() {
@@ -4832,7 +4832,7 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
         .child(
             div()
                 .font_features(theme.tabular_nums())
-                .text_size(px(10.5))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .flex_shrink_0()
                 .child(timestamp.to_string()),
@@ -4977,7 +4977,7 @@ fn render_user_message(
                         .child(
                             div()
                                 .font_features(theme.tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(timestamp.to_string()),
                         )
@@ -5053,7 +5053,7 @@ fn render_user_message_images(
                         .justify_center()
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(format!("附件缺失 · {name}")),
                         ),
@@ -5063,7 +5063,7 @@ fn render_user_message_images(
                         .px(px(6.))
                         .py(px(3.))
                         .max_w(px(136.))
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .truncate()
                         .child(caption),
@@ -5124,8 +5124,8 @@ fn render_readonly_user_annotations(
                         .min_w(px(0.))
                         .child(
                             div()
-                                .px(px(4.))
-                                .h(px(15.))
+                                .px(px(5.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
                                 .border_1()
@@ -5136,7 +5136,7 @@ fn render_readonly_user_annotations(
                                 .child(
                                     div()
                                         .font_features(theme.tabular_nums())
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text_muted)
                                         .child(format!("#{num}")),
@@ -5186,9 +5186,9 @@ fn render_readonly_reference_chips(
                 .id(SharedString::from(format!(
                     "user-msg-ref-chip-{item_id}-{idx}"
                 )))
-                .h(px(22.))
+                .h(px(30.))
                 .px(px(6.))
-                .max_w(px(320.))
+                .max_w(px(380.))
                 .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
@@ -5200,8 +5200,8 @@ fn render_readonly_reference_chips(
                 .when_some(remote_host_tag, |chip, host_tag| {
                     chip.child(
                         div()
-                            .px(px(4.))
-                            .h(px(15.))
+                            .px(px(5.))
+                            .h(px(24.))
                             .rounded(theme.r_chip)
                             .bg(theme.panel)
                             .border_1()
@@ -5211,7 +5211,7 @@ fn render_readonly_reference_chips(
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_muted)
                                     .child(host_tag),
@@ -5220,8 +5220,8 @@ fn render_readonly_reference_chips(
                 })
                 .child(
                     div()
-                        .px(px(4.))
-                        .h(px(15.))
+                        .px(px(5.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
                         .border_1()
@@ -5231,7 +5231,7 @@ fn render_readonly_reference_chips(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .child(reference.harness.label()),
@@ -5312,7 +5312,7 @@ fn render_assistant_message(
                                 let click_shell = code_shell.clone();
                                 div()
                                     .id("btn-tv-copy-code")
-                                    .h(px(22.))
+                                    .h(px(26.))
                                     .px(px(7.))
                                     .rounded(theme.r_control)
                                     .bg(if is_copied {
@@ -5401,7 +5401,7 @@ fn render_assistant_message(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child(timestamp.to_string()),
                 )
@@ -5421,7 +5421,7 @@ fn render_assistant_message(
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.signal_running_ink)
                                     .child("流式输出中"),
                             ),
@@ -5514,8 +5514,8 @@ fn render_process_assistant_note(
                         .gap(px(6.))
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(16.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -5524,7 +5524,7 @@ fn render_process_assistant_note(
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
                                         .child("过程说明"),
@@ -5533,7 +5533,7 @@ fn render_process_assistant_note(
                         .child(
                             div()
                                 .font_features(theme.tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(timestamp.to_string()),
                         ),
@@ -5600,7 +5600,7 @@ fn render_message_copy_button(
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("btn-copy-msg-{item_id}")))
-        .h(px(22.))
+        .h(px(26.))
         .px(px(7.))
         .rounded(theme.r_sm)
         .cursor_pointer()
@@ -5653,7 +5653,7 @@ fn render_message_fork_button(
     let mid = item_id.to_string();
     div()
         .id(SharedString::from(format!("btn-fork-from-msg-{item_id}")))
-        .h(px(22.))
+        .h(px(26.))
         .px(px(7.))
         .rounded(theme.r_xs)
         .cursor_pointer()
@@ -5676,7 +5676,7 @@ fn render_message_fork_button(
         )
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child("从此分叉"),
         )

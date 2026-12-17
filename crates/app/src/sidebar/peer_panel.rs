@@ -384,7 +384,7 @@ fn render_local_identity_card(
                 .child(
                     div()
                         .px(px(6.))
-                        .h(px(18.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -395,7 +395,7 @@ fn render_local_identity_card(
                             div()
                                 .font(theme.fonts.mono_font.clone())
                                 .font_features(theme.tabular_nums())
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(listen_label.to_string()),
                         ),
@@ -582,7 +582,7 @@ fn render_local_identity_card(
                             .flex_1()
                             .min_w(px(0.))
                             .font(theme.fonts.mono_font.clone())
-                            .text_size(px(10.5))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text)
                             .truncate()
                             .child(preview),
@@ -659,7 +659,7 @@ fn render_relay_config_card(
                 .child(
                     div()
                         .px(px(6.))
-                        .h(px(18.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(badge_bg)
                         .border_1()
@@ -669,7 +669,7 @@ fn render_relay_config_card(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(badge_fg)
                                 .truncate()
@@ -737,7 +737,7 @@ fn render_relay_config_card(
         )
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child("Tailscale/直连不可达时自动回退至 Relay 隧道；生成配对码时自动附带此地址，留空保存可关闭。"),
         )
@@ -871,7 +871,7 @@ fn render_paired_peers_card(
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child("mTLS 证书指纹固定"),
                 ),
@@ -977,7 +977,7 @@ fn render_paired_peers_card(
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(if peer.revoked {
                                                     theme.signal_success_ink
@@ -1011,7 +1011,7 @@ fn render_paired_peers_card(
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.signal_error_ink)
                                                 .child("解除配对"),
@@ -1022,7 +1022,7 @@ fn render_paired_peers_card(
                 .child(
                     div()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .truncate()
                         .child(format!("{} · {}", peer.host_id, short_fp)),
@@ -1064,7 +1064,7 @@ fn render_shared_workspaces_card(
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child("仅暴露不透明 ID"),
                 ),
@@ -1134,7 +1134,7 @@ fn render_shared_workspaces_card(
                         .child(
                             div()
                                 .id(SharedString::from(format!("btn-toggle-shared-ws-{idx}")))
-                                .h(px(22.))
+                                .h(px(26.))
                                 .px(px(8.))
                                 .rounded(theme.r_chip)
                                 .cursor_pointer()
@@ -1163,7 +1163,7 @@ fn render_shared_workspaces_card(
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(if is_enabled {
                                             theme.text
@@ -1188,7 +1188,7 @@ fn render_shared_workspaces_card(
                                     .flex_1()
                                     .min_w(px(0.))
                                     .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(10.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_muted)
                                     .truncate()
                                     .child(format!("ID: {sw_id}")),
@@ -1236,8 +1236,8 @@ pub fn render_peer_status_pill(
 ) -> impl IntoElement {
     let sig = theme.signal(peer_status_priority(status));
     div()
-        .px(px(5.))
-        .h(px(16.))
+        .px(px(6.))
+        .h(px(24.))
         .rounded(theme.r_chip)
         .bg(sig.bg)
         .border_1()
@@ -1247,7 +1247,7 @@ pub fn render_peer_status_pill(
         .flex_shrink_0()
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(sig.ink)
                 .child(status.label()),
@@ -1256,8 +1256,8 @@ pub fn render_peer_status_pill(
 
 pub fn render_transport_badge(theme: &GpuiTheme, transport: PeerTransportKind) -> impl IntoElement {
     div()
-        .px(px(4.))
-        .h(px(15.))
+        .px(px(5.))
+        .h(px(24.))
         .rounded(theme.r_chip)
         .bg(theme.inset)
         .border_1()
@@ -1267,7 +1267,7 @@ pub fn render_transport_badge(theme: &GpuiTheme, transport: PeerTransportKind) -
         .flex_shrink_0()
         .child(
             div()
-                .text_size(px(9.))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child(transport.label()),
@@ -1283,8 +1283,8 @@ pub fn small_copy_button(
     let copied_sig = theme.signal(SignalPriority::Success);
     div()
         .id(id.into())
-        .h(px(20.))
-        .px(px(6.))
+        .h(px(26.))
+        .px(px(7.))
         .rounded(theme.r_chip)
         .bg(theme.panel)
         .border_1()
@@ -1318,7 +1318,7 @@ pub fn small_copy_button(
         )
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(if copied {
                     copied_sig.ink
                 } else {

@@ -498,8 +498,8 @@ pub fn render_files_tab(
                         )
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(16.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.raised)
                                 .border_1()
@@ -509,7 +509,7 @@ pub fn render_files_tab(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_faint)
                                         .child("只读"),
                                 ),
@@ -612,7 +612,7 @@ pub fn render_files_tab(
                                 };
 
                                 ListItem::new(ix)
-                                    .h(px(26.))
+                                    .h(px(28.))
                                     .px(px(6.))
                                     .pl(indent)
                                     .rounded(tree_theme.r_control)
@@ -739,7 +739,7 @@ pub fn render_files_tab(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .truncate()
                                 .child("点击预览 · 右键 @ 引用路径"),
@@ -754,7 +754,7 @@ pub fn render_files_tab(
                             }
                             row.child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .font_features(theme.tabular_nums())
                                     .flex_shrink_0()
@@ -819,7 +819,7 @@ fn render_file_preview_pane(
                 .child(
                     div()
                         .id("btn-close-file-preview")
-                        .h(px(24.))
+                        .h(px(26.))
                         .px(px(7.))
                         .rounded(theme.r_control)
                         .bg(theme.inset)
@@ -838,7 +838,7 @@ fn render_file_preview_pane(
                         }))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
                                 .child("← 返回"),
@@ -869,8 +869,8 @@ fn render_file_preview_pane(
                                 .when_some(badge_label, |row, label| {
                                     row.child(
                                         div()
-                                            .px(px(5.))
-                                            .h(px(15.))
+                                            .px(px(6.))
+                                            .h(px(24.))
                                             .rounded(theme.r_chip)
                                             .bg(theme.inset)
                                             .border_1()
@@ -879,7 +879,7 @@ fn render_file_preview_pane(
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme.text_muted)
                                                     .child(label),
@@ -890,7 +890,7 @@ fn render_file_preview_pane(
                                     row.child(
                                         div()
                                             .font(theme.fonts.mono_font.clone())
-                                            .text_size(px(10.))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_faint)
                                             .font_features(theme.tabular_nums())
                                             .child(sz),
@@ -899,7 +899,7 @@ fn render_file_preview_pane(
                                 .when(is_markdown, |row| {
                                     row.child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_faint)
                                             .child("· 支持划词批注"),
                                     )
@@ -917,7 +917,7 @@ fn render_file_preview_pane(
                             row.child(
                                 div()
                                     .id("btn-preview-mention-path")
-                                    .h(px(24.))
+                                    .h(px(26.))
                                     .px(px(7.))
                                     .rounded(theme.r_control)
                                     .bg(theme.panel)
@@ -937,7 +937,7 @@ fn render_file_preview_pane(
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(theme.typo.caption_size))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.text)
                                             .child("@ 引用"),
@@ -980,7 +980,7 @@ fn render_file_preview_pane(
                     .bg(sig.bg)
                     .border_b_1()
                     .border_color(sig.border)
-                    .text_size(px(10.5))
+                    .text_size(px(theme.typo.caption_size))
                     .text_color(sig.ink)
                     .font_features(theme.tabular_nums())
                     .flex_shrink_0()
@@ -1053,7 +1053,7 @@ fn render_file_preview_pane(
                                 div()
                                     .w_full()
                                     .text_size(px(theme.typo.ui_sm_size))
-                                    .line_height(px(20.0))
+                                    .line_height(px(theme.typo.ui_sm_line_height))
                                     .text_color(theme.text)
                                     .child(
                                         TextView::new(tv_state)
@@ -1070,8 +1070,8 @@ fn render_file_preview_pane(
                             if let Some(ref tv_state) = cached.text_view {
                                 div()
                                     .w_full()
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
+                                    .text_size(px(theme.typo.code_size))
+                                    .line_height(px(theme.typo.code_line_height))
                                     .text_color(theme.text)
                                     .child(
                                         TextView::new(tv_state)

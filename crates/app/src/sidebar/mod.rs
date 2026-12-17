@@ -851,8 +851,8 @@ pub fn render_sidebar(
                 // Own geometric product mark
                 .child(
                     div()
-                        .w(px(24.))
-                        .h(px(24.))
+                        .w(px(26.))
+                        .h(px(26.))
                         .rounded(theme.r_control)
                         .bg(theme.ink)
                         .flex()
@@ -861,7 +861,7 @@ pub fn render_sidebar(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(px(theme.typo.ui_size))
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme.ink_fg)
                                 .child("✧"),
@@ -869,7 +869,7 @@ pub fn render_sidebar(
                 )
                 .child(
                     div()
-                        .text_size(px(14.5))
+                        .text_size(px(theme.typo.prose_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
                         .child("许愿机"),
@@ -998,8 +998,8 @@ pub fn render_sidebar(
                                 )
                                 .child(
                                     div()
-                                        .px(px(5.))
-                                        .h(px(17.))
+                                        .px(px(6.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.ink_fg.opacity(0.16))
                                         .flex()
@@ -1007,7 +1007,7 @@ pub fn render_sidebar(
                                         .flex_shrink_0()
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.ink_fg)
                                                 .child(props.default_new_thread_harness.label()),
@@ -1332,7 +1332,7 @@ fn render_threads_body(
                     div()
                         .id("btn-host-group-local")
                         .px(px(8.))
-                        .h(px(26.))
+                        .h(px(30.))
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .bg(theme.inset)
@@ -1383,7 +1383,7 @@ fn render_threads_body(
                                     .flex_1()
                                     .min_w(px(0.))
                                     .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(9.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .truncate()
                                     .child(tag),
@@ -1426,7 +1426,7 @@ fn render_threads_body(
                                         div()
                                             .id(SharedString::from(format!("ws-row-{}", ws.id)))
                                             .px(px(6.))
-                                            .h(px(28.))
+                                            .h(px(32.))
                                             .rounded(theme.r_control)
                                             .cursor_pointer()
                                             .bg(if is_active_ws {
@@ -1505,8 +1505,8 @@ fn render_threads_body(
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(18.))
-                                                    .h(px(18.))
+                                                    .w(px(24.))
+                                                    .h(px(24.))
                                                     .rounded(theme.r_chip)
                                                     .bg(if is_active_ws {
                                                         theme.ink
@@ -1525,7 +1525,7 @@ fn render_threads_body(
                                                     .flex_shrink_0()
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.))
+                                                            .text_size(px(theme.typo.caption_size))
                                                             .font_weight(gpui::FontWeight::BOLD)
                                                             .text_color(if is_active_ws {
                                                                 theme.ink_fg
@@ -1548,8 +1548,8 @@ fn render_threads_body(
                                             .when(has_stashed_draft, |row| {
                                                 row.child(
                                                     div()
-                                                        .px(px(4.))
-                                                        .h(px(15.))
+                                                        .px(px(5.))
+                                                        .h(px(24.))
                                                         .rounded(theme.r_chip)
                                                         .bg(theme.inset)
                                                         .border_1()
@@ -1559,7 +1559,7 @@ fn render_threads_body(
                                                         .flex_shrink_0()
                                                         .child(
                                                             div()
-                                                                .text_size(px(9.))
+                                                                .text_size(px(theme.typo.caption_size))
                                                                 .text_color(theme.text_muted)
                                                                 .child("草稿"),
                                                         ),
@@ -1608,7 +1608,7 @@ fn render_threads_body(
                                                     div()
                                                         .pl(px(30.))
                                                         .py(px(3.))
-                                                        .text_size(px(10.5))
+                                                        .text_size(px(theme.typo.caption_size))
                                                         .text_color(theme.text_faint)
                                                         .child("暂无会话"),
                                                 )
@@ -1771,7 +1771,7 @@ fn render_threads_body(
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.))
+                                                            .text_size(px(theme.typo.caption_size))
                                                             .text_color(theme.text_faint)
                                                             .flex_shrink_0()
                                                             .child("Ctrl O"),
@@ -1950,7 +1950,7 @@ fn render_remote_host_group(
             div()
                 .id(SharedString::from(format!("btn-host-group-remote-{idx}")))
                 .px(px(8.))
-                .h(px(28.))
+                .h(px(32.))
                 .rounded(theme.r_control)
                 .cursor_pointer()
                 .bg(if expanded { theme.raised } else { theme.inset })
@@ -2005,8 +2005,8 @@ fn render_remote_host_group(
                         let pending_sig = theme.signal(SignalPriority::Pending);
                         row.child(
                             div()
-                                .px(px(4.))
-                                .h(px(15.))
+                                .px(px(5.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(pending_sig.bg)
                                 .border_1()
@@ -2016,7 +2016,7 @@ fn render_remote_host_group(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(pending_sig.ink)
                                         .child(label),
                                 ),
@@ -2069,7 +2069,7 @@ fn render_remote_host_group(
                                 .bg(theme.signal_error.opacity(0.08))
                                 .border_1()
                                 .border_color(theme.signal_error.opacity(0.35))
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.signal_error_ink)
                                 .child("该主机已吊销，请在「多主机联动」中恢复或解除配对。"),
                         )
@@ -2081,7 +2081,7 @@ fn render_remote_host_group(
                                 .py(px(7.))
                                 .rounded(theme.r_control)
                                 .bg(theme.inset)
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child("正在按需拉取远程会话…"),
                         )
@@ -2104,7 +2104,7 @@ fn render_remote_host_group(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.signal_error_ink)
                                         .truncate()
                                         .child(err),
@@ -2115,7 +2115,7 @@ fn render_remote_host_group(
                                             "btn-retry-remote-host-{idx}"
                                         )))
                                         .px(px(6.))
-                                        .h(px(18.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.panel)
                                         .border_1()
@@ -2134,7 +2134,7 @@ fn render_remote_host_group(
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(theme.text_muted)
                                                 .child("重试"),
                                         ),
@@ -2153,7 +2153,7 @@ fn render_remote_host_group(
                                     .py(px(6.))
                                     .rounded(theme.r_control)
                                     .bg(theme.inset)
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .child("该主机共享工作区暂无匹配会话"),
                             )
@@ -2180,7 +2180,7 @@ fn render_remote_host_group(
                                 .id(SharedString::from(format!(
                                     "btn-load-more-remote-host-{idx}"
                                 )))
-                                .h(px(26.))
+                                .h(px(28.))
                                 .px(px(8.))
                                 .rounded(theme.r_control)
                                 .bg(theme.inset)
@@ -2201,7 +2201,7 @@ fn render_remote_host_group(
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
                                         .child(if loading {
@@ -2360,8 +2360,8 @@ fn render_remote_thread_row(
                 .gap(px(5.))
                 .child(
                     div()
-                        .px(px(4.))
-                        .h(px(14.))
+                        .px(px(5.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -2371,7 +2371,7 @@ fn render_remote_thread_row(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(remote.harness.label()),
                         ),
@@ -2380,7 +2380,7 @@ fn render_remote_thread_row(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .truncate()
                         .child(subtitle),
@@ -2436,8 +2436,8 @@ fn render_needs_you_section(
                 .when(uncertain_count > 0, |row| {
                     row.child(
                         div()
-                            .px(px(4.))
-                            .h(px(15.))
+                            .px(px(5.))
+                            .h(px(24.))
                             .rounded(theme.r_chip)
                             .bg(theme.panel)
                             .border_1()
@@ -2447,7 +2447,7 @@ fn render_needs_you_section(
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(9.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .child(format!("{uncertain_count}台未同步")),
                             ),
@@ -2546,8 +2546,8 @@ fn render_needs_you_section(
                         .gap(px(6.))
                         .child(
                             div()
-                                .w(px(17.))
-                                .h(px(17.))
+                                .w(px(24.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(pending_sig.bg)
                                 .border_1()
@@ -2559,7 +2559,7 @@ fn render_needs_you_section(
                                 .child(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
-                                        .text_size(px(10.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(pending_sig.ink)
                                         .child(kind_glyph),
@@ -2583,7 +2583,7 @@ fn render_needs_you_section(
                                 .when(!entry.summary.trim().is_empty(), |col| {
                                     col.child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_faint)
                                             .truncate()
                                             .child(entry.summary.clone()),
@@ -2593,8 +2593,8 @@ fn render_needs_you_section(
                         .when_some(host_tag, |row, tag| {
                             row.child(
                                 div()
-                                    .px(px(4.))
-                                    .h(px(16.))
+                                    .px(px(5.))
+                                    .h(px(24.))
                                     .rounded(theme.r_chip)
                                     .bg(theme.panel)
                                     .border_1()
@@ -2604,7 +2604,7 @@ fn render_needs_you_section(
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text_muted)
                                             .child(tag),
@@ -2613,8 +2613,8 @@ fn render_needs_you_section(
                         })
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(16.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(pending_sig.bg)
                                 .border_1()
@@ -2624,7 +2624,7 @@ fn render_needs_you_section(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(pending_sig.ink)
                                         .child(kind_label),
@@ -2787,8 +2787,8 @@ fn render_remote_inbox_row(
                 )
                 .child(
                     div()
-                        .px(px(5.))
-                        .h(px(17.))
+                        .px(px(6.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(pending_sig.bg)
                         .border_1()
@@ -2798,7 +2798,7 @@ fn render_remote_inbox_row(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(pending_sig.ink)
                                 .child(item.kind.badge()),
                         ),
@@ -2813,8 +2813,8 @@ fn render_remote_inbox_row(
                 .gap(px(5.))
                 .child(
                     div()
-                        .px(px(4.))
-                        .h(px(15.))
+                        .px(px(5.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -2824,7 +2824,7 @@ fn render_remote_inbox_row(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .child(host_tag),
@@ -2834,7 +2834,7 @@ fn render_remote_inbox_row(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .truncate()
                         .child(item.summary.clone()),
@@ -2950,8 +2950,8 @@ fn render_depth_pill(theme: &GpuiTheme, depth: usize, compact_title_badge: bool)
         ThemeMode::Light => (0.11, 0.36),
     };
     div()
-        .px(px(if compact_title_badge { 4. } else { 3.5 }))
-        .h(px(if compact_title_badge { 15. } else { 14. }))
+        .px(px(if compact_title_badge { 5. } else { 4.5 }))
+        .h(px(22.))
         .rounded(theme.r_chip)
         .bg(accent.opacity(bg_alpha))
         .border_1()
@@ -2964,7 +2964,7 @@ fn render_depth_pill(theme: &GpuiTheme, depth: usize, compact_title_badge: bool)
             div()
                 .font(theme.fonts.mono_font.clone())
                 .font_features(theme.tabular_nums())
-                .text_size(px(if compact_title_badge { 9. } else { 8.5 }))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(accent)
                 .child(format!("L{depth}")),
@@ -3004,8 +3004,8 @@ fn render_parent_descendant_badge(
 
     Some(
         div()
-            .px(px(4.5))
-            .h(px(16.))
+            .px(px(5.))
+            .h(px(24.))
             .rounded(theme.r_chip)
             .bg(bg)
             .border_1()
@@ -3028,7 +3028,7 @@ fn render_parent_descendant_badge(
             .child(
                 div()
                     .font_features(theme.tabular_nums())
-                    .text_size(px(9.5))
+                    .text_size(px(theme.typo.caption_size))
                     .font_weight(if node.collapsed || priority.is_some() {
                         gpui::FontWeight::SEMIBOLD
                     } else {
@@ -3318,8 +3318,8 @@ fn render_thread_row(
                 })
                 .child(
                     div()
-                        .px(px(4.))
-                        .h(px(15.))
+                        .px(px(5.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -3329,7 +3329,7 @@ fn render_thread_row(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
                                 .child(thread.harness.label()),
@@ -3341,9 +3341,9 @@ fn render_thread_row(
                 .when_some(worktree, |row, wt| {
                     row.child(
                         div()
-                            .px(px(4.))
-                            .h(px(15.))
-                            .max_w(px(108.))
+                            .px(px(5.))
+                            .h(px(24.))
+                            .max_w(px(124.))
                             .rounded(theme.r_chip)
                             .bg(theme.inset)
                             .border_1()
@@ -3354,7 +3354,7 @@ fn render_thread_row(
                             .child(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(9.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
                                     .truncate()
@@ -3383,7 +3383,7 @@ fn render_thread_row(
                 div()
                     .pl(px(if has_children { 21. } else { 12. }))
                     .font(theme.fonts.mono_font.clone())
-                    .text_size(px(9.5))
+                    .text_size(px(theme.typo.caption_size))
                     .text_color(theme.text_faint)
                     .truncate()
                     .child(wt.path.clone()),
@@ -3400,8 +3400,8 @@ fn render_thread_row(
                     .gap(px(5.))
                     .child(
                         div()
-                            .px(px(4.))
-                            .h(px(14.))
+                            .px(px(5.))
+                            .h(px(24.))
                             .rounded(theme.r_chip)
                             .bg(theme.signal_pending.opacity(0.14))
                             .border_1()
@@ -3412,7 +3412,7 @@ fn render_thread_row(
                             .child(
                                 div()
                                     .font_features(theme.tabular_nums())
-                                    .text_size(px(9.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.signal_pending_ink)
                                     .child(if match_count > 1 {
@@ -3426,7 +3426,7 @@ fn render_thread_row(
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(10.5))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_muted)
                             .truncate()
                             .child(render_highlighted_text(
@@ -3566,8 +3566,8 @@ fn render_delegation_badge(theme: &GpuiTheme, badge: DelegationBadge) -> impl In
     let sig = theme.signal(priority);
 
     div()
-        .px(px(4.))
-        .h(px(15.))
+        .px(px(5.))
+        .h(px(24.))
         .rounded(theme.r_chip)
         .bg(sig.bg)
         .border_1()
@@ -3577,7 +3577,7 @@ fn render_delegation_badge(theme: &GpuiTheme, badge: DelegationBadge) -> impl In
         .flex_shrink_0()
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(sig.ink)
                 .child(badge.label()),
@@ -3654,8 +3654,8 @@ pub fn render_thread_context_menu(
                         .gap(px(5.))
                         .child(
                             div()
-                                .px(px(4.))
-                                .h(px(14.))
+                                .px(px(5.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -3665,7 +3665,7 @@ pub fn render_thread_context_menu(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(9.0))
+                                        .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_faint)
                                         .child(menu.reference.harness.label()),
                                 ),
@@ -3678,8 +3678,8 @@ pub fn render_thread_context_menu(
                             |row, host_id| {
                                 row.child(
                                     div()
-                                        .px(px(4.))
-                                        .h(px(14.))
+                                        .px(px(5.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.inset)
                                         .border_1()
@@ -3689,7 +3689,7 @@ pub fn render_thread_context_menu(
                                         .flex_shrink_0()
                                         .child(
                                             div()
-                                                .text_size(px(9.0))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(theme.text_muted)
                                                 .child(format!(
                                                     "@{}",
@@ -3703,7 +3703,7 @@ pub fn render_thread_context_menu(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .truncate()
                                 .child(menu.reference.title.clone()),
@@ -3917,7 +3917,7 @@ pub fn render_rename_thread_modal(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
+                                        .text_size(px(theme.typo.prose_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
                                         .child("重命名会话"),
@@ -3969,7 +3969,7 @@ pub fn render_rename_thread_modal(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child("按 Enter 确认保存，Esc 取消；修改标题后不会被自动标题覆盖。"),
                 )
@@ -4117,7 +4117,7 @@ pub fn render_archive_thread_confirm_modal(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
+                                        .text_size(px(theme.typo.prose_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
                                         .child("归档会话"),
@@ -4158,7 +4158,7 @@ pub fn render_archive_thread_confirm_modal(
                         .gap(px(4.))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child("待归档会话"),
                         )
@@ -4442,7 +4442,7 @@ pub fn render_new_thread_harness_menu(
                     div()
                         .px(px(8.))
                         .py(px(4.))
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child(header_label),
                 )
@@ -4492,7 +4492,7 @@ pub fn render_new_thread_harness_menu(
                                 row.child(
                                     div()
                                         .px(px(5.))
-                                        .h(px(15.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.inset)
                                         .border_1()
@@ -4501,7 +4501,7 @@ pub fn render_new_thread_harness_menu(
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(theme.text_faint)
                                                 .child("默认"),
                                         ),
@@ -4569,7 +4569,7 @@ pub fn render_workspace_context_menu(
                     div()
                         .px(px(8.))
                         .py(px(4.))
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_faint)
                         .truncate()
@@ -4674,7 +4674,7 @@ pub fn render_workspace_context_menu(
 fn neutral_count_pill(theme: &GpuiTheme, count: usize) -> impl IntoElement {
     div()
         .px(px(6.))
-        .h(px(18.))
+        .h(px(24.))
         .rounded(theme.r_chip)
         .border_1()
         .border_color(theme.line)
@@ -4704,8 +4704,8 @@ fn inbox_count_pill(theme: &GpuiTheme, count: usize, emphasized: bool) -> impl I
 
     div()
         .px(px(6.))
-        .min_w(px(20.))
-        .h(px(18.))
+        .min_w(px(24.))
+        .h(px(24.))
         .rounded(theme.r_chip)
         .bg(bg)
         .border_1()
