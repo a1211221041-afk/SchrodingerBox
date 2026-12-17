@@ -1,7 +1,9 @@
 use gpui::{Context, Window};
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::{AgyModeOption, HarnessKind, TranscriptItem};
+use workbench_core::model::{
+    AgyModeOption, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, TranscriptItem, WorkbenchStore,
+};
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::sidebar::PeerModalFeedback;
@@ -46,6 +48,7 @@ impl WorkbenchShell {
             RefreshSnapshot,
             RefreshWorkspaces,
             RefreshMemory,
+            RefreshArchived,
         }
 
         let post_sync = match &event {
@@ -54,6 +57,19 @@ impl WorkbenchShell {
                 SettingsPostSync::RefreshWorkspaces
             }
             CoreEvent::MemoryTelemetryUpdated(_) => SettingsPostSync::RefreshMemory,
+            CoreEvent::ThreadArchived { .. }
+            | CoreEvent::ThreadUnarchived { .. }
+            | CoreEvent::ArchivedThreadsLoaded(_) => SettingsPostSync::RefreshArchived,
+            CoreEvent::ThreadTitleUpdated { thread_id, .. }
+                if self.store.is_thread_archived(thread_id)
+                    || self
+                        .store
+                        .archived_threads
+                        .iter()
+                        .any(|r| r.thread.parent_thread_id.as_deref() == Some(thread_id.as_str())) =>
+            {
+                SettingsPostSync::RefreshArchived
+            }
             _ => match crate::settings::filter_core_event_for_settings(
                 &event,
                 &self.store,
@@ -90,6 +106,14 @@ impl WorkbenchShell {
                 crate::push_settings_event(
                     crate::settings::SettingsEvent::MemoryTelemetryUpdated(
                         self.store.memory_readings.clone(),
+                    ),
+                    cx,
+                );
+            }
+            SettingsPostSync::RefreshArchived => {
+                crate::push_settings_event(
+                    crate::settings::SettingsEvent::ArchivedThreadsUpdated(
+                        self.store.archived_threads.clone(),
                     ),
                     cx,
                 );
@@ -944,6 +968,98 @@ impl WorkbenchShell {
                     .update(cx, |textarea, cx| textarea.focus(window, cx));
                 true
             }
+            CoreEvent::ThreadDescendantCount {
+                thread_id,
+                active_descendant_count,
+            } => {
+                if self
+                    .pending_archive_confirm
+                    .as_ref()
+                    .is_some_and(|(pending_tid, _)| pending_tid == &thread_id)
+                {
+                    if let Some((tid, title)) = self.pending_archive_confirm.take() {
+                        self.archive_thread_confirm =
+                            Some(crate::sidebar::ArchiveThreadConfirmState {
+                                thread_id: tid,
+                                title,
+                                descendant_count: active_descendant_count,
+                            });
+                        return true;
+                    }
+                } else if let Some(ref mut confirm) = self.archive_thread_confirm
+                    && confirm.thread_id == thread_id
+                {
+                    confirm.descendant_count = active_descendant_count;
+                    return true;
+                }
+                false
+            }
+            CoreEvent::ThreadArchived {
+                root_thread_id,
+                archived_thread_ids,
+                archived_threads,
+                native_archive_synced_count: _,
+            } => {
+                let root_title = archived_threads
+                    .iter()
+                    .find(|r| r.thread.id == root_thread_id)
+                    .map(|r| r.thread.title.clone())
+                    .or_else(|| {
+                        self.store
+                            .threads
+                            .iter()
+                            .find(|t| t.id == root_thread_id)
+                            .map(|t| t.title.clone())
+                    })
+                    .unwrap_or_else(|| "会话".to_string());
+                let child_count = archived_thread_ids.len().saturating_sub(1);
+                let active_changed = self
+                    .store
+                    .apply_threads_archived(&archived_thread_ids, archived_threads);
+                self.mention_pinned_loaded_key = None;
+                if active_changed {
+                    self.pending_history_anchor = None;
+                    self.question_inputs.clear();
+                    self.question_textareas.clear();
+                    self.reset_transcript_for_thread_switch(None, window, cx);
+                    if let Some(next_id) = self.store.active_thread_id.clone() {
+                        if self.core_handle.is_some()
+                            && !WorkbenchStore::is_optimistic_thread_id(&next_id)
+                        {
+                            self.dispatch_core_command(UiCommand::SelectThread {
+                                thread_id: next_id,
+                                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                            });
+                        } else {
+                            self.ensure_question_inputs_for_active_thread(window, cx);
+                        }
+                    }
+                    self.sync_composer_from_store_draft(window, cx);
+                    self.sync_right_files_workspace_state(cx);
+                    crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                }
+                let toast_msg = if child_count > 0 {
+                    format!("已归档「{root_title}」（含 {child_count} 个子会话）")
+                } else {
+                    format!("已归档「{root_title}」")
+                };
+                self.show_toast(crate::theme::ToastTone::Success, toast_msg, cx);
+                true
+            }
+            CoreEvent::ThreadUnarchived {
+                root_thread_id: _,
+                restored_threads,
+                archived_threads,
+            } => {
+                self.store
+                    .apply_threads_unarchived(restored_threads, archived_threads);
+                self.mention_pinned_loaded_key = None;
+                true
+            }
+            CoreEvent::ArchivedThreadsLoaded(archived_threads) => {
+                self.store.apply_archived_threads_loaded(archived_threads);
+                true
+            }
             CoreEvent::Error { operation, message } => {
                 if let Some(payload) = self.submit_guard.on_core_error(&operation) {
                     self.rollback_optimistic_new_thread_ui(payload, window, cx);
@@ -969,6 +1085,9 @@ impl WorkbenchShell {
                 if operation == "RefreshModels" {
                     self.model_sync
                         .on_refresh_models_error(Some(self.store.active_harness()));
+                }
+                if operation == "CountThreadDescendants" {
+                    self.pending_archive_confirm = None;
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true

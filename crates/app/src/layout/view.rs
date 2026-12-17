@@ -13,7 +13,8 @@ use crate::composer::{ComposerAgyModeState, ComposerModelSyncState, DraggedThrea
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
 use crate::sidebar::{
-    SidebarRenderProps, SidebarRowPressTarget, render_new_thread_harness_menu, render_sidebar,
+    SidebarRenderProps, SidebarRowPressTarget, render_archive_thread_confirm_modal,
+    render_new_thread_harness_menu, render_rename_thread_modal, render_sidebar,
     render_thread_context_menu, render_workspace_context_menu,
 };
 use crate::theme::{GpuiTheme, ToastTone, render_toast_overlay, toggle_theme_mode};
@@ -404,6 +405,11 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .rename_thread_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .pairing_code_input
                 .read(cx)
                 .focus_handle(cx)
@@ -501,6 +507,16 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.archive_thread_confirm.take().is_some() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.rename_thread_modal.take().is_some() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let drawer_open = self.layout.metrics(vw, vh).is_drawer_mode
@@ -780,7 +796,12 @@ impl Render for WorkbenchShell {
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
-        let active_scope = if self.peer_manager_open || self.slash_template_modal_open || self.palette.open {
+        let active_scope = if self.peer_manager_open
+            || self.slash_template_modal_open
+            || self.palette.open
+            || self.rename_thread_modal.is_some()
+            || self.archive_thread_confirm.is_some()
+        {
             self.peer_modal_selection_scope
         } else {
             self.transcript.selection_scope
@@ -878,6 +899,8 @@ impl Render for WorkbenchShell {
             && !self.palette.open
             && !self.peer_manager_open
             && !self.slash_template_modal_open
+            && self.rename_thread_modal.is_none()
+            && self.archive_thread_confirm.is_none()
             && self.thread_context_menu.is_none()
             && self.workspace_quick_menu.is_none()
             && !self.header_more_menu_open;
@@ -1033,6 +1056,9 @@ impl Render for WorkbenchShell {
         let annotation_popover = self.annotation_popover.as_ref();
         let thread_context_menu = self.thread_context_menu.as_ref();
         let workspace_context_menu = self.workspace_context_menu.as_ref();
+        let rename_thread_modal = self.rename_thread_modal.as_ref();
+        let rename_thread_input = &self.rename_thread_input;
+        let archive_thread_confirm = self.archive_thread_confirm.as_ref();
         let slash_template_editing_original_name =
             self.slash_template_editing_original_name.as_deref();
         let slash_template_name_input = &self.slash_template_name_input;
@@ -1297,6 +1323,19 @@ impl Render for WorkbenchShell {
             // Root-level floating sidebar workspace context menu (`V4-17`)
             .when_some(workspace_context_menu, |root, menu| {
                 root.child(render_workspace_context_menu(&theme, menu, vw, vh, cx))
+            })
+            // Root-level centered rename-thread modal (`WO-007`)
+            .when_some(rename_thread_modal, |root, modal| {
+                root.child(render_rename_thread_modal(
+                    &theme,
+                    modal,
+                    rename_thread_input,
+                    cx,
+                ))
+            })
+            // Root-level centered archive-thread secondary confirmation dialog (`WO-007`)
+            .when_some(archive_thread_confirm, |root, confirm| {
+                root.child(render_archive_thread_confirm_modal(&theme, confirm, cx))
             })
             // Root-level floating split new-thread engine menu (`V4-16`)
             .when(new_thread_menu_open && metrics.sidebar_visible, |root| {

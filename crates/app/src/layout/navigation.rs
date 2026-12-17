@@ -10,7 +10,10 @@ use workbench_core::model::{
 };
 
 use crate::composer::slash::ConfirmedSlashCommand;
-use crate::sidebar::{ThreadContextMenuState, WorkspaceContextMenuState};
+use crate::sidebar::{
+    ArchiveThreadConfirmState, RenameThreadModalState, ThreadContextMenuState,
+    WorkspaceContextMenuState,
+};
 
 use super::WorkbenchShell;
 
@@ -166,6 +169,232 @@ impl WorkbenchShell {
 
     pub fn dismiss_thread_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.thread_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Opens the centered rename modal pre-filled with the target local thread's current title (`WO-007`).
+    pub fn open_rename_thread_modal(
+        &mut self,
+        thread_id: String,
+        current_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.pending_archive_confirm = None;
+        self.archive_thread_confirm = None;
+        let resolved_title = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.title.clone())
+            .unwrap_or(current_title);
+        self.rename_thread_modal = Some(RenameThreadModalState {
+            thread_id,
+            original_title: resolved_title.clone(),
+        });
+        self.rename_thread_input.update(cx, |input, cx| {
+            input.set_value(resolved_title, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss_rename_thread_modal(&mut self, cx: &mut Context<Self>) {
+        if self.rename_thread_modal.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Confirms and persists the user's new thread title (`WO-007`).
+    pub fn confirm_rename_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.rename_thread_modal.clone() else {
+            return;
+        };
+        let raw_title = self.rename_thread_input.read(cx).value().to_string();
+        let cleaned: String = raw_title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            self.show_toast(crate::theme::ToastTone::Error, "会话标题不能为空", cx);
+            return;
+        }
+        let final_title: String = trimmed.chars().take(160).collect();
+        self.rename_thread_modal = None;
+        if final_title == modal.original_title {
+            cx.notify();
+            return;
+        }
+        self.store
+            .apply_thread_title_updated(&modal.thread_id, final_title.clone());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::RenameThread {
+                thread_id: modal.thread_id,
+                title: final_title.clone(),
+            });
+        } else {
+            crate::push_settings_event(
+                crate::settings::SettingsEvent::ArchivedThreadsUpdated(
+                    self.store.archived_threads.clone(),
+                ),
+                cx,
+            );
+        }
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已重命名为「{final_title}」"),
+            cx,
+        );
+    }
+
+    /// Opens the mandatory secondary confirmation dialog before cascadingly archiving a thread (`WO-007`).
+    ///
+    /// In persistence-backed mode, queries SQLite via `UiCommand::CountThreadDescendants` first so
+    /// the confirmation prompt always displays the authoritative active (`archived_at_ms IS NULL`)
+    /// descendant count regardless of active sidebar filters or pagination (`B-1`).
+    pub fn open_archive_thread_confirm(
+        &mut self,
+        thread_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.rename_thread_modal = None;
+        let resolved_title = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.title.clone())
+            .unwrap_or(title);
+        if self.core_handle.is_some() {
+            self.archive_thread_confirm = None;
+            self.pending_archive_confirm = Some((thread_id.clone(), resolved_title));
+            self.dispatch_core_command(UiCommand::CountThreadDescendants { thread_id });
+            cx.notify();
+            return;
+        }
+        let descendant_count = self.store.count_descendant_threads(&thread_id);
+        self.pending_archive_confirm = None;
+        self.archive_thread_confirm = Some(ArchiveThreadConfirmState {
+            thread_id,
+            title: resolved_title,
+            descendant_count,
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss_archive_thread_confirm(&mut self, cx: &mut Context<Self>) {
+        let cleared_pending = self.pending_archive_confirm.take().is_some();
+        let cleared_modal = self.archive_thread_confirm.take().is_some();
+        if cleared_pending || cleared_modal {
+            cx.notify();
+        }
+    }
+
+    /// Executes cascade archive after explicit user confirmation (`WO-007`).
+    pub fn confirm_archive_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.archive_thread_confirm.take() else {
+            return;
+        };
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ArchiveThread {
+                thread_id: confirm.thread_id,
+            });
+            cx.notify();
+            return;
+        }
+        let now = workbench_core::store::unix_epoch_ms();
+        let (archived_ids, switched) = self.store.archive_thread_local(&confirm.thread_id, now);
+        if switched {
+            self.pending_history_anchor = None;
+            self.question_inputs.clear();
+            self.question_textareas.clear();
+            self.reset_transcript_for_thread_switch(None, window, cx);
+            self.ensure_question_inputs_for_active_thread(window, cx);
+            self.sync_composer_from_store_draft(window, cx);
+            self.sync_right_files_workspace_state(cx);
+            crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+        }
+        crate::push_settings_event(
+            crate::settings::SettingsEvent::ArchivedThreadsUpdated(
+                self.store.archived_threads.clone(),
+            ),
+            cx,
+        );
+        let child_count = archived_ids.len().saturating_sub(1);
+        let msg = if child_count > 0 {
+            format!("已归档「{}」（含 {} 个子会话）", confirm.title, child_count)
+        } else {
+            format!("已归档「{}」", confirm.title)
+        };
+        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+    }
+
+    /// Opens an archived thread for inspection in the center sheet without returning it to the sidebar (`WO-007`).
+    pub fn open_archived_thread(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cold_start_ignition.interrupt();
+        self.store.set_active_search_jump(None);
+        self.composer_menu = None;
+        self.flush_pending_draft_save();
+        if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        if !self.store.select_archived_thread_preview(&thread_id) {
+            if self.core_handle.is_some() {
+                self.store.active_thread_id = Some(thread_id.clone());
+                self.store.active_remote_thread = None;
+            } else {
+                return;
+            }
+        }
+        self.pending_history_anchor = None;
+        self.question_inputs.clear();
+        self.question_textareas.clear();
+        self.reset_transcript_for_thread_switch(None, window, cx);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SelectThread {
+                thread_id,
+                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            });
+        } else {
+            self.ensure_question_inputs_for_active_thread(window, cx);
+        }
+        self.sync_composer_from_store_draft(window, cx);
+        self.sync_right_files_workspace_state(cx);
+        self.layout
+            .close_drawer_if_narrow(f32::from(window.viewport_size().width));
+        cx.notify();
+    }
+
+    /// Restores an archived thread locally when running in replay/demo mode (`WO-007`).
+    pub fn unarchive_thread_local_from_settings(
+        &mut self,
+        thread_id: String,
+        include_descendants: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let restored = self
+            .store
+            .unarchive_thread_local(&thread_id, include_descendants);
+        if !restored.is_empty() {
+            crate::push_settings_event(
+                crate::settings::SettingsEvent::ArchivedThreadsUpdated(
+                    self.store.archived_threads.clone(),
+                ),
+                cx,
+            );
             cx.notify();
         }
     }

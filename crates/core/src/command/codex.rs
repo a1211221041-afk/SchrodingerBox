@@ -953,4 +953,126 @@ impl CoreWorker {
             message: "已放弃重试发送".to_string(),
         });
     }
+
+    /// Best-effort stops in-flight Codex work for `local_tid`, cleans local runtime trackers,
+    /// and invokes native `thread/archive` when a Codex client is active (`WO-007`).
+    ///
+    /// Never blocks or fails local archiving; returns `true` when the native `thread/archive` RPC succeeded.
+    pub(super) fn best_effort_codex_archive_thread(
+        &mut self,
+        local_tid: &str,
+        native_sid: Option<&str>,
+        now: i64,
+    ) -> bool {
+        let _ = self.pending_turn_launches.cancel(local_tid);
+        let active_turn = self.active_turns.remove(local_tid);
+        if let Some(ref turn) = active_turn {
+            if !turn.turn_id.trim().is_empty() {
+                self.cancelled_codex_turns
+                    .entry(local_tid.to_string())
+                    .or_default()
+                    .insert(turn.turn_id.clone());
+            } else {
+                *self
+                    .codex_cancelled_unconfirmed_launches
+                    .entry(local_tid.to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+        let _ = self
+            .codex_lifecycle
+            .remove_queued_prompts(|p| p.thread.id == local_tid);
+        let pending_ids: Vec<String> = self
+            .pending_server_requests
+            .iter()
+            .filter(|(_, p)| p.local_thread_id == local_tid)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for interaction_id in pending_ids {
+            if let Some(pending) = self.pending_server_requests.remove(&interaction_id)
+                && let Some(ref client) = self.codex_client
+            {
+                let _ = client.reply_server_request(
+                    &pending.request_key,
+                    pending.request.build_cancel_response("会话已归档，待确认项已自动结清"),
+                );
+            }
+        }
+        if let Some(ref turn) = active_turn
+            && !turn.turn_id.trim().is_empty()
+            && let Some(ref client) = self.codex_client
+        {
+            let _ = client.turn_interrupt(&turn.native_thread_id, &turn.turn_id);
+        }
+        self.interrupting_turns.remove(local_tid);
+        self.compacting_threads.remove(local_tid);
+        self.active_background_tasks.remove(local_tid);
+        self.pending_disconnect_checks.remove(local_tid);
+        self.pending_disconnect_retries.remove(local_tid);
+        self.codex_hosted_threads.remove(local_tid);
+
+        let clean_native = native_sid.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sid) = clean_native {
+            self.attached_native_threads.remove(sid);
+            self.native_to_local_thread.remove(sid);
+        }
+
+        let Some(sid) = clean_native else {
+            return false;
+        };
+        let Some(ref client) = self.codex_client else {
+            return false;
+        };
+        match client.thread_archive(sid) {
+            Ok(_) => {
+                let _ = self.db.append_journal_event(
+                    Some(local_tid),
+                    "codex.thread.archived",
+                    &serde_json::json!({ "native_session_id": sid, "synced": true }).to_string(),
+                    now,
+                );
+                true
+            }
+            Err(err) => {
+                let _ = self.db.append_journal_event(
+                    Some(local_tid),
+                    "codex.thread.archive_failed",
+                    &serde_json::json!({
+                        "native_session_id": sid,
+                        "synced": false,
+                        "error": err.message,
+                    })
+                    .to_string(),
+                    now,
+                );
+                false
+            }
+        }
+    }
+
+    /// Best-effort invokes Codex native `thread/unarchive` when a Codex client is active (`WO-007`).
+    pub(super) fn best_effort_codex_unarchive_thread(&self, native_sid: Option<&str>) -> bool {
+        let Some(sid) = native_sid.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(ref client) = self.codex_client else {
+            return false;
+        };
+        client.thread_unarchive(sid).is_ok()
+    }
+
+    /// Best-effort invokes Codex native `thread/name/set` when a Codex client is active (`WO-007`).
+    pub(super) fn best_effort_codex_rename_thread(
+        &self,
+        native_sid: Option<&str>,
+        title: &str,
+    ) -> bool {
+        let Some(sid) = native_sid.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(ref client) = self.codex_client else {
+            return false;
+        };
+        client.thread_name_set(sid, title).is_ok()
+    }
 }

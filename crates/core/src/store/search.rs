@@ -281,9 +281,9 @@ impl WorkbenchDb {
         let mut exact_params = fts_params.clone();
         let title_where_exact = build_title_where_clause(&terms, &mut exact_params);
         let inbox_pred = if inbox_only {
-            "t.pending_count > 0 AND "
+            "t.archived_at_ms IS NULL AND t.pending_count > 0 AND "
         } else {
-            ""
+            "t.archived_at_ms IS NULL AND "
         };
         let exact_sql = format!(
             "SELECT t.id, t.updated_at_ms
@@ -319,9 +319,9 @@ impl WorkbenchDb {
         // 2. Bounded fuzzy & cross-message multi-term pass over `threads.title` + `transcript_fts`.
         let mut fuzzy_acc: BTreeMap<String, FuzzyThreadAccumulator> = BTreeMap::new();
         let inbox_where = if inbox_only {
-            "WHERE t.pending_count > 0"
+            "WHERE t.archived_at_ms IS NULL AND t.pending_count > 0"
         } else {
-            ""
+            "WHERE t.archived_at_ms IS NULL"
         };
         {
             let title_sql = format!(
@@ -600,21 +600,22 @@ impl WorkbenchDb {
     ) -> Result<ThreadSearchPage, StoreError> {
         let total_matches: usize = if inbox_only {
             self.conn.query_row(
-                "SELECT COUNT(*) FROM threads WHERE pending_count > 0",
+                "SELECT COUNT(*) FROM threads WHERE archived_at_ms IS NULL AND pending_count > 0",
                 [],
                 |r| Ok(r.get::<_, i64>(0)? as usize),
             )?
         } else {
-            self.conn
-                .query_row("SELECT COUNT(*) FROM threads", [], |r| {
-                    Ok(r.get::<_, i64>(0)? as usize)
-                })?
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM threads WHERE archived_at_ms IS NULL",
+                [],
+                |r| Ok(r.get::<_, i64>(0)? as usize),
+            )?
         };
 
         let where_clause = if inbox_only {
-            "WHERE t.pending_count > 0"
+            "WHERE t.archived_at_ms IS NULL AND t.pending_count > 0"
         } else {
-            ""
+            "WHERE t.archived_at_ms IS NULL"
         };
         let sql = format!(
             "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}

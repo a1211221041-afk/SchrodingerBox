@@ -1677,4 +1677,52 @@ impl CoreWorker {
             }
         }
     }
+
+    /// Best-effort aborts any active Pi turn, clears queued prompts, and shuts down the per-session
+    /// `PiClient` process tree when archiving `local_tid` (`WO-007`).
+    pub(super) fn best_effort_pi_archive_thread(&mut self, local_tid: &str, now: i64) -> bool {
+        let active_turn = self.active_pi_turns.remove(local_tid);
+        if let Some(ref stopped) = active_turn {
+            self.pi_aborted_turn_tokens
+                .entry(local_tid.to_string())
+                .or_default()
+                .push_back((stopped.turn_token, stopped.agent_started));
+        }
+        if let Some(q) = self.pi_lifecycles.get_mut(local_tid) {
+            let _ = q.remove_queued_prompts(|p| p.thread.id == local_tid);
+        }
+        let pending_ids: Vec<String> = self
+            .pending_pi_interactions
+            .iter()
+            .filter(|(_, p)| p.local_thread_id == local_tid)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for iid in pending_ids {
+            if let Some(pending) = self.pending_pi_interactions.remove(&iid)
+                && let Some(client) = self.pi_clients.get(local_tid)
+            {
+                let _ = client.respond_extension_ui(pending.request.build_cancel_response());
+            }
+        }
+        self.pi_last_activity_at.remove(local_tid);
+        self.pi_auto_reclaim_blocked_kinds.remove(local_tid);
+        self.pi_compacting_threads.remove(local_tid);
+        self.pi_lifecycles.remove(local_tid);
+
+        if let Some(mut client) = self.pi_clients.remove(local_tid) {
+            let _ = client.cancel_all_pending_extension_ui();
+            if active_turn.is_some() {
+                let _ = client.abort();
+            }
+            let _ = client.shutdown(Duration::from_secs(2));
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                "pi.thread.archived",
+                &serde_json::json!({ "process_torn_down": true }).to_string(),
+                now,
+            );
+            return true;
+        }
+        false
+    }
 }

@@ -2532,4 +2532,85 @@ impl CoreWorker {
             }
         }
     }
+
+    /// Best-effort cancels in-flight agy turns, sends ACP `session/close` when supported,
+    /// and tears down the per-session `AgyClient` process tree upon archive (`WO-007`).
+    pub(super) fn best_effort_agy_archive_thread(&mut self, local_tid: &str, now: i64) -> bool {
+        self.flush_agy_thought_block(local_tid, now);
+        self.flush_agy_text_block(local_tid, now);
+        let active_turn = self.active_agy_turns.remove(local_tid);
+        if let Some(ref stopped) = active_turn {
+            let aborted = self
+                .agy_aborted_prompt_ids
+                .entry(local_tid.to_string())
+                .or_default();
+            aborted.extend(stopped.in_flight_prompt_ids.iter().copied());
+        }
+        if let Some(q) = self.agy_lifecycles.get_mut(local_tid) {
+            let _ = q.remove_queued_prompts(|p| p.thread.id == local_tid);
+        }
+        let pending_ids: Vec<String> = self
+            .pending_agy_interactions
+            .iter()
+            .filter(|(_, p)| p.local_thread_id == local_tid)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for iid in pending_ids {
+            if let Some(pending) = self.pending_agy_interactions.remove(&iid)
+                && let Some(client) = self.agy_clients.get(local_tid)
+            {
+                let cancel = match &pending.kind {
+                    PendingAgyInteractionKind::Permission(_) => {
+                        AgyPermissionRequest::cancel_response()
+                    }
+                    PendingAgyInteractionKind::Elicitation(_) => {
+                        AgyElicitationRequest::cancel_response()
+                    }
+                };
+                let _ = client.reply_server_request(&pending.request_key, cancel);
+            }
+        }
+        if active_turn.is_some() {
+            self.settle_running_tools_for_thread(local_tid, now);
+        }
+
+        let native_sid = self.agy_session_ids.remove(local_tid);
+        self.agy_background_trackers.remove(local_tid);
+        self.agy_wake_observers.remove(local_tid);
+        self.agy_last_emitted_bg_status.remove(local_tid);
+        self.agy_last_activity_at.remove(local_tid);
+        self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
+        self.agy_config_options.remove(local_tid);
+        self.agy_available_models.remove(local_tid);
+        self.agy_prompt_image_support.remove(local_tid);
+        self.agy_current_modes.remove(local_tid);
+        self.agy_lifecycles.remove(local_tid);
+
+        let mut synced_native = false;
+        if let Some(mut client) = self.agy_clients.remove(local_tid) {
+            let _ = client.cancel_all_pending_server_requests();
+            if let Some(ref sid) = native_sid {
+                if active_turn.is_some() {
+                    let _ = client.session_cancel(sid);
+                }
+                if client.session_close(sid).is_ok() {
+                    synced_native = true;
+                }
+            }
+            let _ = client.shutdown(Duration::from_secs(2));
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                "agy.thread.archived",
+                &serde_json::json!({
+                    "native_session_id": native_sid,
+                    "session_close_synced": synced_native,
+                    "process_torn_down": true,
+                })
+                .to_string(),
+                now,
+            );
+            return true;
+        }
+        synced_native
+    }
 }

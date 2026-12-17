@@ -3088,6 +3088,46 @@ impl CodexClient {
         )
     }
 
+    /// Archives an existing Codex native thread (`thread/archive`, `WO-007`).
+    pub fn thread_archive(&self, thread_id: &str) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(HarnessError::new("thread/archive 需要非空的 threadId"));
+        }
+        self.request(
+            "thread/archive",
+            json!({ "threadId": tid }),
+            Duration::from_secs(2),
+        )
+    }
+
+    /// Unarchives a previously archived Codex native thread (`thread/unarchive`, `WO-007`).
+    pub fn thread_unarchive(&self, thread_id: &str) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(HarnessError::new("thread/unarchive 需要非空的 threadId"));
+        }
+        self.request(
+            "thread/unarchive",
+            json!({ "threadId": tid }),
+            Duration::from_secs(2),
+        )
+    }
+
+    /// Updates a Codex native thread's display name (`thread/name/set`, `WO-007`).
+    pub fn thread_name_set(&self, thread_id: &str, name: &str) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        let trimmed_name = name.trim();
+        if tid.is_empty() || trimmed_name.is_empty() {
+            return Err(HarnessError::new("thread/name/set 需要非空的 threadId 与 name"));
+        }
+        self.request(
+            "thread/name/set",
+            json!({ "threadId": tid, "name": trimmed_name }),
+            Duration::from_secs(2),
+        )
+    }
+
     /// Starts a new turn on `req.thread_id` (`turn/start`) carrying text/localImage input, model, and effort.
     pub fn turn_start(&self, req: &TurnStartRequest) -> Result<TurnStartResult, HarnessError> {
         let input_items = build_codex_turn_input_items(&req.input_text, &req.local_images)?;

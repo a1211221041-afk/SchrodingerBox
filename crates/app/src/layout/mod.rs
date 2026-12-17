@@ -26,8 +26,8 @@ use compose::SubmitGuardState;
 #[cfg(test)]
 use compose::{PendingSubmitKind, SUBMIT_GUARD_TIMEOUT};
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, Global, ScrollHandle, Subscription, Task,
-    WeakEntity, Window,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, Global, ScrollHandle,
+    Subscription, Task, WeakEntity, Window,
 };
 use gpui_base::TextSelectionScopeId;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -61,8 +61,8 @@ use crate::composer::ComposerPopupMenu;
 use crate::right_panel::RightPanelViewTab;
 use crate::right_panel::files::RightPanelFilesState;
 use crate::sidebar::{
-    PeerHostGroupState, PeerModalFeedback, ThreadContextMenuState, ThreadDragThresholdTracker,
-    WorkspaceContextMenuState,
+    ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, RenameThreadModalState,
+    ThreadContextMenuState, ThreadDragThresholdTracker, WorkspaceContextMenuState,
 };
 use navigation::WorkspaceEmptyDraftCache;
 #[cfg(test)]
@@ -99,6 +99,7 @@ pub(crate) fn install_idle_cursor_blink_policy(cx: &mut gpui::App) {
 #[derive(Clone)]
 pub(crate) struct MainShellBridge {
     pub shell: WeakEntity<WorkbenchShell>,
+    pub main_window: AnyWindowHandle,
     pub monitor_live_gate: Arc<AtomicBool>,
 }
 
@@ -191,6 +192,46 @@ pub(crate) fn request_main_shell_reclaim_idle(harness: HarnessKind, cx: &mut gpu
     };
     shell.update(cx, |this, cx| {
         this.reclaim_idle_process(harness, cx);
+    });
+}
+
+/// Opens an archived thread in the main window for viewing/inspection and brings the main window
+/// to front (`WO-007`). Safe to invoke from `SettingsWindow` via `cx.defer`.
+pub(crate) fn open_archived_thread_in_main_window(thread_id: String, cx: &mut gpui::App) {
+    let Some(bridge) = cx.try_global::<MainShellBridge>().cloned() else {
+        crate::open_or_focus_main_window(cx);
+        return;
+    };
+    let Some(shell) = bridge.shell.upgrade() else {
+        crate::open_or_focus_main_window(cx);
+        return;
+    };
+    let ok = bridge.main_window.update(cx, |_, window, cx| {
+        shell.update(cx, |this, cx| {
+            this.open_archived_thread(thread_id.clone(), window, cx);
+        });
+        window.activate_window();
+        cx.activate(true);
+    });
+    if ok.is_err() {
+        crate::open_or_focus_main_window(cx);
+    }
+}
+
+/// Restores an archived thread in replay/demo mode when no `CoreHandle` is attached (`WO-007`).
+pub(crate) fn unarchive_thread_in_main_window(
+    thread_id: String,
+    include_descendants: bool,
+    cx: &mut gpui::App,
+) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.unarchive_thread_local_from_settings(thread_id, include_descendants, cx);
     });
 }
 
@@ -504,6 +545,10 @@ pub struct WorkbenchShell {
     peer_countdown_task: Option<Task<()>>,
     thread_context_menu: Option<ThreadContextMenuState>,
     workspace_context_menu: Option<WorkspaceContextMenuState>,
+    rename_thread_input: Entity<InputState>,
+    rename_thread_modal: Option<RenameThreadModalState>,
+    pending_archive_confirm: Option<(String, String)>,
+    archive_thread_confirm: Option<ArchiveThreadConfirmState>,
     new_thread_menu_open: bool,
     workspace_quick_menu: Option<WorkspaceQuickMenuTarget>,
     header_more_menu_open: bool,
@@ -582,6 +627,7 @@ impl WorkbenchShell {
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
+            let _ = handle.try_send(UiCommand::ListArchivedThreads);
             if let Some(ref tid) = initial_active_thread_id {
                 st.active_thread_id = Some(tid.clone());
                 let _ = handle.try_send(UiCommand::SelectThread {
@@ -610,6 +656,7 @@ impl WorkbenchShell {
         let weak_shell = cx.weak_entity();
         cx.set_global(MainShellBridge {
             shell: weak_shell,
+            main_window: window.window_handle(),
             monitor_live_gate: Arc::new(AtomicBool::new(false)),
         });
 
@@ -644,6 +691,9 @@ impl WorkbenchShell {
             InputState::new(window, cx)
                 .placeholder(r"输入本地路径，如 D:\Projects\demo")
                 .clean_on_escape()
+        });
+        let rename_thread_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入新的会话标题…")
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -731,6 +781,20 @@ impl WorkbenchShell {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
                         this.submit_local_workspace(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &rename_thread_input,
+                window,
+                |this, state, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. }
+                        if !state.read(cx).is_composing()
+                            && this.rename_thread_modal.is_some() =>
+                    {
+                        this.confirm_rename_thread(cx);
                     }
                     _ => {}
                 },
@@ -1170,6 +1234,10 @@ impl WorkbenchShell {
             peer_countdown_task: None,
             thread_context_menu: None,
             workspace_context_menu: None,
+            rename_thread_input,
+            rename_thread_modal: None,
+            pending_archive_confirm: None,
+            archive_thread_confirm: None,
             new_thread_menu_open: false,
             workspace_quick_menu: None,
             header_more_menu_open: false,
@@ -1274,6 +1342,7 @@ impl WorkbenchShell {
             || self.palette_input.read(cx).is_composing()
             || self.search_input.read(cx).is_composing()
             || self.workspace_path_input.read(cx).is_composing()
+            || self.rename_thread_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
             || self.relay_url_input.read(cx).is_composing()
             || self.annotation_input.read(cx).is_composing()

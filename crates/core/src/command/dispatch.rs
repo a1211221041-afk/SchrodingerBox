@@ -328,6 +328,22 @@ impl CoreWorker {
         images: Vec<ImageAttachment>,
         now: i64,
     ) {
+        // B-2 defense-in-depth: never allow submitting prompts into an already-archived thread.
+        if let Some(ref tid) = thread_id
+            && self
+                .db
+                .get_thread_archived_at_ms(tid)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            self.emit(CoreEvent::Error {
+                operation: op.to_string(),
+                message: "已归档会话仅支持查看，请先取消归档再继续对话".to_string(),
+            });
+            return;
+        }
+
         // V3-14: Pre-flight validation when image attachments are present — NEVER silently drop
         // images (reject missing files, over-limit payloads, or known non-vision models upfront).
         if !images.is_empty() {
@@ -1722,6 +1738,137 @@ impl CoreWorker {
                 remote_host_id,
                 now,
             ),
+            UiCommand::RenameThread { thread_id, title } => {
+                match self.db.rename_thread(&thread_id, &title, now) {
+                    Ok(Some(final_title)) => {
+                        if let Ok(Some(meta)) = self.db.get_thread_metadata(&thread_id, now)
+                            && meta.harness == HarnessKind::Codex
+                        {
+                            let _ = self.best_effort_codex_rename_thread(
+                                meta.native_session_id.as_deref(),
+                                &final_title,
+                            );
+                        }
+                        Ok(Some(CoreEvent::ThreadTitleUpdated {
+                            thread_id,
+                            title: final_title,
+                        }))
+                    }
+                    Ok(None) => Err(format!("thread '{thread_id}' not found")),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            UiCommand::CountThreadDescendants { thread_id } => self
+                .db
+                .count_active_descendant_threads(&thread_id)
+                .map(|active_descendant_count| {
+                    Some(CoreEvent::ThreadDescendantCount {
+                        thread_id,
+                        active_descendant_count,
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::ArchiveThread { thread_id } => {
+                if self
+                    .db
+                    .get_thread_metadata(&thread_id, now)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let mut pre_ids = vec![thread_id.clone()];
+                    if let Ok(desc) = self.db.collect_descendant_thread_ids(&thread_id) {
+                        pre_ids.extend(desc);
+                    }
+                    for tid in &pre_ids {
+                        let _ = self.settle_thread_pending_interactions(
+                            tid,
+                            "会话已归档，待确认项已自动结清",
+                            now,
+                        );
+                    }
+                }
+                match self.db.archive_thread_cascade(&thread_id, now) {
+                    Ok(subtree_metas) => {
+                        let archived_thread_ids: Vec<String> =
+                            subtree_metas.iter().map(|m| m.id.clone()).collect();
+                        let mut native_archive_synced_count = 0usize;
+                        for meta in &subtree_metas {
+                            self.record_delegation_terminal_for_child(
+                                &meta.id,
+                                DelegationPhase::Cancelled,
+                                Some("会话已归档"),
+                                now,
+                            );
+                            let _ = cancel_undelivered_watches_for_target(
+                                &mut self.db,
+                                &meta.id,
+                                "目标会话已归档",
+                                now,
+                            );
+                            let synced = match meta.harness {
+                                HarnessKind::Codex => self.best_effort_codex_archive_thread(
+                                    &meta.id,
+                                    meta.native_session_id.as_deref(),
+                                    now,
+                                ),
+                                HarnessKind::Agy => {
+                                    self.best_effort_agy_archive_thread(&meta.id, now)
+                                }
+                                HarnessKind::Pi => {
+                                    self.best_effort_pi_archive_thread(&meta.id, now)
+                                }
+                            };
+                            if synced {
+                                native_archive_synced_count += 1;
+                            }
+                        }
+                        let archived_threads = self
+                            .db
+                            .list_archived_threads(now)
+                            .unwrap_or_default();
+                        Ok(Some(CoreEvent::ThreadArchived {
+                            root_thread_id: thread_id,
+                            archived_thread_ids,
+                            archived_threads,
+                            native_archive_synced_count,
+                        }))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            UiCommand::UnarchiveThread {
+                thread_id,
+                include_descendants,
+            } => match self
+                .db
+                .unarchive_thread(&thread_id, include_descendants, now)
+            {
+                Ok(restored_threads) => {
+                    for meta in &restored_threads {
+                        if meta.harness == HarnessKind::Codex {
+                            let _ = self.best_effort_codex_unarchive_thread(
+                                meta.native_session_id.as_deref(),
+                            );
+                        }
+                    }
+                    let archived_threads = self
+                        .db
+                        .list_archived_threads(now)
+                        .unwrap_or_default();
+                    Ok(Some(CoreEvent::ThreadUnarchived {
+                        root_thread_id: thread_id,
+                        restored_threads,
+                        archived_threads,
+                    }))
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            UiCommand::ListArchivedThreads => self
+                .db
+                .list_archived_threads(now)
+                .map(|list| Some(CoreEvent::ArchivedThreadsLoaded(list)))
+                .map_err(|e| e.to_string()),
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }

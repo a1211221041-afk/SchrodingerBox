@@ -13,7 +13,7 @@ pub mod search;
 pub mod slash;
 pub mod transcript;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -460,6 +460,25 @@ impl DelegationBadge {
             Self::UnknownDispatch => "UnknownDispatch",
         }
     }
+}
+
+/// Persisted summary of an archived local thread shown in the Settings "已归档" page (`WO-007`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedThreadRecord {
+    pub thread: ThreadSummary,
+    pub workspace_name: String,
+    pub workspace_path: String,
+    pub archived_at_ms: i64,
+    pub archived_label: String,
+    /// Parent thread title when this archived thread is a delegated child/descendant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_title: Option<String>,
+    /// Total count of archived descendants (children, grandchildren, great-grandchildren, ...).
+    #[serde(default)]
+    pub archived_descendant_count: usize,
+    /// Depth in the archived lineage tree (`0` for root or orphan whose parent is active/deleted).
+    #[serde(default)]
+    pub hierarchy_depth: usize,
 }
 
 /// Summary and virtualized transcript state for one conversation thread.
@@ -1569,6 +1588,10 @@ pub struct WorkbenchStore {
     pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
     /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
     pub active_remote_thread: Option<ActiveRemoteThreadState>,
+    /// Persisted archived local threads displayed in the Settings "已归档" page (`WO-007`).
+    pub archived_threads: Vec<ArchivedThreadRecord>,
+    /// Currently previewed archived thread opened from Settings without returning it to the sidebar (`WO-007`).
+    pub viewing_archived_thread: Option<ThreadSummary>,
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -1639,6 +1662,8 @@ impl WorkbenchStore {
             peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            archived_threads: Vec::new(),
+            viewing_archived_thread: None,
             workspaces,
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -1702,6 +1727,8 @@ impl WorkbenchStore {
             peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            archived_threads: Vec::new(),
+            viewing_archived_thread: None,
             workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -2368,6 +2395,8 @@ impl WorkbenchStore {
             peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            archived_threads: Vec::new(),
+            viewing_archived_thread: None,
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -2389,12 +2418,21 @@ impl WorkbenchStore {
 
     pub fn active_thread(&self) -> Option<&ThreadSummary> {
         let id = self.active_thread_id.as_deref()?;
-        self.threads.iter().find(|t| t.id == id)
+        self.threads.iter().find(|t| t.id == id).or_else(|| {
+            self.viewing_archived_thread
+                .as_ref()
+                .filter(|t| t.id == id)
+        })
     }
 
     pub fn active_thread_mut(&mut self) -> Option<&mut ThreadSummary> {
         let id = self.active_thread_id.clone()?;
-        self.threads.iter_mut().find(|t| t.id == id)
+        if let Some(pos) = self.threads.iter().position(|t| t.id == id) {
+            return self.threads.get_mut(pos);
+        }
+        self.viewing_archived_thread
+            .as_mut()
+            .filter(|t| t.id == id)
     }
 
     pub fn active_thread_workspace(&self) -> Option<&WorkspaceProject> {
@@ -3147,6 +3185,7 @@ impl WorkbenchStore {
         }
         self.active_thread_id = None;
         self.active_remote_thread = None;
+        self.viewing_archived_thread = None;
         self.focused_interaction_id = None;
         self.active_search_jump = None;
         // Security invariant (`V3-09`): a brand-new unconfirmed session NEVER inherits `auto`
@@ -3188,6 +3227,7 @@ impl WorkbenchStore {
         self.active_workspace_id = workspace_id;
         self.active_thread_id = Some(thread_id.to_string());
         self.active_remote_thread = None;
+        self.viewing_archived_thread = None;
         self.focused_interaction_id = resolved_focus;
         if self
             .active_search_jump
@@ -4380,10 +4420,16 @@ impl WorkbenchStore {
             self.payload_blob_metas.insert(meta.item_id.clone(), meta);
         }
 
-        if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-            *existing = thread_meta;
+        let is_archived = self.is_thread_archived(&thread_id);
+        if is_archived {
+            self.viewing_archived_thread = Some(thread_meta);
         } else {
-            self.threads.insert(0, thread_meta);
+            self.viewing_archived_thread = None;
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                *existing = thread_meta;
+            } else {
+                self.threads.insert(0, thread_meta);
+            }
         }
 
         self.active_workspace_id = workspace_id;
@@ -4402,7 +4448,13 @@ impl WorkbenchStore {
     ///
     /// Returns the number of newly prepended items.
     pub fn apply_older_transcript_page(&mut self, page: TranscriptPage) -> usize {
-        let Some(thread) = self.threads.iter_mut().find(|t| t.id == page.thread_id) else {
+        let thread = if let Some(pos) = self.threads.iter().position(|t| t.id == page.thread_id) {
+            &mut self.threads[pos]
+        } else if let Some(ref mut archived) = self.viewing_archived_thread
+            && archived.id == page.thread_id
+        {
+            archived
+        } else {
             return 0;
         };
         let existing_ids: BTreeSet<String> = thread
@@ -4989,6 +5041,20 @@ impl WorkbenchStore {
             existing.total_transcript_items = existing
                 .total_transcript_items
                 .max(updated_thread.total_transcript_items);
+        } else if self.is_thread_archived(&thread_id) {
+            // B-2 guard: never re-insert an archived thread into `self.threads`.
+            if let Some(ref mut viewing) = self.viewing_archived_thread
+                && viewing.id == thread_id
+            {
+                viewing.state = updated_thread.state;
+                viewing.updated_label = updated_thread.updated_label;
+                viewing.updated_at_ms = updated_thread.updated_at_ms;
+                viewing.pending_interactions = updated_thread.pending_interactions;
+                viewing.total_transcript_items = viewing
+                    .total_transcript_items
+                    .max(updated_thread.total_transcript_items);
+            }
+            return None;
         } else {
             self.threads.insert(0, updated_thread);
         }
@@ -5079,7 +5145,7 @@ impl WorkbenchStore {
         }
     }
 
-    /// Updates a thread's title after confirmation from `CoreRuntime` (e.g. agy `session.info`).
+    /// Updates a thread's title after confirmation from `CoreRuntime` (e.g. manual rename or agy `session.info`).
     pub fn apply_thread_title_updated(&mut self, thread_id: &str, title: String) {
         let trimmed = title.trim();
         if trimmed.is_empty() {
@@ -5089,6 +5155,330 @@ impl WorkbenchStore {
             thread.title = trimmed.to_string();
             thread.updated_label = "刚刚".into();
         }
+        if let Some(ref mut viewing) = self.viewing_archived_thread
+            && viewing.id == thread_id
+        {
+            viewing.title = trimmed.to_string();
+        }
+        for rec in &mut self.archived_threads {
+            if rec.thread.id == thread_id {
+                rec.thread.title = trimmed.to_string();
+            }
+            if rec.thread.parent_thread_id.as_deref() == Some(thread_id) {
+                rec.parent_title = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    /// Returns `true` when `thread_id` is currently listed in `self.archived_threads` (`WO-007`).
+    pub fn is_thread_archived(&self, thread_id: &str) -> bool {
+        self.archived_threads
+            .iter()
+            .any(|rec| rec.thread.id == thread_id)
+    }
+
+    /// Returns `true` when the currently active local view is a read-only preview of an archived
+    /// thread (`WO-007`, B-2).
+    pub fn is_viewing_archived_thread(&self) -> bool {
+        self.active_remote_thread.is_none()
+            && self
+                .viewing_archived_thread
+                .as_ref()
+                .is_some_and(|t| Some(t.id.as_str()) == self.active_thread_id.as_deref())
+    }
+
+    /// Collects all recursive descendant thread IDs beneath `root_thread_id` in `self.threads`
+    /// (children, grandchildren, great-grandchildren, ...) with cycle protection (`WO-007`).
+    pub fn collect_descendant_thread_ids(&self, root_thread_id: &str) -> Vec<String> {
+        let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for t in &self.threads {
+            if let Some(pid) = t.parent_thread_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                children_by_parent.entry(pid).or_default().push(t.id.as_str());
+            }
+        }
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        visited.insert(root_thread_id.to_string());
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(root_thread_id.to_string());
+        let mut descendants = Vec::new();
+        while let Some(curr) = queue.pop_front() {
+            if let Some(kids) = children_by_parent.get(curr.as_str()) {
+                for &kid in kids {
+                    if visited.insert(kid.to_string()) {
+                        descendants.push(kid.to_string());
+                        queue.push_back(kid.to_string());
+                    }
+                }
+            }
+        }
+        descendants
+    }
+
+    /// Recursively counts all descendant child threads beneath `root_thread_id` (`WO-007`).
+    pub fn count_descendant_threads(&self, root_thread_id: &str) -> usize {
+        self.collect_descendant_thread_ids(root_thread_id).len()
+    }
+
+    /// Selects an archived thread for read/view in the center sheet without adding it to the main sidebar (`WO-007`).
+    pub fn select_archived_thread_preview(&mut self, thread_id: &str) -> bool {
+        let Some(rec) = self
+            .archived_threads
+            .iter()
+            .find(|r| r.thread.id == thread_id)
+        else {
+            return false;
+        };
+        let thread = rec.thread.clone();
+        let workspace_id = thread.workspace_id.clone();
+        let thread_harness = thread.harness;
+        let saved_model_id = thread.model_id.clone();
+        let saved_thinking = thread.thinking_level;
+        self.active_workspace_id = workspace_id;
+        self.active_thread_id = Some(thread_id.to_string());
+        self.active_remote_thread = None;
+        self.focused_interaction_id = None;
+        self.active_search_jump = None;
+        self.viewing_archived_thread = Some(thread);
+        self.ensure_composer_matches_harness(
+            thread_harness,
+            saved_model_id.as_deref(),
+            saved_thinking,
+        );
+        if self.persistence_backed {
+            self.evict_inactive_thread_caches(Some(thread_id));
+        }
+        true
+    }
+
+    /// Replaces the cached list of archived threads loaded from SQLite (`WO-007`).
+    pub fn apply_archived_threads_loaded(&mut self, archived_threads: Vec<ArchivedThreadRecord>) {
+        self.archived_threads = archived_threads;
+        if let Some(ref viewing) = self.viewing_archived_thread {
+            let still_archived = self
+                .archived_threads
+                .iter()
+                .any(|rec| rec.thread.id == viewing.id);
+            if !still_archived {
+                let stale_id = viewing.id.clone();
+                self.viewing_archived_thread = None;
+                if self.active_thread_id.as_deref() == Some(stale_id.as_str())
+                    && !self.threads.iter().any(|t| t.id == stale_id)
+                {
+                    let ws = self.active_workspace_id.clone();
+                    self.start_new_thread(Some(&ws));
+                }
+            }
+        }
+    }
+
+    /// Applies an authoritative cascade archive result from `CoreRuntime`:
+    /// removes all `archived_ids` from the active sidebar list, refreshes `archived_threads`,
+    /// and if the currently selected thread was archived, smoothly switches to another unarchived
+    /// thread in the same workspace (or any remaining unarchived thread, or empty new-session state).
+    ///
+    /// Returns `true` when `active_thread_id` changed.
+    pub fn apply_threads_archived(
+        &mut self,
+        archived_ids: &[String],
+        archived_threads: Vec<ArchivedThreadRecord>,
+    ) -> bool {
+        let archived_set: BTreeSet<&str> = archived_ids.iter().map(String::as_str).collect();
+        let prev_active_workspace = self
+            .active_thread()
+            .map(|t| t.workspace_id.clone())
+            .unwrap_or_else(|| self.active_workspace_id.clone());
+        let active_was_archived = self
+            .active_thread_id
+            .as_deref()
+            .is_some_and(|id| archived_set.contains(id));
+
+        self.threads
+            .retain(|t| !archived_set.contains(t.id.as_str()));
+        if let Some(ref mut ids) = self.sqlite_search_result_ids {
+            let before = ids.len();
+            ids.retain(|id| !archived_set.contains(id.as_str()));
+            let removed = before.saturating_sub(ids.len());
+            self.search_total_matches = self.search_total_matches.saturating_sub(removed);
+        }
+        for id in archived_ids {
+            self.search_results_by_thread.remove(id);
+            self.disconnect_banners.remove(id);
+            self.agy_background_statuses.remove(id);
+            self.agy_plans.remove(id);
+        }
+        if self
+            .viewing_archived_thread
+            .as_ref()
+            .is_some_and(|t| archived_set.contains(t.id.as_str()))
+        {
+            self.viewing_archived_thread = None;
+        }
+        self.archived_threads = archived_threads;
+
+        if !active_was_archived {
+            return false;
+        }
+
+        // Smoothly switch to another unarchived thread in the same workspace, else any unarchived
+        // thread, else fall back to clean new-session empty state.
+        let fallback_id = self
+            .threads
+            .iter()
+            .filter(|t| t.workspace_id == prev_active_workspace)
+            .max_by_key(|t| t.updated_at_ms)
+            .or_else(|| self.threads.iter().max_by_key(|t| t.updated_at_ms))
+            .map(|t| t.id.clone());
+
+        if let Some(next_id) = fallback_id {
+            self.select_thread(&next_id, None);
+        } else {
+            self.start_new_thread(Some(&prev_active_workspace));
+        }
+        true
+    }
+
+    /// Applies an authoritative unarchive result from `CoreRuntime`, re-inserting restored
+    /// threads into the active list and refreshing `archived_threads` (`WO-007`).
+    pub fn apply_threads_unarchived(
+        &mut self,
+        restored_threads: Vec<ThreadSummary>,
+        archived_threads: Vec<ArchivedThreadRecord>,
+    ) {
+        self.archived_threads = archived_threads;
+        for restored in restored_threads {
+            if self
+                .viewing_archived_thread
+                .as_ref()
+                .is_some_and(|v| v.id == restored.id)
+            {
+                let mut promoted = self.viewing_archived_thread.take().unwrap();
+                promoted.title = restored.title.clone();
+                promoted.updated_at_ms = restored.updated_at_ms;
+                promoted.updated_label = restored.updated_label.clone();
+                if let Some(existing) = self.threads.iter_mut().find(|t| t.id == promoted.id) {
+                    *existing = promoted;
+                } else {
+                    self.threads.push(promoted);
+                }
+            } else if let Some(existing) = self.threads.iter_mut().find(|t| t.id == restored.id) {
+                *existing = restored.clone();
+            } else {
+                self.threads.push(restored.clone());
+            }
+
+            if self.filter.search_query.trim().is_empty()
+                && (!self.filter.inbox_only || restored.has_pending_interactions())
+                && let Some(ref mut ids) = self.sqlite_search_result_ids
+                && !ids.iter().any(|id| id == &restored.id)
+            {
+                ids.insert(0, restored.id.clone());
+                self.search_total_matches = self.search_total_matches.saturating_add(1);
+            }
+        }
+        self.threads
+            .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    /// In-memory cascade archive helper used in replay/demo mode without a backing SQLite worker (`WO-007`).
+    pub fn archive_thread_local(&mut self, root_thread_id: &str, now_ms: i64) -> (Vec<String>, bool) {
+        if !self.threads.iter().any(|t| t.id == root_thread_id) {
+            return (Vec::new(), false);
+        }
+        let mut subtree_ids = vec![root_thread_id.to_string()];
+        subtree_ids.extend(self.collect_descendant_thread_ids(root_thread_id));
+        let subtree_set: BTreeSet<&str> = subtree_ids.iter().map(String::as_str).collect();
+        let title_by_id: BTreeMap<String, String> = self
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), t.title.clone()))
+            .collect();
+        let mut next_archived = self.archived_threads.clone();
+        for (idx, tid) in subtree_ids.iter().enumerate() {
+            if let Some(thread) = self.threads.iter().find(|t| t.id == *tid).cloned() {
+                let ws = self.workspace_by_id(&thread.workspace_id);
+                let workspace_name = ws.map(|w| w.name.clone()).unwrap_or_else(|| "工作区".into());
+                let workspace_path = ws.map(|w| w.path.clone()).unwrap_or_default();
+                let parent_title = thread
+                    .parent_thread_id
+                    .as_deref()
+                    .and_then(|pid| title_by_id.get(pid).cloned());
+                let desc_count = self.count_descendant_threads(tid);
+                let depth = if idx == 0 {
+                    0
+                } else {
+                    let mut d = 0usize;
+                    let mut cur = thread.parent_thread_id.as_deref();
+                    let mut seen = BTreeSet::new();
+                    while let Some(pid) = cur {
+                        if !seen.insert(pid) || !subtree_set.contains(pid) {
+                            break;
+                        }
+                        d += 1;
+                        cur = self
+                            .threads
+                            .iter()
+                            .find(|t| t.id == pid)
+                            .and_then(|t| t.parent_thread_id.as_deref());
+                    }
+                    d
+                };
+                if !next_archived.iter().any(|r| r.thread.id == thread.id) {
+                    next_archived.push(ArchivedThreadRecord {
+                        thread,
+                        workspace_name,
+                        workspace_path,
+                        archived_at_ms: now_ms,
+                        archived_label: "刚刚".to_string(),
+                        parent_title,
+                        archived_descendant_count: desc_count,
+                        hierarchy_depth: depth,
+                    });
+                }
+            }
+        }
+        let switched = self.apply_threads_archived(&subtree_ids, next_archived);
+        (subtree_ids, switched)
+    }
+
+    /// In-memory unarchive helper used in replay/demo mode without a backing SQLite worker (`WO-007`).
+    pub fn unarchive_thread_local(
+        &mut self,
+        thread_id: &str,
+        include_descendants: bool,
+    ) -> Vec<String> {
+        let mut target_ids: Vec<String> = Vec::new();
+        if !self.archived_threads.iter().any(|r| r.thread.id == thread_id) {
+            return target_ids;
+        }
+        target_ids.push(thread_id.to_string());
+        if include_descendants {
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            visited.insert(thread_id.to_string());
+            let mut queue: VecDeque<String> = VecDeque::new();
+            queue.push_back(thread_id.to_string());
+            while let Some(curr) = queue.pop_front() {
+                for rec in &self.archived_threads {
+                    if rec.thread.parent_thread_id.as_deref() == Some(curr.as_str())
+                        && visited.insert(rec.thread.id.clone())
+                    {
+                        target_ids.push(rec.thread.id.clone());
+                        queue.push_back(rec.thread.id.clone());
+                    }
+                }
+            }
+        }
+        let restore_set: BTreeSet<&str> = target_ids.iter().map(String::as_str).collect();
+        let mut restored = Vec::new();
+        let mut remaining = Vec::new();
+        for rec in std::mem::take(&mut self.archived_threads) {
+            if restore_set.contains(rec.thread.id.as_str()) {
+                restored.push(rec.thread);
+            } else {
+                remaining.push(rec);
+            }
+        }
+        self.apply_threads_unarchived(restored, remaining);
+        target_ids
     }
 
     /// Updates a thread's persisted `native_session_file` (e.g. Pi JSONL v3 `.jsonl`).
@@ -7653,5 +8043,101 @@ mod tests {
             updated.transcript[3].copyable_message_text(),
             Some("Turn 2 first chunk")
         );
+    }
+
+    #[test]
+    fn wo007_store_descendant_count_cascade_archive_fallback_and_preview() {
+        let mut store = WorkbenchStore::with_demo_data();
+        // Wire 4-level lineage inside demo threads: root -> child -> grandchild -> great_grandchild.
+        assert!(store.threads.len() >= 4);
+        let root_id = store.threads[0].id.clone();
+        let child_id = store.threads[1].id.clone();
+        let grand_id = store.threads[2].id.clone();
+        let great_id = store.threads[3].id.clone();
+        store.threads[1].parent_thread_id = Some(root_id.clone());
+        store.threads[2].parent_thread_id = Some(child_id.clone());
+        store.threads[3].parent_thread_id = Some(grand_id.clone());
+
+        assert_eq!(store.count_descendant_threads(&root_id), 3);
+        assert_eq!(store.count_descendant_threads(&child_id), 2);
+        assert_eq!(store.count_descendant_threads(&grand_id), 1);
+        assert_eq!(store.count_descendant_threads(&great_id), 0);
+
+        // Select root and archive it locally -> cascades to all 4 and switches active_thread_id cleanly.
+        assert!(store.select_thread(&root_id, None));
+        let remaining_before = store.threads.len() - 4;
+        let (archived_ids, switched) = store.archive_thread_local(&root_id, 1_766_400_000_000);
+        assert!(switched);
+        assert_eq!(archived_ids.len(), 4);
+        assert_eq!(store.threads.len(), remaining_before);
+        assert_eq!(store.archived_threads.len(), 4);
+        assert!(store.active_thread_id.as_deref() != Some(root_id.as_str()));
+
+        // Previewing an archived thread displays it via `active_thread()` without leaking it into `store.threads`.
+        assert!(store.select_archived_thread_preview(&root_id));
+        assert_eq!(store.active_thread_id.as_deref(), Some(root_id.as_str()));
+        assert_eq!(store.active_thread().map(|t| t.id.as_str()), Some(root_id.as_str()));
+        assert!(!store.threads.iter().any(|t| t.id == root_id));
+
+        // Renaming propagates to both `viewing_archived_thread` and `archived_threads`.
+        store.apply_thread_title_updated(&root_id, "归档后重命名标题".into());
+        assert_eq!(store.active_thread().map(|t| t.title.as_str()), Some("归档后重命名标题"));
+        assert_eq!(
+            store
+                .archived_threads
+                .iter()
+                .find(|r| r.thread.id == child_id)
+                .and_then(|r| r.parent_title.as_deref()),
+            Some("归档后重命名标题")
+        );
+
+        // Unarchiving root with descendants restores all 4 back into `store.threads`.
+        let restored = store.unarchive_thread_local(&root_id, true);
+        assert_eq!(restored.len(), 4);
+        assert!(store.archived_threads.is_empty());
+        assert!(store.threads.iter().any(|t| t.id == root_id));
+        assert!(store.threads.iter().any(|t| t.id == great_id));
+    }
+
+    #[test]
+    fn wo007_archived_preview_is_read_only_and_never_leaks_back_into_threads() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let target_id = store.threads[0].id.clone();
+        assert!(!store.is_viewing_archived_thread());
+
+        // Archive target thread and open its read-only preview.
+        let (archived_ids, _) = store.archive_thread_local(&target_id, 1_766_600_000_000);
+        assert!(archived_ids.contains(&target_id));
+        assert!(!store.is_viewing_archived_thread());
+        assert!(!store.threads.iter().any(|t| t.id == target_id));
+
+        assert!(store.select_archived_thread_preview(&target_id));
+        assert!(store.is_viewing_archived_thread());
+        assert!(!store.threads.iter().any(|t| t.id == target_id));
+
+        // B-2 guard: an incoming `apply_interaction_requested` for an archived thread must NEVER
+        // re-insert it into `store.threads` (prevents ghost sidebar leak).
+        let mut stale_thread = store.active_thread().cloned().unwrap();
+        stale_thread.state = ThreadRunState::NeedsAttention;
+        stale_thread.pending_interactions.push(PendingInteractionRef {
+            id: "int-stale-archived".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "陈旧审批请求".into(),
+        });
+        let seq_item = SequencedTranscriptItem {
+            item_seq: 99,
+            item: TranscriptItem::system_notice("n-stale", "stale notice", "刚刚"),
+        };
+        assert!(store.apply_interaction_requested(stale_thread, seq_item).is_none());
+        assert!(
+            !store.threads.iter().any(|t| t.id == target_id),
+            "archived thread must never leak back into active `self.threads`"
+        );
+        assert!(store.is_viewing_archived_thread());
+
+        // Refreshing archived list without `target_id` clears stale preview cleanly.
+        store.apply_archived_threads_loaded(Vec::new());
+        assert!(!store.is_viewing_archived_thread());
+        assert!(store.viewing_archived_thread.is_none());
     }
 }

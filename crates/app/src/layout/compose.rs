@@ -802,6 +802,15 @@ impl WorkbenchShell {
         if raw.trim().is_empty() && !has_annotations && !has_images {
             return;
         }
+        // B-2 read-only guard: block both core and demo submissions when previewing an archived thread.
+        if self.store.is_viewing_archived_thread() {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                "已归档会话仅支持查看，请先取消归档再继续对话",
+                cx,
+            );
+            return;
+        }
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.workspace_quick_menu = None;

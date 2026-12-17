@@ -14,7 +14,7 @@ pub mod search;
 
 use search::{escape_like_pattern, insert_transcript_fts_with_stmt, sync_transcript_fts_row};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,17 +25,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::delegation::DelegationPhase;
 use crate::model::{
-    AgySlashCommand, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, DraftPayload, ForkMode,
-    HarnessKind, ImageAttachment, InitialStoreSnapshot, InteractionPayload, InteractionResolution,
-    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
-    PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadRunState, ThreadSummary,
-    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
-    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
-    compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
-    encode_draft_attachments_json, format_fork_thread_title, is_draft_attachments_json_empty,
-    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
-    validate_image_attachments_batch,
+    AgySlashCommand, ArchivedThreadRecord, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation,
+    DraftPayload, ForkMode, HarnessKind, ImageAttachment, InitialStoreSnapshot,
+    InteractionPayload, InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
+    PayloadSliceRange, PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem,
+    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
+    ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus,
+    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    attachments_dir_for_db_path, compact_pinned_message_preview, decode_draft_attachments_json,
+    detect_unity_project, encode_draft_attachments_json, format_fork_thread_title,
+    is_draft_attachments_json_empty, normalize_agy_slash_commands, normalize_slash_command_name,
+    snap_to_char_boundary, validate_image_attachments_batch,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -898,6 +898,7 @@ impl WorkbenchDb {
             "SELECT id
              FROM threads
              WHERE harness = ?1
+               AND archived_at_ms IS NULL
                AND (status_kind IN ('running', 'needs_attention') OR pending_count > 0)
              ORDER BY updated_at_ms DESC, id ASC",
         )?;
@@ -1046,7 +1047,9 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
-    /// Updates a thread's title in SQLite (used by agy ACP `session_info_update`).
+    /// Updates a thread's title automatically from a Harness (e.g. agy ACP `session_info_update`).
+    ///
+    /// Respects user manual renames: when `title_locked != 0`, this is a no-op returning `Ok(false)`.
     pub fn update_thread_title(
         &mut self,
         thread_id: &str,
@@ -1060,10 +1063,452 @@ impl WorkbenchDb {
         let rows = self.conn.execute(
             "UPDATE threads
              SET title = ?1, updated_at_ms = ?2
-             WHERE id = ?3",
+             WHERE id = ?3 AND title_locked = 0",
             params![trimmed, now_ms, thread_id],
         )?;
         Ok(rows > 0)
+    }
+
+    /// Manually renames a thread and locks its title (`title_locked = 1`) so subsequent automatic
+    /// Harness title updates (`session_info_update`) will never overwrite it (`WO-007`).
+    pub fn rename_thread(
+        &mut self,
+        thread_id: &str,
+        new_title: &str,
+        now_ms: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let cleaned: String = new_title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidInput("会话标题不能为空".into()));
+        }
+        let final_title: String = trimmed.chars().take(160).collect();
+        let tx = self.conn.transaction()?;
+        let existing_title: Option<String> = tx
+            .query_row(
+                "SELECT title FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_title) = existing_title else {
+            return Ok(None);
+        };
+        if current_title == final_title {
+            return Ok(Some(current_title));
+        }
+        tx.execute(
+            "UPDATE threads
+             SET title = ?1, title_locked = 1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![final_title, now_ms, thread_id],
+        )?;
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                thread_id,
+                "thread.renamed",
+                serde_json::json!({ "title": final_title, "title_locked": true }).to_string(),
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(final_title))
+    }
+
+    /// Returns `true` when `thread_id` has been manually renamed (`title_locked != 0`, `WO-007`).
+    pub fn is_thread_title_locked(&self, thread_id: &str) -> Result<bool, StoreError> {
+        let locked: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT title_locked FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(locked.unwrap_or(0) != 0)
+    }
+
+    /// Recursively collects all descendant child/grandchild/great-grandchild thread IDs beneath
+    /// `root_thread_id` in breadth-first order, guarded against cycles (`WO-007`).
+    pub fn collect_descendant_thread_ids(
+        &self,
+        root_thread_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        visited.insert(root_thread_id.to_string());
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(root_thread_id.to_string());
+        let mut descendants: Vec<String> = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT id
+             FROM threads
+             WHERE parent_thread_id = ?1
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        while let Some(curr) = queue.pop_front() {
+            let rows = stmt.query_map(params![curr], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let kid = row?;
+                if visited.insert(kid.clone()) {
+                    descendants.push(kid.clone());
+                    queue.push_back(kid);
+                }
+            }
+        }
+        Ok(descendants)
+    }
+
+    /// Recursively counts currently active (`archived_at_ms IS NULL`) descendant threads beneath
+    /// `root_thread_id` across the full SQLite table using cycle-safe BFS (`WO-007`, B-1).
+    ///
+    /// Traverses through all `parent_thread_id` edges (even if an intermediate descendant is
+    /// already archived) so active deeper descendants that will be newly archived by
+    /// [`Self::archive_thread_cascade`] are counted accurately without double-counting already
+    /// archived nodes.
+    pub fn count_active_descendant_threads(
+        &self,
+        root_thread_id: &str,
+    ) -> Result<usize, StoreError> {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        visited.insert(root_thread_id.to_string());
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(root_thread_id.to_string());
+        let mut active_count = 0usize;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, archived_at_ms
+             FROM threads
+             WHERE parent_thread_id = ?1
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        while let Some(curr) = queue.pop_front() {
+            let rows = stmt.query_map(params![curr], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?;
+            for row in rows {
+                let (kid, archived_at) = row?;
+                if visited.insert(kid.clone()) {
+                    if archived_at.is_none() {
+                        active_count += 1;
+                    }
+                    queue.push_back(kid);
+                }
+            }
+        }
+        Ok(active_count)
+    }
+
+    /// Returns the persisted `archived_at_ms` timestamp for `thread_id`, or `None` when active (`WO-007`).
+    pub fn get_thread_archived_at_ms(&self, thread_id: &str) -> Result<Option<i64>, StoreError> {
+        let raw: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT archived_at_ms FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.flatten())
+    }
+
+    /// Atomically archives `root_thread_id` together with ALL recursive descendant sub-threads
+    /// (children, grandchildren, great-grandchildren, ...) in a single SQLite transaction (`WO-007`).
+    ///
+    /// Clears transient running/pending status on archived rows and returns metadata for every
+    /// thread in the archived subtree (root first, followed by BFS descendants).
+    pub fn archive_thread_cascade(
+        &mut self,
+        root_thread_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        let Some(root_meta) = self.get_thread_metadata(root_thread_id, now_ms)? else {
+            return Err(StoreError::NotFound(format!(
+                "thread '{root_thread_id}' not found"
+            )));
+        };
+        let descendants = self.collect_descendant_thread_ids(root_thread_id)?;
+        let mut subtree_ids = Vec::with_capacity(1 + descendants.len());
+        subtree_ids.push(root_meta.id.clone());
+        subtree_ids.extend(descendants);
+
+        let mut subtree_metas = Vec::with_capacity(subtree_ids.len());
+        subtree_metas.push(root_meta);
+        for tid in subtree_ids.iter().skip(1) {
+            if let Some(meta) = self.get_thread_metadata(tid, now_ms)? {
+                subtree_metas.push(meta);
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        for tid in &subtree_ids {
+            tx.execute(
+                "UPDATE threads
+                 SET archived_at_ms = COALESCE(archived_at_ms, ?1),
+                     status_kind = CASE
+                         WHEN status_kind IN ('running', 'needs_attention') THEN 'idle'
+                         ELSE status_kind
+                     END,
+                     status_summary = CASE
+                         WHEN status_kind IN ('running', 'needs_attention') THEN NULL
+                         ELSE status_summary
+                     END,
+                     pending_interactions_json = '[]',
+                     pending_count = 0,
+                     updated_at_ms = MAX(updated_at_ms, ?1)
+                 WHERE id = ?2",
+                params![now_ms, tid],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                root_thread_id,
+                "thread.archived",
+                serde_json::json!({
+                    "root_thread_id": root_thread_id,
+                    "archived_ids": subtree_ids,
+                    "archived_at_ms": now_ms,
+                })
+                .to_string(),
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(subtree_metas)
+    }
+
+    /// Restores (unarchives) `thread_id` (and optionally all of its archived recursive descendants)
+    /// back to the active main sidebar list (`WO-007`).
+    pub fn unarchive_thread(
+        &mut self,
+        thread_id: &str,
+        include_descendants: bool,
+        now_ms: i64,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        if self.get_thread_metadata(thread_id, now_ms)?.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "thread '{thread_id}' not found"
+            )));
+        }
+        let mut target_ids = vec![thread_id.to_string()];
+        if include_descendants {
+            target_ids.extend(self.collect_descendant_thread_ids(thread_id)?);
+        }
+
+        let mut restored_ids = Vec::new();
+        let tx = self.conn.transaction()?;
+        for tid in &target_ids {
+            let changed = tx.execute(
+                "UPDATE threads
+                 SET archived_at_ms = NULL,
+                     updated_at_ms = ?1
+                 WHERE id = ?2 AND archived_at_ms IS NOT NULL",
+                params![now_ms, tid],
+            )?;
+            if changed > 0 {
+                restored_ids.push(tid.clone());
+            }
+        }
+        if !restored_ids.is_empty() {
+            tx.execute(
+                "INSERT INTO event_journal (thread_id, event_type, payload_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    thread_id,
+                    "thread.unarchived",
+                    serde_json::json!({
+                        "root_thread_id": thread_id,
+                        "restored_ids": restored_ids,
+                    })
+                    .to_string(),
+                    now_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+
+        let mut restored = Vec::with_capacity(restored_ids.len());
+        for tid in &restored_ids {
+            if let Some(meta) = self.get_thread_metadata(tid, now_ms)? {
+                restored.push(meta);
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Lists all archived local threads ordered with root archived sessions (newest `archived_at_ms`
+    /// first) immediately followed by their nested archived descendants (`WO-007`).
+    pub fn list_archived_threads(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<ArchivedThreadRecord>, StoreError> {
+        struct RawArchivedRow {
+            thread: ThreadSummary,
+            workspace_name: String,
+            workspace_path: String,
+            archived_at_ms: i64,
+            parent_title: Option<String>,
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                t.id, t.project_id, t.title, t.harness, t.native_session_id,
+                t.model_id, t.thinking_level, t.status_kind, t.status_summary,
+                t.pending_interactions_json, t.elapsed_secs,
+                t.context_used_tokens, t.context_window_tokens, t.updated_at_ms,
+                (SELECT COUNT(*) FROM transcript_items ti WHERE ti.thread_id = t.id),
+                t.has_unread_changes,
+                t.parent_thread_id,
+                t.delegation_request_id,
+                (SELECT dr.phase
+                 FROM delegation_requests dr
+                 WHERE (t.delegation_request_id IS NOT NULL
+                        AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
+                    OR dr.child_thread_id = t.id
+                 ORDER BY dr.updated_at_ms DESC
+                 LIMIT 1),
+                p.name,
+                p.path,
+                t.archived_at_ms,
+                parent.title
+             FROM threads t
+             INNER JOIN projects p ON p.id = t.project_id
+             LEFT JOIN threads parent ON parent.id = t.parent_thread_id
+             WHERE t.archived_at_ms IS NOT NULL
+             ORDER BY t.archived_at_ms DESC, t.updated_at_ms DESC, t.id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let thread = parse_thread_summary_row(row, now_ms)?;
+            let workspace_name: String = row.get(19)?;
+            let workspace_path: String = row.get(20)?;
+            let archived_at_ms: i64 = row.get(21)?;
+            let parent_title: Option<String> = row.get(22)?;
+            Ok(RawArchivedRow {
+                thread,
+                workspace_name,
+                workspace_path,
+                archived_at_ms,
+                parent_title,
+            })
+        })?;
+
+        let mut by_id: BTreeMap<String, RawArchivedRow> = BTreeMap::new();
+        let mut ordered_ids: Vec<String> = Vec::new();
+        for row in rows {
+            let raw = row?;
+            let id = raw.thread.id.clone();
+            ordered_ids.push(id.clone());
+            by_id.insert(id, raw);
+        }
+
+        let archived_id_set: BTreeSet<String> = ordered_ids.iter().cloned().collect();
+        let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut roots: Vec<String> = Vec::new();
+        for id in &ordered_ids {
+            let parent_in_archived = by_id
+                .get(id)
+                .and_then(|r| r.thread.parent_thread_id.as_deref())
+                .filter(|pid| *pid != id.as_str() && archived_id_set.contains(*pid))
+                .map(str::to_string);
+            if let Some(pid) = parent_in_archived {
+                children_by_parent.entry(pid).or_default().push(id.clone());
+            } else {
+                roots.push(id.clone());
+            }
+        }
+
+        fn count_archived_descendants(
+            id: &str,
+            children_by_parent: &BTreeMap<String, Vec<String>>,
+            visited: &mut BTreeSet<String>,
+        ) -> usize {
+            let mut total = 0usize;
+            if let Some(kids) = children_by_parent.get(id) {
+                for kid in kids {
+                    if visited.insert(kid.clone()) {
+                        total += 1 + count_archived_descendants(kid, children_by_parent, visited);
+                    }
+                }
+            }
+            total
+        }
+
+        fn emit_tree_preorder(
+            id: &str,
+            depth: usize,
+            by_id: &BTreeMap<String, RawArchivedRow>,
+            children_by_parent: &BTreeMap<String, Vec<String>>,
+            emitted: &mut BTreeSet<String>,
+            out: &mut Vec<ArchivedThreadRecord>,
+            now_ms: i64,
+        ) {
+            if !emitted.insert(id.to_string()) {
+                return;
+            }
+            if let Some(raw) = by_id.get(id) {
+                let mut desc_visited = BTreeSet::new();
+                desc_visited.insert(id.to_string());
+                let desc_count =
+                    count_archived_descendants(id, children_by_parent, &mut desc_visited);
+                out.push(ArchivedThreadRecord {
+                    thread: raw.thread.clone(),
+                    workspace_name: raw.workspace_name.clone(),
+                    workspace_path: raw.workspace_path.clone(),
+                    archived_at_ms: raw.archived_at_ms,
+                    archived_label: format_relative_time_label(raw.archived_at_ms, now_ms),
+                    parent_title: raw.parent_title.clone(),
+                    archived_descendant_count: desc_count,
+                    hierarchy_depth: depth,
+                });
+            }
+            if let Some(kids) = children_by_parent.get(id) {
+                for kid in kids {
+                    emit_tree_preorder(
+                        kid,
+                        depth + 1,
+                        by_id,
+                        children_by_parent,
+                        emitted,
+                        out,
+                        now_ms,
+                    );
+                }
+            }
+        }
+
+        let mut emitted = BTreeSet::new();
+        let mut out = Vec::with_capacity(ordered_ids.len());
+        for root_id in &roots {
+            emit_tree_preorder(
+                root_id,
+                0,
+                &by_id,
+                &children_by_parent,
+                &mut emitted,
+                &mut out,
+                now_ms,
+            );
+        }
+        // Fallback for any disconnected cycle in archived parent pointers so zero rows are dropped.
+        for id in &ordered_ids {
+            if !emitted.contains(id) {
+                emit_tree_preorder(
+                    id,
+                    0,
+                    &by_id,
+                    &children_by_parent,
+                    &mut emitted,
+                    &mut out,
+                    now_ms,
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// Persists or updates a thread's native Harness session identifier (for M1-03/04 cold resume).
@@ -2196,6 +2641,7 @@ impl WorkbenchDb {
              FROM transcript_items ti
              INNER JOIN threads t ON t.id = ti.thread_id
              WHERE ti.item_kind IN ('user', 'assistant')
+               AND t.archived_at_ms IS NULL
              ORDER BY
                  CASE WHEN ti.thread_id = ?1 THEN 0 ELSE 1 END ASC,
                  CASE WHEN ?2 != '' AND t.project_id = ?2 THEN 0 ELSE 1 END ASC,
@@ -3641,7 +4087,8 @@ impl WorkbenchDb {
                 sw.shared_workspace_id
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
-             WHERE (?1 IS NULL OR sw.shared_workspace_id = ?1)
+             WHERE t.archived_at_ms IS NULL
+               AND (?1 IS NULL OR sw.shared_workspace_id = ?1)
                AND (?2 IS NULL OR t.title LIKE ?2 ESCAPE '\\' COLLATE NOCASE)
                AND (?3 IS NULL OR (t.updated_at_ms < ?3 OR (t.updated_at_ms = ?3 AND t.id > ?4)))
              ORDER BY t.updated_at_ms DESC, t.id ASC
@@ -7756,11 +8203,12 @@ mod tests {
             .unwrap();
         }
 
-        // 2. Open with WorkbenchDb -> migrates v11 -> v12 cleanly and preserves V3-18 payload_blobs PK.
+        // 2. Open with WorkbenchDb -> migrates v11 -> latest cleanly and preserves V3-18 payload_blobs PK.
         let fork_id: String;
         {
-            let mut db = WorkbenchDb::open(&db_path).expect("migrate v11 -> v12");
-            assert_eq!(db.schema_version(), 12);
+            let mut db = WorkbenchDb::open(&db_path).expect("migrate v11 -> latest");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 12);
 
             let u1 = TranscriptItem::user("u-1", "分析原线程报错", "刚刚");
             let a1 = TranscriptItem::assistant("a-1", "已定位根因 UNIQUE_FORK_BODY_TOKEN", "刚刚", false);
@@ -7870,10 +8318,10 @@ mod tests {
             assert_eq!(restored_fork.fork_mode, ForkMode::Native);
         }
 
-        // 3. Re-open migrated v12 DB -> idempotent, metadata intact, deleting source sets forked_from_thread_id=NULL.
+        // 3. Re-open migrated DB -> idempotent, metadata intact, deleting source sets forked_from_thread_id=NULL.
         {
-            let db = WorkbenchDb::open(&db_path).expect("reopen v12 idempotent");
-            assert_eq!(db.schema_version(), 12);
+            let db = WorkbenchDb::open(&db_path).expect("reopen idempotent");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
             assert_eq!(
                 db.get_transcript_item_native_message_id("thr-v11-src", Some(2))
                     .unwrap()
@@ -7952,5 +8400,290 @@ mod tests {
                 .unwrap(),
             vec![r"D:\WorkSpace\Everything".to_string()]
         );
+    }
+
+    #[test]
+    fn wo007_rename_thread_persists_and_locks_against_auto_title_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo007-rename-{}",
+            next_unique_id("db", unix_epoch_ms())
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("workbench.db");
+        let t0 = 1_766_200_000_000_i64;
+
+        let thread_id: String;
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("open db");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert!(db.schema_version() >= 13);
+
+            let ws = db.open_or_create_project(r"D:\repo-wo007", t0).unwrap();
+            let thread = db
+                .create_thread(&ws.id, "初始自动标题", HarnessKind::Agy, None, None, None, t0 + 1)
+                .unwrap();
+            thread_id = thread.id.clone();
+
+            assert!(!db.is_thread_title_locked(&thread_id).unwrap());
+
+            // Before manual rename, auto title update succeeds.
+            assert!(
+                db.update_thread_title(&thread_id, "Harness 推导标题", t0 + 2)
+                    .unwrap()
+            );
+            assert_eq!(
+                db.get_thread_metadata(&thread_id, t0 + 3)
+                    .unwrap()
+                    .unwrap()
+                    .title,
+                "Harness 推导标题"
+            );
+
+            // Empty/whitespace manual rename is rejected.
+            assert!(db.rename_thread(&thread_id, "   \t\n ", t0 + 4).is_err());
+
+            // Submitting the exact unchanged title MUST NOT lock `title_locked = 1` (P3-1).
+            let unchanged = db
+                .rename_thread(&thread_id, "  Harness 推导标题  ", t0 + 4)
+                .unwrap();
+            assert_eq!(unchanged.as_deref(), Some("Harness 推导标题"));
+            assert!(!db.is_thread_title_locked(&thread_id).unwrap());
+
+            // Manual rename succeeds, normalizes internal whitespace, and locks the title.
+            let renamed = db
+                .rename_thread(&thread_id, "  核心架构   重构任务  ", t0 + 5)
+                .unwrap();
+            assert_eq!(renamed.as_deref(), Some("核心架构 重构任务"));
+            assert!(db.is_thread_title_locked(&thread_id).unwrap());
+
+            // Subsequent auto title derivation MUST NOT overwrite user's manual rename.
+            assert!(
+                !db.update_thread_title(&thread_id, "被覆盖的自动标题", t0 + 6)
+                    .unwrap()
+            );
+            assert_eq!(
+                db.get_thread_metadata(&thread_id, t0 + 7)
+                    .unwrap()
+                    .unwrap()
+                    .title,
+                "核心架构 重构任务"
+            );
+        }
+
+        // Reopen database -> renamed title & title_locked remain persisted.
+        {
+            let mut db = WorkbenchDb::open(&db_path).expect("reopen db");
+            assert!(db.is_thread_title_locked(&thread_id).unwrap());
+            assert_eq!(
+                db.get_thread_metadata(&thread_id, t0 + 10)
+                    .unwrap()
+                    .unwrap()
+                    .title,
+                "核心架构 重构任务"
+            );
+            assert!(
+                !db.update_thread_title(&thread_id, "重启后的自动标题", t0 + 11)
+                    .unwrap()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo007_cascade_archive_four_level_tree_filters_search_and_restores_cleanly() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_766_300_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\repo-cascade", t0).unwrap();
+
+        // Build a 4-level hierarchy: root -> child -> grandchild -> great_grandchild + unrelated active sibling.
+        let root = db
+            .create_thread(&ws.id, "根会话任务", HarnessKind::Codex, None, None, Some("codex-root"), t0 + 1)
+            .unwrap();
+        let child = db
+            .create_thread(&ws.id, "子会话任务", HarnessKind::Pi, None, None, None, t0 + 2)
+            .unwrap();
+        let grandchild = db
+            .create_thread(&ws.id, "孙会话任务", HarnessKind::Agy, None, None, None, t0 + 3)
+            .unwrap();
+        let great_grandchild = db
+            .create_thread(&ws.id, "曾孙会话任务", HarnessKind::Codex, None, None, None, t0 + 4)
+            .unwrap();
+        let sibling = db
+            .create_thread(&ws.id, "独立活跃会话", HarnessKind::Codex, None, None, None, t0 + 5)
+            .unwrap();
+
+        assert!(db.set_thread_lineage(&child.id, Some(&root.id), Some("del-1"), t0 + 6).unwrap());
+        assert!(db.set_thread_lineage(&grandchild.id, Some(&child.id), Some("del-2"), t0 + 7).unwrap());
+        assert!(db.set_thread_lineage(&great_grandchild.id, Some(&grandchild.id), Some("del-3"), t0 + 8).unwrap());
+
+        // Add indexed FTS5 content to root and great_grandchild so we verify archive hides them from FTS5 search too.
+        let _ = db
+            .append_transcript_item(
+                &root.id,
+                &TranscriptItem::user("u-root", "UNIQUE_ARCHIVE_TOKEN_ALPHA", "刚刚"),
+                t0 + 9,
+            )
+            .unwrap();
+        let _ = db
+            .append_transcript_item(
+                &great_grandchild.id,
+                &TranscriptItem::assistant("a-gg", "UNIQUE_ARCHIVE_TOKEN_DEEP", "刚刚", false),
+                t0 + 10,
+            )
+            .unwrap();
+
+        // Mark child as running so we verify archive clears active/pending status for reclaim gate.
+        let _ = db
+            .update_thread_state_and_metrics(
+                &child.id,
+                &ThreadRunState::Running {
+                    action_summary: "运行中".into(),
+                },
+                &TurnMetrics::empty(),
+                t0 + 11,
+            )
+            .unwrap();
+
+        // 1. Recursive descendant discovery finds all 3 descendants (child, grandchild, great_grandchild).
+        let descendants = db.collect_descendant_thread_ids(&root.id).unwrap();
+        assert_eq!(descendants.len(), 3);
+        assert!(descendants.contains(&child.id));
+        assert!(descendants.contains(&grandchild.id));
+        assert!(descendants.contains(&great_grandchild.id));
+
+        // 2. Cascade archive root -> archives root + all 3 descendants, keeps sibling untouched.
+        let archived_metas = db.archive_thread_cascade(&root.id, t0 + 100).unwrap();
+        assert_eq!(archived_metas.len(), 4);
+        assert_eq!(archived_metas[0].id, root.id);
+        for tid in [&root.id, &child.id, &grandchild.id, &great_grandchild.id] {
+            assert_eq!(db.get_thread_archived_at_ms(tid).unwrap(), Some(t0 + 100));
+        }
+        assert_eq!(db.get_thread_archived_at_ms(&sibling.id).unwrap(), None);
+
+        // Archived running thread must not block idle process reclaim.
+        assert!(
+            db.list_active_or_pending_thread_ids_for_harness(HarnessKind::Pi)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. Active sidebar listing & search strictly exclude all 4 archived threads.
+        let snap = db.load_initial_snapshot(50, t0 + 110).unwrap();
+        assert_eq!(snap.threads_page.total_matches, 1);
+        assert_eq!(snap.threads_page.threads.len(), 1);
+        assert_eq!(snap.threads_page.threads[0].id, sibling.id);
+
+        let fts_root = db
+            .search_threads("UNIQUE_ARCHIVE_TOKEN_ALPHA", false, 0, 20, t0 + 111)
+            .unwrap();
+        assert!(fts_root.threads.is_empty());
+        let fts_deep = db
+            .search_threads("UNIQUE_ARCHIVE_TOKEN_DEEP", false, 0, 20, t0 + 112)
+            .unwrap();
+        assert!(fts_deep.threads.is_empty());
+        let title_search = db
+            .search_threads("曾孙会话", false, 0, 20, t0 + 113)
+            .unwrap();
+        assert!(title_search.threads.is_empty());
+
+        // 4. `list_archived_threads` returns hierarchical preorder with accurate depth & descendant counts.
+        let archived_list = db.list_archived_threads(t0 + 120).unwrap();
+        assert_eq!(archived_list.len(), 4);
+        assert_eq!(archived_list[0].thread.id, root.id);
+        assert_eq!(archived_list[0].hierarchy_depth, 0);
+        assert_eq!(archived_list[0].archived_descendant_count, 3);
+        assert_eq!(archived_list[0].workspace_name, ws.name);
+        assert_eq!(archived_list[1].thread.id, child.id);
+        assert_eq!(archived_list[1].hierarchy_depth, 1);
+        assert_eq!(archived_list[1].archived_descendant_count, 2);
+        assert_eq!(archived_list[1].parent_title.as_deref(), Some("根会话任务"));
+        assert_eq!(archived_list[2].thread.id, grandchild.id);
+        assert_eq!(archived_list[2].hierarchy_depth, 2);
+        assert_eq!(archived_list[2].archived_descendant_count, 1);
+        assert_eq!(archived_list[3].thread.id, great_grandchild.id);
+        assert_eq!(archived_list[3].hierarchy_depth, 3);
+        assert_eq!(archived_list[3].archived_descendant_count, 0);
+
+        // 5. Single-node restore (`include_descendants = false`) restores only `grandchild`.
+        let single_restored = db.unarchive_thread(&grandchild.id, false, t0 + 200).unwrap();
+        assert_eq!(single_restored.len(), 1);
+        assert_eq!(single_restored[0].id, grandchild.id);
+        assert_eq!(db.get_thread_archived_at_ms(&grandchild.id).unwrap(), None);
+        assert_eq!(db.get_thread_archived_at_ms(&great_grandchild.id).unwrap(), Some(t0 + 100));
+        assert_eq!(db.list_archived_threads(t0 + 210).unwrap().len(), 3);
+
+        // 6. Cascade restore from `root` (`include_descendants = true`) restores remaining 3 archived nodes.
+        let cascade_restored = db.unarchive_thread(&root.id, true, t0 + 300).unwrap();
+        assert_eq!(cascade_restored.len(), 3);
+        assert!(db.list_archived_threads(t0 + 310).unwrap().is_empty());
+
+        let snap_after = db.load_initial_snapshot(50, t0 + 320).unwrap();
+        assert_eq!(snap_after.threads_page.total_matches, 5);
+        let fts_after = db
+            .search_threads("UNIQUE_ARCHIVE_TOKEN_DEEP", false, 0, 20, t0 + 330)
+            .unwrap();
+        assert_eq!(fts_after.threads.len(), 1);
+        assert_eq!(fts_after.threads[0].id, great_grandchild.id);
+    }
+
+    #[test]
+    fn wo007_count_active_descendant_threads_handles_mixed_archived_and_active_tree() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_766_350_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\repo-mixed-tree", t0).unwrap();
+
+        // Tree structure:
+        // root (active)
+        //  ├─ child_a (active)
+        //  │   └─ grand_a (archived)
+        //  │       └─ great_a (active)   <-- active beneath an archived intermediate!
+        //  └─ child_b (archived)
+        //      └─ grand_b (archived)
+        let root = db
+            .create_thread(&ws.id, "根任务", HarnessKind::Codex, None, None, None, t0 + 1)
+            .unwrap();
+        let child_a = db
+            .create_thread(&ws.id, "子任务A", HarnessKind::Pi, None, None, None, t0 + 2)
+            .unwrap();
+        let grand_a = db
+            .create_thread(&ws.id, "孙任务A", HarnessKind::Agy, None, None, None, t0 + 3)
+            .unwrap();
+        let great_a = db
+            .create_thread(&ws.id, "曾孙任务A", HarnessKind::Codex, None, None, None, t0 + 4)
+            .unwrap();
+        let child_b = db
+            .create_thread(&ws.id, "子任务B", HarnessKind::Codex, None, None, None, t0 + 5)
+            .unwrap();
+        let grand_b = db
+            .create_thread(&ws.id, "孙任务B", HarnessKind::Codex, None, None, None, t0 + 6)
+            .unwrap();
+
+        assert!(db.set_thread_lineage(&child_a.id, Some(&root.id), None, t0 + 10).unwrap());
+        assert!(db.set_thread_lineage(&grand_a.id, Some(&child_a.id), None, t0 + 11).unwrap());
+        assert!(db.set_thread_lineage(&great_a.id, Some(&grand_a.id), None, t0 + 12).unwrap());
+        assert!(db.set_thread_lineage(&child_b.id, Some(&root.id), None, t0 + 13).unwrap());
+        assert!(db.set_thread_lineage(&grand_b.id, Some(&child_b.id), None, t0 + 14).unwrap());
+
+        // Initially all 5 descendants are active.
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 5);
+
+        // Archive `child_b` subtree (archives child_b + grand_b) -> 3 active descendants remain.
+        let _ = db.archive_thread_cascade(&child_b.id, t0 + 20).unwrap();
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 3);
+
+        // Archive `grand_a` subtree, then restore ONLY `great_a` -> `grand_a` stays archived while `great_a` is active!
+        let _ = db.archive_thread_cascade(&grand_a.id, t0 + 30).unwrap();
+        let _ = db.unarchive_thread(&great_a.id, false, t0 + 40).unwrap();
+
+        // Authoritative count must be 2 (`child_a` + `great_a`), never double-counting archived nodes
+        // and never losing `great_a` hidden beneath archived `grand_a`.
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 2);
+        assert_eq!(db.count_active_descendant_threads(&child_a.id).unwrap(), 1);
+        assert_eq!(db.count_active_descendant_threads(&child_b.id).unwrap(), 0);
+
+        // After cascadingly archiving `root`, active descendant count drops to 0.
+        let _ = db.archive_thread_cascade(&root.id, t0 + 50).unwrap();
+        assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 0);
     }
 }
