@@ -108,6 +108,13 @@ impl AgyLaunchConfig {
         self
     }
 
+    /// Returns `true` when `--dangerously-skip-permissions` is present in `self.args`.
+    pub fn has_skip_permissions(&self) -> bool {
+        self.args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    }
+
     /// Appends or removes `--dangerously-skip-permissions` as requested.
     pub fn with_skip_permissions(mut self, skip: bool) -> Self {
         if skip {
@@ -1448,6 +1455,10 @@ pub struct AgyClient {
     pending_rpc: PendingRpcMap,
     in_flight_prompts: InFlightPromptMap,
     pending_server_requests: PendingServerRequestMap,
+    /// Whether this `agy acp --stdio` process was spawned with `--dangerously-skip-permissions` (`WO-002`).
+    launched_with_skip_permissions: bool,
+    /// Native ACP `modes.availableModes` IDs reported by `session/new` or `session/load`.
+    acp_available_mode_ids: Arc<Mutex<Vec<String>>>,
     /// Non-zero JSON-RPC request ID while `session/load` is in flight so the reader thread
     /// drops historical transcript replay frames strictly before the `session/load` response
     /// arrives on stdout without touching the bounded event channel.
@@ -1474,7 +1485,13 @@ impl AgyClient {
         let stdin = stdin.ok_or_else(|| HarnessError::new("failed to capture agy stdin"))?;
         let stdout = stdout.ok_or_else(|| HarnessError::new("failed to capture agy stdout"))?;
 
-        Ok(Self::from_streams(Some(tree), stdout, stdin, stderr))
+        Ok(Self::from_streams(
+            Some(tree),
+            stdout,
+            stdin,
+            stderr,
+            config.has_skip_permissions(),
+        ))
     }
 
     /// Constructs an [`AgyClient`] over arbitrary `Read` + `Write` streams for deterministic tests.
@@ -1483,7 +1500,7 @@ impl AgyClient {
         R: Read + Send + 'static,
         W: Write + Send + 'static,
     {
-        Self::from_streams(None, reader, writer, None::<std::io::Empty>)
+        Self::from_streams(None, reader, writer, None::<std::io::Empty>, false)
     }
 
     fn from_streams<R, W, E>(
@@ -1491,6 +1508,7 @@ impl AgyClient {
         reader: R,
         writer: W,
         stderr: Option<E>,
+        launched_with_skip_permissions: bool,
     ) -> Self
     where
         R: Read + Send + 'static,
@@ -1582,6 +1600,8 @@ impl AgyClient {
             pending_rpc,
             in_flight_prompts,
             pending_server_requests,
+            launched_with_skip_permissions,
+            acp_available_mode_ids: Arc::new(Mutex::new(Vec::new())),
             active_session_load_rpc_id,
             next_id: AtomicI64::new(1),
             stderr_lines,
@@ -1589,6 +1609,33 @@ impl AgyClient {
             writer_thread: Some(writer_thread),
             stderr_thread,
         }
+    }
+
+    /// Returns `true` if this `AgyClient` process was spawned with `--dangerously-skip-permissions`.
+    pub fn launched_with_skip_permissions(&self) -> bool {
+        self.launched_with_skip_permissions
+    }
+
+    fn record_acp_available_modes(&self, modes: Option<&AgyModesState>) {
+        let Some(modes) = modes else {
+            return;
+        };
+        if let Ok(mut guard) = self.acp_available_mode_ids.lock() {
+            *guard = modes
+                .available_modes
+                .iter()
+                .map(|m| m.id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+        }
+    }
+
+    fn resolve_native_skip_permissions_mode_id(&self) -> Option<String> {
+        self.acp_available_mode_ids.lock().ok().and_then(|ids| {
+            ids.iter()
+                .find(|id| AgyModeOption::is_dangerously_skip_permissions_mode_id(id))
+                .cloned()
+        })
     }
 
     pub fn event_receiver(&self) -> &Receiver<AgyEvent> {
@@ -1836,7 +1883,9 @@ impl AgyClient {
             );
         }
         let value = self.request("session/new", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
-        parse_session_open_result(value, None)
+        let parsed = parse_session_open_result(value, None)?;
+        self.record_acp_available_modes(parsed.modes.as_ref());
+        Ok(parsed)
     }
 
     /// Cold-resumes an existing ACP session (`session/load`) using its persisted `session_id`.
@@ -1897,6 +1946,7 @@ impl AgyClient {
             self.request_session_load(Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
         let mut parsed = parse_session_open_result(value, Some(trimmed_sid))?;
         parsed.retained_events = retained_events;
+        self.record_acp_available_modes(parsed.modes.as_ref());
         Ok(parsed)
     }
 
@@ -2114,12 +2164,28 @@ impl AgyClient {
     }
 
     /// Switches the active ACP session mode (`session/set_mode`).
+    ///
+    /// When `mode_id` selects the local `--dangerously-skip-permissions` launch mode (`WO-002`)
+    /// and the running ACP server does not advertise that mode ID in `availableModes`, skips
+    /// sending a `session/set_mode` RPC so ACP does not reject it with `-32602`.
     pub fn session_set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), HarnessError> {
+        let effective_mode = if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
+            if let Some(native_id) = self.resolve_native_skip_permissions_mode_id() {
+                native_id
+            } else {
+                if self.writer_tx.is_none() {
+                    return Err(HarnessError::new("agy ACP 客户端已关闭"));
+                }
+                return Ok(());
+            }
+        } else {
+            mode_id.trim().to_string()
+        };
         let _ = self.request(
             "session/set_mode",
             json!({
                 "sessionId": session_id,
-                "modeId": mode_id,
+                "modeId": effective_mode,
             }),
             DEFAULT_RPC_TIMEOUT,
         )?;
@@ -5148,5 +5214,213 @@ mod tests {
                 .iter()
                 .any(|a| a == "--dangerously-skip-permissions")
         );
+        assert!(!stripped.has_skip_permissions());
+    }
+
+    #[test]
+    fn wo002_session_set_mode_skips_rpc_when_skip_permissions_not_in_acp_catalog_and_forwards_when_native()
+    {
+        use std::io::{BufRead, BufReader, Write};
+
+        use crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS;
+
+        // Case 1: ACP server only advertises the 4 native modes (`default`, `accept-edits`, `auto`, `plan`).
+        // Selecting `dangerously-skip-permissions` MUST NOT send `session/set_mode` RPC and MUST succeed.
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let seen_set_modes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_set_modes);
+
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "agy-mock", "version": "1.6.0" },
+                                "agentCapabilities": { "loadSession": true }
+                            }
+                        }),
+                    ),
+                    "session/new" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "sessionId": "agy-wo002-1",
+                                "models": { "currentModelId": "gemini-4-neon", "availableModels": [] },
+                                "modes": {
+                                    "currentModeId": "default",
+                                    "availableModes": [
+                                        { "id": "default", "name": "Default" },
+                                        { "id": "accept-edits", "name": "Accept edits" },
+                                        { "id": "auto", "name": "Auto" },
+                                        { "id": "plan", "name": "Plan" }
+                                    ]
+                                }
+                            }
+                        }),
+                    ),
+                    "session/set_mode" => {
+                        let requested = msg["params"]["modeId"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        seen_srv.lock().unwrap().push(requested.clone());
+                        if matches!(
+                            requested.as_str(),
+                            "default" | "accept-edits" | "auto" | "plan"
+                        ) {
+                            send(
+                                &mut w,
+                                json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }),
+                            );
+                        } else {
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "error": { "code": -32602, "message": format!("unsupported modeId: {requested}") }
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = AgyClient::from_io(s2c_read, c2s_write);
+        client.initialize().expect("initialize");
+        let open = client.session_new("D:\\repo", &[]).expect("session/new");
+        assert_eq!(open.session_id, "agy-wo002-1");
+
+        // Local `--dangerously-skip-permissions` must not hit ACP RPC when not in `availableModes`.
+        client
+            .session_set_mode(&open.session_id, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+            .expect("skip-permissions mode must succeed without ACP error");
+        client
+            .session_set_mode(&open.session_id, "--dangerously-skip-permissions")
+            .expect("CLI-flag alias must also succeed without ACP error");
+        assert!(
+            seen_set_modes.lock().unwrap().is_empty(),
+            "non-native dangerously-skip-permissions must not send session/set_mode RPC"
+        );
+
+        // Native modes and unsupported bogus modes still route to ACP as before.
+        client
+            .session_set_mode(&open.session_id, "plan")
+            .expect("native plan mode succeeds");
+        let bogus_err = client
+            .session_set_mode(&open.session_id, "bogus-mode")
+            .expect_err("bogus mode must still fail via ACP");
+        assert_eq!(bogus_err.rpc_code, Some(-32602));
+        assert_eq!(
+            *seen_set_modes.lock().unwrap(),
+            vec!["plan".to_string(), "bogus-mode".to_string()]
+        );
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
+
+        // Case 2: If an ACP server natively advertises `dangerously-skip-permissions`, forward it.
+        let (c2s_read2, c2s_write2) = std::io::pipe().unwrap();
+        let (s2c_read2, s2c_write2) = std::io::pipe().unwrap();
+        let seen_native = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_native_srv = Arc::clone(&seen_native);
+
+        let srv2 = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read2);
+            let mut w = s2c_write2;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "agy-mock-native", "version": "1.7.0" },
+                                "agentCapabilities": { "loadSession": true }
+                            }
+                        }),
+                    ),
+                    "session/new" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "sessionId": "agy-wo002-native",
+                                "models": { "currentModelId": "gemini-4-neon", "availableModels": [] },
+                                "modes": {
+                                    "currentModeId": "default",
+                                    "availableModes": [
+                                        { "id": "default", "name": "Default" },
+                                        { "id": "dangerously-skip-permissions", "name": "Skip permissions" }
+                                    ]
+                                }
+                            }
+                        }),
+                    ),
+                    "session/set_mode" => {
+                        seen_native_srv
+                            .lock()
+                            .unwrap()
+                            .push(msg["params"]["modeId"].as_str().unwrap_or("").to_string());
+                        send(
+                            &mut w,
+                            json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let mut client2 = AgyClient::from_io(s2c_read2, c2s_write2);
+        client2.initialize().expect("initialize2");
+        let open2 = client2.session_new("D:\\repo", &[]).expect("session/new2");
+        client2
+            .session_set_mode(&open2.session_id, "--dangerously-skip-permissions")
+            .expect("native dangerously-skip-permissions succeeds");
+        assert_eq!(
+            *seen_native.lock().unwrap(),
+            vec![AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string()]
+        );
+
+        let _ = client2.shutdown(Duration::from_secs(2));
+        let _ = srv2.join();
     }
 }

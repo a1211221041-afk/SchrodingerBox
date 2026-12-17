@@ -3326,7 +3326,16 @@ fn v3_09_set_agy_session_mode_roundtrips_acp_and_syncs_ui_store() {
         .into_iter()
         .map(|m| m.id)
         .collect();
-    assert_eq!(catalog_ids, vec!["default", "accept-edits", "auto", "plan"]);
+    assert_eq!(
+        catalog_ids,
+        vec![
+            "default",
+            "accept-edits",
+            "auto",
+            "plan",
+            "dangerously-skip-permissions",
+        ]
+    );
 
     // Verify ACP wire log actually received all 4 `session/set_mode` RPCs.
     let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
@@ -4791,5 +4800,241 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
 
     handle2.shutdown();
     let _ = srv_handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserves_state() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AgyModeOption};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo002-skip-perms-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo002");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    let agy_dir_clone = agy_dir.clone();
+    let workspace_clone = workspace.clone();
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_clone,
+            req.cwd.as_deref().unwrap_or(&workspace_clone),
+            false,
+        );
+        // Simulate real `AgyLaunchConfig::for_binary` carrying `--dangerously-skip-permissions`.
+        let cfg = cfg.with_skip_permissions(true);
+        assert!(cfg.has_skip_permissions());
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, projects } => {
+            let id = project.id.clone();
+            store.apply_workspace_opened(project, projects);
+            id
+        }
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // New unconfirmed agy session MUST allow pre-selecting `--dangerously-skip-permissions`
+    // while continuing to block `auto`.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    let draft_view = store
+        .active_agy_mode_view()
+        .expect("new agy draft view must exist");
+    assert!(!draft_view.allow_auto);
+    assert!(
+        draft_view
+            .available_modes
+            .iter()
+            .any(|m| m.id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+                && m.code_tag() == "--dangerously-skip-permissions")
+    );
+    assert!(store.set_agy_new_thread_mode_pref("auto").is_err());
+    assert!(
+        store
+            .set_agy_new_thread_mode_pref(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+            .is_ok()
+    );
+    assert_eq!(
+        store.active_agy_mode_view().unwrap().mode_id,
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+    );
+
+    // Submit prompt for the new thread, then apply the consumed draft mode pref via SetAgySessionMode.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "WO-002 skip-permissions prompt".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut saw_skip_mode_confirmed = false;
+    let mut saw_modes_loaded = false;
+    let mut turn_completed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !(saw_skip_mode_confirmed && turn_completed) {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread,
+                user_item,
+                created_new_thread,
+                origin,
+            } => {
+                thread_id = thread.id.clone();
+                store.apply_prompt_submitted(thread, user_item, created_new_thread, &origin);
+                let pref = store
+                    .take_safe_agy_new_thread_mode_pref()
+                    .expect("skip-permissions draft pref must be consumed");
+                assert_eq!(pref, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS);
+                handle
+                    .try_send(UiCommand::SetAgySessionMode {
+                        thread_id: thread_id.clone(),
+                        mode_id: pref,
+                    })
+                    .unwrap();
+            }
+            CoreEvent::AgyModesLoaded { modes } => {
+                assert!(
+                    modes
+                        .iter()
+                        .any(|m| AgyModeOption::is_dangerously_skip_permissions_mode_id(&m.id)),
+                    "AgyModesLoaded must preserve dangerously-skip-permissions option"
+                );
+                store.apply_agy_modes_loaded(modes);
+                saw_modes_loaded = true;
+            }
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id => {
+                store.apply_session_mode_updated(&t, mode_id.clone());
+                if mode_id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS {
+                    saw_skip_mode_confirmed = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => {
+                turn_completed = true;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error during WO-002 flow: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_modes_loaded, "expected AgyModesLoaded");
+    assert!(
+        saw_skip_mode_confirmed,
+        "expected SessionModeUpdated(dangerously-skip-permissions)"
+    );
+    assert!(turn_completed, "expected turn completion");
+    assert_eq!(
+        store.agy_confirmed_mode_for(&thread_id),
+        Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+    );
+    let active_view = store
+        .active_agy_mode_view()
+        .expect("active agy mode view after launch");
+    assert_eq!(active_view.mode_id, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS);
+    assert!(active_view.is_confirmed);
+
+    // Wire log must NOT contain a failed or blind `session/set_mode` for `dangerously-skip-permissions`.
+    let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+    assert!(
+        !wire_log.contains(r#""modeId":"dangerously-skip-permissions""#),
+        "ACP wire log must not blindly send non-native dangerously-skip-permissions to session/set_mode:\n{wire_log}"
+    );
+
+    // Re-selecting the thread must restore `dangerously-skip-permissions` from CoreWorker state.
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: thread_id.clone(),
+            tail_limit: 40,
+        })
+        .unwrap();
+    let mut restored_on_select = false;
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id && mode_id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS => {
+                restored_on_select = true;
+            }
+            CoreEvent::ThreadSelected { thread, .. } if thread.id == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(
+        restored_on_select,
+        "SelectThread must re-emit SessionModeUpdated(dangerously-skip-permissions)"
+    );
+
+    // Switching back to a native ACP mode (`plan`) still sends `session/set_mode` cleanly.
+    handle
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_id.clone(),
+            mode_id: "plan".into(),
+        })
+        .unwrap();
+    let mut switched_to_plan = false;
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && !switched_to_plan {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id && mode_id == "plan" => {
+                switched_to_plan = true;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error switching back to plan: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(switched_to_plan);
+    let wire_log_after = std::fs::read_to_string(&log_path).expect("read agy wire log after");
+    assert!(
+        wire_log_after.contains(r#""event":"session_set_mode""#)
+            && wire_log_after.contains(r#""modeId":"plan""#),
+        "switching to native mode 'plan' must still call ACP session/set_mode"
+    );
+
+    handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

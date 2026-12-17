@@ -692,8 +692,8 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
-        let trimmed = mode_id.trim().to_string();
-        if trimmed.is_empty() {
+        let normalized = workbench_core::model::AgyModeOption::normalize_mode_id(&mode_id);
+        if normalized.is_empty() {
             cx.notify();
             return;
         }
@@ -704,15 +704,15 @@ impl WorkbenchShell {
             .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
         {
             if self.core_handle.is_some() {
-                self.pending_agy_mode_switch = Some((thread_id.clone(), trimmed.clone()));
+                self.pending_agy_mode_switch = Some((thread_id.clone(), normalized.clone()));
                 self.dispatch_core_command(UiCommand::SetAgySessionMode {
                     thread_id,
-                    mode_id: trimmed,
+                    mode_id: normalized,
                 });
             } else {
-                self.store.apply_session_mode_updated(&thread_id, trimmed);
+                self.store.apply_session_mode_updated(&thread_id, normalized);
             }
-        } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&trimmed) {
+        } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&normalized) {
             self.last_core_error = Some(msg.to_string());
         }
         cx.notify();

@@ -1,7 +1,7 @@
 use gpui::{Context, Window};
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
-use workbench_core::model::{HarnessKind, TranscriptItem};
+use workbench_core::model::{AgyModeOption, HarnessKind, TranscriptItem};
 use workbench_core::peer::RemoteThreadViewUpdate;
 
 use crate::sidebar::PeerModalFeedback;
@@ -269,11 +269,18 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::SessionModeUpdated { thread_id, mode_id } => {
-                let changed = self.store.apply_session_mode_updated(&thread_id, mode_id);
+                let normalized = AgyModeOption::normalize_mode_id(&mode_id);
+                let changed = self
+                    .store
+                    .apply_session_mode_updated(&thread_id, normalized.clone());
                 let cleared_pending = self
                     .pending_agy_mode_switch
                     .as_ref()
-                    .is_some_and(|(tid, _)| tid == &thread_id);
+                    .is_some_and(|(tid, pending_mode)| {
+                        tid == &thread_id
+                            && AgyModeOption::normalize_mode_id(pending_mode)
+                                .eq_ignore_ascii_case(&normalized)
+                    });
                 if cleared_pending {
                     self.pending_agy_mode_switch = None;
                 }
