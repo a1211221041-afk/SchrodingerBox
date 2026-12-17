@@ -4568,6 +4568,222 @@ fn wo_012_per_harness_default_model_and_thinking_inheritance() {
     assert!(events_src.contains("CoreEvent::HarnessDefaultsUpdated"));
 }
 
+#[test]
+fn wo_017_new_session_mode_remembers_last_started_harness_mode_and_blocks_auto() {
+    use crate::theme::UiPreferences;
+    use workbench_core::model::{
+        AGY_MODE_ACCEPT_EDITS, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_PLAN,
+    };
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let ws_id = store.active_workspace_id.clone();
+    let mut prefs = UiPreferences::default();
+    let mut sync = HarnessModelSyncState::default();
+
+    // 1. Start a new `agy` session with `--dangerously-skip-permissions`, record on submit,
+    //    consume draft pref (as PromptSubmitted does), and confirm next new session & harness
+    //    switch automatically restore `dangerously-skip-permissions`.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    assert!(
+        store
+            .set_agy_new_thread_mode_pref("--dangerously-skip-permissions")
+            .is_ok()
+    );
+    let recorded_skip =
+        resolve_draft_new_session_mode_for_record(&store, HarnessKind::Agy).expect("agy mode");
+    assert_eq!(recorded_skip, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS);
+    assert!(prefs.set_last_new_session_mode(HarnessKind::Agy, Some(recorded_skip)));
+    assert_eq!(
+        store.take_safe_agy_new_thread_mode_pref().as_deref(),
+        Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+    );
+    let first_tid = store
+        .submit_message("第一次开启跳过权限新会话")
+        .expect("first agy thread");
+    assert!(store.apply_session_mode_updated(
+        &first_tid,
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string(),
+    ));
+
+    // Clicking new session on `agy` restores `dangerously-skip-permissions` automatically.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    assert_eq!(
+        store.active_agy_mode_view().expect("draft before apply").mode_id,
+        AGY_MODE_DEFAULT
+    );
+    assert!(apply_new_session_defaults_to_store(
+        &mut store,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(
+        store.active_agy_mode_view().expect("restored draft").mode_id,
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+    );
+
+    // 2. Switching harness Codex -> Agy in new-session draft restores the remembered mode,
+    //    while switching to Codex/Pi does not corrupt agy's persisted preference.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Codex);
+    assert!(!apply_new_session_default_mode_to_store(
+        &mut store,
+        HarnessKind::Codex,
+        &prefs,
+    ));
+    // Simulate a stale draft pref cleared before switching back to Agy.
+    store.agy_new_thread_mode_pref = None;
+    store.set_new_thread_harness(HarnessKind::Agy);
+    assert!(reconcile_new_session_mode_in_draft(
+        &mut store,
+        &sync,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(
+        store.active_agy_mode_view().expect("switched to agy").mode_id,
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+    );
+
+    // 3. Explicit manual mode pick in the current draft MUST NOT be overwritten by async
+    //    reconciliation or in-draft harness toggles, until a fresh draft or submission clears it.
+    assert!(store.set_agy_new_thread_mode_pref(AGY_MODE_ACCEPT_EDITS).is_ok());
+    sync.mark_user_picked_mode_in_draft(HarnessKind::Agy, AGY_MODE_ACCEPT_EDITS.to_string());
+    assert!(!reconcile_new_session_mode_in_draft(
+        &mut store,
+        &sync,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(
+        store.active_agy_mode_view().expect("manual draft pick").mode_id,
+        AGY_MODE_ACCEPT_EDITS
+    );
+    // Toggling harness Codex -> Agy in the same draft preserves the manual pick.
+    sync.clear_user_picked_for_harness(HarnessKind::Codex);
+    sync.clear_user_picked_for_harness(HarnessKind::Agy);
+    assert!(!reconcile_new_session_mode_in_draft(
+        &mut store,
+        &sync,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(
+        store.active_agy_mode_view().expect("preserved after toggle").mode_id,
+        AGY_MODE_ACCEPT_EDITS
+    );
+
+    // Submitting this new session updates the remembered mode to `accept-edits`.
+    let recorded_accept =
+        resolve_draft_new_session_mode_for_record(&store, HarnessKind::Agy).expect("accept-edits");
+    assert_eq!(recorded_accept, AGY_MODE_ACCEPT_EDITS);
+    assert!(prefs.set_last_new_session_mode(HarnessKind::Agy, Some(recorded_accept)));
+    sync.clear_all_user_picked_in_draft();
+    assert_eq!(
+        store.take_safe_agy_new_thread_mode_pref().as_deref(),
+        Some(AGY_MODE_ACCEPT_EDITS)
+    );
+    let second_tid = store
+        .submit_message("第二次开启 accept-edits 新会话")
+        .expect("second agy thread");
+
+    // Next fresh draft inherits `accept-edits`.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    assert!(reconcile_new_session_mode_in_draft(
+        &mut store,
+        &sync,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(
+        store.active_agy_mode_view().expect("inherited accept-edits").mode_id,
+        AGY_MODE_ACCEPT_EDITS
+    );
+
+    // Manually choosing `default` and starting a new session updates remembered mode back to `default`.
+    assert!(store.set_agy_new_thread_mode_pref(AGY_MODE_DEFAULT).is_ok());
+    sync.mark_user_picked_mode_in_draft(HarnessKind::Agy, AGY_MODE_DEFAULT.to_string());
+    // Reconcile must not clobber explicit `default` back to `accept-edits`.
+    assert!(!reconcile_new_session_mode_in_draft(
+        &mut store,
+        &sync,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(
+        store.active_agy_mode_view().expect("manual default").mode_id,
+        AGY_MODE_DEFAULT
+    );
+    let recorded_default =
+        resolve_draft_new_session_mode_for_record(&store, HarnessKind::Agy).expect("default");
+    assert_eq!(recorded_default, AGY_MODE_DEFAULT);
+    assert!(prefs.set_last_new_session_mode(HarnessKind::Agy, Some(recorded_default)));
+    sync.clear_all_user_picked_in_draft();
+    // Stale `plan` draft pref is cleanly reset to remembered `default` on fresh draft.
+    store.agy_new_thread_mode_pref = Some(AGY_MODE_PLAN.to_string());
+    assert!(apply_new_session_default_mode_to_store(
+        &mut store,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(
+        store.active_agy_mode_view().expect("reset to default").mode_id,
+        AGY_MODE_DEFAULT
+    );
+
+    // 4. Existing active thread (even confirmed in `auto`) is never mutated, and `auto` can
+    //    never be recorded or restored into a new session.
+    assert!(store.select_thread(&second_tid, None));
+    assert!(store.apply_session_mode_updated(&second_tid, "auto".to_string()));
+    assert_eq!(store.agy_confirmed_mode_for(&second_tid), Some("auto"));
+    prefs.set_last_new_session_mode(HarnessKind::Agy, Some(AGY_MODE_PLAN.to_string()));
+    assert!(!apply_new_session_default_mode_to_store(
+        &mut store,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert!(!reconcile_new_session_mode_in_draft(
+        &mut store,
+        &sync,
+        HarnessKind::Agy,
+        &prefs,
+    ));
+    assert_eq!(store.agy_confirmed_mode_for(&second_tid), Some("auto"));
+
+    // Tampering both `prefs` and `store` with `auto` is neutralized safely to `default`.
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    let mut tampered_prefs = UiPreferences::default();
+    tampered_prefs
+        .last_new_session_modes
+        .insert(HarnessKind::Agy, "auto".to_string());
+    store.agy_new_thread_mode_pref = Some("auto".to_string());
+    assert_eq!(
+        resolve_draft_new_session_mode_for_record(&store, HarnessKind::Agy).as_deref(),
+        Some(AGY_MODE_DEFAULT)
+    );
+    assert!(apply_new_session_default_mode_to_store(
+        &mut store,
+        HarnessKind::Agy,
+        &tampered_prefs,
+    ));
+    assert_eq!(store.agy_new_thread_mode_pref, None);
+    assert_eq!(
+        store.active_agy_mode_view().expect("neutralized auto").mode_id,
+        AGY_MODE_DEFAULT
+    );
+    sync.mark_user_picked_mode_in_draft(HarnessKind::Agy, "auto".to_string());
+    assert_eq!(sync.user_picked_mode_in_draft(HarnessKind::Agy), None);
+
+    // 5. Verify production wiring in compose.rs, events.rs, navigation.rs, and theme/mod.rs.
+    let compose_src = include_str!("compose.rs");
+    assert!(compose_src.contains("record_last_new_session_mode_preference"));
+    assert!(compose_src.contains("resolve_draft_new_session_mode_for_record"));
+    assert!(compose_src.contains("mark_user_picked_mode_in_draft"));
+    let events_src = include_str!("events.rs");
+    assert!(events_src.contains("apply_new_session_default_mode_policy"));
+    let theme_src = include_str!("../theme/mod.rs");
+    assert!(theme_src.contains("last_new_session_mode_agy"));
+    assert!(theme_src.contains("record_last_new_session_mode_preference"));
+}
+
 
 
 

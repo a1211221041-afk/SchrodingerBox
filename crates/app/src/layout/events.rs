@@ -168,6 +168,7 @@ impl WorkbenchShell {
                     if self.model_sync.user_picked_thinking_in_draft(harness).is_none() {
                         self.apply_new_session_default_thinking_policy(harness, cx);
                     }
+                    self.apply_new_session_default_mode_policy(harness, cx);
                     let _ = self.auto_sync_new_session_harness_models(harness, cx);
                 }
                 self.sync_composer_from_store_draft(window, cx);
@@ -329,7 +330,11 @@ impl WorkbenchShell {
                     || cleared_pending
                     || self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
             }
-            CoreEvent::AgyModesLoaded { modes } => self.store.apply_agy_modes_loaded(modes),
+            CoreEvent::AgyModesLoaded { modes } => {
+                let modes_changed = self.store.apply_agy_modes_loaded(modes);
+                let mode_reconciled = self.apply_new_session_default_mode_policy(HarnessKind::Agy, cx);
+                modes_changed || mode_reconciled
+            }
             CoreEvent::PromptSubmitted {
                 thread,
                 user_item,
@@ -1128,6 +1133,10 @@ impl WorkbenchShell {
                         } else {
                             self.ensure_question_inputs_for_active_thread(window, cx);
                         }
+                    } else if self.is_new_session_draft() {
+                        let active_ws = self.store.active_workspace_id.clone();
+                        let harness = self.resolved_default_harness_for(&active_ws, cx);
+                        self.enter_new_session_harness(harness, true, cx);
                     }
                     self.sync_composer_from_store_draft(window, cx);
                     self.sync_right_files_workspace_state(cx);
