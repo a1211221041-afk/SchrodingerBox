@@ -52,9 +52,10 @@ use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 #[cfg(test)]
 use workbench_core::model::SubmitOrigin;
 use workbench_core::model::{
-    ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    DraftPayload, HarnessKind, InteractionPayload, SlashPromptTemplate, ThinkingLevel,
-    TranscriptItem, WorkbenchStore, attachments_dir_for_db_path, decide_composer_enter_action,
+    AGY_MODE_DEFAULT, AgyModeOption, ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind, InteractionPayload,
+    SlashPromptTemplate, ThinkingLevel, TranscriptItem, WorkbenchStore,
+    attachments_dir_for_db_path, decide_composer_enter_action,
 };
 use workbench_core::peer::IssuedPairingCode;
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
@@ -257,15 +258,16 @@ pub(crate) fn unarchive_thread_in_main_window(
 
 pub(crate) const MODEL_SYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Deduplicates per-harness `RefreshModels` requests and protects explicit user model/thinking
-/// picks in new-session draft mode against overwriting when async `ModelsLoaded` or
-/// `ThinkingLevelsLoaded` arrives (`WO-001` / `WO-012`).
+/// Deduplicates per-harness `RefreshModels` requests and protects explicit user model/thinking/mode
+/// picks in new-session draft mode against overwriting when async `ModelsLoaded`,
+/// `ThinkingLevelsLoaded`, `InitialStateLoaded`, or `AgyModesLoaded` arrives (`WO-001` / `WO-012` / `WO-017`).
 #[derive(Debug, Clone, Default)]
 pub struct HarnessModelSyncState {
     in_flight: BTreeMap<HarnessKind, Instant>,
     synced: BTreeSet<HarnessKind>,
     user_picked_in_draft: BTreeMap<HarnessKind, String>,
     user_picked_thinking_in_draft: BTreeMap<HarnessKind, ThinkingLevel>,
+    user_picked_mode_in_draft: BTreeMap<HarnessKind, String>,
 }
 
 impl HarnessModelSyncState {
@@ -352,6 +354,31 @@ impl HarnessModelSyncState {
         self.user_picked_thinking_in_draft.get(&harness).copied()
     }
 
+    pub fn mark_user_picked_mode_in_draft(&mut self, harness: HarnessKind, mode_id: String) {
+        let trimmed = mode_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match harness {
+            HarnessKind::Agy => {
+                let normalized = AgyModeOption::normalize_mode_id(trimmed);
+                if AgyModeOption::is_safe_initial_mode_id(&normalized) {
+                    self.user_picked_mode_in_draft.insert(harness, normalized);
+                }
+            }
+            HarnessKind::Codex | HarnessKind::Pi => {
+                self.user_picked_mode_in_draft
+                    .insert(harness, trimmed.to_string());
+            }
+        }
+    }
+
+    pub fn user_picked_mode_in_draft(&self, harness: HarnessKind) -> Option<&str> {
+        self.user_picked_mode_in_draft
+            .get(&harness)
+            .map(String::as_str)
+    }
+
     pub fn clear_user_picked_model_for_harness(&mut self, harness: HarnessKind) {
         self.user_picked_in_draft.remove(&harness);
     }
@@ -360,6 +387,8 @@ impl HarnessModelSyncState {
         self.user_picked_thinking_in_draft.remove(&harness);
     }
 
+    /// Clears in-draft model & thinking picks for `harness` while preserving an explicit in-draft
+    /// permission/mode override across temporary harness switches within the same draft (`WO-017`).
     pub fn clear_user_picked_for_harness(&mut self, harness: HarnessKind) {
         self.user_picked_in_draft.remove(&harness);
         self.user_picked_thinking_in_draft.remove(&harness);
@@ -368,6 +397,7 @@ impl HarnessModelSyncState {
     pub fn clear_all_user_picked_in_draft(&mut self) {
         self.user_picked_in_draft.clear();
         self.user_picked_thinking_in_draft.clear();
+        self.user_picked_mode_in_draft.clear();
     }
 }
 
@@ -480,8 +510,65 @@ pub fn apply_new_session_default_thinking_to_store(
     true
 }
 
-/// Applies both per-harness default model and default thinking level to `store` when in
-/// new-session draft mode (`WO-012`).
+/// Resolves the safe initial permission/execution mode to record when starting a new session
+/// on `harness` (`WO-017`). Always filters out `agy`'s unconfirmed `auto` mode.
+pub fn resolve_draft_new_session_mode_for_record(
+    store: &WorkbenchStore,
+    harness: HarnessKind,
+) -> Option<String> {
+    match harness {
+        HarnessKind::Agy => {
+            let mode = store
+                .agy_new_thread_mode_pref
+                .as_deref()
+                .map(AgyModeOption::normalize_mode_id)
+                .filter(|m| AgyModeOption::is_safe_initial_mode_id(m))
+                .unwrap_or_else(|| AGY_MODE_DEFAULT.to_string());
+            Some(mode)
+        }
+        HarnessKind::Codex | HarnessKind::Pi => None,
+    }
+}
+
+/// Applies the remembered per-harness last new-session permission/execution mode to `store`
+/// when in new-session draft mode (`WO-017`). Never mutates existing active threads or remote
+/// threads, and never restores `auto` for `agy`.
+pub fn apply_new_session_default_mode_to_store(
+    store: &mut WorkbenchStore,
+    harness: HarnessKind,
+    prefs: &crate::theme::UiPreferences,
+) -> bool {
+    if store.active_thread_id.is_some()
+        || store.active_remote_thread.is_some()
+        || store.selected_new_thread_harness != harness
+    {
+        return false;
+    }
+    match harness {
+        HarnessKind::Agy => {
+            let target = prefs
+                .desired_new_session_mode(HarnessKind::Agy)
+                .unwrap_or(AGY_MODE_DEFAULT);
+            let has_unsafe_pref = store
+                .agy_new_thread_mode_pref
+                .as_deref()
+                .is_some_and(AgyModeOption::is_auto_mode_id);
+            let current = store
+                .agy_new_thread_mode_pref
+                .as_deref()
+                .filter(|m| AgyModeOption::is_safe_initial_mode_id(m))
+                .unwrap_or(AGY_MODE_DEFAULT);
+            if !has_unsafe_pref && current.eq_ignore_ascii_case(target) {
+                return false;
+            }
+            store.set_agy_new_thread_mode_pref(target).is_ok()
+        }
+        HarnessKind::Codex | HarnessKind::Pi => false,
+    }
+}
+
+/// Applies per-harness default model, default thinking level, and remembered new-session
+/// permission/execution mode to `store` when in new-session draft mode (`WO-012` / `WO-017`).
 pub fn apply_new_session_defaults_to_store(
     store: &mut WorkbenchStore,
     harness: HarnessKind,
@@ -489,7 +576,50 @@ pub fn apply_new_session_defaults_to_store(
 ) -> bool {
     let model_changed = apply_new_session_default_model_to_store(store, harness, prefs);
     let thinking_changed = apply_new_session_default_thinking_to_store(store, harness, prefs);
-    model_changed || thinking_changed
+    let mode_changed = apply_new_session_default_mode_to_store(store, harness, prefs);
+    model_changed || thinking_changed || mode_changed
+}
+
+/// Reconciles the new-session permission/execution mode in draft state (`WO-017`).
+/// Preserves any explicit safe mode manually picked by the user in the current draft;
+/// otherwise restores the harness's remembered last new-session mode from `prefs`.
+pub fn reconcile_new_session_mode_in_draft(
+    store: &mut WorkbenchStore,
+    sync_state: &HarnessModelSyncState,
+    harness: HarnessKind,
+    prefs: &crate::theme::UiPreferences,
+) -> bool {
+    if store.active_thread_id.is_some()
+        || store.active_remote_thread.is_some()
+        || store.selected_new_thread_harness != harness
+    {
+        return false;
+    }
+    if let Some(picked) = sync_state.user_picked_mode_in_draft(harness) {
+        return match harness {
+            HarnessKind::Agy => {
+                if !AgyModeOption::is_safe_initial_mode_id(picked) {
+                    return false;
+                }
+                let has_unsafe_pref = store
+                    .agy_new_thread_mode_pref
+                    .as_deref()
+                    .is_some_and(AgyModeOption::is_auto_mode_id);
+                let current = store
+                    .agy_new_thread_mode_pref
+                    .as_deref()
+                    .filter(|m| AgyModeOption::is_safe_initial_mode_id(m))
+                    .unwrap_or(AGY_MODE_DEFAULT);
+                if !has_unsafe_pref && current.eq_ignore_ascii_case(picked) {
+                    false
+                } else {
+                    store.set_agy_new_thread_mode_pref(picked).is_ok()
+                }
+            }
+            HarnessKind::Codex | HarnessKind::Pi => false,
+        };
+    }
+    apply_new_session_default_mode_to_store(store, harness, prefs)
 }
 
 /// Reconciles the selected thinking level after async `CoreEvent::ThinkingLevelsLoaded` arrives
@@ -1763,13 +1893,27 @@ impl WorkbenchShell {
         apply_new_session_default_thinking_to_store(&mut self.store, harness, &prefs)
     }
 
+    pub(super) fn apply_new_session_default_mode_policy(
+        &mut self,
+        harness: HarnessKind,
+        cx: &gpui::App,
+    ) -> bool {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        reconcile_new_session_mode_in_draft(&mut self.store, &self.model_sync, harness, &prefs)
+    }
+
     pub(super) fn apply_new_session_defaults(
         &mut self,
         harness: HarnessKind,
         cx: &gpui::App,
     ) -> bool {
         let prefs = crate::theme::current_ui_preferences(cx);
-        apply_new_session_defaults_to_store(&mut self.store, harness, &prefs)
+        let model_changed = apply_new_session_default_model_to_store(&mut self.store, harness, &prefs);
+        let thinking_changed =
+            apply_new_session_default_thinking_to_store(&mut self.store, harness, &prefs);
+        let mode_changed =
+            reconcile_new_session_mode_in_draft(&mut self.store, &self.model_sync, harness, &prefs);
+        model_changed || thinking_changed || mode_changed
     }
 
     pub(super) fn sync_harness_default_to_core_if_needed(

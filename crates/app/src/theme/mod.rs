@@ -21,7 +21,10 @@ use gpui_base::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
-use workbench_core::model::{AgyModeOption, HarnessDefaultConfig, HarnessKind, ThinkingLevel};
+use workbench_core::model::{
+    AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, HarnessDefaultConfig,
+    HarnessKind, ThinkingLevel,
+};
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MIN_FONT_SIZE_DIP, MONO_FONT_STACK, SignalPriority,
     ThemeMode, ToolCategory, TypographyScale, UI_FONT_STACK,
@@ -426,6 +429,7 @@ pub struct UiPreferences {
     pub manual_default_models: BTreeMap<HarnessKind, String>,
     pub last_used_models: BTreeMap<HarnessKind, String>,
     pub default_thinking_levels: BTreeMap<HarnessKind, ThinkingLevel>,
+    pub last_new_session_modes: BTreeMap<HarnessKind, String>,
 }
 
 impl Default for UiPreferences {
@@ -443,6 +447,7 @@ impl Default for UiPreferences {
             manual_default_models: BTreeMap::new(),
             last_used_models: BTreeMap::new(),
             default_thinking_levels: BTreeMap::new(),
+            last_new_session_modes: BTreeMap::new(),
         }
     }
 }
@@ -547,6 +552,58 @@ impl UiPreferences {
         self.default_thinking_level(harness)
     }
 
+    /// Returns the last persisted safe new-session permission/execution mode for `harness` (`WO-017`).
+    ///
+    /// Security invariant: for `Agy`, defensively blocks `auto` (and aliases) even if manually
+    /// injected in memory or config files.
+    pub fn last_new_session_mode(&self, harness: HarnessKind) -> Option<&str> {
+        self.last_new_session_modes
+            .get(&harness)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| match harness {
+                HarnessKind::Agy => AgyModeOption::is_safe_initial_mode_id(s),
+                HarnessKind::Codex | HarnessKind::Pi => true,
+            })
+    }
+
+    /// Records or clears the last new-session permission/execution mode for `harness` (`WO-017`).
+    ///
+    /// Rejects unsafe initial modes (such as `agy`'s `auto`) without modifying existing entries.
+    pub fn set_last_new_session_mode(
+        &mut self,
+        harness: HarnessKind,
+        mode_id: Option<String>,
+    ) -> bool {
+        let Some(raw) = mode_id else {
+            return self.last_new_session_modes.remove(&harness).is_some();
+        };
+        let cleaned = sanitize_single_line(&raw);
+        if cleaned.is_empty() {
+            return self.last_new_session_modes.remove(&harness).is_some();
+        }
+        let Some(sanitized) = sanitize_new_session_mode(harness, &cleaned) else {
+            return false;
+        };
+        if self
+            .last_new_session_modes
+            .get(&harness)
+            .map(String::as_str)
+            == Some(sanitized.as_str())
+        {
+            false
+        } else {
+            self.last_new_session_modes.insert(harness, sanitized);
+            true
+        }
+    }
+
+    /// Resolves the desired initial permission/execution mode for a new session on `harness` (`WO-017`).
+    pub fn desired_new_session_mode(&self, harness: HarnessKind) -> Option<&str> {
+        self.last_new_session_mode(harness)
+    }
+
     /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
     pub fn to_core_harness_defaults(&self) -> BTreeMap<HarnessKind, HarnessDefaultConfig> {
         let mut out = BTreeMap::new();
@@ -583,7 +640,10 @@ impl UiPreferences {
                 "last_model_agy={}\n",
                 "default_thinking_codex={}\n",
                 "default_thinking_pi={}\n",
-                "default_thinking_agy={}\n"
+                "default_thinking_agy={}\n",
+                "last_new_session_mode_codex={}\n",
+                "last_new_session_mode_pi={}\n",
+                "last_new_session_mode_agy={}\n"
             ),
             self.prose_size.key(),
             self.code_size.key(),
@@ -609,6 +669,9 @@ impl UiPreferences {
             self.default_thinking_level(HarnessKind::Agy)
                 .map(ThinkingLevel::code)
                 .unwrap_or(""),
+            sanitize_single_line(self.last_new_session_mode(HarnessKind::Codex).unwrap_or("")),
+            sanitize_single_line(self.last_new_session_mode(HarnessKind::Pi).unwrap_or("")),
+            sanitize_single_line(self.last_new_session_mode(HarnessKind::Agy).unwrap_or("")),
         )
     }
 
@@ -700,6 +763,15 @@ impl UiPreferences {
                         ThinkingLevel::from_code(val),
                     );
                 }
+                "last_new_session_mode_codex" => {
+                    prefs.set_last_new_session_mode(HarnessKind::Codex, Some(val.to_string()));
+                }
+                "last_new_session_mode_pi" => {
+                    prefs.set_last_new_session_mode(HarnessKind::Pi, Some(val.to_string()));
+                }
+                "last_new_session_mode_agy" => {
+                    prefs.set_last_new_session_mode(HarnessKind::Agy, Some(val.to_string()));
+                }
                 _ => {}
             }
         }
@@ -709,6 +781,31 @@ impl UiPreferences {
 
 fn sanitize_single_line(raw: &str) -> String {
     raw.replace(['\r', '\n'], "").trim().to_string()
+}
+
+fn sanitize_new_session_mode(harness: HarnessKind, raw: &str) -> Option<String> {
+    let cleaned = sanitize_single_line(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    match harness {
+        HarnessKind::Agy => {
+            let normalized = AgyModeOption::normalize_mode_id(&cleaned);
+            if !AgyModeOption::is_safe_initial_mode_id(&normalized) {
+                return None;
+            }
+            if normalized.eq_ignore_ascii_case(AGY_MODE_DEFAULT) {
+                Some(AGY_MODE_DEFAULT.to_string())
+            } else if normalized.eq_ignore_ascii_case(AGY_MODE_ACCEPT_EDITS) {
+                Some(AGY_MODE_ACCEPT_EDITS.to_string())
+            } else if normalized.eq_ignore_ascii_case(AGY_MODE_PLAN) {
+                Some(AGY_MODE_PLAN.to_string())
+            } else {
+                Some(normalized)
+            }
+        }
+        HarnessKind::Codex | HarnessKind::Pi => Some(cleaned),
+    }
 }
 
 /// Ready-to-use GPUI color, shadow, radius, and typography tokens for the active theme mode.
@@ -1606,6 +1703,22 @@ pub fn set_default_thinking_level_preference(
     level
 }
 
+/// Persists the last safe new-session permission/execution mode used when starting a new session
+/// on `harness` (`WO-017`). Unsafe modes (such as `agy`'s `auto`) are rejected without mutating
+/// persisted preferences.
+pub fn record_last_new_session_mode_preference(
+    harness: HarnessKind,
+    mode_id: String,
+    cx: &mut App,
+) -> bool {
+    let Some(cleaned) = sanitize_new_session_mode(harness, &mode_id) else {
+        return false;
+    };
+    update_ui_preferences_if_changed(cx, |prefs| {
+        prefs.set_last_new_session_mode(harness, Some(cleaned))
+    })
+}
+
 /// Hydrates per-harness defaults from Core SQLite `app_preferences` only when local UI
 /// preferences have no model/thinking defaults configured yet (`WO-012`).
 pub fn hydrate_harness_defaults_if_unset(
@@ -2350,6 +2463,11 @@ mod tests {
                 (HarnessKind::Pi, ThinkingLevel::Low),
                 (HarnessKind::Agy, ThinkingLevel::Max),
             ]),
+            last_new_session_modes: BTreeMap::from([
+                (HarnessKind::Codex, "workspace-write".to_string()),
+                (HarnessKind::Pi, "default".to_string()),
+                (HarnessKind::Agy, "dangerously-skip-permissions".to_string()),
+            ]),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
@@ -2797,6 +2915,163 @@ mod tests {
             Some(ThinkingLevel::Max)
         );
         assert_eq!(reloaded.default_thinking_level(HarnessKind::Pi), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_017_per_harness_last_new_session_mode_persistence_legacy_and_auto_guard() {
+        use std::sync::{Arc, Mutex};
+        use workbench_core::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS;
+
+        // 1. Legacy ui-preferences.conf without `last_new_session_mode_*` parses cleanly.
+        let legacy_conf = concat!(
+            "prose_size=standard\n",
+            "default_harness=agy\n",
+            "default_thinking_agy=high\n"
+        );
+        let legacy = UiPreferences::from_conf_str(legacy_conf);
+        assert_eq!(legacy.default_harness, HarnessKind::Agy);
+        assert_eq!(legacy.last_new_session_mode(HarnessKind::Codex), None);
+        assert_eq!(legacy.last_new_session_mode(HarnessKind::Pi), None);
+        assert_eq!(legacy.last_new_session_mode(HarnessKind::Agy), None);
+
+        // 2. Canonical normalization, roundtrip, and `auto` rejection without clobbering valid mode.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_last_new_session_mode(
+            HarnessKind::Agy,
+            Some("  --dangerously-skip-permissions \n".into()),
+        ));
+        assert_eq!(
+            prefs.desired_new_session_mode(HarnessKind::Agy),
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        // Duplicate normalized value is a no-op.
+        assert!(!prefs.set_last_new_session_mode(
+            HarnessKind::Agy,
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        ));
+        // Unsafe `auto` variants MUST be rejected without erasing the previously saved valid mode.
+        for unsafe_mode in ["auto", "AUTO", "full-auto", "full_auto"] {
+            assert!(
+                !prefs.set_last_new_session_mode(HarnessKind::Agy, Some(unsafe_mode.into())),
+                "unsafe agy initial mode `{unsafe_mode}` must be rejected"
+            );
+            assert_eq!(
+                prefs.desired_new_session_mode(HarnessKind::Agy),
+                Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+            );
+        }
+        // Reserved codex & pi fields also persist cleanly.
+        assert!(prefs.set_last_new_session_mode(HarnessKind::Codex, Some("workspace-write".into())));
+        assert!(prefs.set_last_new_session_mode(HarnessKind::Pi, Some("safe".into())));
+
+        let serialized = prefs.to_conf_string();
+        assert!(serialized.contains("last_new_session_mode_codex=workspace-write\n"));
+        assert!(serialized.contains("last_new_session_mode_pi=safe\n"));
+        assert!(serialized.contains("last_new_session_mode_agy=dangerously-skip-permissions\n"));
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed, prefs);
+
+        // Tampered config containing `last_new_session_mode_agy=auto` is safely ignored.
+        let tampered = UiPreferences::from_conf_str(concat!(
+            "default_harness=agy\n",
+            "last_new_session_mode_agy=auto\n",
+            "last_new_session_mode_codex=on-request\n"
+        ));
+        assert_eq!(tampered.last_new_session_mode(HarnessKind::Agy), None);
+        assert_eq!(
+            tampered.last_new_session_mode(HarnessKind::Codex),
+            Some("on-request")
+        );
+
+        // Even direct struct mutation with `auto` is blocked on read and serialization.
+        let mut direct_tampered = UiPreferences::default();
+        direct_tampered
+            .last_new_session_modes
+            .insert(HarnessKind::Agy, "auto".into());
+        assert_eq!(direct_tampered.last_new_session_mode(HarnessKind::Agy), None);
+        assert!(
+            direct_tampered
+                .to_conf_string()
+                .contains("last_new_session_mode_agy=\n")
+        );
+
+        // Switching back to `default` overwrites the previously remembered mode cleanly.
+        assert!(prefs.set_last_new_session_mode(HarnessKind::Agy, Some("DEFAULT".into())));
+        assert_eq!(prefs.desired_new_session_mode(HarnessKind::Agy), Some("default"));
+
+        // 3. Headless GPUI setter persists immediately to `ui-preferences.conf` and blocks `auto`.
+        let unique = format!(
+            "wishing-machine-wo017-mode-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let theme_path_for_app = theme_path.clone();
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_for_app), cx);
+            apply_theme_mode(ThemeMode::Dark, cx);
+
+            assert!(!record_last_new_session_mode_preference(
+                HarnessKind::Agy,
+                "auto".into(),
+                cx
+            ));
+            assert!(record_last_new_session_mode_preference(
+                HarnessKind::Agy,
+                "--dangerously-skip-permissions".into(),
+                cx
+            ));
+            assert!(!record_last_new_session_mode_preference(
+                HarnessKind::Agy,
+                AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into(),
+                cx
+            ));
+            assert!(record_last_new_session_mode_preference(
+                HarnessKind::Agy,
+                "accept-edits".into(),
+                cx
+            ));
+            assert!(!record_last_new_session_mode_preference(
+                HarnessKind::Agy,
+                "AUTO".into(),
+                cx
+            ));
+            assert_eq!(
+                current_ui_preferences(cx).desired_new_session_mode(HarnessKind::Agy),
+                Some("accept-edits")
+            );
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless WO-017 mode preference verification must run"
+        );
+
+        let reloaded = load_persisted_ui_preferences(Some(&ui_preferences_path_for_theme_path(
+            &theme_path,
+        )))
+        .expect("persisted ui prefs");
+        assert_eq!(
+            reloaded.desired_new_session_mode(HarnessKind::Agy),
+            Some("accept-edits")
+        );
+        assert_eq!(reloaded.desired_new_session_mode(HarnessKind::Codex), None);
+        assert_eq!(reloaded.desired_new_session_mode(HarnessKind::Pi), None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

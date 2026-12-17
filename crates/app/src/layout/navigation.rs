@@ -318,6 +318,11 @@ impl WorkbenchShell {
             self.question_inputs.clear();
             self.question_textareas.clear();
             self.reset_transcript_for_thread_switch(None, window, cx);
+            if self.is_new_session_draft() {
+                let active_ws = self.store.active_workspace_id.clone();
+                let harness = self.resolved_default_harness_for(&active_ws, cx);
+                self.enter_new_session_harness(harness, true, cx);
+            }
             self.ensure_question_inputs_for_active_thread(window, cx);
             self.sync_composer_from_store_draft(window, cx);
             self.sync_right_files_workspace_state(cx);

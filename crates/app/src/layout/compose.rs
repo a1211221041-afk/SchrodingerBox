@@ -1106,6 +1106,9 @@ impl WorkbenchShell {
             }
         } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&normalized) {
             self.last_core_error = Some(msg.to_string());
+        } else if self.is_new_session_draft() {
+            self.model_sync
+                .mark_user_picked_mode_in_draft(HarnessKind::Agy, normalized);
         }
         cx.notify();
     }
@@ -1349,6 +1352,8 @@ impl WorkbenchShell {
             let images = draft_payload.images;
 
             if thread_id.is_none() {
+                let new_session_mode =
+                    super::resolve_draft_new_session_mode_for_record(&self.store, harness);
                 if crate::theme::record_last_used_model_preference(
                     harness,
                     self.store.selected_model_id.clone(),
@@ -1420,6 +1425,9 @@ impl WorkbenchShell {
                     }
                 };
                 if self.try_dispatch_core_command(new_thread_cmd).is_ok() {
+                    if let Some(mode_id) = new_session_mode {
+                        crate::theme::record_last_new_session_mode_preference(harness, mode_id, cx);
+                    }
                     let now = Instant::now();
                     let reduced = cx.reduce_motion();
                     self.button_sweep.trigger(
@@ -1521,13 +1529,28 @@ impl WorkbenchShell {
         let was_new_session = self.is_new_session_draft();
         let new_session_harness = self.store.active_harness();
         let new_session_model = self.store.selected_model_id.clone();
-        if self.store.submit_message(&raw).is_some() {
+        let new_session_mode = was_new_session
+            .then(|| super::resolve_draft_new_session_mode_for_record(&self.store, new_session_harness))
+            .flatten();
+        if let Some(new_tid) = self.store.submit_message(&raw) {
             if was_new_session {
                 crate::theme::record_last_used_model_preference(
                     new_session_harness,
                     new_session_model,
                     cx,
                 );
+                if let Some(mode_id) = new_session_mode {
+                    crate::theme::record_last_new_session_mode_preference(
+                        new_session_harness,
+                        mode_id,
+                        cx,
+                    );
+                }
+                if new_session_harness == HarnessKind::Agy
+                    && let Some(safe_mode) = self.store.take_safe_agy_new_thread_mode_pref()
+                {
+                    self.store.apply_session_mode_updated(&new_tid, safe_mode);
+                }
                 self.model_sync.clear_all_user_picked_in_draft();
             }
             let now = Instant::now();
@@ -2978,6 +3001,7 @@ impl WorkbenchShell {
                         if outcome.applied_thinking.is_none() {
                             self.apply_new_session_default_thinking_policy(target_harness, cx);
                         }
+                        self.apply_new_session_default_mode_policy(target_harness, cx);
                     }
                     if let Some(ref applied_model) = outcome.applied_model {
                         self.model_sync
