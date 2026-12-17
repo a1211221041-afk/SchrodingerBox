@@ -801,6 +801,8 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "SetPeerRelayUrl"
                     | "UpsertSlashTemplate"
                     | "DeleteSlashTemplate"
+                    | "SetHarnessDefaults"
+                    | "SyncAllHarnessDefaults"
                     | "ReclaimIdleProcess"
                     | "RenameThread"
                     | "ArchiveThread"

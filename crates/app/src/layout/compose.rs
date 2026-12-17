@@ -656,7 +656,10 @@ impl WorkbenchShell {
                 self.model_sync
                     .mark_user_picked_in_draft(model_harness, model_id.clone());
             }
-            crate::theme::record_last_used_model_preference(model_harness, model_id.clone(), cx);
+            if crate::theme::record_last_used_model_preference(model_harness, model_id.clone(), cx)
+            {
+                self.sync_harness_default_to_core_if_needed(model_harness, cx);
+            }
             if let Some(thread_id) = self.store.active_thread_id.clone() {
                 self.dispatch_core_command(UiCommand::UpdateThreadConfig {
                     thread_id,
@@ -671,6 +674,11 @@ impl WorkbenchShell {
 
     pub fn set_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
         self.store.set_thinking_level(level);
+        if self.is_new_session_draft() {
+            let active_harness = self.store.active_harness();
+            self.model_sync
+                .mark_user_picked_thinking_in_draft(active_harness, level);
+        }
         if let Some(thread_id) = self.store.active_thread_id.clone() {
             self.dispatch_core_command(UiCommand::UpdateThreadConfig {
                 thread_id,
@@ -907,11 +915,13 @@ impl WorkbenchShell {
             let images = draft_payload.images;
 
             if thread_id.is_none() {
-                crate::theme::record_last_used_model_preference(
+                if crate::theme::record_last_used_model_preference(
                     harness,
                     self.store.selected_model_id.clone(),
                     cx,
-                );
+                ) {
+                    self.sync_harness_default_to_core_if_needed(harness, cx);
+                }
                 self.model_sync.clear_all_user_picked_in_draft();
                 // 0ms optimistic new local thread: immediately insert placeholder thread & user
                 // message (with reference chips & image attachments), switch view, and clear
@@ -2003,7 +2013,7 @@ impl WorkbenchShell {
                     && self.store.selected_new_thread_harness != cmd.harness
                 {
                     self.store.set_new_thread_harness(cmd.harness);
-                    self.apply_new_session_default_model_policy(cmd.harness, cx);
+                    self.apply_new_session_defaults(cmd.harness, cx);
                 }
                 ConfirmedSlashCommand {
                     name: cmd.name,
@@ -2020,7 +2030,7 @@ impl WorkbenchShell {
                     && self.store.selected_new_thread_harness != HarnessKind::Agy
                 {
                     self.store.set_new_thread_harness(HarnessKind::Agy);
-                    self.apply_new_session_default_model_policy(HarnessKind::Agy, cx);
+                    self.apply_new_session_defaults(HarnessKind::Agy, cx);
                 }
                 ConfirmedSlashCommand {
                     name: command.name,
@@ -2030,12 +2040,24 @@ impl WorkbenchShell {
             SlashMenuItem::LocalTemplate(template) => {
                 let summary = template.config_summary();
                 let outcome = self.store.apply_slash_template(&template);
-                if self.is_new_session_draft()
-                    && let Some(ref applied_model) = outcome.applied_model
-                {
+                if self.is_new_session_draft() {
                     let target_harness = self.store.selected_new_thread_harness;
-                    self.model_sync
-                        .mark_user_picked_in_draft(target_harness, applied_model.clone());
+                    if outcome.applied_harness.is_some() {
+                        if outcome.applied_model.is_none() {
+                            self.apply_new_session_default_model_policy(target_harness, cx);
+                        }
+                        if outcome.applied_thinking.is_none() {
+                            self.apply_new_session_default_thinking_policy(target_harness, cx);
+                        }
+                    }
+                    if let Some(ref applied_model) = outcome.applied_model {
+                        self.model_sync
+                            .mark_user_picked_in_draft(target_harness, applied_model.clone());
+                    }
+                    if let Some(applied_thinking) = outcome.applied_thinking {
+                        self.model_sync
+                            .mark_user_picked_thinking_in_draft(target_harness, applied_thinking);
+                    }
                 }
                 if let Some(tid) = self.store.active_thread_id.clone()
                     && (outcome.applied_model.is_some() || outcome.applied_thinking.is_some())

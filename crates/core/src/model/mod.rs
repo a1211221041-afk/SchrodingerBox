@@ -427,6 +427,36 @@ pub struct InitialStoreSnapshot {
     /// Persisted lightweight local `/` prompt templates (strictly 3 optional header fields, `V3-10`).
     #[serde(default)]
     pub slash_templates: Vec<SlashPromptTemplate>,
+    /// Per-harness default model & thinking level persisted in `app_preferences` (`WO-012`).
+    #[serde(default)]
+    pub harness_defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
+}
+
+/// Per-harness default model ID and default thinking level persisted in SQLite `app_preferences`
+/// and synchronized with desktop UI preferences (`WO-012`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HarnessDefaultConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+}
+
+impl HarnessDefaultConfig {
+    pub fn normalized(self) -> Self {
+        let model_id = self
+            .model_id
+            .map(|m| m.replace(['\r', '\n'], "").trim().to_string())
+            .filter(|m| !m.is_empty());
+        Self {
+            model_id,
+            thinking_level: self.thinking_level,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.model_id.is_none() && self.thinking_level.is_none()
+    }
 }
 
 /// Accounting returned by [`WorkbenchStore::evict_inactive_thread_caches`] for verification and telemetry.
@@ -1532,6 +1562,8 @@ pub struct WorkbenchStore {
     pub agy_thread_commands: BTreeMap<String, Vec<AgySlashCommand>>,
     /// User-authored local `/` prompt templates with strict 3-field optional headers (`V3-10`).
     pub slash_templates: Vec<SlashPromptTemplate>,
+    /// Per-harness default model & thinking level synced from SQLite `app_preferences` (`WO-012`).
+    pub harness_defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
     /// Loaded `item.id() -> item_seq` map for the active local thread (cleared on thread switch, `V3-15`).
     pub active_thread_item_seqs: BTreeMap<String, i64>,
     /// Lightweight recent pinnable messages loaded on demand from SQLite for `@` completion (`V3-15`).
@@ -1632,6 +1664,7 @@ impl WorkbenchStore {
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
             active_thread_item_seqs: BTreeMap::new(),
             mention_pinned_messages: Vec::new(),
             disconnect_banners: BTreeMap::new(),
@@ -1697,6 +1730,7 @@ impl WorkbenchStore {
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
             active_thread_item_seqs: BTreeMap::new(),
             mention_pinned_messages: Vec::new(),
             disconnect_banners: BTreeMap::new(),
@@ -2365,6 +2399,7 @@ impl WorkbenchStore {
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
             active_thread_item_seqs: BTreeMap::new(),
             mention_pinned_messages: Vec::new(),
             disconnect_banners: BTreeMap::new(),
@@ -3325,7 +3360,16 @@ impl WorkbenchStore {
         self.peer_relay_url = snapshot.peer_relay_url;
         self.agy_workspace_commands = snapshot.agy_workspace_commands;
         self.slash_templates = snapshot.slash_templates;
+        self.harness_defaults = snapshot.harness_defaults;
         self.apply_search_page(snapshot.threads_page, false);
+    }
+
+    /// Replaces the cached per-harness default model & thinking map after Core persistence (`WO-012`).
+    pub fn apply_harness_defaults_updated(
+        &mut self,
+        defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
+    ) {
+        self.harness_defaults = defaults;
     }
 
     /// Updates workspace-cached (and optionally live thread-scoped) `agy` slash commands (`V3-10`).

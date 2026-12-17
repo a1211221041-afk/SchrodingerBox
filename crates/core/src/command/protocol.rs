@@ -1,6 +1,7 @@
 //! Typed command/event protocol, launch factories, runtime config, and sequence guard
 //! for [`super::CoreRuntime`].
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,13 +22,13 @@ use crate::lifecycle::{
 };
 use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, ArchivedThreadRecord,
-    DraftAnnotation, DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution,
-    ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
-    PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate, QuestionPromptAnswer,
-    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
-    ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
-    ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics,
-    UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind, InitialStoreSnapshot,
+    InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
+    PayloadSliceRange, PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate,
+    QuestionPromptAnswer, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
+    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt,
+    ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, TranscriptItem,
+    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -453,6 +454,17 @@ pub enum UiCommand {
     DeleteSlashTemplate {
         name: String,
     },
+    /// Persists the default model & default thinking level for a single `harness` in SQLite
+    /// `app_preferences` so `delegate start` and new threads can inherit it authoritatively (`WO-012`).
+    SetHarnessDefaults {
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+    },
+    /// Replaces all per-harness default model & thinking level settings in SQLite `app_preferences` (`WO-012`).
+    SyncAllHarnessDefaults {
+        defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
+    },
     /// Read-only lookup of recent pinnable messages (`item_seq`) across current and historical
     /// local threads for the composer `@` completion popover (`V3-15`, zero schema changes).
     LoadMentionPinnedMessages {
@@ -654,6 +666,8 @@ impl UiCommand {
             Self::LoadWorkspaceAgyCommands { .. } => "LoadWorkspaceAgyCommands",
             Self::UpsertSlashTemplate { .. } => "UpsertSlashTemplate",
             Self::DeleteSlashTemplate { .. } => "DeleteSlashTemplate",
+            Self::SetHarnessDefaults { .. } => "SetHarnessDefaults",
+            Self::SyncAllHarnessDefaults { .. } => "SyncAllHarnessDefaults",
             Self::LoadMentionPinnedMessages { .. } => "LoadMentionPinnedMessages",
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
@@ -810,6 +824,10 @@ pub enum CoreEvent {
     /// Full sorted list of persisted local `/` 3-field prompt templates after upsert/delete (`V3-10`).
     SlashTemplatesUpdated {
         templates: Vec<SlashPromptTemplate>,
+    },
+    /// Updated authoritative per-harness default model & thinking level map from `app_preferences` (`WO-012`).
+    HarnessDefaultsUpdated {
+        defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
     },
     /// Recent pinnable message candidates (`item_seq`) returned for `@` completion (`V3-15`).
     MentionPinnedMessagesLoaded {

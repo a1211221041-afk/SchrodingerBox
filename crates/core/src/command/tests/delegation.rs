@@ -2357,3 +2357,323 @@ fn m5_04_shutdown_sync_drains_managed_job_object_tree_and_named_pipe_to_zero() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo012_delegate_start_inherits_harness_defaults_and_respects_explicit_overrides() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use crate::model::HarnessDefaultConfig;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo012-del-defaults-{}-{}",
+        std::process::id(),
+        WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let db_path = dir.join("workbench.db");
+
+    // 1. Persist per-harness defaults via UiCommand and verify survival across CoreRuntime restart.
+    {
+        let handle = CoreRuntime::spawn_file(db_path.clone(), CoreRuntimeConfig::default());
+        let mut guard = EventSeqGuard::new();
+
+        handle
+            .try_send(UiCommand::SetHarnessDefaults {
+                harness: HarnessKind::Codex,
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::HarnessDefaultsUpdated { defaults } => {
+                assert_eq!(
+                    defaults.get(&HarnessKind::Codex),
+                    Some(&HarnessDefaultConfig {
+                        model_id: Some("gpt-5.3-codex".into()),
+                        thinking_level: Some(ThinkingLevel::Medium),
+                    })
+                );
+            }
+            other => panic!("expected HarnessDefaultsUpdated, got {other:?}"),
+        }
+
+        handle
+            .try_send(UiCommand::SetHarnessDefaults {
+                harness: HarnessKind::Agy,
+                model_id: Some("gemini-4-neon".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .unwrap();
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::HarnessDefaultsUpdated { defaults } => {
+                assert_eq!(defaults.len(), 2);
+            }
+            other => panic!("expected HarnessDefaultsUpdated, got {other:?}"),
+        }
+
+        handle.shutdown();
+    }
+
+    // 2. Restart CoreRuntime with a mock Codex factory that records `(model, effort)` on every `turn/start`.
+    let seen_turns: Arc<Mutex<Vec<(Option<String>, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_turns);
+    let thread_counter = Arc::new(AtomicU64::new(1));
+    let thread_counter_srv = Arc::clone(&thread_counter);
+
+    let factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let seen = Arc::clone(&seen_srv);
+        let counter = Arc::clone(&thread_counter_srv);
+
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "userAgent": "mock-codex/wo012",
+                                    "codexHome": "C:\\mock",
+                                    "platformFamily": "windows",
+                                    "platformOs": "windows"
+                                }
+                            }),
+                        );
+                    }
+                    "thread/start" => {
+                        let seq = counter.fetch_add(1, Ordering::Relaxed);
+                        let native_id = format!("native-wo012-{seq}");
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "thread": { "id": native_id },
+                                    "model": msg["params"]["model"].as_str().unwrap_or("default"),
+                                    "cwd": msg["params"]["cwd"]
+                                }
+                            }),
+                        );
+                    }
+                    "turn/start" => {
+                        let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                        let model = msg["params"]["model"].as_str().map(str::to_string);
+                        let effort = msg["params"]["effort"].as_str().map(str::to_string);
+                        seen.lock().unwrap().push((model, effort));
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": "turn-wo012", "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": tid,
+                                    "turn": { "id": "turn-wo012", "status": "completed", "items": [] }
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        factory,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // Verify `InitialStateLoaded` carries persisted `harness_defaults`.
+    handle
+        .try_send(UiCommand::LoadInitialState {
+            thread_page_size: 20,
+        })
+        .unwrap();
+    let snap = loop {
+        if let CoreEvent::InitialStateLoaded(s) = wait_event(&handle, &mut guard).event {
+            break s;
+        }
+    };
+    assert_eq!(
+        snap.harness_defaults.get(&HarnessKind::Codex),
+        Some(&HarnessDefaultConfig {
+            model_id: Some("gpt-5.3-codex".into()),
+            thinking_level: Some(ThinkingLevel::Medium),
+        })
+    );
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: r"D:\wo012-del-ws".into(),
+        })
+        .unwrap();
+    let ws_id = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event {
+            break project.id;
+        }
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id,
+            title: "主调度会话".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let parent_tid = loop {
+        if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&handle, &mut guard).event {
+            assert_eq!(thread.model_id.as_deref(), Some("gpt-5.3-codex"));
+            assert_eq!(thread.thinking_level, Some(ThinkingLevel::Medium));
+            break thread.id;
+        }
+    };
+
+    let call_delegate = |args: serde_json::Value| -> String {
+        let reply = match handle
+            .control()
+            .call(
+                ControlRequest::ExecuteSessionTool {
+                    caller_thread_id: parent_tid.clone(),
+                    harness: HarnessKind::Codex,
+                    caller_principal: format!("codex:{parent_tid}"),
+                    command: SessionControlCommand::DelegateStart,
+                    arguments: args,
+                },
+                Duration::from_secs(10),
+            )
+            .expect("call DelegateStart")
+        {
+            ControlResponse::SessionToolResult(r) => r,
+            other => panic!("expected SessionToolResult, got {other:?}"),
+        };
+        assert!(reply.ok, "DelegateStart failed: {:?}", reply.body);
+        reply.body["delegation"]["child_thread_id"]
+            .as_str()
+            .expect("child_thread_id")
+            .to_string()
+    };
+
+    let wait_child_submitted_and_completed =
+        |child_tid: &str, guard: &mut EventSeqGuard| -> ThreadSummary {
+            let mut submitted: Option<ThreadSummary> = None;
+            let mut completed = false;
+            while submitted.is_none() || !completed {
+                match wait_event(&handle, guard).event {
+                    CoreEvent::PromptSubmitted { thread, .. } if thread.id == child_tid => {
+                        submitted = Some(thread);
+                    }
+                    CoreEvent::ThreadStateUpdated {
+                        thread_id,
+                        state: ThreadRunState::Completed,
+                        ..
+                    } if thread_id == child_tid => {
+                        completed = true;
+                    }
+                    _ => {}
+                }
+            }
+            submitted.expect("child PromptSubmitted")
+        };
+
+    // Case A: DelegateStart omits `model` & `thinking` -> inherits Codex default model & thinking.
+    let child_default_tid = call_delegate(serde_json::json!({
+        "request_id": "req-wo012-inherit-both",
+        "prompt": "inherit codex defaults",
+        "harness": "codex"
+    }));
+    let child_default = wait_child_submitted_and_completed(&child_default_tid, &mut guard);
+    assert_eq!(child_default.model_id.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(child_default.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(
+        seen_turns.lock().unwrap().last(),
+        Some(&(Some("gpt-5.3-codex".into()), Some("medium".into())))
+    );
+
+    // Case B: DelegateStart explicitly overrides BOTH `model` & `thinking`.
+    let child_override_tid = call_delegate(serde_json::json!({
+        "request_id": "req-wo012-override-both",
+        "prompt": "explicit model and thinking override",
+        "harness": "codex",
+        "model": "o3-pro",
+        "thinking": "low"
+    }));
+    let child_override = wait_child_submitted_and_completed(&child_override_tid, &mut guard);
+    assert_eq!(child_override.model_id.as_deref(), Some("o3-pro"));
+    assert_eq!(child_override.thinking_level, Some(ThinkingLevel::Low));
+    assert_eq!(
+        seen_turns.lock().unwrap().last(),
+        Some(&(Some("o3-pro".into()), Some("low".into())))
+    );
+
+    // Case C: DelegateStart explicitly overrides ONLY `thinking` -> inherits default `model`.
+    let child_partial_tid = call_delegate(serde_json::json!({
+        "request_id": "req-wo012-partial-override",
+        "prompt": "override thinking only",
+        "harness": "codex",
+        "thinking": "high"
+    }));
+    let child_partial = wait_child_submitted_and_completed(&child_partial_tid, &mut guard);
+    assert_eq!(child_partial.model_id.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(child_partial.thinking_level, Some(ThinkingLevel::High));
+    assert_eq!(
+        seen_turns.lock().unwrap().last(),
+        Some(&(Some("gpt-5.3-codex".into()), Some("high".into())))
+    );
+
+    // Case D: After clearing Codex defaults, omitted `model` & `thinking` smoothly fall back to `(None, None)`.
+    handle
+        .try_send(UiCommand::SetHarnessDefaults {
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::HarnessDefaultsUpdated { .. }
+        ) {
+            break;
+        }
+    }
+    let child_fallback_tid = call_delegate(serde_json::json!({
+        "request_id": "req-wo012-fallback-empty",
+        "prompt": "fallback when no defaults set",
+        "harness": "codex"
+    }));
+    let child_fallback = wait_child_submitted_and_completed(&child_fallback_tid, &mut guard);
+    assert_eq!(child_fallback.model_id, None);
+    assert_eq!(child_fallback.thinking_level, None);
+    assert_eq!(seen_turns.lock().unwrap().last(), Some(&(None, None)));
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

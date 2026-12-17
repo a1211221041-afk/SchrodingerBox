@@ -21,7 +21,7 @@ use gpui_base::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
-use workbench_core::model::{AgyModeOption, HarnessKind};
+use workbench_core::model::{AgyModeOption, HarnessDefaultConfig, HarnessKind, ThinkingLevel};
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory,
     TypographyScale, UI_FONT_STACK,
@@ -420,6 +420,7 @@ pub struct UiPreferences {
     pub new_session_model_policy: NewSessionModelPolicy,
     pub manual_default_models: BTreeMap<HarnessKind, String>,
     pub last_used_models: BTreeMap<HarnessKind, String>,
+    pub default_thinking_levels: BTreeMap<HarnessKind, ThinkingLevel>,
 }
 
 impl Default for UiPreferences {
@@ -436,6 +437,7 @@ impl Default for UiPreferences {
             new_session_model_policy: NewSessionModelPolicy::FollowLast,
             manual_default_models: BTreeMap::new(),
             last_used_models: BTreeMap::new(),
+            default_thinking_levels: BTreeMap::new(),
         }
     }
 }
@@ -513,6 +515,49 @@ impl UiPreferences {
         }
     }
 
+    pub fn default_thinking_level(&self, harness: HarnessKind) -> Option<ThinkingLevel> {
+        self.default_thinking_levels.get(&harness).copied()
+    }
+
+    pub fn set_default_thinking_level(
+        &mut self,
+        harness: HarnessKind,
+        level: Option<ThinkingLevel>,
+    ) -> bool {
+        match level {
+            Some(lvl) => {
+                if self.default_thinking_levels.get(&harness).copied() == Some(lvl) {
+                    false
+                } else {
+                    self.default_thinking_levels.insert(harness, lvl);
+                    true
+                }
+            }
+            None => self.default_thinking_levels.remove(&harness).is_some(),
+        }
+    }
+
+    /// Resolves the desired default thinking level for `harness` (`WO-012`).
+    pub fn desired_new_session_thinking(&self, harness: HarnessKind) -> Option<ThinkingLevel> {
+        self.default_thinking_level(harness)
+    }
+
+    /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
+    pub fn to_core_harness_defaults(&self) -> BTreeMap<HarnessKind, HarnessDefaultConfig> {
+        let mut out = BTreeMap::new();
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            let cfg = HarnessDefaultConfig {
+                model_id: self.desired_new_session_model(harness).map(str::to_string),
+                thinking_level: self.default_thinking_level(harness),
+            }
+            .normalized();
+            if !cfg.is_empty() {
+                out.insert(harness, cfg);
+            }
+        }
+        out
+    }
+
     pub fn to_conf_string(&self) -> String {
         format!(
             concat!(
@@ -530,7 +575,10 @@ impl UiPreferences {
                 "manual_model_agy={}\n",
                 "last_model_codex={}\n",
                 "last_model_pi={}\n",
-                "last_model_agy={}\n"
+                "last_model_agy={}\n",
+                "default_thinking_codex={}\n",
+                "default_thinking_pi={}\n",
+                "default_thinking_agy={}\n"
             ),
             self.prose_size.key(),
             self.code_size.key(),
@@ -547,6 +595,15 @@ impl UiPreferences {
             sanitize_single_line(self.last_used_model(HarnessKind::Codex).unwrap_or("")),
             sanitize_single_line(self.last_used_model(HarnessKind::Pi).unwrap_or("")),
             sanitize_single_line(self.last_used_model(HarnessKind::Agy).unwrap_or("")),
+            self.default_thinking_level(HarnessKind::Codex)
+                .map(ThinkingLevel::code)
+                .unwrap_or(""),
+            self.default_thinking_level(HarnessKind::Pi)
+                .map(ThinkingLevel::code)
+                .unwrap_or(""),
+            self.default_thinking_level(HarnessKind::Agy)
+                .map(ThinkingLevel::code)
+                .unwrap_or(""),
         )
     }
 
@@ -619,6 +676,24 @@ impl UiPreferences {
                 }
                 "last_model_agy" => {
                     prefs.set_last_used_model(HarnessKind::Agy, Some(val.to_string()));
+                }
+                "default_thinking_codex" => {
+                    prefs.set_default_thinking_level(
+                        HarnessKind::Codex,
+                        ThinkingLevel::from_code(val),
+                    );
+                }
+                "default_thinking_pi" => {
+                    prefs.set_default_thinking_level(
+                        HarnessKind::Pi,
+                        ThinkingLevel::from_code(val),
+                    );
+                }
+                "default_thinking_agy" => {
+                    prefs.set_default_thinking_level(
+                        HarnessKind::Agy,
+                        ThinkingLevel::from_code(val),
+                    );
                 }
                 _ => {}
             }
@@ -1457,6 +1532,55 @@ pub fn record_last_used_model_preference(
     })
 }
 
+pub fn set_default_thinking_level_preference(
+    harness: HarnessKind,
+    level: Option<ThinkingLevel>,
+    cx: &mut App,
+) -> Option<ThinkingLevel> {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        prefs.set_default_thinking_level(harness, level)
+    });
+    level
+}
+
+/// Hydrates per-harness defaults from Core SQLite `app_preferences` only when local UI
+/// preferences have no model/thinking defaults configured yet (`WO-012`).
+pub fn hydrate_harness_defaults_if_unset(
+    defaults: &BTreeMap<HarnessKind, HarnessDefaultConfig>,
+    cx: &mut App,
+) -> bool {
+    if defaults.is_empty() {
+        return false;
+    }
+    update_ui_preferences_if_changed(cx, |prefs| {
+        if !prefs.manual_default_models.is_empty()
+            || !prefs.last_used_models.is_empty()
+            || !prefs.default_thinking_levels.is_empty()
+        {
+            return false;
+        }
+        let mut changed = false;
+        let mut has_any_model = false;
+        for (&harness, cfg) in defaults {
+            let clean = cfg.clone().normalized();
+            if let Some(model_id) = clean.model_id {
+                prefs.set_manual_default_model(harness, Some(model_id));
+                has_any_model = true;
+                changed = true;
+            }
+            if let Some(level) = clean.thinking_level
+                && prefs.set_default_thinking_level(harness, Some(level))
+            {
+                changed = true;
+            }
+        }
+        if has_any_model {
+            prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+        }
+        changed
+    })
+}
+
 /// Validates, applies, and persists an optional custom binary path for `harness`.
 ///
 /// Passing `None` or whitespace clears the override and restores automatic discovery.
@@ -2158,6 +2282,11 @@ mod tests {
                 (HarnessKind::Agy, "gemini-4-neon".to_string()),
             ]),
             last_used_models: BTreeMap::from([(HarnessKind::Pi, "claude-sonnet-4".to_string())]),
+            default_thinking_levels: BTreeMap::from([
+                (HarnessKind::Codex, ThinkingLevel::Medium),
+                (HarnessKind::Pi, ThinkingLevel::Low),
+                (HarnessKind::Agy, ThinkingLevel::Max),
+            ]),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
@@ -2475,6 +2604,136 @@ mod tests {
             reloaded.last_used_model(HarnessKind::Pi),
             Some("claude-sonnet-4")
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_012_per_harness_default_thinking_persistence_and_legacy_compat() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Legacy ui-preferences.conf without `default_thinking_*` parses cleanly.
+        let legacy_conf = concat!(
+            "prose_size=standard\n",
+            "default_harness=codex\n",
+            "new_session_model_policy=manual\n",
+            "manual_model_codex=gpt-5.3-codex\n"
+        );
+        let legacy = UiPreferences::from_conf_str(legacy_conf);
+        assert_eq!(legacy.manual_default_model(HarnessKind::Codex), Some("gpt-5.3-codex"));
+        assert_eq!(legacy.default_thinking_level(HarnessKind::Codex), None);
+        assert_eq!(legacy.default_thinking_level(HarnessKind::Pi), None);
+        assert_eq!(legacy.default_thinking_level(HarnessKind::Agy), None);
+
+        // 2. Per-harness thinking levels & Core DB projection roundtrip cleanly.
+        let mut prefs = UiPreferences::default();
+        prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+        prefs.set_manual_default_model(HarnessKind::Codex, Some("gpt-5.3-codex".into()));
+        prefs.set_manual_default_model(HarnessKind::Agy, Some("gemini-4-neon".into()));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Codex, Some(ThinkingLevel::Medium)));
+        assert!(!prefs.set_default_thinking_level(HarnessKind::Codex, Some(ThinkingLevel::Medium)));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Pi, Some(ThinkingLevel::Low)));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Agy, Some(ThinkingLevel::Max)));
+
+        let core_defaults = prefs.to_core_harness_defaults();
+        assert_eq!(
+            core_defaults.get(&HarnessKind::Codex),
+            Some(&HarnessDefaultConfig {
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+            })
+        );
+        assert_eq!(
+            core_defaults.get(&HarnessKind::Pi),
+            Some(&HarnessDefaultConfig {
+                model_id: None,
+                thinking_level: Some(ThinkingLevel::Low),
+            })
+        );
+        assert_eq!(
+            core_defaults.get(&HarnessKind::Agy),
+            Some(&HarnessDefaultConfig {
+                model_id: Some("gemini-4-neon".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            })
+        );
+
+        let serialized = prefs.to_conf_string();
+        assert!(serialized.contains("default_thinking_codex=medium\n"));
+        assert!(serialized.contains("default_thinking_pi=low\n"));
+        assert!(serialized.contains("default_thinking_agy=max\n"));
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed, prefs);
+
+        // 3. Headless GPUI setter persists immediately to `ui-preferences.conf`.
+        let unique = format!(
+            "wishing-machine-wo012-thinking-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let theme_path_for_app = theme_path.clone();
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_for_app), cx);
+            apply_theme_mode(ThemeMode::Dark, cx);
+
+            assert_eq!(
+                set_default_thinking_level_preference(
+                    HarnessKind::Codex,
+                    Some(ThinkingLevel::Off),
+                    cx
+                ),
+                Some(ThinkingLevel::Off)
+            );
+            assert_eq!(
+                set_default_thinking_level_preference(
+                    HarnessKind::Agy,
+                    Some(ThinkingLevel::Max),
+                    cx
+                ),
+                Some(ThinkingLevel::Max)
+            );
+            assert_eq!(
+                current_ui_preferences(cx).default_thinking_level(HarnessKind::Codex),
+                Some(ThinkingLevel::Off)
+            );
+            assert_eq!(
+                current_ui_preferences(cx).default_thinking_level(HarnessKind::Agy),
+                Some(ThinkingLevel::Max)
+            );
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless WO-012 thinking preference verification must run"
+        );
+
+        let reloaded = load_persisted_ui_preferences(Some(&ui_preferences_path_for_theme_path(
+            &theme_path,
+        )))
+        .expect("persisted ui prefs");
+        assert_eq!(
+            reloaded.default_thinking_level(HarnessKind::Codex),
+            Some(ThinkingLevel::Off)
+        );
+        assert_eq!(
+            reloaded.default_thinking_level(HarnessKind::Agy),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(reloaded.default_thinking_level(HarnessKind::Pi), None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
