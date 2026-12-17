@@ -2,7 +2,6 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
 };
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, Textarea};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{HarnessKind, ThinkingLevel};
@@ -156,7 +155,13 @@ fn render_new_session_default_model_card(
     let manual_saved = window_view.is_inline_checked("settings-save-manual-model");
     let success_sig = theme.signal(SignalPriority::Success);
 
-    let mut card = render_section_card(theme, "新会话默认模型")
+    let mut card = render_section_card(theme, "新会话默认模型与默认思考档位")
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .child("按引擎独立配置默认模型与默认思考档位；除非用户在提示词或调用参数中显式指定，否则新建会话与派发子会话（delegate start）均自动继承。"),
+        )
         .child(
             div()
                 .flex()
@@ -332,7 +337,10 @@ fn render_new_session_default_model_card(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(Input::new(window_view.manual_model_input()).small()),
+                        .child(
+                            Input::new(window_view.manual_model_input())
+                                .text_size(px(theme.typo.ui_size)),
+                        ),
                 )
                 .child(
                     div()
@@ -441,6 +449,115 @@ fn render_new_session_default_model_card(
         }
     }
 
+    let mut thinking_box = div()
+        .p(px(10.))
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(render_field_label(
+            theme,
+            "各引擎默认思考档位（新会话与 delegate start 自动继承）",
+        ));
+
+    for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        let current_thinking = prefs.default_thinking_level(harness);
+        let effective_model_summary = prefs
+            .desired_new_session_model(harness)
+            .map(|id| format!("默认模型：{id}"))
+            .unwrap_or_else(|| "默认模型：自动回退".to_string());
+        let thinking_summary = current_thinking
+            .map(|lvl| format!("当前思考：{}", lvl.label()))
+            .unwrap_or_else(|| "当前思考：未指定（默认）".to_string());
+        let key = harness.code();
+
+        let mut pills = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(
+                render_choice_pill(
+                    SharedString::from(format!("settings-default-thinking-{key}-none")),
+                    "未指定",
+                    current_thinking.is_none(),
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_default_thinking_level(harness, None, cx);
+                })),
+            );
+
+        for &level in ThinkingLevel::ALL {
+            let level_code = level.code();
+            pills = pills.child(
+                render_choice_pill(
+                    SharedString::from(format!("settings-default-thinking-{key}-{level_code}")),
+                    level.label(),
+                    current_thinking == Some(level),
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_default_thinking_level(harness, Some(level), cx);
+                })),
+            );
+        }
+
+        thinking_box = thinking_box.child(
+            div()
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .flex_shrink_0()
+                                        .child(harness.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_muted)
+                                        .truncate()
+                                        .child(effective_model_summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0()
+                                .child(thinking_summary),
+                        ),
+                )
+                .child(pills),
+        );
+    }
+
+    card = card.child(thinking_box);
+
     card
 }
 
@@ -516,7 +633,7 @@ fn render_engine_probe_row(
                         .child(
                             div()
                                 .px(px(6.))
-                                .h(px(18.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(status_sig.bg)
                                 .border_1()
@@ -525,7 +642,7 @@ fn render_engine_probe_row(
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(status_sig.ink)
                                         .child(if found {
@@ -551,7 +668,11 @@ fn render_engine_probe_row(
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .child(div().flex_1().min_w(px(0.)).child(Input::new(path_input).small()))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Input::new(path_input).text_size(px(theme.typo.ui_size)),
+                    ),
+                )
                 .child({
                     let path_saved = window_view
                         .is_inline_checked(&format!("settings-save-path-{key}"));
@@ -753,7 +874,7 @@ fn render_slash_template_manager_card(
                                 .when(!tpl.description.is_empty(), |row| {
                                     row.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_muted)
                                             .truncate()
                                             .child(tpl.description.clone()),
@@ -762,7 +883,7 @@ fn render_slash_template_manager_card(
                                 .when_some(cfg, |row, summary| {
                                     row.child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_faint)
                                             .truncate()
                                             .child(summary),
@@ -791,7 +912,10 @@ fn render_slash_template_manager_card(
                                         .flex_col()
                                         .gap(px(4.))
                                         .child(render_field_label(theme, "命令名（不含 /）"))
-                                        .child(Input::new(window_view.tpl_name_input()).small()),
+                                        .child(
+                                            Input::new(window_view.tpl_name_input())
+                                                .text_size(px(theme.typo.ui_size)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -801,7 +925,10 @@ fn render_slash_template_manager_card(
                                         .flex_col()
                                         .gap(px(4.))
                                         .child(render_field_label(theme, "简介（可选）"))
-                                        .child(Input::new(window_view.tpl_desc_input()).small()),
+                                        .child(
+                                            Input::new(window_view.tpl_desc_input())
+                                                .text_size(px(theme.typo.ui_size)),
+                                        ),
                                 ),
                         )
                         .child(
@@ -845,7 +972,10 @@ fn render_slash_template_manager_card(
                                 .flex_col()
                                 .gap(px(4.))
                                 .child(render_field_label(theme, "2/3 · model（可选模型 ID）"))
-                                .child(Input::new(window_view.tpl_model_input()).small()),
+                                .child(
+                                    Input::new(window_view.tpl_model_input())
+                                        .text_size(px(theme.typo.ui_size)),
+                                ),
                         )
                         .child(
                             div()
@@ -903,7 +1033,8 @@ fn render_slash_template_manager_card(
                                         .child(
                                             Textarea::new(window_view.tpl_body_textarea())
                                                 .appearance(false)
-                                                .bordered(false),
+                                                .bordered(false)
+                                                .text_size(px(theme.typo.ui_size)),
                                         ),
                                 ),
                         )

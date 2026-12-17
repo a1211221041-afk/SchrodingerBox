@@ -74,6 +74,7 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         peer_relay_url: None,
         agy_workspace_commands: BTreeMap::new(),
         slash_templates: Vec::new(),
+        harness_defaults: BTreeMap::new(),
     };
     store.apply_initial_snapshot(snap);
     assert!(store.background_host_mode);
@@ -4426,6 +4427,145 @@ fn wo_014_cross_thread_queue_isolation_and_ui_wiring_contract() {
     assert!(nav_src.contains("self.queued_messages.clear_threads"));
     assert!(view_src.contains("build_composer_queued_messages_state"));
     assert!(view_src.contains("sync_composer_placeholder"));
+}
+
+#[test]
+fn wo_012_per_harness_default_model_and_thinking_inheritance() {
+    use crate::theme::{NewSessionModelPolicy, UiPreferences};
+    use workbench_core::model::ModelOption;
+
+    let mut store = WorkbenchStore::empty_for_persistence();
+    let mut prefs = UiPreferences::default();
+    prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+    prefs.set_manual_default_model(HarnessKind::Codex, Some("gpt-5.3-codex".into()));
+    prefs.set_manual_default_model(HarnessKind::Pi, Some("pi-sonnet-live".into()));
+    prefs.set_manual_default_model(HarnessKind::Agy, Some("gemini-4-neon".into()));
+    prefs.set_default_thinking_level(HarnessKind::Codex, Some(ThinkingLevel::Low));
+    prefs.set_default_thinking_level(HarnessKind::Agy, Some(ThinkingLevel::Max));
+    // Pi default thinking intentionally unset -> should reset to default High when switched to Pi.
+
+    store.apply_models_loaded(
+        HarnessKind::Codex,
+        vec![
+            ModelOption {
+                id: "codex-other".into(),
+                label: "Codex Other".into(),
+                harness: HarnessKind::Codex,
+                context_window_tokens: Some(128_000),
+                supports_image: Some(true),
+            },
+            ModelOption {
+                id: "gpt-5.3-codex".into(),
+                label: "GPT-5.3 Codex".into(),
+                harness: HarnessKind::Codex,
+                context_window_tokens: Some(200_000),
+                supports_image: Some(true),
+            },
+        ],
+    );
+    store.apply_models_loaded(
+        HarnessKind::Pi,
+        vec![ModelOption {
+            id: "pi-sonnet-live".into(),
+            label: "Pi Sonnet Live".into(),
+            harness: HarnessKind::Pi,
+            context_window_tokens: Some(200_000),
+            supports_image: Some(true),
+        }],
+    );
+    store.apply_models_loaded(
+        HarnessKind::Agy,
+        vec![ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            harness: HarnessKind::Agy,
+            context_window_tokens: Some(1_000_000),
+            supports_image: Some(true),
+        }],
+    );
+
+    // 1. Switching new-session harness applies each harness's default model AND default thinking level.
+    store.set_new_thread_harness(HarnessKind::Codex);
+    assert!(apply_new_session_defaults_to_store(
+        &mut store,
+        HarnessKind::Codex,
+        &prefs
+    ));
+    assert_eq!(store.selected_model_id, "gpt-5.3-codex");
+    assert_eq!(store.thinking_level, ThinkingLevel::Low);
+
+    store.set_new_thread_harness(HarnessKind::Agy);
+    assert!(apply_new_session_defaults_to_store(
+        &mut store,
+        HarnessKind::Agy,
+        &prefs
+    ));
+    assert_eq!(store.selected_model_id, "gemini-4-neon");
+    assert_eq!(store.thinking_level, ThinkingLevel::Max);
+
+    // Switching from Agy (Max) to unconfigured Pi resets thinking level to default High (no leak).
+    store.set_new_thread_harness(HarnessKind::Pi);
+    assert!(apply_new_session_defaults_to_store(
+        &mut store,
+        HarnessKind::Pi,
+        &prefs
+    ));
+    assert_eq!(store.selected_model_id, "pi-sonnet-live");
+    assert_eq!(store.thinking_level, ThinkingLevel::High);
+
+    // 2. Async ThinkingLevelsLoaded reconciles configured default while preserving explicit draft picks.
+    prefs.set_default_thinking_level(HarnessKind::Pi, Some(ThinkingLevel::Medium));
+    let mut sync = HarnessModelSyncState::default();
+    store.apply_thinking_levels_loaded(
+        HarnessKind::Pi,
+        vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
+    );
+    assert!(reconcile_new_session_thinking_after_levels_loaded(
+        &mut store,
+        &sync,
+        HarnessKind::Pi,
+        &prefs
+    ));
+    assert_eq!(store.thinking_level, ThinkingLevel::Medium);
+
+    // Explicit user thinking pick in draft MUST NOT be overwritten by ThinkingLevelsLoaded.
+    store.set_thinking_level(ThinkingLevel::Off);
+    sync.mark_user_picked_thinking_in_draft(HarnessKind::Pi, ThinkingLevel::Off);
+    store.apply_thinking_levels_loaded(
+        HarnessKind::Pi,
+        vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
+    );
+    assert!(!reconcile_new_session_thinking_after_levels_loaded(
+        &mut store,
+        &sync,
+        HarnessKind::Pi,
+        &prefs
+    ));
+    assert_eq!(store.thinking_level, ThinkingLevel::Off);
+
+    // 3. Existing active threads are never overwritten by new-session defaults.
+    let mut demo = WorkbenchStore::with_demo_data();
+    assert!(demo.active_thread_id.is_some());
+    let demo_harness = demo.active_harness();
+    let original_thinking = demo.thinking_level;
+    assert!(!apply_new_session_default_thinking_to_store(
+        &mut demo,
+        demo_harness,
+        &prefs
+    ));
+    assert_eq!(demo.thinking_level, original_thinking);
+
+    // 4. Verify UI & Core sync wiring in source files.
+    let engines_src = include_str!("../settings/pages/engines.rs");
+    assert!(engines_src.contains("各引擎默认思考档位"));
+    assert!(engines_src.contains("settings-default-thinking-"));
+    assert!(engines_src.contains("select_default_thinking_level"));
+    let settings_src = include_str!("../settings/mod.rs");
+    assert!(settings_src.contains("UiCommand::SetHarnessDefaults"));
+    assert!(settings_src.contains("UiCommand::SyncAllHarnessDefaults"));
+    let events_src = include_str!("events.rs");
+    assert!(events_src.contains("reconcile_new_session_thinking_after_levels_loaded"));
+    assert!(events_src.contains("CoreEvent::HarnessDefaultsUpdated"));
 }
 
 

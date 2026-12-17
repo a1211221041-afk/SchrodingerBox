@@ -26,16 +26,17 @@ use serde::{Deserialize, Serialize};
 use crate::delegation::DelegationPhase;
 use crate::model::{
     AgySlashCommand, ArchivedThreadRecord, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation,
-    DraftPayload, ForkMode, HarnessKind, ImageAttachment, InitialStoreSnapshot,
-    InteractionPayload, InteractionResolution, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
-    PayloadSliceRange, PendingInteractionRef, PinnedMessageCandidate, SequencedTranscriptItem,
-    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
-    ThreadReference, ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus,
-    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
-    attachments_dir_for_db_path, compact_pinned_message_preview, decode_draft_attachments_json,
-    detect_unity_project, encode_draft_attachments_json, format_fork_thread_title,
-    is_draft_attachments_json_empty, normalize_agy_slash_commands, normalize_slash_command_name,
-    snap_to_char_boundary, validate_image_attachments_batch,
+    DraftPayload, ForkMode, HarnessDefaultConfig, HarnessKind, ImageAttachment,
+    InitialStoreSnapshot, InteractionPayload, InteractionResolution, PayloadBlobKind,
+    PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
+    PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
+    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadRunState, ThreadSummary,
+    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
+    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
+    compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
+    encode_draft_attachments_json, format_fork_thread_title, is_draft_attachments_json_empty,
+    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
+    validate_image_attachments_batch,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -54,6 +55,8 @@ pub const PREF_PEER_RELAY_URL: &str = "peer_relay_url";
 pub const PREF_AGY_WORKSPACE_COMMANDS_PREFIX: &str = "agy_workspace_commands:";
 /// Preference key in `app_preferences` storing user-authored local `/` 3-field prompt templates (`V3-10`).
 pub const PREF_SLASH_PROMPT_TEMPLATES: &str = "slash_prompt_templates";
+/// Preference key in `app_preferences` storing per-harness default model & thinking level (`WO-012`).
+pub const PREF_HARNESS_DEFAULTS: &str = "harness_defaults";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -858,14 +861,25 @@ impl WorkbenchDb {
         } else {
             trimmed_title.to_string()
         };
+        let explicit_model = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let defaults = if explicit_model.is_none() || thinking_level.is_none() {
+            self.get_harness_default_config(harness)?
+        } else {
+            HarnessDefaultConfig::default()
+        };
+        let effective_model_id = explicit_model.or(defaults.model_id);
+        let effective_thinking_level = thinking_level.or(defaults.thinking_level);
         let thread = ThreadSummary {
             id: next_unique_id("thr", now_ms),
             workspace_id: workspace_id.to_string(),
             title: final_title,
             harness,
             native_session_id: native_session_id.map(str::to_string),
-            model_id: model_id.map(str::to_string),
-            thinking_level,
+            model_id: effective_model_id,
+            thinking_level: effective_thinking_level,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".to_string(),
             updated_at_ms: now_ms,
@@ -3607,6 +3621,82 @@ impl WorkbenchDb {
         Ok(templates)
     }
 
+    /// Loads per-harness default model & thinking level settings from `app_preferences` (`WO-012`).
+    pub fn load_harness_defaults(&self) -> Result<BTreeMap<HarnessKind, HarnessDefaultConfig>, StoreError> {
+        let Some(raw) = self.get_preference(PREF_HARNESS_DEFAULTS)? else {
+            return Ok(BTreeMap::new());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let parsed: BTreeMap<String, HarnessDefaultConfig> = serde_json::from_str(trimmed)?;
+        let mut out = BTreeMap::new();
+        for (raw_key, cfg) in parsed {
+            let Some(harness) = HarnessKind::from_code(&raw_key) else {
+                continue;
+            };
+            let normalized = cfg.normalized();
+            if !normalized.is_empty() {
+                out.insert(harness, normalized);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads the persisted default model & thinking level for a single `harness` (`WO-012`).
+    pub fn get_harness_default_config(
+        &self,
+        harness: HarnessKind,
+    ) -> Result<HarnessDefaultConfig, StoreError> {
+        Ok(self
+            .load_harness_defaults()?
+            .remove(&harness)
+            .unwrap_or_default())
+    }
+
+    /// Updates the persisted default model & thinking level for one `harness` in `app_preferences` (`WO-012`).
+    pub fn set_harness_defaults(
+        &mut self,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        now_ms: i64,
+    ) -> Result<BTreeMap<HarnessKind, HarnessDefaultConfig>, StoreError> {
+        let mut current = self.load_harness_defaults()?;
+        let normalized = HarnessDefaultConfig {
+            model_id: model_id.map(str::to_string),
+            thinking_level,
+        }
+        .normalized();
+        if normalized.is_empty() {
+            current.remove(&harness);
+        } else {
+            current.insert(harness, normalized);
+        }
+        self.replace_all_harness_defaults(&current, now_ms)
+    }
+
+    /// Replaces all persisted per-harness default model & thinking level entries in `app_preferences` (`WO-012`).
+    pub fn replace_all_harness_defaults(
+        &mut self,
+        defaults: &BTreeMap<HarnessKind, HarnessDefaultConfig>,
+        now_ms: i64,
+    ) -> Result<BTreeMap<HarnessKind, HarnessDefaultConfig>, StoreError> {
+        let mut normalized_map = BTreeMap::new();
+        let mut encoded_map: BTreeMap<String, HarnessDefaultConfig> = BTreeMap::new();
+        for (&harness, cfg) in defaults {
+            let clean = cfg.clone().normalized();
+            if !clean.is_empty() {
+                encoded_map.insert(harness.code().to_string(), clean.clone());
+                normalized_map.insert(harness, clean);
+            }
+        }
+        let encoded = serde_json::to_string(&encoded_map)?;
+        self.set_preference(PREF_HARNESS_DEFAULTS, &encoded, now_ms)?;
+        Ok(normalized_map)
+    }
+
     /// Inserts or updates a paired remote host in `paired_peers` (`Schema v7`, `M6-01`).
     pub fn upsert_paired_peer(
         &mut self,
@@ -4154,6 +4244,7 @@ impl WorkbenchDb {
         let shared_workspaces = self.list_shared_workspaces(false)?;
         let agy_workspace_commands = self.load_all_agy_workspace_commands()?;
         let slash_templates = self.load_slash_templates()?;
+        let harness_defaults = self.load_harness_defaults()?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -4169,6 +4260,7 @@ impl WorkbenchDb {
             peer_relay_url,
             agy_workspace_commands,
             slash_templates,
+            harness_defaults,
         })
     }
 
@@ -4293,6 +4385,24 @@ impl WorkbenchDb {
             None => (None, None),
         };
 
+        let explicit_model = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (effective_model_id, effective_thinking_level) = if created_new {
+            let defaults = if explicit_model.is_none() || thinking_level.is_none() {
+                self.get_harness_default_config(harness)?
+            } else {
+                HarnessDefaultConfig::default()
+            };
+            (
+                explicit_model.or(defaults.model_id),
+                thinking_level.or(defaults.thinking_level),
+            )
+        } else {
+            (explicit_model, thinking_level)
+        };
+
         let tx = self.conn.transaction()?;
         if created_new {
             let image_fallback_title = if images.len() == 1 {
@@ -4344,8 +4454,8 @@ impl WorkbenchDb {
                     workspace_id,
                     title,
                     harness.code(),
-                    model_id,
-                    thinking_level.map(ThinkingLevel::code),
+                    effective_model_id.as_deref(),
+                    effective_thinking_level.map(ThinkingLevel::code),
                     status_summary,
                     now_ms,
                     parent_thread_id,
@@ -8685,5 +8795,125 @@ mod tests {
         // After cascadingly archiving `root`, active descendant count drops to 0.
         let _ = db.archive_thread_cascade(&root.id, t0 + 50).unwrap();
         assert_eq!(db.count_active_descendant_threads(&root.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn wo012_harness_defaults_roundtrip_and_new_thread_inheritance() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_766_400_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\repo-wo012-defaults", t0)
+            .unwrap();
+
+        // 1. Fresh DB has no harness defaults and falls back to `(None, None)`.
+        assert!(db.load_harness_defaults().unwrap().is_empty());
+        let plain = db
+            .create_thread(&ws.id, "未配置默认", HarnessKind::Codex, None, None, None, t0 + 1)
+            .unwrap();
+        assert_eq!(plain.model_id, None);
+        assert_eq!(plain.thinking_level, None);
+
+        // 2. Persist per-harness defaults into `app_preferences` and verify roundtrip & InitialStoreSnapshot.
+        let updated = db
+            .set_harness_defaults(
+                HarnessKind::Codex,
+                Some("  gpt-5.3-codex \n"),
+                Some(ThinkingLevel::Medium),
+                t0 + 2,
+            )
+            .unwrap();
+        assert_eq!(
+            updated.get(&HarnessKind::Codex),
+            Some(&HarnessDefaultConfig {
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+            })
+        );
+        let updated = db
+            .set_harness_defaults(
+                HarnessKind::Agy,
+                Some("gemini-4-neon"),
+                Some(ThinkingLevel::Max),
+                t0 + 3,
+            )
+            .unwrap();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(
+            db.get_harness_default_config(HarnessKind::Agy).unwrap(),
+            HarnessDefaultConfig {
+                model_id: Some("gemini-4-neon".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            }
+        );
+        assert_eq!(
+            db.get_harness_default_config(HarnessKind::Pi).unwrap(),
+            HarnessDefaultConfig::default()
+        );
+
+        let snap = db.load_initial_snapshot(20, t0 + 4).unwrap();
+        assert_eq!(snap.harness_defaults, updated);
+
+        // 3. New thread & prompt submission inherit defaults when omitted, and respect explicit overrides.
+        let (inherited, _, created) = db
+            .submit_prompt(
+                &ws.id,
+                None,
+                "使用默认配置",
+                HarnessKind::Codex,
+                None,
+                None,
+                &SubmitOrigin::Delegation {
+                    request_id: "req-wo012-1".into(),
+                    parent_thread_id: plain.id.clone(),
+                },
+                t0 + 5,
+            )
+            .unwrap();
+        assert!(created);
+        assert_eq!(inherited.model_id.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(inherited.thinking_level, Some(ThinkingLevel::Medium));
+
+        let (explicit, _, _) = db
+            .submit_prompt(
+                &ws.id,
+                None,
+                "显式覆盖配置",
+                HarnessKind::Codex,
+                Some("o3-pro"),
+                Some(ThinkingLevel::Low),
+                &SubmitOrigin::Delegation {
+                    request_id: "req-wo012-2".into(),
+                    parent_thread_id: plain.id.clone(),
+                },
+                t0 + 6,
+            )
+            .unwrap();
+        assert_eq!(explicit.model_id.as_deref(), Some("o3-pro"));
+        assert_eq!(explicit.thinking_level, Some(ThinkingLevel::Low));
+
+        let (partial_override, _, _) = db
+            .submit_prompt(
+                &ws.id,
+                None,
+                "仅覆盖思考档位",
+                HarnessKind::Agy,
+                None,
+                Some(ThinkingLevel::Off),
+                &SubmitOrigin::Delegation {
+                    request_id: "req-wo012-3".into(),
+                    parent_thread_id: plain.id,
+                },
+                t0 + 7,
+            )
+            .unwrap();
+        assert_eq!(partial_override.model_id.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(partial_override.thinking_level, Some(ThinkingLevel::Off));
+
+        // 4. Clearing a harness removes its entry cleanly.
+        let after_clear = db
+            .set_harness_defaults(HarnessKind::Codex, Some("   "), None, t0 + 8)
+            .unwrap();
+        assert!(!after_clear.contains_key(&HarnessKind::Codex));
+        assert!(after_clear.contains_key(&HarnessKind::Agy));
     }
 }

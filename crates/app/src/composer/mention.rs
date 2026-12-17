@@ -180,7 +180,7 @@ pub fn render_mention_autocomplete_popover(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child("↑↓ 选择 · Enter/Tab 确认 · Esc 关闭"),
                         ),
@@ -188,7 +188,7 @@ pub fn render_mention_autocomplete_popover(
                 .child(
                     div()
                         .px(px(6.))
-                        .h(px(18.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -197,7 +197,7 @@ pub fn render_mention_autocomplete_popover(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child("按需读取 · 零全文注入"),
                         ),
@@ -302,7 +302,7 @@ fn section_header(
         .gap(px(6.))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(theme.typo.caption_size))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_faint)
                 .child(title.to_string()),
@@ -311,8 +311,8 @@ fn section_header(
             let sig = theme.signal(SignalPriority::Running);
             row.child(
                 div()
-                    .px(px(5.))
-                    .h(px(16.))
+                    .px(px(6.))
+                    .h(px(24.))
                     .rounded(theme.r_chip)
                     .bg(if highlight { sig.bg } else { theme.inset })
                     .border_1()
@@ -321,7 +321,7 @@ fn section_header(
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(if highlight {
                                 sig.ink
                             } else {
@@ -395,7 +395,7 @@ fn render_file_row(
         )
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_ghost)
                 .flex_shrink_0()
                 .child("路径"),
@@ -444,8 +444,8 @@ fn render_thread_row(
                 .when_some(remote_tag, |row, tag| {
                     row.child(
                         div()
-                            .px(px(4.))
-                            .h(px(15.))
+                            .px(px(5.))
+                            .h(px(24.))
                             .rounded(theme.r_chip)
                             .bg(theme.inset)
                             .border_1()
@@ -455,7 +455,7 @@ fn render_thread_row(
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_muted)
                                     .child(tag),
@@ -464,8 +464,8 @@ fn render_thread_row(
                 })
                 .child(
                     div()
-                        .px(px(4.))
-                        .h(px(15.))
+                        .px(px(5.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.inset)
                         .border_1()
@@ -475,7 +475,7 @@ fn render_thread_row(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .child(cand.reference.harness.label()),
@@ -498,7 +498,7 @@ fn render_thread_row(
         )
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_ghost)
                 .font_features(theme.tabular_nums())
                 .flex_shrink_0()
@@ -557,8 +557,8 @@ fn render_pinned_message_row(
                         .gap(px(5.))
                         .child(
                             div()
-                                .px(px(4.))
-                                .h(px(15.))
+                                .px(px(5.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -569,7 +569,7 @@ fn render_pinned_message_row(
                                 .child(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
-                                        .text_size(px(9.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text_muted)
                                         .font_features(theme.tabular_nums())
@@ -578,7 +578,7 @@ fn render_pinned_message_row(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .flex_shrink_0()
                                 .child(format!("{} · {}", scope_tag, cand.role_label())),
@@ -613,7 +613,7 @@ fn render_pinned_message_row(
         .child(
             div()
                 .font(theme.fonts.mono_font.clone())
-                .text_size(px(9.5))
+                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_ghost)
                 .flex_shrink_0()
                 .child("锚点"),

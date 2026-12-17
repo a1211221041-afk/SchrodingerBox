@@ -32,13 +32,18 @@ impl CoreWorker {
         now: i64,
     ) {
         let effective_harness = submitted_thread.harness;
+        let effective_model_id = model_id
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .or_else(|| submitted_thread.model_id.clone());
+        let effective_thinking_level = thinking_level.or(submitted_thread.thinking_level);
         if effective_harness == HarnessKind::Codex && self.codex_factory.is_some() {
             let queued_prompt = QueuedCodexPrompt {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
                 images,
-                model_id,
-                thinking_level,
+                model_id: effective_model_id,
+                thinking_level: effective_thinking_level,
                 submitted_at: Instant::now(),
             };
             match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
@@ -82,8 +87,8 @@ impl CoreWorker {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
                 images,
-                model_id,
-                thinking_level,
+                model_id: effective_model_id,
+                thinking_level: effective_thinking_level,
                 submitted_at: Instant::now(),
             };
             let enqueue_action = self
@@ -134,8 +139,8 @@ impl CoreWorker {
                 thread: submitted_thread.clone(),
                 content: harness_prompt,
                 images,
-                model_id,
-                thinking_level,
+                model_id: effective_model_id,
+                thinking_level: effective_thinking_level,
                 submitted_at: Instant::now(),
             };
             let enqueue_action = self
@@ -366,7 +371,19 @@ impl CoreWorker {
                 .unwrap_or(harness);
             let effective_model = model_id
                 .clone()
-                .or_else(|| existing_meta.as_ref().and_then(|m| m.model_id.clone()));
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .or_else(|| existing_meta.as_ref().and_then(|m| m.model_id.clone()))
+                .or_else(|| {
+                    if thread_id.is_none() {
+                        self.db
+                            .get_harness_default_config(effective_harness)
+                            .ok()
+                            .and_then(|c| c.model_id)
+                    } else {
+                        None
+                    }
+                });
             let vision_check = match effective_harness {
                 HarnessKind::Codex => crate::harness::validate_codex_model_supports_images(
                     &self.codex_catalog,
@@ -1395,6 +1412,20 @@ impl CoreWorker {
                 .db
                 .delete_slash_template(&name, now)
                 .map(|templates| Some(CoreEvent::SlashTemplatesUpdated { templates }))
+                .map_err(|e| e.to_string()),
+            UiCommand::SetHarnessDefaults {
+                harness,
+                model_id,
+                thinking_level,
+            } => self
+                .db
+                .set_harness_defaults(harness, model_id.as_deref(), thinking_level, now)
+                .map(|defaults| Some(CoreEvent::HarnessDefaultsUpdated { defaults }))
+                .map_err(|e| e.to_string()),
+            UiCommand::SyncAllHarnessDefaults { defaults } => self
+                .db
+                .replace_all_harness_defaults(&defaults, now)
+                .map(|defaults| Some(CoreEvent::HarnessDefaultsUpdated { defaults }))
                 .map_err(|e| e.to_string()),
             UiCommand::LoadMentionPinnedMessages {
                 workspace_id,

@@ -21,10 +21,10 @@ use gpui_base::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
-use workbench_core::model::{AgyModeOption, HarnessKind};
+use workbench_core::model::{AgyModeOption, HarnessDefaultConfig, HarnessKind, ThinkingLevel};
 use workbench_core::theme::{
-    ArchitecturalRadii, ColorPalette, MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory,
-    TypographyScale, UI_FONT_STACK,
+    ArchitecturalRadii, ColorPalette, MIN_FONT_SIZE_DIP, MONO_FONT_STACK, SignalPriority,
+    ThemeMode, ToolCategory, TypographyScale, UI_FONT_STACK,
 };
 
 pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
@@ -127,31 +127,33 @@ impl ProseFontSize {
         }
     }
 
+    /// Parses persisted keys; numeric pixel strings are retained strictly for legacy config compatibility
+    /// while named keys (`small` / `standard` / `large` / `xlarge`) remain authoritative.
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "small" | "13.5" => Some(Self::Small),
+            "small" | "13.5" | "15" | "15.0" => Some(Self::Small),
             "standard" | "14.5" => Some(Self::Standard),
             "large" | "16" | "16.0" => Some(Self::Large),
-            "xlarge" | "17.5" => Some(Self::ExtraLarge),
+            "xlarge" | "17.5" | "19" | "19.0" => Some(Self::ExtraLarge),
             _ => None,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Small => "紧凑 13.5",
-            Self::Standard => "标准 14.5",
-            Self::Large => "舒适 16.0",
-            Self::ExtraLarge => "大号 17.5",
+            Self::Small => "紧凑 15.0",
+            Self::Standard => "标准 16.0",
+            Self::Large => "舒适 17.5",
+            Self::ExtraLarge => "大号 19.0",
         }
     }
 
     pub const fn px_size(self) -> f32 {
         match self {
-            Self::Small => 13.5,
-            Self::Standard => 14.5,
-            Self::Large => 16.0,
-            Self::ExtraLarge => 17.5,
+            Self::Small => 15.0,
+            Self::Standard => 16.0,
+            Self::Large => 17.5,
+            Self::ExtraLarge => 19.0,
         }
     }
 }
@@ -178,40 +180,42 @@ impl CodeFontSize {
         }
     }
 
+    /// Parses persisted keys; numeric pixel strings are retained strictly for legacy config compatibility
+    /// while named keys (`small` / `standard` / `large` / `xlarge`) remain authoritative.
     pub fn from_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "small" | "11.5" => Some(Self::Small),
-            "standard" | "12.5" => Some(Self::Standard),
-            "large" | "13.5" => Some(Self::Large),
-            "xlarge" | "15" | "15.0" => Some(Self::ExtraLarge),
+            "standard" | "12.5" | "15.5" => Some(Self::Standard),
+            "large" | "13.5" | "16.5" => Some(Self::Large),
+            "xlarge" | "15" | "15.0" | "18" | "18.0" => Some(Self::ExtraLarge),
             _ => None,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Small => "11.5 px",
-            Self::Standard => "12.5 px",
-            Self::Large => "13.5 px",
-            Self::ExtraLarge => "15.0 px",
+            Self::Small => "15.0 px",
+            Self::Standard => "15.5 px",
+            Self::Large => "16.5 px",
+            Self::ExtraLarge => "18.0 px",
         }
     }
 
     pub const fn px_size(self) -> f32 {
         match self {
-            Self::Small => 11.5,
-            Self::Standard => 12.5,
-            Self::Large => 13.5,
-            Self::ExtraLarge => 15.0,
+            Self::Small => 15.0,
+            Self::Standard => 15.5,
+            Self::Large => 16.5,
+            Self::ExtraLarge => 18.0,
         }
     }
 
     pub const fn line_height(self) -> f32 {
         match self {
-            Self::Small => 17.5,
-            Self::Standard => 19.0,
-            Self::Large => 20.5,
-            Self::ExtraLarge => 22.5,
+            Self::Small => 22.5,
+            Self::Standard => 23.5,
+            Self::Large => 25.0,
+            Self::ExtraLarge => 27.0,
         }
     }
 }
@@ -287,9 +291,9 @@ impl UiDensity {
 
     pub const fn control_height(self) -> f32 {
         match self {
-            Self::Compact => 26.0,
-            Self::Standard => 30.0,
-            Self::Comfortable => 34.0,
+            Self::Compact => 28.0,
+            Self::Standard => 32.0,
+            Self::Comfortable => 36.0,
         }
     }
 
@@ -300,9 +304,9 @@ impl UiDensity {
     ) -> TypographyScale {
         let (caption_size, caption_line_height, ui_sm_size, ui_sm_line_height, ui_size, ui_line_height) =
             match self {
-                Self::Compact => (10.5, 15.0, 11.5, 17.0, 12.5, 19.0),
-                Self::Standard => (11.0, 16.0, 12.0, 18.0, 13.0, 20.0),
-                Self::Comfortable => (12.0, 17.5, 13.0, 19.5, 14.0, 21.5),
+                Self::Compact => (15.0, 20.5, 15.0, 21.0, 15.0, 22.0),
+                Self::Standard => (15.0, 21.0, 15.0, 22.0, 15.5, 23.0),
+                Self::Comfortable => (15.5, 22.0, 16.0, 23.5, 16.5, 24.5),
             };
         TypographyScale {
             caption_size,
@@ -316,6 +320,7 @@ impl UiDensity {
             code_size: code.px_size(),
             code_line_height: code.line_height(),
         }
+        .clamped()
     }
 }
 
@@ -420,6 +425,7 @@ pub struct UiPreferences {
     pub new_session_model_policy: NewSessionModelPolicy,
     pub manual_default_models: BTreeMap<HarnessKind, String>,
     pub last_used_models: BTreeMap<HarnessKind, String>,
+    pub default_thinking_levels: BTreeMap<HarnessKind, ThinkingLevel>,
 }
 
 impl Default for UiPreferences {
@@ -436,6 +442,7 @@ impl Default for UiPreferences {
             new_session_model_policy: NewSessionModelPolicy::FollowLast,
             manual_default_models: BTreeMap::new(),
             last_used_models: BTreeMap::new(),
+            default_thinking_levels: BTreeMap::new(),
         }
     }
 }
@@ -513,6 +520,49 @@ impl UiPreferences {
         }
     }
 
+    pub fn default_thinking_level(&self, harness: HarnessKind) -> Option<ThinkingLevel> {
+        self.default_thinking_levels.get(&harness).copied()
+    }
+
+    pub fn set_default_thinking_level(
+        &mut self,
+        harness: HarnessKind,
+        level: Option<ThinkingLevel>,
+    ) -> bool {
+        match level {
+            Some(lvl) => {
+                if self.default_thinking_levels.get(&harness).copied() == Some(lvl) {
+                    false
+                } else {
+                    self.default_thinking_levels.insert(harness, lvl);
+                    true
+                }
+            }
+            None => self.default_thinking_levels.remove(&harness).is_some(),
+        }
+    }
+
+    /// Resolves the desired default thinking level for `harness` (`WO-012`).
+    pub fn desired_new_session_thinking(&self, harness: HarnessKind) -> Option<ThinkingLevel> {
+        self.default_thinking_level(harness)
+    }
+
+    /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
+    pub fn to_core_harness_defaults(&self) -> BTreeMap<HarnessKind, HarnessDefaultConfig> {
+        let mut out = BTreeMap::new();
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            let cfg = HarnessDefaultConfig {
+                model_id: self.desired_new_session_model(harness).map(str::to_string),
+                thinking_level: self.default_thinking_level(harness),
+            }
+            .normalized();
+            if !cfg.is_empty() {
+                out.insert(harness, cfg);
+            }
+        }
+        out
+    }
+
     pub fn to_conf_string(&self) -> String {
         format!(
             concat!(
@@ -530,7 +580,10 @@ impl UiPreferences {
                 "manual_model_agy={}\n",
                 "last_model_codex={}\n",
                 "last_model_pi={}\n",
-                "last_model_agy={}\n"
+                "last_model_agy={}\n",
+                "default_thinking_codex={}\n",
+                "default_thinking_pi={}\n",
+                "default_thinking_agy={}\n"
             ),
             self.prose_size.key(),
             self.code_size.key(),
@@ -547,6 +600,15 @@ impl UiPreferences {
             sanitize_single_line(self.last_used_model(HarnessKind::Codex).unwrap_or("")),
             sanitize_single_line(self.last_used_model(HarnessKind::Pi).unwrap_or("")),
             sanitize_single_line(self.last_used_model(HarnessKind::Agy).unwrap_or("")),
+            self.default_thinking_level(HarnessKind::Codex)
+                .map(ThinkingLevel::code)
+                .unwrap_or(""),
+            self.default_thinking_level(HarnessKind::Pi)
+                .map(ThinkingLevel::code)
+                .unwrap_or(""),
+            self.default_thinking_level(HarnessKind::Agy)
+                .map(ThinkingLevel::code)
+                .unwrap_or(""),
         )
     }
 
@@ -619,6 +681,24 @@ impl UiPreferences {
                 }
                 "last_model_agy" => {
                     prefs.set_last_used_model(HarnessKind::Agy, Some(val.to_string()));
+                }
+                "default_thinking_codex" => {
+                    prefs.set_default_thinking_level(
+                        HarnessKind::Codex,
+                        ThinkingLevel::from_code(val),
+                    );
+                }
+                "default_thinking_pi" => {
+                    prefs.set_default_thinking_level(
+                        HarnessKind::Pi,
+                        ThinkingLevel::from_code(val),
+                    );
+                }
+                "default_thinking_agy" => {
+                    prefs.set_default_thinking_level(
+                        HarnessKind::Agy,
+                        ThinkingLevel::from_code(val),
+                    );
                 }
                 _ => {}
             }
@@ -832,7 +912,21 @@ impl GpuiTheme {
             sh_md,
             sh_floating,
             sh_dock,
-            typo: prefs.density.typography_scale(prefs.prose_size, prefs.code_size),
+            typo: {
+                let raw = prefs.density.typography_scale(prefs.prose_size, prefs.code_size);
+                TypographyScale {
+                    caption_size: raw.caption_size.max(MIN_FONT_SIZE_DIP),
+                    caption_line_height: raw.caption_line_height,
+                    ui_sm_size: raw.ui_sm_size.max(MIN_FONT_SIZE_DIP),
+                    ui_sm_line_height: raw.ui_sm_line_height,
+                    ui_size: raw.ui_size.max(MIN_FONT_SIZE_DIP),
+                    ui_line_height: raw.ui_line_height,
+                    prose_size: raw.prose_size.max(MIN_FONT_SIZE_DIP),
+                    prose_line_height_ratio: raw.prose_line_height_ratio,
+                    code_size: raw.code_size.max(MIN_FONT_SIZE_DIP),
+                    code_line_height: raw.code_line_height,
+                }
+            },
             fonts,
             density: prefs.density,
             density_scale: prefs.density.scale(),
@@ -1063,14 +1157,24 @@ impl GpuiTheme {
         TextViewMotion::default()
     }
 
+    /// Inline code typography refinement passed to `TextView::inline_code_style(...)` (`WO-003`),
+    /// overriding `gpui-base`'s `0.875x` body shrink so inline code stays `>= 15.0 DIP`.
+    pub fn inline_code_text_view_style(&self) -> StyleRefinement {
+        StyleRefinement::default().text_size(px(self.typo.code_size.max(MIN_FONT_SIZE_DIP)))
+    }
+
     /// Builds a consistent Zinc-themed [`TextViewStyle`] for transcript Markdown messages.
     pub fn markdown_text_view_style(&self) -> TextViewStyle {
+        let code_px = self.typo.code_size.max(MIN_FONT_SIZE_DIP);
+        let heading_base_px = self.typo.prose_size.max(MIN_FONT_SIZE_DIP);
+        let table_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
             .border_1()
             .border_color(self.line)
             .p(px(12.))
-            .text_size(px(self.typo.code_size));
+            .text_size(px(code_px));
         code_block.corner_radii.top_left = Some(self.r_lg.into());
         code_block.corner_radii.top_right = Some(self.r_lg.into());
         code_block.corner_radii.bottom_left = Some(self.r_lg.into());
@@ -1078,16 +1182,31 @@ impl GpuiTheme {
 
         let mut table = StyleRefinement::default();
         table.overflow.x = Some(gpui::Overflow::Scroll);
+        let table_head = StyleRefinement::default().text_size(px(table_px));
+        let table_cell = StyleRefinement::default().text_size(px(table_px));
 
         let mut style = TextViewStyle::default()
             .paragraph_gap(rems(0.65))
+            .heading_font_size(move |level, _base| {
+                let scale = match level {
+                    1 => 1.65,
+                    2 => 1.35,
+                    3 => 1.15,
+                    4 => 1.05,
+                    _ => 1.0,
+                };
+                px((heading_base_px * scale).max(MIN_FONT_SIZE_DIP))
+            })
             .code_block(code_block)
             .table(table)
+            .table_head(table_head)
+            .table_cell(table_cell)
             .inline_code(HighlightStyle {
                 color: Some(self.accent_fg),
                 background_color: Some(self.accent),
                 ..Default::default()
             });
+        style.heading_base_font_size = px(heading_base_px);
         style.highlight_theme = match self.mode {
             ThemeMode::Dark => HighlightTheme::default_dark(),
             ThemeMode::Light => HighlightTheme::default_light(),
@@ -1099,23 +1218,42 @@ impl GpuiTheme {
     /// Builds a compact Zinc-themed [`TextViewStyle`] for read-only right-panel code previews
     /// highlighted by `gpui-component`'s lightweight `syntect` backend (`V3-17`).
     pub fn code_preview_text_view_style(&self) -> TextViewStyle {
+        let code_px = self.typo.code_size.max(MIN_FONT_SIZE_DIP);
+        let heading_base_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+        let table_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
             .p(px(10.))
-            .text_size(px(12.0));
+            .text_size(px(code_px));
         code_block.corner_radii.top_left = Some(self.r_md.into());
         code_block.corner_radii.top_right = Some(self.r_md.into());
         code_block.corner_radii.bottom_left = Some(self.r_md.into());
         code_block.corner_radii.bottom_right = Some(self.r_md.into());
 
+        let table_head = StyleRefinement::default().text_size(px(table_px));
+        let table_cell = StyleRefinement::default().text_size(px(table_px));
+
         let mut style = TextViewStyle::default()
             .paragraph_gap(rems(0.25))
+            .heading_font_size(move |level, _base| {
+                let scale = match level {
+                    1 => 1.5,
+                    2 => 1.25,
+                    3 => 1.1,
+                    _ => 1.0,
+                };
+                px((heading_base_px * scale).max(MIN_FONT_SIZE_DIP))
+            })
             .code_block(code_block)
+            .table_head(table_head)
+            .table_cell(table_cell)
             .inline_code(HighlightStyle {
                 color: Some(self.accent_fg),
                 background_color: Some(self.accent),
                 ..Default::default()
             });
+        style.heading_base_font_size = px(heading_base_px);
         style.highlight_theme = match self.mode {
             ThemeMode::Dark => HighlightTheme::default_dark(),
             ThemeMode::Light => HighlightTheme::default_light(),
@@ -1454,6 +1592,55 @@ pub fn record_last_used_model_preference(
     }
     update_ui_preferences_if_changed(cx, |prefs| {
         prefs.set_last_used_model(harness, Some(cleaned))
+    })
+}
+
+pub fn set_default_thinking_level_preference(
+    harness: HarnessKind,
+    level: Option<ThinkingLevel>,
+    cx: &mut App,
+) -> Option<ThinkingLevel> {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        prefs.set_default_thinking_level(harness, level)
+    });
+    level
+}
+
+/// Hydrates per-harness defaults from Core SQLite `app_preferences` only when local UI
+/// preferences have no model/thinking defaults configured yet (`WO-012`).
+pub fn hydrate_harness_defaults_if_unset(
+    defaults: &BTreeMap<HarnessKind, HarnessDefaultConfig>,
+    cx: &mut App,
+) -> bool {
+    if defaults.is_empty() {
+        return false;
+    }
+    update_ui_preferences_if_changed(cx, |prefs| {
+        if !prefs.manual_default_models.is_empty()
+            || !prefs.last_used_models.is_empty()
+            || !prefs.default_thinking_levels.is_empty()
+        {
+            return false;
+        }
+        let mut changed = false;
+        let mut has_any_model = false;
+        for (&harness, cfg) in defaults {
+            let clean = cfg.clone().normalized();
+            if let Some(model_id) = clean.model_id {
+                prefs.set_manual_default_model(harness, Some(model_id));
+                has_any_model = true;
+                changed = true;
+            }
+            if let Some(level) = clean.thinking_level
+                && prefs.set_default_thinking_level(harness, Some(level))
+            {
+                changed = true;
+            }
+        }
+        if has_any_model {
+            prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+        }
+        changed
     })
 }
 
@@ -1910,7 +2097,7 @@ where
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .flex_shrink_0()
                         .child("Esc"),
@@ -2158,6 +2345,11 @@ mod tests {
                 (HarnessKind::Agy, "gemini-4-neon".to_string()),
             ]),
             last_used_models: BTreeMap::from([(HarnessKind::Pi, "claude-sonnet-4".to_string())]),
+            default_thinking_levels: BTreeMap::from([
+                (HarnessKind::Codex, ThinkingLevel::Medium),
+                (HarnessKind::Pi, ThinkingLevel::Low),
+                (HarnessKind::Agy, ThinkingLevel::Max),
+            ]),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
@@ -2180,12 +2372,12 @@ mod tests {
             },
         };
         let themed = GpuiTheme::with_preferences(ThemeMode::Dark, fonts, &reloaded, true);
-        assert_eq!(themed.typo.prose_size, 17.5);
-        assert_eq!(themed.typo.code_size, 13.5);
-        assert_eq!(themed.typo.ui_size, 12.5);
+        assert_eq!(themed.typo.prose_size, 19.0);
+        assert_eq!(themed.typo.code_size, 16.5);
+        assert_eq!(themed.typo.ui_size, 15.0);
         assert_eq!(themed.density, UiDensity::Compact);
         assert_eq!(themed.space_card_pad, px(11.0));
-        assert_eq!(themed.space_control_h, px(26.0));
+        assert_eq!(themed.space_control_h, px(28.0));
         assert!(themed.reduce_motion);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2224,11 +2416,11 @@ mod tests {
             assert!(cx.reduce_motion());
             let theme = cx.global::<GpuiTheme>();
             assert!(theme.reduce_motion);
-            assert_eq!(theme.typo.prose_size, 16.0);
-            assert_eq!(theme.typo.code_size, 15.0);
-            assert_eq!(theme.typo.ui_size, 14.0);
-            assert_eq!(gpui_component::Theme::global(cx).mono_font_size, px(15.0));
-            assert_eq!(gpui_component::Theme::global(cx).font_size, px(14.0));
+            assert_eq!(theme.typo.prose_size, 17.5);
+            assert_eq!(theme.typo.code_size, 18.0);
+            assert_eq!(theme.typo.ui_size, 16.5);
+            assert_eq!(gpui_component::Theme::global(cx).mono_font_size, px(18.0));
+            assert_eq!(gpui_component::Theme::global(cx).font_size, px(16.5));
 
             set_motion_preference(MotionPreference::Allow, cx);
             assert!(!cx.reduce_motion());
@@ -2477,5 +2669,544 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_012_per_harness_default_thinking_persistence_and_legacy_compat() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Legacy ui-preferences.conf without `default_thinking_*` parses cleanly.
+        let legacy_conf = concat!(
+            "prose_size=standard\n",
+            "default_harness=codex\n",
+            "new_session_model_policy=manual\n",
+            "manual_model_codex=gpt-5.3-codex\n"
+        );
+        let legacy = UiPreferences::from_conf_str(legacy_conf);
+        assert_eq!(legacy.manual_default_model(HarnessKind::Codex), Some("gpt-5.3-codex"));
+        assert_eq!(legacy.default_thinking_level(HarnessKind::Codex), None);
+        assert_eq!(legacy.default_thinking_level(HarnessKind::Pi), None);
+        assert_eq!(legacy.default_thinking_level(HarnessKind::Agy), None);
+
+        // 2. Per-harness thinking levels & Core DB projection roundtrip cleanly.
+        let mut prefs = UiPreferences::default();
+        prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+        prefs.set_manual_default_model(HarnessKind::Codex, Some("gpt-5.3-codex".into()));
+        prefs.set_manual_default_model(HarnessKind::Agy, Some("gemini-4-neon".into()));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Codex, Some(ThinkingLevel::Medium)));
+        assert!(!prefs.set_default_thinking_level(HarnessKind::Codex, Some(ThinkingLevel::Medium)));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Pi, Some(ThinkingLevel::Low)));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Agy, Some(ThinkingLevel::Max)));
+
+        let core_defaults = prefs.to_core_harness_defaults();
+        assert_eq!(
+            core_defaults.get(&HarnessKind::Codex),
+            Some(&HarnessDefaultConfig {
+                model_id: Some("gpt-5.3-codex".into()),
+                thinking_level: Some(ThinkingLevel::Medium),
+            })
+        );
+        assert_eq!(
+            core_defaults.get(&HarnessKind::Pi),
+            Some(&HarnessDefaultConfig {
+                model_id: None,
+                thinking_level: Some(ThinkingLevel::Low),
+            })
+        );
+        assert_eq!(
+            core_defaults.get(&HarnessKind::Agy),
+            Some(&HarnessDefaultConfig {
+                model_id: Some("gemini-4-neon".into()),
+                thinking_level: Some(ThinkingLevel::Max),
+            })
+        );
+
+        let serialized = prefs.to_conf_string();
+        assert!(serialized.contains("default_thinking_codex=medium\n"));
+        assert!(serialized.contains("default_thinking_pi=low\n"));
+        assert!(serialized.contains("default_thinking_agy=max\n"));
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed, prefs);
+
+        // 3. Headless GPUI setter persists immediately to `ui-preferences.conf`.
+        let unique = format!(
+            "wishing-machine-wo012-thinking-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let theme_path_for_app = theme_path.clone();
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_for_app), cx);
+            apply_theme_mode(ThemeMode::Dark, cx);
+
+            assert_eq!(
+                set_default_thinking_level_preference(
+                    HarnessKind::Codex,
+                    Some(ThinkingLevel::Off),
+                    cx
+                ),
+                Some(ThinkingLevel::Off)
+            );
+            assert_eq!(
+                set_default_thinking_level_preference(
+                    HarnessKind::Agy,
+                    Some(ThinkingLevel::Max),
+                    cx
+                ),
+                Some(ThinkingLevel::Max)
+            );
+            assert_eq!(
+                current_ui_preferences(cx).default_thinking_level(HarnessKind::Codex),
+                Some(ThinkingLevel::Off)
+            );
+            assert_eq!(
+                current_ui_preferences(cx).default_thinking_level(HarnessKind::Agy),
+                Some(ThinkingLevel::Max)
+            );
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless WO-012 thinking preference verification must run"
+        );
+
+        let reloaded = load_persisted_ui_preferences(Some(&ui_preferences_path_for_theme_path(
+            &theme_path,
+        )))
+        .expect("persisted ui prefs");
+        assert_eq!(
+            reloaded.default_thinking_level(HarnessKind::Codex),
+            Some(ThinkingLevel::Off)
+        );
+        assert_eq!(
+            reloaded.default_thinking_level(HarnessKind::Agy),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(reloaded.default_thinking_level(HarnessKind::Pi), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_003_all_typography_presets_and_density_combinations_meet_15px_floor() {
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+
+        let default_typo = TypographyScale::DEFAULT;
+        assert!(default_typo.caption_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.ui_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.prose_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.code_size >= MIN_FONT_SIZE_DIP);
+
+        for prose in ProseFontSize::ALL {
+            assert!(
+                prose.px_size() >= MIN_FONT_SIZE_DIP,
+                "ProseFontSize::{prose:?} px_size {} < {MIN_FONT_SIZE_DIP}",
+                prose.px_size()
+            );
+            for code in CodeFontSize::ALL {
+                assert!(
+                    code.px_size() >= MIN_FONT_SIZE_DIP,
+                    "CodeFontSize::{code:?} px_size {} < {MIN_FONT_SIZE_DIP}",
+                    code.px_size()
+                );
+                assert!(code.line_height() > code.px_size());
+                for density in UiDensity::ALL {
+                    let scale = density.typography_scale(prose, code);
+                    for (field, val) in [
+                        ("caption_size", scale.caption_size),
+                        ("ui_sm_size", scale.ui_sm_size),
+                        ("ui_size", scale.ui_size),
+                        ("prose_size", scale.prose_size),
+                        ("code_size", scale.code_size),
+                    ] {
+                        assert!(
+                            val >= MIN_FONT_SIZE_DIP,
+                            "UiDensity::{density:?} x {prose:?} x {code:?} produced {field}={val} < {MIN_FONT_SIZE_DIP}"
+                        );
+                    }
+                    assert!(scale.caption_line_height > scale.caption_size);
+                    assert!(scale.ui_sm_line_height > scale.ui_sm_size);
+                    assert!(scale.ui_line_height > scale.ui_size);
+                    assert!(scale.prose_line_height_dip() > scale.prose_size);
+                    assert!(scale.code_line_height > scale.code_size);
+
+                    let prefs = UiPreferences {
+                        prose_size: prose,
+                        code_size: code,
+                        density,
+                        ..UiPreferences::default()
+                    };
+                    let theme =
+                        GpuiTheme::with_preferences(ThemeMode::Dark, fonts.clone(), &prefs, false);
+                    assert!(theme.typo.caption_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.ui_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.prose_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.code_size >= MIN_FONT_SIZE_DIP);
+
+                    // B3 guard: Markdown & code preview TextView styles pin headings (h1..h6),
+                    // tables, code blocks, and inline code to >= 15.0 DIP.
+                    let md_style = theme.markdown_text_view_style();
+                    assert!(md_style.heading_base_font_size >= px(MIN_FONT_SIZE_DIP));
+                    let md_heading = md_style
+                        .heading_font_size
+                        .as_ref()
+                        .expect("markdown heading_font_size must be pinned");
+                    for level in 1..=6u8 {
+                        assert!(
+                            md_heading(level, md_style.heading_base_font_size)
+                                >= px(MIN_FONT_SIZE_DIP),
+                            "markdown h{level} fell below {MIN_FONT_SIZE_DIP}px for {density:?} x {prose:?}"
+                        );
+                    }
+                    assert_eq!(
+                        md_style.code_block.text.font_size,
+                        Some(px(theme.typo.code_size).into())
+                    );
+                    assert_eq!(
+                        md_style.table_head.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+                    assert_eq!(
+                        md_style.table_cell.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+
+                    let preview_style = theme.code_preview_text_view_style();
+                    assert!(preview_style.heading_base_font_size >= px(MIN_FONT_SIZE_DIP));
+                    let preview_heading = preview_style
+                        .heading_font_size
+                        .as_ref()
+                        .expect("code preview heading_font_size must be pinned");
+                    for level in 1..=6u8 {
+                        assert!(
+                            preview_heading(level, preview_style.heading_base_font_size)
+                                >= px(MIN_FONT_SIZE_DIP),
+                            "code preview h{level} fell below {MIN_FONT_SIZE_DIP}px for {density:?} x {prose:?}"
+                        );
+                    }
+                    assert_eq!(
+                        preview_style.code_block.text.font_size,
+                        Some(px(theme.typo.code_size).into())
+                    );
+                    assert_eq!(
+                        preview_style.table_head.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+                    assert_eq!(
+                        preview_style.table_cell.text.font_size,
+                        Some(px(theme.typo.ui_sm_size).into())
+                    );
+
+                    let inline_code_style = theme.inline_code_text_view_style();
+                    assert_eq!(
+                        inline_code_style.text.font_size,
+                        Some(px(theme.typo.code_size).into())
+                    );
+                }
+            }
+        }
+
+        // Legacy & updated key compatibility for persisted config files.
+        assert_eq!(ProseFontSize::from_key("13.5"), Some(ProseFontSize::Small));
+        assert_eq!(ProseFontSize::from_key("15.0"), Some(ProseFontSize::Small));
+        assert_eq!(
+            ProseFontSize::from_key("14.5"),
+            Some(ProseFontSize::Standard)
+        );
+        assert_eq!(ProseFontSize::from_key("16.0"), Some(ProseFontSize::Large));
+        assert_eq!(
+            ProseFontSize::from_key("17.5"),
+            Some(ProseFontSize::ExtraLarge)
+        );
+        assert_eq!(
+            ProseFontSize::from_key("19.0"),
+            Some(ProseFontSize::ExtraLarge)
+        );
+
+        assert_eq!(CodeFontSize::from_key("11.5"), Some(CodeFontSize::Small));
+        assert_eq!(
+            CodeFontSize::from_key("12.5"),
+            Some(CodeFontSize::Standard)
+        );
+        assert_eq!(
+            CodeFontSize::from_key("15.5"),
+            Some(CodeFontSize::Standard)
+        );
+        assert_eq!(CodeFontSize::from_key("13.5"), Some(CodeFontSize::Large));
+        assert_eq!(CodeFontSize::from_key("16.5"), Some(CodeFontSize::Large));
+        assert_eq!(
+            CodeFontSize::from_key("15.0"),
+            Some(CodeFontSize::ExtraLarge)
+        );
+        assert_eq!(
+            CodeFontSize::from_key("18.0"),
+            Some(CodeFontSize::ExtraLarge)
+        );
+    }
+
+    fn collect_app_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_app_prod_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if file_name == "tests.rs" || file_name.ends_with("_tests.rs") {
+                    continue;
+                }
+                out.push(path);
+            }
+        }
+    }
+
+    fn extract_prod_source(raw: &str) -> String {
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut prod = String::with_capacity(raw.len());
+        for (idx, line) in lines.iter().enumerate() {
+            if line.trim() == "#[cfg(test)]" {
+                let next_non_empty = lines[idx + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty());
+                if let Some(next) = next_non_empty
+                    && next.starts_with("mod ")
+                    && next.contains('{')
+                {
+                    break;
+                }
+            }
+            if !line.trim_start().starts_with("//") {
+                prod.push_str(line);
+            }
+            prod.push('\n');
+        }
+        prod
+    }
+
+    fn extract_method_chain(source: &str, start: usize) -> &str {
+        let bytes = source.as_bytes();
+        let mut i = start;
+        let mut paren_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'(' => paren_depth += 1,
+                b'{' => brace_depth += 1,
+                b'[' => bracket_depth += 1,
+                b')' => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                b'}' => {
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    brace_depth -= 1;
+                }
+                b']' => {
+                    if bracket_depth == 0 {
+                        break;
+                    }
+                    bracket_depth -= 1;
+                }
+                b',' | b';' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        &source[start..i]
+    }
+
+    fn find_sub_15px_font_violations(source: &str, label: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        let forbidden_helpers = [
+            ".text_3xs(",
+            ".text_2xs(",
+            ".text_xs(",
+            ".text_sm(",
+            ".xsmall()",
+            ".small()",
+        ];
+
+        for (line_idx, line) in source.lines().enumerate() {
+            let line_no = line_idx + 1;
+            for helper in forbidden_helpers {
+                if line.contains(helper) {
+                    violations.push(format!("{label}:{line_no}: forbidden small text helper `{helper}`"));
+                }
+            }
+        }
+
+        let needle = ".text_size(";
+        let mut search_from = 0usize;
+        while let Some(rel) = source[search_from..].find(needle) {
+            let abs_pos = search_from + rel;
+            let after_open = abs_pos + needle.len();
+            let line_no = source[..abs_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let rest = source[after_open..].trim_start();
+            if let Some(after_px) = rest.strip_prefix("px(") {
+                let arg = after_px.trim_start();
+                let num_len = arg
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'.' || *b == b'_')
+                    .count();
+                if num_len > 0 && arg.as_bytes()[0].is_ascii_digit() {
+                    let raw_num = &arg[..num_len];
+                    let cleaned: String = raw_num.chars().filter(|&c| c != '_').collect();
+                    if let Ok(val) = cleaned.parse::<f32>()
+                        && val < MIN_FONT_SIZE_DIP
+                    {
+                        violations.push(format!(
+                            "{label}:{line_no}: .text_size(px({raw_num})) < {MIN_FONT_SIZE_DIP}"
+                        ));
+                    }
+                }
+            } else if rest.starts_with("rems(") || rest.starts_with("relative(") {
+                violations.push(format!(
+                    "{label}:{line_no}: relative/rem .text_size(...) bypasses {MIN_FONT_SIZE_DIP}px floor"
+                ));
+            }
+            search_from = after_open;
+        }
+
+        // B2 guard: gpui-component Input & Textarea default to `text_sm()` (0.875rem < 15px);
+        // every constructor chain must explicitly override `.text_size(...)`.
+        for ctor in ["Input::new(", "Textarea::new("] {
+            let mut from = 0usize;
+            while let Some(rel) = source[from..].find(ctor) {
+                let abs_pos = from + rel;
+                let line_no = source[..abs_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+                let chain = extract_method_chain(source, abs_pos);
+                if !chain.contains(".text_size(") {
+                    violations.push(format!(
+                        "{label}:{line_no}: `{ctor}...)` must explicitly set `.text_size(...)` >= {MIN_FONT_SIZE_DIP}px"
+                    ));
+                }
+                from = abs_pos + ctor.len();
+            }
+        }
+
+        // B3 guard: every TextView::new(...) chain must attach `.inline_code_style(...)` so inline
+        // code overrides gpui-base's 0.875x shrink.
+        let tv_ctor = "TextView::new(";
+        let mut tv_from = 0usize;
+        while let Some(rel) = source[tv_from..].find(tv_ctor) {
+            let abs_pos = tv_from + rel;
+            let line_no = source[..abs_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let chain = extract_method_chain(source, abs_pos);
+            if !chain.contains(".inline_code_style(") {
+                violations.push(format!(
+                    "{label}:{line_no}: `TextView::new(...)` must set `.inline_code_style(...)` >= {MIN_FONT_SIZE_DIP}px"
+                ));
+            }
+            tv_from = abs_pos + tv_ctor.len();
+        }
+
+        violations
+    }
+
+    #[test]
+    fn wo_003_app_source_contains_no_sub_15px_font_sizes() {
+        // Self-check that the scanner catches real regressions and allows >= 15.0px.
+        assert!(!find_sub_15px_font_violations("div().text_size(px(14.5))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_size(px(10.))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_xs()", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_sm()", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_size(rems(0.75))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations("div().text_size(relative(0.85))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations(".child(Input::new(inp))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations(".child(Textarea::new(ta).bordered(false))", "self").is_empty());
+        assert!(!find_sub_15px_font_violations(".child(TextView::new(tv).style(s))", "self").is_empty());
+        assert!(find_sub_15px_font_violations("div().text_size(px(15.0))", "self").is_empty());
+        assert!(find_sub_15px_font_violations("div().text_size(px(theme.typo.caption_size))", "self").is_empty());
+        assert!(find_sub_15px_font_violations(".child(Input::new(inp).text_size(px(theme.typo.ui_size)))", "self").is_empty());
+        assert!(find_sub_15px_font_violations(".child(Textarea::new(ta).bordered(false).text_size(px(theme.typo.ui_size)))", "self").is_empty());
+        assert!(find_sub_15px_font_violations(".child(TextView::new(tv).style(s).inline_code_style(ic))", "self").is_empty());
+
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_app_prod_rs_files(&src_dir, &mut files);
+        files.sort();
+        assert!(
+            files.len() >= 30,
+            "expected to scan all crates/app/src production files, found {}",
+            files.len()
+        );
+
+        let mut all_violations = Vec::new();
+        for path in files {
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = extract_prod_source(&raw);
+            let rel = path
+                .strip_prefix(&src_dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            all_violations.extend(find_sub_15px_font_violations(&prod, &rel));
+        }
+
+        assert!(
+            all_violations.is_empty(),
+            "Found sub-15px font size usages in crates/app/src:\n{}",
+            all_violations.join("\n")
+        );
     }
 }

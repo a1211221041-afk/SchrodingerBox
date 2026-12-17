@@ -131,6 +131,14 @@ impl WorkbenchShell {
     ) -> bool {
         match event {
             CoreEvent::InitialStateLoaded(snapshot) => {
+                if !snapshot.harness_defaults.is_empty()
+                    && cx.has_global::<crate::theme::UiPreferencesState>()
+                {
+                    let _ = crate::theme::hydrate_harness_defaults_if_unset(
+                        &snapshot.harness_defaults,
+                        cx,
+                    );
+                }
                 let explicit_override = self
                     .lifecycle_mode_explicit
                     .then_some(self.store.background_host_mode);
@@ -156,6 +164,9 @@ impl WorkbenchShell {
                     }
                     if self.model_sync.user_picked_in_draft(harness).is_none() {
                         self.apply_new_session_default_model_policy(harness, cx);
+                    }
+                    if self.model_sync.user_picked_thinking_in_draft(harness).is_none() {
+                        self.apply_new_session_default_thinking_policy(harness, cx);
                     }
                     let _ = self.auto_sync_new_session_harness_models(harness, cx);
                 }
@@ -538,6 +549,13 @@ impl WorkbenchShell {
             }
             CoreEvent::ThinkingLevelsLoaded { harness, levels } => {
                 self.store.apply_thinking_levels_loaded(harness, levels);
+                let prefs = crate::theme::current_ui_preferences(cx);
+                let _ = super::reconcile_new_session_thinking_after_levels_loaded(
+                    &mut self.store,
+                    &self.model_sync,
+                    harness,
+                    &prefs,
+                );
                 true
             }
             CoreEvent::MemoryTelemetryUpdated(telemetry) => {
@@ -571,6 +589,10 @@ impl WorkbenchShell {
             CoreEvent::SlashTemplatesUpdated { templates } => {
                 self.store.set_slash_templates(templates);
                 true
+            }
+            CoreEvent::HarnessDefaultsUpdated { defaults } => {
+                self.store.apply_harness_defaults_updated(defaults);
+                false
             }
             CoreEvent::MentionPinnedMessagesLoaded { messages, .. } => {
                 self.store.apply_mention_pinned_messages_loaded(messages);
