@@ -958,6 +958,9 @@ impl Render for WorkbenchShell {
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
         let show_jump_to_bottom = self.transcript.show_jump_to_bottom();
+        if let Some(display_thread) = self.store.active_display_thread() {
+            self.transcript.sync_with_thread(display_thread);
+        }
         let (show_load_earlier, archived_pages_remaining) = self
             .store
             .active_thread()

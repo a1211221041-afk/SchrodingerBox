@@ -799,6 +799,9 @@ impl WorkbenchShell {
                         .apply_remote_thread_updated(&host_id, &thread_id, &update)
                 {
                     self.transcript.apply_tail_stream_update(res);
+                    if let Some(display_thread) = self.store.active_display_thread() {
+                        self.transcript.sync_with_thread(display_thread);
+                    }
                 }
                 if needs_question_inputs {
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -847,7 +850,12 @@ impl WorkbenchShell {
                     state,
                     pending_interactions,
                 ) {
-                    self.transcript.remeasure_item(row_idx);
+                    if let Some(display_thread) = self.store.active_display_thread() {
+                        self.transcript
+                            .remeasure_transcript_item_in_thread(display_thread, row_idx);
+                    } else {
+                        self.transcript.remeasure_item(row_idx);
+                    }
                 }
                 true
             }

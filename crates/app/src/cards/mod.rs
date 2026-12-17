@@ -2636,4 +2636,15 @@ mod tests {
         assert_eq!(error_summary.headline, "2 项工具调用 · 1 项失败");
         assert!(error_summary.subtitle.contains("失败：run_command"));
     }
+
+    #[test]
+    fn summarize_tool_call_group_handles_empty_slice_safely() {
+        let empty = summarize_tool_call_group(&[]);
+        assert_eq!(empty.total_count, 0);
+        assert_eq!(empty.status, ToolGroupAggregateStatus::AllSucceeded);
+        assert!(empty.distinct_kinds.is_empty());
+        assert!(empty.category_breakdown.is_empty());
+        assert_eq!(empty.diff_stats, None);
+        assert_eq!(empty.total_duration_label, None);
+    }
 }
