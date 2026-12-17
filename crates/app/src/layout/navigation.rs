@@ -312,6 +312,7 @@ impl WorkbenchShell {
         }
         let now = workbench_core::store::unix_epoch_ms();
         let (archived_ids, switched) = self.store.archive_thread_local(&confirm.thread_id, now);
+        self.queued_messages.clear_threads(&archived_ids);
         if switched {
             self.pending_history_anchor = None;
             self.question_inputs.clear();
@@ -321,6 +322,8 @@ impl WorkbenchShell {
             self.sync_composer_from_store_draft(window, cx);
             self.sync_right_files_workspace_state(cx);
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+        } else {
+            self.sync_composer_placeholder(window, cx);
         }
         crate::push_settings_event(
             crate::settings::SettingsEvent::ArchivedThreadsUpdated(

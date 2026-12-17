@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -7,18 +8,22 @@ use gpui::{
 use gpui_component::input::{Backspace, Enter, Escape, IndentInline, MoveDown, MoveUp};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftPayload, HarnessKind,
-    ImageAttachment, MentionKeyAction, MentionMenuItem, SlashKeyAction, SlashMenuItem,
-    SlashPromptTemplate, SlashSkillEntry, SubmitOrigin, ThinkingLevel, ThreadReference,
-    ThreadReferenceExcerpt, TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text,
-    decide_mention_key_action, decide_slash_key_action, detect_mention_trigger,
-    detect_slash_trigger, format_file_mention_token, format_manual_thread_excerpt_block,
-    ingest_image_bytes, is_supported_image_file_extension, parse_slash_template_markdown,
-    remove_mention_trigger, replace_mention_trigger, scan_installed_skills, scan_workspace_files,
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftAnnotation,
+    DraftPayload, HarnessKind, ImageAttachment, MentionKeyAction, MentionMenuItem, SlashKeyAction,
+    SlashMenuItem, SlashPromptTemplate, SlashSkillEntry, SubmitOrigin, ThinkingLevel,
+    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSummary, TranscriptItem,
+    WorkbenchStore, append_excerpt_to_draft_text, decide_mention_key_action,
+    decide_slash_key_action, detect_mention_trigger, detect_slash_trigger,
+    format_file_mention_token, format_manual_thread_excerpt_block, ingest_image_bytes,
+    is_supported_image_file_extension, parse_slash_template_markdown, remove_mention_trigger,
+    replace_mention_trigger, scan_installed_skills, scan_workspace_files,
 };
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
-use crate::composer::ComposerPopupMenu;
+use crate::composer::{
+    ComposerPopupMenu, ComposerQueuedMessagesState, QueuedMessagePreview,
+    build_composer_placeholder, format_queued_message_preview,
+};
 use crate::composer::mention::MentionMenuOverlayState;
 use crate::composer::slash::{
     ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState,
@@ -32,6 +37,366 @@ use super::view::{
 
 pub(super) const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+pub(super) const QUEUED_SUBMIT_ORIGIN_PREFIX: &str = "queued::";
+
+/// Returns `true` when `origin` belongs to an out-of-band queued-message dispatch (single-item
+/// steer, steer-all, or auto-dequeue) whose receipt must NOT wipe the live composer draft (`WO-014`).
+pub(super) fn is_queued_submit_origin(origin: &SubmitOrigin) -> bool {
+    origin
+        .user_draft_key_and_version()
+        .is_some_and(|(key, _)| key.starts_with(QUEUED_SUBMIT_ORIGIN_PREFIX))
+}
+
+/// Returns `true` when a local thread is actively executing a foreground turn and plain `Enter` /
+/// Send clicks should enqueue into the per-thread queue instead of steering directly (`WO-014`).
+pub(super) fn is_thread_running_for_queue(thread: &ThreadSummary) -> bool {
+    let is_agy_bg_listening_only = thread.harness == HarnessKind::Agy
+        && !thread.has_pending_interactions()
+        && thread
+            .state
+            .running_summary()
+            .is_some_and(|s| s.starts_with("后台监听中"));
+    thread.state.is_running() && !is_agy_bg_listening_only
+}
+
+/// Pure gate deciding whether a thread state transition should automatically pop and send the next
+/// FIFO queued message (`WO-014`).
+///
+/// Strictly triggers ONLY when transitioning out of an active running turn into
+/// [`ThreadRunState::Completed`] on a non-archived, non-disconnected thread with no pending
+/// interactions. Manual cancellation/stop (`Idle`), error/failure (`Idle`), or `NeedsAttention`
+/// ALWAYS preserve the remaining queue untouched.
+pub(super) fn should_auto_dequeue_after_state_transition(
+    prev_was_running: bool,
+    next_state: &ThreadRunState,
+    has_queued: bool,
+    is_archived: bool,
+    has_pending_interactions: bool,
+    has_disconnect_banner: bool,
+) -> bool {
+    prev_was_running
+        && matches!(next_state, ThreadRunState::Completed)
+        && has_queued
+        && !is_archived
+        && !has_pending_interactions
+        && !has_disconnect_banner
+}
+
+/// Lossless queued message payload stored per thread in FIFO order (`WO-014`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct QueuedMessage {
+    pub id: u64,
+    /// Raw textarea text prior to slash command composition so Edit restores exact input.
+    pub text: String,
+    pub references: Vec<ThreadReference>,
+    pub annotations: Vec<DraftAnnotation>,
+    pub images: Vec<ImageAttachment>,
+    pub confirmed_slash: Option<ConfirmedSlashCommand>,
+}
+
+impl QueuedMessage {
+    pub(super) fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.annotations.is_empty()
+            && self.images.is_empty()
+            && self.confirmed_slash.is_none()
+    }
+
+    pub(super) fn to_preview(&self) -> QueuedMessagePreview {
+        QueuedMessagePreview {
+            id: self.id,
+            summary: format_queued_message_preview(
+                &self.text,
+                self.confirmed_slash.as_ref(),
+                self.images.len(),
+                self.references.len(),
+                self.annotations.len(),
+            ),
+            image_count: self.images.len(),
+            reference_count: self.references.len(),
+            annotation_count: self.annotations.len(),
+        }
+    }
+}
+
+/// Final resolved submission payload produced from one or more [`QueuedMessage`] entries (`WO-014`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedQueuedSubmission {
+    pub content: String,
+    pub references: Vec<ThreadReference>,
+    pub annotations: Vec<DraftAnnotation>,
+    pub images: Vec<ImageAttachment>,
+}
+
+/// Merges one or more queued messages (in FIFO order) into a single harness-formatted submission
+/// payload, deduplicating attached thread references while preserving all annotations & images
+/// (`WO-014`).
+pub(super) fn merge_queued_messages_for_steer(
+    items: &[QueuedMessage],
+    harness: HarnessKind,
+) -> Option<ResolvedQueuedSubmission> {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut references: Vec<ThreadReference> = Vec::new();
+    let mut annotations: Vec<DraftAnnotation> = Vec::new();
+    let mut images: Vec<ImageAttachment> = Vec::new();
+
+    for item in items {
+        let composed = match item.confirmed_slash {
+            Some(ref chip) => chip.compose_submit_text_for_harness(harness, &item.text),
+            None => item.text.clone(),
+        };
+        let trimmed = composed.trim();
+        if !trimmed.is_empty() {
+            text_parts.push(trimmed.to_string());
+        }
+        for r in &item.references {
+            if !references
+                .iter()
+                .any(|existing| existing.matches_same_thread(r))
+            {
+                references.push(r.clone());
+            }
+        }
+        annotations.extend(item.annotations.iter().cloned());
+        images.extend(item.images.iter().cloned());
+    }
+
+    let content = text_parts.join("\n\n");
+    if content.trim().is_empty() && annotations.is_empty() && images.is_empty() {
+        return None;
+    }
+    Some(ResolvedQueuedSubmission {
+        content,
+        references,
+        annotations,
+        images,
+    })
+}
+
+/// Per-thread isolated FIFO message queue for running sessions (`WO-014`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct ThreadMessageQueueState {
+    next_id: u64,
+    queues: BTreeMap<String, VecDeque<QueuedMessage>>,
+}
+
+impl ThreadMessageQueueState {
+    pub(super) fn enqueue(
+        &mut self,
+        thread_key: &str,
+        text: String,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+        confirmed_slash: Option<ConfirmedSlashCommand>,
+    ) -> Option<QueuedMessage> {
+        if thread_key.trim().is_empty() {
+            return None;
+        }
+        let candidate = QueuedMessage {
+            id: 0,
+            text,
+            references,
+            annotations,
+            images,
+            confirmed_slash,
+        };
+        if candidate.is_empty() {
+            return None;
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let msg = QueuedMessage {
+            id: self.next_id,
+            ..candidate
+        };
+        self.queues
+            .entry(thread_key.to_string())
+            .or_default()
+            .push_back(msg.clone());
+        Some(msg)
+    }
+
+    pub(super) fn pop_front(&mut self, thread_key: &str) -> Option<QueuedMessage> {
+        let popped = self.queues.get_mut(thread_key)?.pop_front();
+        if self
+            .queues
+            .get(thread_key)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.queues.remove(thread_key);
+        }
+        popped
+    }
+
+    pub(super) fn push_front(&mut self, thread_key: &str, msg: QueuedMessage) {
+        if thread_key.trim().is_empty() {
+            return;
+        }
+        self.queues
+            .entry(thread_key.to_string())
+            .or_default()
+            .push_front(msg);
+    }
+
+    pub(super) fn remove_by_id(&mut self, thread_key: &str, id: u64) -> Option<QueuedMessage> {
+        let queue = self.queues.get_mut(thread_key)?;
+        let pos = queue.iter().position(|m| m.id == id)?;
+        let removed = queue.remove(pos);
+        if queue.is_empty() {
+            self.queues.remove(thread_key);
+        }
+        removed
+    }
+
+    pub(super) fn take_all(&mut self, thread_key: &str) -> Vec<QueuedMessage> {
+        self.queues
+            .remove(thread_key)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn restore_front_batch(&mut self, thread_key: &str, items: Vec<QueuedMessage>) {
+        if thread_key.trim().is_empty() || items.is_empty() {
+            return;
+        }
+        let queue = self.queues.entry(thread_key.to_string()).or_default();
+        for item in items.into_iter().rev() {
+            queue.push_front(item);
+        }
+    }
+
+    pub(super) fn clear_threads(&mut self, thread_ids: &[String]) {
+        for tid in thread_ids {
+            self.queues.remove(tid);
+        }
+    }
+
+    pub(super) fn clear_remote_host(&mut self, host_id: &str) {
+        let prefix = format!("remote::{}::", host_id.trim());
+        self.queues.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    pub(super) fn rekey_thread(&mut self, old_key: &str, new_key: &str) {
+        if old_key == new_key {
+            return;
+        }
+        if let Some(items) = self.queues.remove(old_key) {
+            let target = self.queues.entry(new_key.to_string()).or_default();
+            for item in items {
+                target.push_back(item);
+            }
+        }
+    }
+
+    pub(super) fn len_for(&self, thread_key: &str) -> usize {
+        self.queues.get(thread_key).map_or(0, VecDeque::len)
+    }
+
+    pub(super) fn is_empty_for(&self, thread_key: &str) -> bool {
+        self.len_for(thread_key) == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn items_for(&self, thread_key: &str) -> Vec<&QueuedMessage> {
+        self.queues
+            .get(thread_key)
+            .map(|q| q.iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn previews_for(&self, thread_key: &str) -> Vec<QueuedMessagePreview> {
+        self.queues
+            .get(thread_key)
+            .map(|q| q.iter().map(QueuedMessage::to_preview).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Captures the active thread draft (text, references, annotations, images, confirmed slash chip),
+/// enqueues it onto `queue` under `thread_key`, and clears the live draft cleanly (`WO-014`).
+pub(super) fn enqueue_draft_into_queue(
+    store: &mut WorkbenchStore,
+    confirmed_slash_commands: &mut BTreeMap<Option<String>, ConfirmedSlashCommand>,
+    queue: &mut ThreadMessageQueueState,
+    thread_key: &str,
+    textarea_text: String,
+) -> Option<(QueuedMessage, DraftPayload)> {
+    let draft_payload = store.draft_payload_for(Some(thread_key));
+    let confirmed_slash = confirmed_slash_commands.get(&Some(thread_key.to_string())).cloned();
+    let queued = queue.enqueue(
+        thread_key,
+        textarea_text,
+        draft_payload.references,
+        draft_payload.annotations,
+        draft_payload.images,
+        confirmed_slash,
+    )?;
+    let ver = store.draft_version_for(Some(thread_key));
+    let _ = store.clear_draft_if_version_matches(Some(thread_key), ver);
+    confirmed_slash_commands.remove(&Some(thread_key.to_string()));
+    let cleared_payload = store.draft_payload_for(Some(thread_key));
+    Some((queued, cleared_payload))
+}
+
+/// Restores an edited [`QueuedMessage`] back into `store`'s draft and `confirmed_slash_commands`
+/// with a bumped `draft_version` (`WO-014`).
+pub(super) fn restore_queued_message_to_store_draft(
+    store: &mut WorkbenchStore,
+    confirmed_slash_commands: &mut BTreeMap<Option<String>, ConfirmedSlashCommand>,
+    thread_key: &str,
+    item: QueuedMessage,
+) -> DraftPayload {
+    let next_ver = store.draft_version_for(Some(thread_key)).saturating_add(1);
+    let restored_payload = DraftPayload {
+        draft_key: DraftPayload::draft_key_for(Some(thread_key)),
+        text: item.text,
+        references: item.references,
+        annotations: item.annotations,
+        images: item.images,
+        version: next_ver,
+    };
+    store.hydrate_draft_from_db(Some(thread_key), Some(restored_payload.clone()));
+    if let Some(chip) = item.confirmed_slash {
+        confirmed_slash_commands.insert(Some(thread_key.to_string()), chip);
+    } else {
+        confirmed_slash_commands.remove(&Some(thread_key.to_string()));
+    }
+    restored_payload
+}
+
+/// Appends a resolved queued/steered message directly to `thread_id` in demo / in-memory mode
+/// without disturbing the user's live composer draft (`WO-014`).
+pub(super) fn apply_queued_message_to_store_in_memory(
+    store: &mut WorkbenchStore,
+    thread_id: &str,
+    resolved: ResolvedQueuedSubmission,
+) -> Option<usize> {
+    if store.is_thread_archived(thread_id) {
+        return None;
+    }
+    let thread = store.threads.iter_mut().find(|t| t.id == thread_id)?;
+    let msg_id = format!("{}-msg-{}", thread.id, thread.transcript.len() + 1);
+    thread.transcript.push(TranscriptItem::user_with_media(
+        msg_id,
+        resolved.content,
+        "刚刚",
+        resolved.references,
+        resolved.annotations,
+        resolved.images,
+    ));
+    thread.total_transcript_items = thread.total_transcript_items.max(thread.transcript.len());
+    thread.updated_label = "刚刚".into();
+    if matches!(
+        thread.state,
+        ThreadRunState::Idle | ThreadRunState::Completed
+    ) {
+        thread.state = ThreadRunState::Running {
+            action_summary: "已发送，等待 Harness 响应…".into(),
+        };
+        thread.turn_metrics.elapsed_secs = Some(0);
+    }
+    thread.transcript.len().checked_sub(1)
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct OptimisticRollbackPayload {
@@ -836,6 +1201,26 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
+            if remote.summary.state.is_running() {
+                if let Some((_, cleared_payload)) = enqueue_draft_into_queue(
+                    &mut self.store,
+                    &mut self.confirmed_slash_commands,
+                    &mut self.queued_messages,
+                    &draft_key,
+                    textarea_text,
+                ) {
+                    if self.core_handle.is_some() {
+                        self.dispatch_core_command(UiCommand::SaveDraft {
+                            payload: cleared_payload,
+                        });
+                    }
+                    self.composer_textarea
+                        .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                    self.sync_composer_placeholder(window, cx);
+                    cx.notify();
+                }
+                return;
+            }
             if self.core_handle.is_some() {
                 let Some(guard_id) = self.submit_guard.try_begin(
                     PendingSubmitKind::Remote {
@@ -881,6 +1266,41 @@ impl WorkbenchShell {
                 }
             }
             cx.notify();
+            return;
+        }
+
+        // WO-014: When the active local thread is currently running, enqueue instead of steering
+        // directly so the user can edit, delete, manually steer, or let it auto-dequeue on finish.
+        if let Some(local_tid) = self
+            .store
+            .active_thread_id
+            .clone()
+            .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
+            && self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == local_tid)
+                .is_some_and(is_thread_running_for_queue)
+        {
+            if let Some((_, cleared_payload)) = enqueue_draft_into_queue(
+                &mut self.store,
+                &mut self.confirmed_slash_commands,
+                &mut self.queued_messages,
+                &local_tid,
+                textarea_text,
+            ) {
+                if self.core_handle.is_some() {
+                    self.dispatch_core_command(UiCommand::SaveDraft {
+                        payload: cleared_payload,
+                    });
+                }
+                self.prune_unused_draft_thumbnails(cx);
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                self.sync_composer_placeholder(window, cx);
+                cx.notify();
+            }
             return;
         }
 
@@ -1108,8 +1528,502 @@ impl WorkbenchShell {
             self.layout.set_sidebar_nav(self.store.nav_tab);
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+            self.sync_composer_placeholder(window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn active_queue_key(&self) -> Option<String> {
+        if let Some(ref remote) = self.store.active_remote_thread {
+            Some(remote.draft_key())
+        } else {
+            self.store
+                .active_thread_id
+                .clone()
+                .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
+        }
+    }
+
+    pub(super) fn is_active_thread_running_for_queue(&self) -> bool {
+        if let Some(ref remote) = self.store.active_remote_thread {
+            remote.summary.state.is_running()
+        } else {
+            self.store
+                .active_thread()
+                .is_some_and(is_thread_running_for_queue)
+        }
+    }
+
+    pub(super) fn build_composer_queued_messages_state(&self) -> ComposerQueuedMessagesState {
+        let thread_key = self.active_queue_key();
+        let is_running = self.is_active_thread_running_for_queue();
+        let items = thread_key
+            .as_deref()
+            .map(|k| self.queued_messages.previews_for(k))
+            .unwrap_or_default();
+        ComposerQueuedMessagesState { is_running, items }
+    }
+
+    pub(super) fn sync_composer_placeholder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_running = self.is_active_thread_running_for_queue();
+        let queued_count = self
+            .active_queue_key()
+            .map_or(0, |key| self.queued_messages.len_for(&key));
+        let desired = build_composer_placeholder(is_running, queued_count);
+        if self.last_composer_placeholder != desired {
+            self.last_composer_placeholder = desired;
+            self.composer_textarea.update(cx, |textarea, cx| {
+                textarea.set_placeholder(desired, window, cx);
+            });
+        }
+    }
+
+    /// Removes a queued message from the active thread's queue and restores its full payload into
+    /// the composer for editing (`WO-014`).
+    pub fn edit_queued_message(
+        &mut self,
+        msg_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_textarea.read(cx).is_composing() {
+            return;
+        }
+        let Some(thread_key) = self.active_queue_key() else {
+            return;
+        };
+        let Some(item) = self.queued_messages.remove_by_id(&thread_key, msg_id) else {
+            return;
+        };
+        let restored_text = item.text.clone();
+        let restored_payload = restore_queued_message_to_store_draft(
+            &mut self.store,
+            &mut self.confirmed_slash_commands,
+            &thread_key,
+            item,
+        );
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(restored_payload, cx);
+        }
+        self.composer_textarea.update(cx, |textarea, cx| {
+            textarea.set_value(restored_text, window, cx);
+            textarea.focus(window, cx);
+        });
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// Deletes a single queued message from the active thread's queue (`WO-014`).
+    pub fn delete_queued_message(
+        &mut self,
+        msg_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread_key) = self.active_queue_key() else {
+            return;
+        };
+        if self.queued_messages.remove_by_id(&thread_key, msg_id).is_some() {
+            self.sync_composer_placeholder(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Immediately steers/sends a single queued message to the active thread and removes it from
+    /// the queue (`WO-014`). Restores it to the front of the queue if command dispatch fails.
+    pub fn steer_queued_message(
+        &mut self,
+        msg_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.is_viewing_archived_thread() {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                "已归档会话仅支持查看，请先取消归档再继续对话",
+                cx,
+            );
+            return;
+        }
+        let Some(thread_key) = self.active_queue_key() else {
+            return;
+        };
+        let Some(item) = self.queued_messages.remove_by_id(&thread_key, msg_id) else {
+            return;
+        };
+        let harness = self.store.active_harness();
+        let Some(resolved) = merge_queued_messages_for_steer(std::slice::from_ref(&item), harness)
+        else {
+            self.sync_composer_placeholder(window, cx);
+            cx.notify();
+            return;
+        };
+
+        let dispatch_res = if let Some(remote) = self.store.active_remote_thread.clone() {
+            self.dispatch_resolved_to_remote_thread(
+                remote.host_id,
+                remote.summary.thread_id,
+                remote.shared_workspace_id,
+                thread_key.clone(),
+                resolved,
+                cx,
+            )
+        } else {
+            self.dispatch_resolved_to_local_thread(&thread_key, resolved, cx)
+        };
+
+        if dispatch_res.is_err() {
+            self.queued_messages.push_front(&thread_key, item);
+        }
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// Handles `Ctrl+Enter` / `Cmd+Enter`: immediately steers/sends ALL queued messages for the
+    /// active thread together with any non-empty composer input (`WO-014`).
+    pub fn submit_or_steer_all_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (is_composing, textarea_text) = {
+            let snapshot = self.composer_textarea.read(cx);
+            (snapshot.is_composing(), snapshot.value().to_string())
+        };
+        if is_composing {
+            return;
+        }
+        if self.store.is_viewing_archived_thread() {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                "已归档会话仅支持查看，请先取消归档再继续对话",
+                cx,
+            );
+            return;
+        }
+        let Some(thread_key) = self.active_queue_key() else {
+            self.submit_composer(window, cx);
+            return;
+        };
+        let draft_payload = self.store.draft_payload_for(Some(&thread_key));
+        let confirmed_slash = self
+            .confirmed_slash_commands
+            .get(&Some(thread_key.clone()))
+            .cloned();
+        let composer_item = QueuedMessage {
+            id: 0,
+            text: textarea_text,
+            references: draft_payload.references.clone(),
+            annotations: draft_payload.annotations.clone(),
+            images: draft_payload.images.clone(),
+            confirmed_slash: confirmed_slash.clone(),
+        };
+        let has_composer_input = !composer_item.is_empty();
+        let has_queued = !self.queued_messages.is_empty_for(&thread_key);
+        let is_running = self.is_active_thread_running_for_queue();
+
+        if !has_queued && !has_composer_input {
+            return;
+        }
+        if !has_queued && !is_running {
+            self.submit_composer(window, cx);
+            return;
+        }
+
+        let is_remote = self.store.active_remote_thread.is_some();
+        if is_remote && !draft_payload.images.is_empty() {
+            self.last_core_error = Some(
+                "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        self.cold_start_ignition.interrupt();
+        self.composer_menu = None;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        self.slash_menu_manual_open = false;
+        self.slash_menu_dismissed_text = None;
+        self.mention_menu_manual_open = false;
+        self.mention_menu_dismissed_text = None;
+        self.mention_menu_selected_index = 0;
+        self.thread_context_menu = None;
+        self.annotation_popover = None;
+        self.draft_save_task = None;
+        self.pending_draft_flush = None;
+
+        let queued_batch = self.queued_messages.take_all(&thread_key);
+        let mut combined_items = queued_batch.clone();
+        if has_composer_input {
+            combined_items.push(composer_item);
+        }
+        let harness = self.store.active_harness();
+        let Some(resolved) = merge_queued_messages_for_steer(&combined_items, harness) else {
+            self.sync_composer_placeholder(window, cx);
+            cx.notify();
+            return;
+        };
+
+        let dispatch_res = if let Some(remote) = self.store.active_remote_thread.clone() {
+            self.dispatch_resolved_to_remote_thread(
+                remote.host_id,
+                remote.summary.thread_id,
+                remote.shared_workspace_id,
+                thread_key.clone(),
+                resolved,
+                cx,
+            )
+        } else {
+            self.dispatch_resolved_to_local_thread(&thread_key, resolved, cx)
+        };
+
+        if dispatch_res.is_ok() {
+            if has_composer_input {
+                let ver = self.store.draft_version_for(Some(&thread_key));
+                let _ = self.store.clear_draft_if_version_matches(Some(&thread_key), ver);
+                self.confirmed_slash_commands
+                    .remove(&Some(thread_key.clone()));
+                if self.core_handle.is_some() {
+                    let cleared = self.store.draft_payload_for(Some(&thread_key));
+                    self.dispatch_core_command(UiCommand::SaveDraft { payload: cleared });
+                }
+                self.prune_unused_draft_thumbnails(cx);
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+            }
+        } else {
+            self.queued_messages
+                .restore_front_batch(&thread_key, queued_batch);
+        }
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// Pops and dispatches the front queued message for local `thread_id` after its turn completes
+    /// normally (`WO-014`).
+    pub(super) fn try_auto_dequeue_next_local(
+        &mut self,
+        thread_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(harness) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.harness)
+        else {
+            return false;
+        };
+        let Some(item) = self.queued_messages.pop_front(thread_id) else {
+            return false;
+        };
+        let Some(resolved) = merge_queued_messages_for_steer(std::slice::from_ref(&item), harness)
+        else {
+            self.sync_composer_placeholder(window, cx);
+            return false;
+        };
+        if self
+            .dispatch_resolved_to_local_thread(thread_id, resolved, cx)
+            .is_err()
+        {
+            self.queued_messages.push_front(thread_id, item);
+            self.sync_composer_placeholder(window, cx);
+            return false;
+        }
+        self.sync_composer_placeholder(window, cx);
+        true
+    }
+
+    /// Pops and dispatches the front queued message for the currently open remote thread after its
+    /// turn completes normally (`WO-014`).
+    pub(super) fn try_auto_dequeue_next_remote(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(remote) = self.store.active_remote_thread.clone() else {
+            return false;
+        };
+        if remote.host_id != host_id || remote.summary.thread_id != thread_id {
+            return false;
+        }
+        let draft_key = remote.draft_key();
+        let Some(item) = self.queued_messages.pop_front(&draft_key) else {
+            return false;
+        };
+        let Some(resolved) =
+            merge_queued_messages_for_steer(std::slice::from_ref(&item), remote.summary.harness)
+        else {
+            self.sync_composer_placeholder(window, cx);
+            return false;
+        };
+        if self
+            .dispatch_resolved_to_remote_thread(
+                remote.host_id,
+                remote.summary.thread_id,
+                remote.shared_workspace_id,
+                draft_key.clone(),
+                resolved,
+                cx,
+            )
+            .is_err()
+        {
+            self.queued_messages.push_front(&draft_key, item);
+            self.sync_composer_placeholder(window, cx);
+            return false;
+        }
+        self.sync_composer_placeholder(window, cx);
+        true
+    }
+
+    fn dispatch_resolved_to_local_thread(
+        &mut self,
+        thread_id: &str,
+        resolved: ResolvedQueuedSubmission,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id).cloned() else {
+            return Err("目标会话不存在".to_string());
+        };
+        if self.core_handle.is_some() {
+            let origin = SubmitOrigin::User {
+                draft_key: format!("{QUEUED_SUBMIT_ORIGIN_PREFIX}{thread_id}"),
+                draft_version: 0,
+            };
+            let is_active = self.store.active_thread_id.as_deref() == Some(thread_id);
+            let model_id = if is_active {
+                Some(self.store.selected_model_id.clone())
+            } else {
+                thread
+                    .model_id
+                    .clone()
+                    .or_else(|| Some(self.store.selected_model_id.clone()))
+            };
+            let thinking_level = if is_active {
+                Some(self.store.thinking_level)
+            } else {
+                thread.thinking_level.or(Some(self.store.thinking_level))
+            };
+            let cmd = if !resolved.images.is_empty() {
+                UiCommand::SubmitMediaPrompt {
+                    workspace_id: thread.workspace_id,
+                    thread_id: Some(thread_id.to_string()),
+                    content: resolved.content,
+                    harness: thread.harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references: resolved.references,
+                    annotations: resolved.annotations,
+                    images: resolved.images,
+                }
+            } else if resolved.annotations.is_empty() {
+                UiCommand::SubmitPrompt {
+                    workspace_id: thread.workspace_id,
+                    thread_id: Some(thread_id.to_string()),
+                    content: resolved.content,
+                    harness: thread.harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references: resolved.references,
+                }
+            } else {
+                UiCommand::SubmitAnnotatedPrompt {
+                    workspace_id: thread.workspace_id,
+                    thread_id: Some(thread_id.to_string()),
+                    content: resolved.content,
+                    harness: thread.harness,
+                    model_id,
+                    thinking_level,
+                    origin,
+                    references: resolved.references,
+                    annotations: resolved.annotations,
+                }
+            };
+            self.try_dispatch_core_command(cmd)?;
+            let now = Instant::now();
+            let reduced = cx.reduce_motion();
+            self.button_sweep.trigger(
+                crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                now,
+                reduced,
+            );
+            return Ok(());
+        }
+
+        let Some(appended_idx) =
+            apply_queued_message_to_store_in_memory(&mut self.store, thread_id, resolved)
+        else {
+            return Err("无法向目标会话写入消息".to_string());
+        };
+        if self.store.active_thread_id.as_deref() == Some(thread_id) {
+            self.transcript.on_user_message_appended(appended_idx);
+        }
+        let now = Instant::now();
+        let reduced = cx.reduce_motion();
+        self.button_sweep.trigger(
+            crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+            now,
+            reduced,
+        );
+        self.turn_start_sweep.trigger(thread_id, now, reduced);
+        Ok(())
+    }
+
+    fn dispatch_resolved_to_remote_thread(
+        &mut self,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: String,
+        draft_key: String,
+        resolved: ResolvedQueuedSubmission,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !resolved.images.is_empty() {
+            let msg = "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
+                .to_string();
+            self.last_core_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if self.core_handle.is_some() {
+            let queued_draft_key = format!("{QUEUED_SUBMIT_ORIGIN_PREFIX}{draft_key}");
+            let cmd = if resolved.annotations.is_empty() {
+                UiCommand::SendRemoteThreadPrompt {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: Some(shared_workspace_id),
+                    content: resolved.content,
+                    references: resolved.references,
+                    draft_key: queued_draft_key,
+                    draft_version: 0,
+                }
+            } else {
+                UiCommand::SendRemoteAnnotatedPrompt {
+                    host_id,
+                    thread_id,
+                    shared_workspace_id: Some(shared_workspace_id),
+                    content: resolved.content,
+                    references: resolved.references,
+                    annotations: resolved.annotations,
+                    draft_key: queued_draft_key,
+                    draft_version: 0,
+                }
+            };
+            self.try_dispatch_core_command(cmd)?;
+            self.button_sweep.trigger(
+                crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                Instant::now(),
+                cx.reduce_motion(),
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn sync_composer_from_store_draft(
@@ -1129,6 +2043,7 @@ impl WorkbenchShell {
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
         }
+        self.sync_composer_placeholder(window, cx);
     }
 
     pub(super) fn compute_slash_overlay_state(&mut self, cx: &Context<Self>) -> SlashMenuOverlayState {
