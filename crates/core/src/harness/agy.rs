@@ -3596,12 +3596,14 @@ fn build_unified_diff(old_text: &str, new_text: &str) -> String {
     let mut new_cursor = prefix;
     let mut pending_deletes: Vec<DiffEntry<'_>> = Vec::new();
     let mut pending_inserts: Vec<DiffEntry<'_>> = Vec::new();
-    let flush_pending = |entries: &mut Vec<DiffEntry<'_>>,
-                         deletes: &mut Vec<DiffEntry<'_>>,
-                         inserts: &mut Vec<DiffEntry<'_>>| {
+    fn flush_pending<'a>(
+        entries: &mut Vec<DiffEntry<'a>>,
+        deletes: &mut Vec<DiffEntry<'a>>,
+        inserts: &mut Vec<DiffEntry<'a>>,
+    ) {
         entries.append(deletes);
         entries.append(inserts);
-    };
+    }
 
     for op in mid_ops {
         match op {
