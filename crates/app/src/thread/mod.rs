@@ -35,7 +35,10 @@ use workbench_core::model::{
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::theme::SignalPriority;
 
-use crate::cards::{render_interaction_card, render_tool_call_card, render_tool_call_group_card};
+use crate::cards::{
+    TurnProcessSummary, render_interaction_card, render_tool_call_card,
+    render_tool_call_group_card, render_turn_process_card, summarize_turn_process,
+};
 use crate::composer::{
     ComposerCardProps, ComposerPlacement, ComposerPopupMenu, format_composer_status_strip,
     format_reference_chip_title, format_reference_host_tag, render_composer_card,
@@ -48,13 +51,10 @@ use crate::window::{drag_spacer, render_window_controls};
 const LIST_OVERDRAW_PX: f32 = 360.0;
 const COPIED_FEEDBACK_DURATION: Duration = crate::theme::INLINE_CHECK_DURATION;
 
-/// Logical display row rendered by the virtualized transcript `ListState` (`WO-005`).
-///
-/// Adjacent runs of `>= 2` [`TranscriptItem::ToolCall`] items (including `reasoning` items)
-/// collapse into a single [`Self::ToolGroup`] row whose stable `group_key` is the first member's
-/// item ID. Isolated single tool calls and all non-tool items remain [`Self::Single`].
+/// Sub-row rendered inside an expanded [`TranscriptDisplayRow::TurnProcess`] container (`WO-006`).
+/// Preserves WO-005 consecutive tool-call grouping inside each turn's folded process section.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TranscriptDisplayRow {
+pub enum ProcessDisplayItem {
     Single {
         transcript_index: usize,
     },
@@ -64,18 +64,50 @@ pub enum TranscriptDisplayRow {
     },
 }
 
+/// Logical display row rendered by the virtualized transcript `ListState` (`WO-005` / `WO-006`).
+///
+/// - While a turn is still thinking/executing tools (no final assistant reply at turn end yet),
+///   items render live with adjacent runs of `>= 2` [`TranscriptItem::ToolCall`] collapsed into
+///   [`Self::ToolGroup`] (`WO-005`).
+/// - Once a turn's final assistant reply begins streaming (or finishes), all preceding process
+///   items in that turn fold into a single [`Self::TurnProcess`] row ("思考与执行过程 · 已结束"),
+///   cleanly isolated above the final reply [`Self::Single`] (`WO-006`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptDisplayRow {
+    Single {
+        transcript_index: usize,
+    },
+    ToolGroup {
+        group_key: String,
+        range: Range<usize>,
+    },
+    TurnProcess {
+        turn_key: String,
+        range: Range<usize>,
+        items: Vec<ProcessDisplayItem>,
+    },
+}
+
 impl TranscriptDisplayRow {
     pub fn first_transcript_index(&self) -> usize {
         match self {
             Self::Single { transcript_index } => *transcript_index,
-            Self::ToolGroup { range, .. } => range.start,
+            Self::ToolGroup { range, .. } | Self::TurnProcess { range, .. } => range.start,
         }
     }
 
     pub fn item_count(&self) -> usize {
         match self {
             Self::Single { .. } => 1,
-            Self::ToolGroup { range, .. } => range.len(),
+            Self::ToolGroup { range, .. } | Self::TurnProcess { range, .. } => range.len(),
+        }
+    }
+
+    fn structural_signature(&self) -> (u8, usize, usize) {
+        match self {
+            Self::Single { .. } => (0, 1, 0),
+            Self::ToolGroup { range, .. } => (1, range.len(), 0),
+            Self::TurnProcess { range, items, .. } => (2, range.len(), items.len()),
         }
     }
 }
@@ -93,28 +125,165 @@ impl TranscriptDisplayProjection {
         self.item_to_row.get(raw_index).copied()
     }
 
+    pub fn find_tool_group(&self, group_key: &str) -> Option<(usize, Range<usize>)> {
+        for (row_ix, row) in self.rows.iter().enumerate() {
+            match row {
+                TranscriptDisplayRow::ToolGroup {
+                    group_key: key,
+                    range,
+                } if key == group_key => return Some((row_ix, range.clone())),
+                TranscriptDisplayRow::TurnProcess { items, .. } => {
+                    for sub in items {
+                        if let ProcessDisplayItem::ToolGroup {
+                            group_key: key,
+                            range,
+                        } = sub
+                            && key == group_key
+                        {
+                            return Some((row_ix, range.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn display_row_for_group_key(&self, group_key: &str) -> Option<usize> {
-        self.rows.iter().position(|row| match row {
-            TranscriptDisplayRow::ToolGroup { group_key: key, .. } => key == group_key,
-            TranscriptDisplayRow::Single { .. } => false,
+        self.find_tool_group(group_key).map(|(row_ix, _)| row_ix)
+    }
+
+    pub fn find_turn_process(&self, turn_key: &str) -> Option<(usize, Range<usize>)> {
+        self.rows.iter().enumerate().find_map(|(row_ix, row)| match row {
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: key,
+                range,
+                ..
+            } if key == turn_key => Some((row_ix, range.clone())),
+            _ => None,
         })
+    }
+
+    pub fn display_row_for_turn_key(&self, turn_key: &str) -> Option<usize> {
+        self.find_turn_process(turn_key).map(|(row_ix, _)| row_ix)
+    }
+
+    /// Resolves `(display_row_index, enclosing_turn_key, enclosing_tool_group_key)` for a raw
+    /// transcript index so search/annotation/tool jumps can auto-expand both an outer folded turn
+    /// process section and any inner tool group in one step.
+    pub fn enclosing_groups_for_transcript_index(
+        &self,
+        raw_index: usize,
+    ) -> Option<(usize, Option<String>, Option<String>)> {
+        let display_ix = self.display_row_for_transcript_index(raw_index)?;
+        match self.rows.get(display_ix)? {
+            TranscriptDisplayRow::Single { .. } => Some((display_ix, None, None)),
+            TranscriptDisplayRow::ToolGroup { group_key, .. } => {
+                Some((display_ix, None, Some(group_key.clone())))
+            }
+            TranscriptDisplayRow::TurnProcess {
+                turn_key, items, ..
+            } => {
+                let inner_group = items.iter().find_map(|sub| match sub {
+                    ProcessDisplayItem::ToolGroup { group_key, range }
+                        if range.contains(&raw_index) =>
+                    {
+                        Some(group_key.clone())
+                    }
+                    _ => None,
+                });
+                Some((display_ix, Some(turn_key.clone()), inner_group))
+            }
+        }
     }
 }
 
-/// Projects a raw transcript slice into virtualized display rows, merging consecutive runs of
-/// `>= 2` [`TranscriptItem::ToolCall`] records while leaving isolated single tool calls untouched.
-pub fn build_transcript_display_projection(items: &[TranscriptItem]) -> TranscriptDisplayProjection {
-    let mut rows = Vec::with_capacity(items.len());
-    let mut row_keys = Vec::with_capacity(items.len());
-    let mut item_to_row = vec![0usize; items.len()];
+/// Identifies the final assistant reply index for a single turn body `body_start..turn_end`
+/// when that turn also has at least one preceding process item ready to fold (`WO-006`).
+///
+/// Returns `None` when:
+/// - the turn has not produced a trailing assistant reply yet (still thinking/running tools),
+/// - the turn is a pure-text reply with no preceding process items, or
+/// - an unresolved pending interaction card sits inside the process region (never hide approvals).
+fn find_turn_final_reply_with_process(
+    items: &[TranscriptItem],
+    body_start: usize,
+    turn_end: usize,
+) -> Option<usize> {
+    if body_start >= turn_end {
+        return None;
+    }
+    let mut effective_end = turn_end;
+    while effective_end > body_start
+        && matches!(items[effective_end - 1], TranscriptItem::SystemNotice { .. })
+    {
+        effective_end -= 1;
+    }
+    if effective_end <= body_start {
+        return None;
+    }
+    let final_reply_idx = effective_end - 1;
+    if !matches!(items[final_reply_idx], TranscriptItem::AssistantMessage { .. }) {
+        return None;
+    }
+    if final_reply_idx <= body_start {
+        return None;
+    }
+    let has_pending_interaction = items[body_start..final_reply_idx].iter().any(|item| {
+        matches!(item, TranscriptItem::Interaction { card, .. } if card.is_pending())
+    });
+    if has_pending_interaction {
+        return None;
+    }
+    Some(final_reply_idx)
+}
 
-    let mut i = 0usize;
-    while i < items.len() {
+fn build_process_sub_items(items: &[TranscriptItem], range: Range<usize>) -> Vec<ProcessDisplayItem> {
+    let mut sub_items = Vec::with_capacity(range.len());
+    let mut i = range.start;
+    while i < range.end {
+        if matches!(items[i], TranscriptItem::ToolCall(_)) {
+            let start = i;
+            let mut end = i + 1;
+            while end < range.end && matches!(items[end], TranscriptItem::ToolCall(_)) {
+                end += 1;
+            }
+            if end - start >= 2 {
+                sub_items.push(ProcessDisplayItem::ToolGroup {
+                    group_key: items[start].id().to_string(),
+                    range: start..end,
+                });
+            } else {
+                sub_items.push(ProcessDisplayItem::Single {
+                    transcript_index: start,
+                });
+            }
+            i = end;
+        } else {
+            sub_items.push(ProcessDisplayItem::Single {
+                transcript_index: i,
+            });
+            i += 1;
+        }
+    }
+    sub_items
+}
+
+fn push_live_slice_rows(
+    items: &[TranscriptItem],
+    range: Range<usize>,
+    rows: &mut Vec<TranscriptDisplayRow>,
+    row_keys: &mut Vec<String>,
+    item_to_row: &mut [usize],
+) {
+    let mut i = range.start;
+    while i < range.end {
         let row_idx = rows.len();
         if matches!(items[i], TranscriptItem::ToolCall(_)) {
             let start = i;
             let mut end = i + 1;
-            while end < items.len() && matches!(items[end], TranscriptItem::ToolCall(_)) {
+            while end < range.end && matches!(items[end], TranscriptItem::ToolCall(_)) {
                 end += 1;
             }
             if end - start >= 2 {
@@ -143,6 +312,80 @@ pub fn build_transcript_display_projection(items: &[TranscriptItem]) -> Transcri
             item_to_row[i] = row_idx;
             i += 1;
         }
+    }
+}
+
+/// Projects a raw transcript slice into virtualized display rows (`WO-005` + `WO-006`):
+/// - Segments turns at each [`TranscriptItem::UserMessage`] boundary (leading items without a user
+///   message form the initial turn).
+/// - While a turn has not started its final assistant reply, emits live rows with consecutive runs
+///   of `>= 2` [`TranscriptItem::ToolCall`] items grouped into [`TranscriptDisplayRow::ToolGroup`].
+/// - Once a turn's final assistant reply appears (streaming or finished) and has preceding process
+///   items, folds those process items into [`TranscriptDisplayRow::TurnProcess`] above the isolated
+///   final reply row.
+pub fn build_transcript_display_projection(items: &[TranscriptItem]) -> TranscriptDisplayProjection {
+    let mut rows = Vec::with_capacity(items.len());
+    let mut row_keys = Vec::with_capacity(items.len());
+    let mut item_to_row = vec![0usize; items.len()];
+
+    let mut turn_start = 0usize;
+    while turn_start < items.len() {
+        let body_start = if matches!(items[turn_start], TranscriptItem::UserMessage { .. }) {
+            let row_idx = rows.len();
+            rows.push(TranscriptDisplayRow::Single {
+                transcript_index: turn_start,
+            });
+            row_keys.push(items[turn_start].id().to_string());
+            item_to_row[turn_start] = row_idx;
+            turn_start + 1
+        } else {
+            turn_start
+        };
+
+        let mut turn_end = body_start;
+        while turn_end < items.len()
+            && !matches!(items[turn_end], TranscriptItem::UserMessage { .. })
+        {
+            turn_end += 1;
+        }
+
+        if let Some(final_reply_idx) =
+            find_turn_final_reply_with_process(items, body_start, turn_end)
+        {
+            let process_range = body_start..final_reply_idx;
+            let turn_key = format!("turn:{}", items[turn_start].id());
+            let sub_items = build_process_sub_items(items, process_range.clone());
+            let process_row_idx = rows.len();
+            rows.push(TranscriptDisplayRow::TurnProcess {
+                turn_key: turn_key.clone(),
+                range: process_range.clone(),
+                items: sub_items,
+            });
+            row_keys.push(turn_key);
+            for slot in &mut item_to_row[process_range] {
+                *slot = process_row_idx;
+            }
+
+            // Final assistant reply and any trailing SystemNotice stay isolated below TurnProcess.
+            for idx in final_reply_idx..turn_end {
+                let row_idx = rows.len();
+                rows.push(TranscriptDisplayRow::Single {
+                    transcript_index: idx,
+                });
+                row_keys.push(items[idx].id().to_string());
+                item_to_row[idx] = row_idx;
+            }
+        } else {
+            push_live_slice_rows(
+                items,
+                body_start..turn_end,
+                &mut rows,
+                &mut row_keys,
+                &mut item_to_row,
+            );
+        }
+
+        turn_start = turn_end;
     }
 
     TranscriptDisplayProjection {
@@ -184,7 +427,7 @@ pub fn compute_display_list_patch(
     let mut prefix = 0usize;
     while prefix < min_len
         && old_keys[prefix] == new_keys[prefix]
-        && old_rows[prefix].item_count() == new_rows[prefix].item_count()
+        && old_rows[prefix].structural_signature() == new_rows[prefix].structural_signature()
     {
         prefix += 1;
     }
@@ -198,7 +441,7 @@ pub fn compute_display_list_patch(
         let old_ix = old_len - 1 - suffix;
         let new_ix = new_len - 1 - suffix;
         if old_keys[old_ix] == new_keys[new_ix]
-            && old_rows[old_ix].item_count() == new_rows[new_ix].item_count()
+            && old_rows[old_ix].structural_signature() == new_rows[new_ix].structural_signature()
         {
             suffix += 1;
         } else {
@@ -222,6 +465,124 @@ pub fn compute_display_list_patch(
     }
 }
 
+fn matches_process_sub_items(
+    sub_items: &[ProcessDisplayItem],
+    items: &[TranscriptItem],
+    range: Range<usize>,
+) -> bool {
+    let mut expected_next = range.start;
+    for sub in sub_items {
+        match sub {
+            ProcessDisplayItem::Single { transcript_index } => {
+                let idx = *transcript_index;
+                if idx != expected_next || idx >= range.end {
+                    return false;
+                }
+                if matches!(items[idx], TranscriptItem::ToolCall(_)) {
+                    let prev_is_tool = idx > range.start
+                        && matches!(items[idx - 1], TranscriptItem::ToolCall(_));
+                    let next_is_tool = idx + 1 < range.end
+                        && matches!(items[idx + 1], TranscriptItem::ToolCall(_));
+                    if prev_is_tool || next_is_tool {
+                        return false;
+                    }
+                }
+                expected_next += 1;
+            }
+            ProcessDisplayItem::ToolGroup {
+                group_key,
+                range: g_range,
+            } => {
+                if g_range.start != expected_next
+                    || g_range.len() < 2
+                    || g_range.end > range.end
+                    || items[g_range.start].id() != group_key.as_str()
+                {
+                    return false;
+                }
+                if !items[g_range.clone()]
+                    .iter()
+                    .all(|it| matches!(it, TranscriptItem::ToolCall(_)))
+                {
+                    return false;
+                }
+                let prev_is_tool = g_range.start > range.start
+                    && matches!(items[g_range.start - 1], TranscriptItem::ToolCall(_));
+                let next_is_tool = g_range.end < range.end
+                    && matches!(items[g_range.end], TranscriptItem::ToolCall(_));
+                if prev_is_tool || next_is_tool {
+                    return false;
+                }
+                expected_next = g_range.end;
+            }
+        }
+    }
+    expected_next == range.end
+}
+
+fn matches_live_slice_rows(
+    projection: &TranscriptDisplayProjection,
+    items: &[TranscriptItem],
+    range: Range<usize>,
+    row_cursor: &mut usize,
+) -> bool {
+    let mut expected_next = range.start;
+    while expected_next < range.end {
+        let Some(row) = projection.rows.get(*row_cursor) else {
+            return false;
+        };
+        let key = projection.row_keys[*row_cursor].as_str();
+        match row {
+            TranscriptDisplayRow::Single { transcript_index } => {
+                let idx = *transcript_index;
+                if idx != expected_next || idx >= range.end || items[idx].id() != key {
+                    return false;
+                }
+                if matches!(items[idx], TranscriptItem::ToolCall(_)) {
+                    let prev_is_tool = idx > range.start
+                        && matches!(items[idx - 1], TranscriptItem::ToolCall(_));
+                    let next_is_tool = idx + 1 < range.end
+                        && matches!(items[idx + 1], TranscriptItem::ToolCall(_));
+                    if prev_is_tool || next_is_tool {
+                        return false;
+                    }
+                }
+                expected_next += 1;
+            }
+            TranscriptDisplayRow::ToolGroup {
+                group_key,
+                range: g_range,
+            } => {
+                if g_range.start != expected_next
+                    || g_range.len() < 2
+                    || g_range.end > range.end
+                    || group_key.as_str() != key
+                    || items[g_range.start].id() != key
+                {
+                    return false;
+                }
+                if !items[g_range.clone()]
+                    .iter()
+                    .all(|it| matches!(it, TranscriptItem::ToolCall(_)))
+                {
+                    return false;
+                }
+                let prev_is_tool = g_range.start > range.start
+                    && matches!(items[g_range.start - 1], TranscriptItem::ToolCall(_));
+                let next_is_tool = g_range.end < range.end
+                    && matches!(items[g_range.end], TranscriptItem::ToolCall(_));
+                if prev_is_tool || next_is_tool {
+                    return false;
+                }
+                expected_next = g_range.end;
+            }
+            TranscriptDisplayRow::TurnProcess { .. } => return false,
+        }
+        *row_cursor += 1;
+    }
+    true
+}
+
 /// Zero-allocation structural check verifying whether `projection` already matches `items`.
 /// Used as a fast path in `sync_with_thread` to avoid per-frame String/Vec allocations (`P2-4`).
 fn projection_matches_transcript(
@@ -234,59 +595,116 @@ fn projection_matches_transcript(
         return false;
     }
 
-    let mut expected_next = 0usize;
-    for (row_ix, row) in projection.rows.iter().enumerate() {
-        let key = projection.row_keys[row_ix].as_str();
-        match row {
-            TranscriptDisplayRow::Single { transcript_index } => {
-                let idx = *transcript_index;
-                if idx != expected_next || idx >= items.len() || items[idx].id() != key {
-                    return false;
-                }
-                if matches!(items[idx], TranscriptItem::ToolCall(_)) {
-                    let prev_is_tool =
-                        idx > 0 && matches!(items[idx - 1], TranscriptItem::ToolCall(_));
-                    let next_is_tool = idx + 1 < items.len()
-                        && matches!(items[idx + 1], TranscriptItem::ToolCall(_));
-                    if prev_is_tool || next_is_tool {
-                        return false;
-                    }
-                }
-                expected_next += 1;
+    let mut row_cursor = 0usize;
+    let mut turn_start = 0usize;
+    while turn_start < items.len() {
+        let body_start = if matches!(items[turn_start], TranscriptItem::UserMessage { .. }) {
+            let Some(TranscriptDisplayRow::Single { transcript_index }) =
+                projection.rows.get(row_cursor)
+            else {
+                return false;
+            };
+            if *transcript_index != turn_start
+                || projection.row_keys[row_cursor].as_str() != items[turn_start].id()
+            {
+                return false;
             }
-            TranscriptDisplayRow::ToolGroup { group_key, range } => {
-                if range.start != expected_next
-                    || range.len() < 2
-                    || range.end > items.len()
-                    || group_key.as_str() != key
-                    || items[range.start].id() != key
-                {
-                    return false;
-                }
-                if !items[range.clone()]
-                    .iter()
-                    .all(|it| matches!(it, TranscriptItem::ToolCall(_)))
-                {
-                    return false;
-                }
-                let prev_is_tool = range.start > 0
-                    && matches!(items[range.start - 1], TranscriptItem::ToolCall(_));
-                let next_is_tool = range.end < items.len()
-                    && matches!(items[range.end], TranscriptItem::ToolCall(_));
-                if prev_is_tool || next_is_tool {
-                    return false;
-                }
-                expected_next = range.end;
-            }
+            row_cursor += 1;
+            turn_start + 1
+        } else {
+            turn_start
+        };
+
+        let mut turn_end = body_start;
+        while turn_end < items.len()
+            && !matches!(items[turn_end], TranscriptItem::UserMessage { .. })
+        {
+            turn_end += 1;
         }
+
+        if let Some(final_reply_idx) =
+            find_turn_final_reply_with_process(items, body_start, turn_end)
+        {
+            let expected_range = body_start..final_reply_idx;
+            let Some(TranscriptDisplayRow::TurnProcess {
+                turn_key,
+                range,
+                items: sub_items,
+            }) = projection.rows.get(row_cursor)
+            else {
+                return false;
+            };
+            let key = projection.row_keys[row_cursor].as_str();
+            if *range != expected_range
+                || turn_key.as_str() != key
+                || turn_key.strip_prefix("turn:") != Some(items[turn_start].id())
+                || !matches_process_sub_items(sub_items, items, expected_range)
+            {
+                return false;
+            }
+            row_cursor += 1;
+
+            for idx in final_reply_idx..turn_end {
+                let Some(TranscriptDisplayRow::Single { transcript_index }) =
+                    projection.rows.get(row_cursor)
+                else {
+                    return false;
+                };
+                if *transcript_index != idx
+                    || projection.row_keys[row_cursor].as_str() != items[idx].id()
+                {
+                    return false;
+                }
+                row_cursor += 1;
+            }
+        } else if !matches_live_slice_rows(
+            projection,
+            items,
+            body_start..turn_end,
+            &mut row_cursor,
+        ) {
+            return false;
+        }
+
+        turn_start = turn_end;
     }
 
-    expected_next == items.len()
+    row_cursor == projection.rows.len()
 }
 
 /// Thread-scoped state key preventing tool group expansion collisions across threads.
 pub fn tool_group_state_key(thread_id: &str, group_key: &str) -> String {
     format!("{thread_id}\0{group_key}")
+}
+
+/// Thread-scoped state key persisting user manual expansion of a folded turn process (`WO-006`).
+pub fn turn_process_state_key(thread_id: &str, turn_key: &str) -> String {
+    format!("{thread_id}\0turn\0{turn_key}")
+}
+
+fn migrate_one_tool_group_for_prepend(
+    expanded: &mut BTreeSet<String>,
+    thread_id: &str,
+    items: &[TranscriptItem],
+    group_key: &str,
+    range: &Range<usize>,
+) {
+    let canonical = tool_group_state_key(thread_id, group_key);
+    let mut stale_member_keys = Vec::new();
+    for idx in range.clone().skip(1) {
+        if let Some(it) = items.get(idx) {
+            let member_key = tool_group_state_key(thread_id, it.id());
+            if expanded.contains(&member_key) {
+                stale_member_keys.push(member_key);
+            }
+        }
+    }
+    if !stale_member_keys.is_empty() {
+        for stale in stale_member_keys {
+            expanded.remove(&stale);
+        }
+        expanded.insert(canonical);
+    }
 }
 
 /// Preserves expanded state when upward history pagination merges an older trailing tool call
@@ -299,24 +717,57 @@ pub fn migrate_expanded_tool_groups_for_prepend(
     rows: &[TranscriptDisplayRow],
 ) {
     for row in rows {
-        let TranscriptDisplayRow::ToolGroup { group_key, range } = row else {
+        match row {
+            TranscriptDisplayRow::ToolGroup { group_key, range } => {
+                migrate_one_tool_group_for_prepend(expanded, thread_id, items, group_key, range);
+            }
+            TranscriptDisplayRow::TurnProcess {
+                items: sub_items, ..
+            } => {
+                for sub in sub_items {
+                    if let ProcessDisplayItem::ToolGroup { group_key, range } = sub {
+                        migrate_one_tool_group_for_prepend(
+                            expanded, thread_id, items, group_key, range,
+                        );
+                    }
+                }
+            }
+            TranscriptDisplayRow::Single { .. } => {}
+        }
+    }
+}
+
+/// Preserves expanded state when upward history pagination prepends a user message or earlier
+/// process items ahead of a previously user-less leading turn (`WO-006`).
+pub fn migrate_expanded_turn_processes_for_prepend(
+    expanded_turns: &mut BTreeSet<String>,
+    thread_id: &str,
+    items: &[TranscriptItem],
+    rows: &[TranscriptDisplayRow],
+) {
+    for row in rows {
+        let TranscriptDisplayRow::TurnProcess {
+            turn_key, range, ..
+        } = row
+        else {
             continue;
         };
-        let canonical = tool_group_state_key(thread_id, group_key);
+        let canonical = turn_process_state_key(thread_id, turn_key);
         let mut stale_member_keys = Vec::new();
-        for idx in range.clone().skip(1) {
+        for idx in range.clone() {
             if let Some(it) = items.get(idx) {
-                let member_key = tool_group_state_key(thread_id, it.id());
-                if expanded.contains(&member_key) {
+                let candidate_turn_key = format!("turn:{}", it.id());
+                let member_key = turn_process_state_key(thread_id, &candidate_turn_key);
+                if member_key != canonical && expanded_turns.contains(&member_key) {
                     stale_member_keys.push(member_key);
                 }
             }
         }
         if !stale_member_keys.is_empty() {
             for stale in stale_member_keys {
-                expanded.remove(&stale);
+                expanded_turns.remove(&stale);
             }
-            expanded.insert(canonical);
+            expanded_turns.insert(canonical);
         }
     }
 }
@@ -337,6 +788,7 @@ struct TranscriptDisplayCache {
 struct ToolGroupViewState {
     cache: RefCell<TranscriptDisplayCache>,
     expanded: RefCell<BTreeSet<String>>,
+    expanded_turns: RefCell<BTreeSet<String>>,
 }
 
 impl ToolGroupViewState {
@@ -347,6 +799,33 @@ impl ToolGroupViewState {
                 ..Default::default()
             }),
             expanded: RefCell::new(BTreeSet::new()),
+            expanded_turns: RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    fn expand_enclosing_for_jump(
+        &self,
+        list_state: &ListState,
+        thread_id: &str,
+        display_ix: usize,
+        turn_to_expand: Option<&str>,
+        group_to_expand: Option<&str>,
+    ) {
+        let mut changed = false;
+        if let Some(turn_key) = turn_to_expand {
+            let state_key = turn_process_state_key(thread_id, turn_key);
+            if self.expanded_turns.borrow_mut().insert(state_key) {
+                changed = true;
+            }
+        }
+        if let Some(group_key) = group_to_expand {
+            let state_key = tool_group_state_key(thread_id, group_key);
+            if self.expanded.borrow_mut().insert(state_key) {
+                changed = true;
+            }
+        }
+        if changed {
+            list_state.remeasure_items(display_ix..display_ix + 1);
         }
     }
 
@@ -412,12 +891,9 @@ impl ToolGroupViewState {
                 .collect();
 
             let target_scroll = pending_scroll_item.and_then(|raw_idx| {
-                let display_ix = cache.projection.display_row_for_transcript_index(raw_idx)?;
-                let group_key = match cache.projection.rows.get(display_ix)? {
-                    TranscriptDisplayRow::ToolGroup { group_key, .. } => Some(group_key.clone()),
-                    TranscriptDisplayRow::Single { .. } => None,
-                };
-                Some((display_ix, group_key))
+                cache
+                    .projection
+                    .enclosing_groups_for_transcript_index(raw_idx)
             });
 
             (
@@ -435,13 +911,14 @@ impl ToolGroupViewState {
             }
         }
 
-        if let Some((display_ix, group_to_expand)) = target_display_scroll {
-            if let Some(group_key) = group_to_expand {
-                let state_key = tool_group_state_key(&thread.id, &group_key);
-                if self.expanded.borrow_mut().insert(state_key) {
-                    list_state.remeasure_items(display_ix..display_ix + 1);
-                }
-            }
+        if let Some((display_ix, turn_to_expand, group_to_expand)) = target_display_scroll {
+            self.expand_enclosing_for_jump(
+                list_state,
+                &thread.id,
+                display_ix,
+                turn_to_expand.as_deref(),
+                group_to_expand.as_deref(),
+            );
             list_state.pause_following_tail();
             list_state.scroll_to(ListOffset {
                 item_ix: display_ix,
@@ -493,9 +970,75 @@ impl ToolGroupViewState {
             .contains(&tool_group_state_key(thread_id, group_key))
     }
 
+    fn is_turn_process_expanded(&self, thread_id: &str, turn_key: &str) -> bool {
+        self.expanded_turns
+            .borrow()
+            .contains(&turn_process_state_key(thread_id, turn_key))
+    }
+
+    fn toggle_turn_process(
+        &self,
+        list_state: &ListState,
+        scroll_anchor: &mut ScrollAnchorState,
+        thread_id: &str,
+        turn_key: &str,
+        active_thread: Option<&ThreadSummary>,
+    ) -> bool {
+        let key = turn_process_state_key(thread_id, turn_key);
+        let now_expanded = {
+            let mut set = self.expanded_turns.borrow_mut();
+            if set.remove(&key) {
+                false
+            } else {
+                set.insert(key);
+                true
+            }
+        };
+        if let Some(thread) = active_thread.filter(|t| t.id == thread_id) {
+            self.sync_with_thread(list_state, thread);
+            let found = {
+                let cache = self.cache.borrow();
+                cache
+                    .projection
+                    .find_turn_process(turn_key)
+                    .map(|(ix, range)| (ix, range, cache.projection.rows.len()))
+            };
+            if let Some((ix, range, row_count)) = found {
+                // Defensive cleanup: when collapsing a turn process, clear stale member turn keys
+                // inside its range so later upward prepends never resurrect it.
+                if !now_expanded {
+                    let mut set = self.expanded_turns.borrow_mut();
+                    for idx in range.clone() {
+                        if let Some(it) = thread.transcript.get(idx) {
+                            let stale_turn_key = format!("turn:{}", it.id());
+                            set.remove(&turn_process_state_key(thread_id, &stale_turn_key));
+                        }
+                    }
+                }
+                list_state.pause_following_tail();
+                // Sync `ScrollAnchorState` so expanding (or collapsing above the tail) detaches
+                // from tail-following and incoming streaming deltas never yank the viewport back.
+                if (now_expanded || (scroll_anchor.is_at_bottom() && ix + 1 < row_count))
+                    && let Some(anchor_id) = thread
+                        .transcript
+                        .get(range.start)
+                        .map(TranscriptItem::id)
+                {
+                    scroll_anchor.on_user_scroll(false, Some(anchor_id), 0.0);
+                }
+                list_state.remeasure_items(ix..ix + 1);
+                if now_expanded {
+                    list_state.scroll_to_reveal_item(ix);
+                }
+            }
+        }
+        now_expanded
+    }
+
     fn toggle_tool_group(
         &self,
         list_state: &ListState,
+        scroll_anchor: &mut ScrollAnchorState,
         thread_id: &str,
         group_key: &str,
         active_thread: Option<&ThreadSummary>,
@@ -512,31 +1055,35 @@ impl ToolGroupViewState {
         };
         if let Some(thread) = active_thread.filter(|t| t.id == thread_id) {
             self.sync_with_thread(list_state, thread);
-            let (display_ix, group_range) = {
+            let found = {
                 let cache = self.cache.borrow();
-                let display_ix = cache.projection.display_row_for_group_key(group_key);
-                let range = display_ix.and_then(|ix| match cache.projection.rows.get(ix) {
-                    Some(TranscriptDisplayRow::ToolGroup { range, .. }) => Some(range.clone()),
-                    _ => None,
-                });
-                (display_ix, range)
+                cache
+                    .projection
+                    .find_tool_group(group_key)
+                    .map(|(ix, range)| (ix, range, cache.projection.rows.len()))
             };
-            // Defensive cleanup (`P2-2`): when collapsing a group, clear any stale member keys
-            // inside its range so later upward prepends can never resurrect it.
-            if !now_expanded
-                && let Some(range) = group_range
-            {
-                let mut set = self.expanded.borrow_mut();
-                for idx in range {
-                    if let Some(it) = thread.transcript.get(idx) {
-                        set.remove(&tool_group_state_key(thread_id, it.id()));
+            if let Some((ix, range, row_count)) = found {
+                // Defensive cleanup (`P2-2`): when collapsing a group, clear any stale member keys
+                // inside its range so later upward prepends can never resurrect it.
+                if !now_expanded {
+                    let mut set = self.expanded.borrow_mut();
+                    for idx in range.clone() {
+                        if let Some(it) = thread.transcript.get(idx) {
+                            set.remove(&tool_group_state_key(thread_id, it.id()));
+                        }
                     }
                 }
-            }
-            if let Some(ix) = display_ix {
-                // Pause tail-following so expanding a group at bottom does not push the newly
-                // revealed group header out of the viewport (`P1-2`).
+                // Pause tail-following & detach `ScrollAnchorState` so expanding a group at bottom
+                // does not get yanked back to tail by incoming streaming deltas (`P1-2` / `WO-006`).
                 list_state.pause_following_tail();
+                if (now_expanded || (scroll_anchor.is_at_bottom() && ix + 1 < row_count))
+                    && let Some(anchor_id) = thread
+                        .transcript
+                        .get(range.start)
+                        .map(TranscriptItem::id)
+                {
+                    scroll_anchor.on_user_scroll(false, Some(anchor_id), 0.0);
+                }
                 list_state.remeasure_items(ix..ix + 1);
                 if now_expanded {
                     list_state.scroll_to_reveal_item(ix);
@@ -549,29 +1096,33 @@ impl ToolGroupViewState {
     fn scroll_to_transcript_item_in_thread(
         &self,
         list_state: &ListState,
+        scroll_anchor: &mut ScrollAnchorState,
         thread: &ThreadSummary,
         transcript_index: usize,
         expand_group: bool,
     ) -> Option<usize> {
         self.sync_with_thread(list_state, thread);
-        let (display_ix, group_to_expand) = {
+        let (display_ix, turn_to_expand, group_to_expand) = {
             let cache = self.cache.borrow();
-            let display_ix = cache
+            cache
                 .projection
-                .display_row_for_transcript_index(transcript_index)?;
-            let group_key = match cache.projection.rows.get(display_ix) {
-                Some(TranscriptDisplayRow::ToolGroup { group_key, .. }) if expand_group => {
-                    Some(group_key.clone())
-                }
-                _ => None,
-            };
-            (display_ix, group_key)
+                .enclosing_groups_for_transcript_index(transcript_index)?
         };
-        if let Some(group_key) = group_to_expand {
-            let state_key = tool_group_state_key(&thread.id, &group_key);
-            if self.expanded.borrow_mut().insert(state_key) {
-                list_state.remeasure_items(display_ix..display_ix + 1);
-            }
+        if expand_group {
+            self.expand_enclosing_for_jump(
+                list_state,
+                &thread.id,
+                display_ix,
+                turn_to_expand.as_deref(),
+                group_to_expand.as_deref(),
+            );
+        }
+        if let Some(anchor_id) = thread
+            .transcript
+            .get(transcript_index)
+            .map(TranscriptItem::id)
+        {
+            scroll_anchor.on_user_scroll(false, Some(anchor_id), 0.0);
         }
         list_state.pause_following_tail();
         list_state.scroll_to(ListOffset {
@@ -625,12 +1176,19 @@ impl ToolGroupViewState {
             && let Some(ScrollCommand::RevealItem { index }) =
                 scroll_anchor.focus_interaction(&thread.transcript, target_id)
         {
-            let display_ix = self
+            let resolved = self
                 .cache
                 .borrow()
                 .projection
-                .display_row_for_transcript_index(index);
-            if let Some(display_ix) = display_ix {
+                .enclosing_groups_for_transcript_index(index);
+            if let Some((display_ix, turn_to_expand, group_to_expand)) = resolved {
+                self.expand_enclosing_for_jump(
+                    list_state,
+                    &thread.id,
+                    display_ix,
+                    turn_to_expand.as_deref(),
+                    group_to_expand.as_deref(),
+                );
                 list_state.set_follow_mode(FollowMode::Normal);
                 list_state.scroll_to(ListOffset {
                     item_ix: display_ix,
@@ -646,32 +1204,49 @@ impl ToolGroupViewState {
         }
     }
 
-    fn scroll_to_item(&self, list_state: &ListState, index: usize) {
+    fn scroll_to_item(
+        &self,
+        list_state: &ListState,
+        scroll_anchor: &mut ScrollAnchorState,
+        index: usize,
+    ) {
         let resolved = {
             let cache = self.cache.borrow();
             if !cache.dirty
                 && list_state.item_count() == cache.projection.rows.len()
-                && let Some(display_ix) = cache.projection.display_row_for_transcript_index(index)
+                && let Some((display_ix, turn_key, group_key)) = cache
+                    .projection
+                    .enclosing_groups_for_transcript_index(index)
             {
-                let group_key = match cache.projection.rows.get(display_ix) {
-                    Some(TranscriptDisplayRow::ToolGroup { group_key, .. }) => cache
-                        .thread_id
-                        .as_ref()
-                        .map(|tid| (tid.clone(), group_key.clone())),
-                    _ => None,
-                };
-                Some((display_ix, group_key))
+                let anchor_key = cache
+                    .projection
+                    .row_keys
+                    .get(display_ix)
+                    .map(|k| k.strip_prefix("turn:").unwrap_or(k.as_str()).to_string());
+                Some((
+                    display_ix,
+                    cache.thread_id.clone(),
+                    turn_key,
+                    group_key,
+                    anchor_key,
+                ))
             } else {
                 None
             }
         };
 
-        if let Some((display_ix, group_to_expand)) = resolved {
-            if let Some((tid, group_key)) = group_to_expand {
-                let state_key = tool_group_state_key(&tid, &group_key);
-                if self.expanded.borrow_mut().insert(state_key) {
-                    list_state.remeasure_items(display_ix..display_ix + 1);
-                }
+        if let Some((display_ix, tid, turn_to_expand, group_to_expand, anchor_key)) = resolved {
+            if let Some(tid) = tid {
+                self.expand_enclosing_for_jump(
+                    list_state,
+                    &tid,
+                    display_ix,
+                    turn_to_expand.as_deref(),
+                    group_to_expand.as_deref(),
+                );
+            }
+            if let Some(anchor_id) = anchor_key.as_deref() {
+                scroll_anchor.on_user_scroll(false, Some(anchor_id), 0.0);
             }
             list_state.pause_following_tail();
             list_state.scroll_to(ListOffset {
@@ -696,12 +1271,19 @@ impl ToolGroupViewState {
         if let Some(ScrollCommand::RevealItem { index }) =
             scroll_anchor.focus_interaction(&thread.transcript, interaction_id)
         {
-            let display_ix = self
+            let resolved = self
                 .cache
                 .borrow()
                 .projection
-                .display_row_for_transcript_index(index);
-            if let Some(display_ix) = display_ix {
+                .enclosing_groups_for_transcript_index(index);
+            if let Some((display_ix, turn_to_expand, group_to_expand)) = resolved {
+                self.expand_enclosing_for_jump(
+                    list_state,
+                    &thread.id,
+                    display_ix,
+                    turn_to_expand.as_deref(),
+                    group_to_expand.as_deref(),
+                );
                 list_state.pause_following_tail();
                 list_state.scroll_to(ListOffset {
                     item_ix: display_ix,
@@ -815,6 +1397,12 @@ impl ToolGroupViewState {
         let preview_projection = build_transcript_display_projection(&thread.transcript);
         migrate_expanded_tool_groups_for_prepend(
             &mut self.expanded.borrow_mut(),
+            &thread.id,
+            &thread.transcript,
+            &preview_projection.rows,
+        );
+        migrate_expanded_turn_processes_for_prepend(
+            &mut self.expanded_turns.borrow_mut(),
             &thread.id,
             &thread.transcript,
             &preview_projection.rows,
@@ -950,18 +1538,42 @@ impl TranscriptController {
         self.grouping.is_tool_group_expanded(thread_id, group_key)
     }
 
+    pub fn is_turn_process_expanded(&self, thread_id: &str, turn_key: &str) -> bool {
+        self.grouping.is_turn_process_expanded(thread_id, turn_key)
+    }
+
+    pub fn toggle_turn_process(
+        &mut self,
+        thread_id: &str,
+        turn_key: &str,
+        active_thread: Option<&ThreadSummary>,
+    ) -> bool {
+        self.grouping.toggle_turn_process(
+            &self.list_state,
+            &mut self.scroll_anchor,
+            thread_id,
+            turn_key,
+            active_thread,
+        )
+    }
+
     pub fn toggle_tool_group(
-        &self,
+        &mut self,
         thread_id: &str,
         group_key: &str,
         active_thread: Option<&ThreadSummary>,
     ) -> bool {
-        self.grouping
-            .toggle_tool_group(&self.list_state, thread_id, group_key, active_thread)
+        self.grouping.toggle_tool_group(
+            &self.list_state,
+            &mut self.scroll_anchor,
+            thread_id,
+            group_key,
+            active_thread,
+        )
     }
 
     /// Scrolls the active thread's virtual list to raw `transcript_index`, automatically expanding
-    /// the enclosing tool-call group when `expand_group` is `true` and the target is folded.
+    /// the enclosing turn process section and/or tool-call group when `expand_group` is `true`.
     pub fn scroll_to_transcript_item_in_thread(
         &mut self,
         thread: &ThreadSummary,
@@ -970,6 +1582,7 @@ impl TranscriptController {
     ) -> Option<usize> {
         self.grouping.scroll_to_transcript_item_in_thread(
             &self.list_state,
+            &mut self.scroll_anchor,
             thread,
             transcript_index,
             expand_group,
@@ -1008,9 +1621,10 @@ impl TranscriptController {
 
     /// Scrolls the virtualized transcript list to raw `index` and pauses tail-following so an
     /// annotation anchor jump (`reveal_range`) or search hit can bring the exact row into view.
-    /// If the target falls inside a collapsed tool group, that group is automatically expanded.
+    /// If the target falls inside a collapsed turn process or tool group, it is automatically expanded.
     pub fn scroll_to_item(&mut self, index: usize) {
-        self.grouping.scroll_to_item(&self.list_state, index);
+        self.grouping
+            .scroll_to_item(&self.list_state, &mut self.scroll_anchor, index);
     }
 
     /// Scrolls the already-active thread's virtual list to reveal `interaction_id`.
@@ -3317,6 +3931,25 @@ fn render_thread_transcript_body(
                 };
                 let theme = cx.global::<GpuiTheme>().clone();
 
+                enum ProcessChildSnapshot {
+                    ToolGroup {
+                        group_key: String,
+                        records: Vec<ToolCallRecord>,
+                        expanded: bool,
+                        search_target_item_id: Option<String>,
+                    },
+                    Single {
+                        item: Box<TranscriptItem>,
+                        focused_interaction_id: Option<String>,
+                        is_search_target: bool,
+                        remote_host_label: Option<String>,
+                        copied_key: Option<String>,
+                        anchor_annotations: Vec<DraftAnnotation>,
+                        question_input: Option<Entity<InputState>>,
+                        question_textarea: Option<Entity<TextareaState>>,
+                    },
+                }
+
                 enum RowRenderSnapshot {
                     Single {
                         thread_id: String,
@@ -3338,6 +3971,16 @@ fn render_thread_transcript_body(
                         records: Vec<ToolCallRecord>,
                         expanded: bool,
                         search_target_item_id: Option<String>,
+                        is_first: bool,
+                        is_last: bool,
+                    },
+                    TurnProcess {
+                        thread_id: String,
+                        turn_key: String,
+                        summary: Box<TurnProcessSummary>,
+                        expanded: bool,
+                        has_search_hit: bool,
+                        children: Vec<ProcessChildSnapshot>,
                         is_first: bool,
                         is_last: bool,
                     },
@@ -3445,10 +4088,312 @@ fn render_thread_transcript_body(
                                 is_last,
                             }
                         }
+                        TranscriptDisplayRow::TurnProcess {
+                            turn_key,
+                            range,
+                            items,
+                        } => {
+                            let Some(slice) = active_thread.transcript.get(range) else {
+                                return div().into_any_element();
+                            };
+                            if slice.is_empty() {
+                                return div().into_any_element();
+                            }
+                            let summary = summarize_turn_process(slice);
+                            let expanded =
+                                shell_ref.is_turn_process_expanded(&active_thread.id, &turn_key);
+                            let active_search_id = shell_ref
+                                .store()
+                                .active_search_jump
+                                .as_ref()
+                                .filter(|jump| jump.thread_id == active_thread.id)
+                                .map(|jump| jump.item_id.as_str());
+                            let has_search_hit = active_search_id
+                                .is_some_and(|jid| slice.iter().any(|it| it.id() == jid));
+                            let mut children = Vec::new();
+                            if expanded {
+                                let focused_interaction_id =
+                                    shell_ref.store().focused_interaction_id.clone();
+                                let remote_host_label = shell_ref
+                                    .store()
+                                    .active_remote_thread()
+                                    .map(|r| r.host_display_name.clone());
+                                let copied_key =
+                                    shell_ref.copied_feedback_key().map(str::to_string);
+                                for sub in items {
+                                    match sub {
+                                        ProcessDisplayItem::ToolGroup { group_key, range } => {
+                                            let Some(group_slice) =
+                                                active_thread.transcript.get(range)
+                                            else {
+                                                continue;
+                                            };
+                                            let records: Vec<ToolCallRecord> = group_slice
+                                                .iter()
+                                                .filter_map(|item| match item {
+                                                    TranscriptItem::ToolCall(rec) => {
+                                                        Some(rec.clone())
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect();
+                                            if records.is_empty() {
+                                                continue;
+                                            }
+                                            let group_expanded = shell_ref
+                                                .is_tool_group_expanded(
+                                                    &active_thread.id,
+                                                    &group_key,
+                                                );
+                                            let search_target_item_id = active_search_id
+                                                .filter(|jid| {
+                                                    records.iter().any(|rec| rec.id == *jid)
+                                                })
+                                                .map(str::to_string);
+                                            children.push(ProcessChildSnapshot::ToolGroup {
+                                                group_key,
+                                                records,
+                                                expanded: group_expanded,
+                                                search_target_item_id,
+                                            });
+                                        }
+                                        ProcessDisplayItem::Single { transcript_index } => {
+                                            let Some(item) =
+                                                active_thread.transcript.get(transcript_index)
+                                            else {
+                                                continue;
+                                            };
+                                            let anchor_annotations: Vec<DraftAnnotation> =
+                                                match item {
+                                                    TranscriptItem::AssistantMessage {
+                                                        id,
+                                                        is_streaming: false,
+                                                        ..
+                                                    } => resolve_assistant_annotation_context(
+                                                        &active_thread.transcript,
+                                                        id,
+                                                    )
+                                                    .to_vec(),
+                                                    _ => Vec::new(),
+                                                };
+                                            let question_input = item
+                                                .interaction_id()
+                                                .and_then(|id| shell_ref.question_input_for(id));
+                                            let question_textarea = item
+                                                .interaction_id()
+                                                .and_then(|id| shell_ref.question_textarea_for(id));
+                                            let is_search_target =
+                                                active_search_id == Some(item.id());
+                                            children.push(ProcessChildSnapshot::Single {
+                                                item: Box::new(item.clone()),
+                                                focused_interaction_id: focused_interaction_id
+                                                    .clone(),
+                                                is_search_target,
+                                                remote_host_label: remote_host_label.clone(),
+                                                copied_key: copied_key.clone(),
+                                                anchor_annotations,
+                                                question_input,
+                                                question_textarea,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            RowRenderSnapshot::TurnProcess {
+                                thread_id: active_thread.id.clone(),
+                                turn_key,
+                                summary: Box::new(summary),
+                                expanded,
+                                has_search_hit,
+                                children,
+                                is_first,
+                                is_last,
+                            }
+                        }
                     }
                 };
 
                 match row_snapshot {
+                    RowRenderSnapshot::TurnProcess {
+                        thread_id,
+                        turn_key,
+                        summary,
+                        expanded,
+                        has_search_hit,
+                        children,
+                        is_first,
+                        is_last,
+                    } => {
+                        let mut rendered_children: Vec<AnyElement> =
+                            Vec::with_capacity(children.len());
+                        for child in children {
+                            match child {
+                                ProcessChildSnapshot::ToolGroup {
+                                    group_key,
+                                    records,
+                                    expanded: group_expanded,
+                                    search_target_item_id,
+                                } => {
+                                    rendered_children.push(render_tool_call_group_card(
+                                        &theme,
+                                        &thread_id,
+                                        &group_key,
+                                        &records,
+                                        group_expanded,
+                                        search_target_item_id.as_deref(),
+                                        list_shell.clone(),
+                                    ));
+                                }
+                                ProcessChildSnapshot::Single {
+                                    item,
+                                    focused_interaction_id,
+                                    is_search_target,
+                                    remote_host_label,
+                                    copied_key,
+                                    anchor_annotations,
+                                    question_input,
+                                    question_textarea,
+                                } => match item.as_ref() {
+                                    TranscriptItem::ToolCall(record) => {
+                                        let card = render_tool_call_card(
+                                            &theme,
+                                            &thread_id,
+                                            record,
+                                            list_shell.clone(),
+                                        );
+                                        if is_search_target {
+                                            rendered_children.push(
+                                                div()
+                                                    .w_full()
+                                                    .rounded(theme.r_shell)
+                                                    .border_1()
+                                                    .border_color(theme.search_match_border())
+                                                    .child(card)
+                                                    .into_any_element(),
+                                            );
+                                        } else {
+                                            rendered_children.push(card.into_any_element());
+                                        }
+                                    }
+                                    TranscriptItem::AssistantMessage {
+                                        id,
+                                        content,
+                                        timestamp,
+                                        is_streaming,
+                                        ..
+                                    } => {
+                                        let max_idx = anchor_annotations.len();
+                                        let (tv, refs) = shell_entity.update(cx, |this, cx| {
+                                            let tv = this.ensure_message_text_view(
+                                                &thread_id,
+                                                id,
+                                                content,
+                                                *is_streaming,
+                                                max_idx,
+                                                cx,
+                                            );
+                                            let refs = this.referenced_anchor_indices_for(id);
+                                            (tv, refs)
+                                        });
+                                        rendered_children.push(
+                                            render_process_assistant_note(
+                                                &theme,
+                                                id,
+                                                content,
+                                                timestamp,
+                                                *is_streaming,
+                                                Some(tv),
+                                                &anchor_annotations,
+                                                &refs,
+                                                is_search_target,
+                                                copied_key.as_deref(),
+                                                list_shell.clone(),
+                                            )
+                                            .into_any_element(),
+                                        );
+                                    }
+                                    TranscriptItem::Interaction { card, .. } => {
+                                        let is_focused =
+                                            focused_interaction_id.as_deref() == Some(card.id.as_str());
+                                        let approve_sweep = cx
+                                            .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+                                            .and_then(|s| s.approve_card_sweep.as_ref())
+                                            .filter(|(cid, _)| cid == &card.id)
+                                            .map(|(_, p)| *p);
+                                        let el = render_interaction_card(
+                                            &theme,
+                                            &thread_id,
+                                            card,
+                                            is_focused,
+                                            remote_host_label.as_deref(),
+                                            question_input,
+                                            question_textarea,
+                                            approve_sweep,
+                                            list_shell.clone(),
+                                        );
+                                        if is_search_target {
+                                            rendered_children.push(
+                                                div()
+                                                    .w_full()
+                                                    .rounded(theme.r_shell)
+                                                    .border_1()
+                                                    .border_color(theme.search_match_border())
+                                                    .child(el)
+                                                    .into_any_element(),
+                                            );
+                                        } else {
+                                            rendered_children.push(el.into_any_element());
+                                        }
+                                    }
+                                    TranscriptItem::SystemNotice {
+                                        content, timestamp, ..
+                                    } => {
+                                        let notice =
+                                            render_system_notice(&theme, content, timestamp);
+                                        if is_search_target {
+                                            rendered_children.push(
+                                                div()
+                                                    .w_full()
+                                                    .rounded(theme.r_control)
+                                                    .border_1()
+                                                    .border_color(theme.search_match_border())
+                                                    .child(notice)
+                                                    .into_any_element(),
+                                            );
+                                        } else {
+                                            rendered_children.push(notice.into_any_element());
+                                        }
+                                    }
+                                    TranscriptItem::UserMessage { .. } => {}
+                                },
+                            }
+                        }
+
+                        let top_pad = if is_first { px(18.) } else { px(0.) };
+                        let bottom_pad = if is_last { px(24.) } else { px(12.) };
+                        div()
+                            .w_full()
+                            .px(px(26.))
+                            .pt(top_pad)
+                            .pb(bottom_pad)
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div().w_full().max_w(px(760.)).child(
+                                    render_turn_process_card(
+                                        &theme,
+                                        &thread_id,
+                                        &turn_key,
+                                        &summary,
+                                        expanded,
+                                        has_search_hit,
+                                        rendered_children,
+                                        list_shell.clone(),
+                                    ),
+                                ),
+                            )
+                            .into_any_element()
+                    }
                     RowRenderSnapshot::ToolGroup {
                         thread_id,
                         group_key,
@@ -4513,6 +5458,138 @@ fn render_assistant_message(
         )
 }
 
+/// Renders an intermediate assistant progress note archived inside an expanded turn process
+/// container (`WO-006`). Visually subordinate to the final reply below while retaining full
+/// selectable Markdown, copy, link/annotation jump, and search highlight support.
+#[allow(clippy::too_many_arguments)]
+fn render_process_assistant_note(
+    theme: &GpuiTheme,
+    item_id: &str,
+    raw_content: &str,
+    timestamp: &str,
+    is_streaming: bool,
+    text_view_state: Option<Entity<TextViewState>>,
+    anchor_annotations: &[DraftAnnotation],
+    referenced_anchor_indices: &[usize],
+    is_search_target: bool,
+    copied_key: Option<&str>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let feedback_key = format!("msg:{item_id}");
+    let copied = copied_key == Some(feedback_key.as_str());
+    let link_shell = shell.clone();
+
+    div()
+        .id(SharedString::from(format!("turn-process-msg-{item_id}")))
+        .w_full()
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(theme.r_control)
+        .bg(if is_search_target {
+            theme.caution.opacity(0.08)
+        } else {
+            theme.panel.opacity(0.82)
+        })
+        .border_1()
+        .border_color(if is_search_target {
+            theme.search_match_border()
+        } else {
+            theme.line
+        })
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .h(px(16.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("过程说明"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_features(theme.tabular_nums())
+                                .text_size(px(10.5))
+                                .text_color(theme.text_faint)
+                                .child(timestamp.to_string()),
+                        ),
+                )
+                .child(render_message_copy_button(
+                    theme,
+                    item_id,
+                    feedback_key,
+                    raw_content.to_string(),
+                    copied,
+                    shell.clone(),
+                )),
+        )
+        .when_some(text_view_state, |col, tv_state| {
+            col.child(
+                div()
+                    .w_full()
+                    .text_size(px(theme.typo.ui_size))
+                    .line_height(px(theme.typo.ui_line_height))
+                    .text_color(theme.text_muted)
+                    .child(
+                        TextView::new(&tv_state)
+                            .selectable(true)
+                            .scrollable(false)
+                            .style(theme.markdown_text_view_style())
+                            .on_link_click(move |url, _event, _window, cx| {
+                                if let Some((assistant_id, anchor_idx)) =
+                                    parse_workbench_anchor_url(url.as_ref())
+                                {
+                                    let aid = assistant_id.to_string();
+                                    let _ = link_shell.update(cx, |this, cx| {
+                                        this.jump_to_message_annotation_anchor(
+                                            &aid, anchor_idx, cx,
+                                        );
+                                    });
+                                } else {
+                                    cx.open_url(url.as_ref());
+                                }
+                            }),
+                    ),
+            )
+        })
+        .when(
+            !is_streaming && !referenced_anchor_indices.is_empty() && !anchor_annotations.is_empty(),
+            |col| {
+                col.child(render_anchor_jump_pills(
+                    theme,
+                    item_id,
+                    referenced_anchor_indices,
+                    anchor_annotations,
+                    shell,
+                ))
+            },
+        )
+}
+
 fn render_message_copy_button(
     theme: &GpuiTheme,
     item_id: &str,
@@ -4652,7 +5729,10 @@ fn render_completed_footer(theme: &GpuiTheme, label: &str) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workbench_core::model::{ToolPayload, ToolStatus, TurnMetrics};
+    use workbench_core::model::{
+        ApprovalDetail, ApprovalTargetKind, InteractionCard, InteractionPayload,
+        InteractionResolution, ToolPayload, ToolStatus, TurnMetrics,
+    };
     use workbench_core::theme::ToolCategory;
 
     fn make_tool(id: &str, category: ToolCategory, tool_name: &str) -> TranscriptItem {
@@ -4669,6 +5749,26 @@ mod tests {
             },
             expanded: false,
         })
+    }
+
+    fn make_approval(id: &str, resolved: bool) -> TranscriptItem {
+        TranscriptItem::interaction(
+            id,
+            InteractionCard {
+                id: id.to_string(),
+                related_tool_id: None,
+                title: "执行命令审批".to_string(),
+                summary: "确认执行命令".to_string(),
+                payload: InteractionPayload::Approval(ApprovalDetail {
+                    target: ApprovalTargetKind::Command,
+                    command: Some("git status".to_string()),
+                    cwd: None,
+                    diff_files: Vec::new(),
+                    reason: None,
+                }),
+                resolution: resolved.then_some(InteractionResolution::Approved { note: None }),
+            },
+        )
     }
 
     fn make_thread(id: &str, items: Vec<TranscriptItem>) -> ThreadSummary {
@@ -4774,7 +5874,7 @@ mod tests {
         );
         let state = ToolGroupViewState::new(Some("thr-1".into()));
         let list_state = ListState::new(2, ListAlignment::Top, px(LIST_OVERDRAW_PX));
-        let anchor = ScrollAnchorState::AtBottom;
+        let mut anchor = ScrollAnchorState::AtBottom;
         state.sync_with_thread(&list_state, &thread);
         assert_eq!(list_state.item_count(), 2);
 
@@ -4803,7 +5903,13 @@ mod tests {
         );
 
         // User expands group "t1", then a third tool streams in -> group_key & expanded state stay stable.
-        assert!(state.toggle_tool_group(&list_state, "thr-1", "t1", Some(&thread)));
+        assert!(state.toggle_tool_group(
+            &list_state,
+            &mut anchor,
+            "thr-1",
+            "t1",
+            Some(&thread)
+        ));
         assert!(state.is_tool_group_expanded("thr-1", "t1"));
 
         thread
@@ -4837,7 +5943,8 @@ mod tests {
             DisplayListPatch::Remeasure(1..2)
         );
 
-        // Appending an assistant reply splices strictly at tail without touching earlier rows.
+        // Appending the final assistant reply folds the preceding process into TurnProcess("turn:u1")
+        // and places the final reply cleanly below it without disturbing row 0 (UserMessage).
         thread
             .transcript
             .push(TranscriptItem::assistant("a1", "已完成", "10:02", false));
@@ -4846,6 +5953,17 @@ mod tests {
         assert_eq!(list_state.item_count(), 3);
 
         let proj4 = build_transcript_display_projection(&thread.transcript);
+        assert_eq!(
+            proj4.rows[1],
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:u1".to_string(),
+                range: 1..4,
+                items: vec![ProcessDisplayItem::ToolGroup {
+                    group_key: "t1".to_string(),
+                    range: 1..4,
+                }],
+            }
+        );
         assert_eq!(
             compute_display_list_patch(
                 &proj3.rows,
@@ -4856,8 +5974,8 @@ mod tests {
                 true,
             ),
             DisplayListPatch::Splice {
-                old_range: 2..2,
-                new_count: 1,
+                old_range: 1..2,
+                new_count: 2,
             }
         );
     }
@@ -4880,15 +5998,29 @@ mod tests {
 
         assert_eq!(list_state.item_count(), 2);
         assert!(list_state.is_following_tail());
+        assert!(anchor.is_at_bottom());
 
-        // Expanding the tail group must stop tail-following and bring the group header into view (`P1-2`).
-        assert!(state.toggle_tool_group(&list_state, "thr-tail", "t1", Some(&thread)));
+        // Expanding the tail group must stop tail-following, detach anchor, and reveal header (`P1-2` / `WO-006`).
+        assert!(state.toggle_tool_group(
+            &list_state,
+            &mut anchor,
+            "thr-tail",
+            "t1",
+            Some(&thread)
+        ));
         assert!(state.is_tool_group_expanded("thr-tail", "t1"));
         assert!(!list_state.is_following_tail());
+        assert!(!anchor.is_at_bottom());
         assert_eq!(list_state.logical_scroll_top().item_ix, 1);
 
         // Collapsing toggles back to folded state cleanly.
-        assert!(!state.toggle_tool_group(&list_state, "thr-tail", "t1", Some(&thread)));
+        assert!(!state.toggle_tool_group(
+            &list_state,
+            &mut anchor,
+            "thr-tail",
+            "t1",
+            Some(&thread)
+        ));
         assert!(!state.is_tool_group_expanded("thr-tail", "t1"));
     }
 
@@ -4911,12 +6043,21 @@ mod tests {
         assert_eq!(list_state.item_count(), 3);
         assert!(list_state.is_following_tail());
 
-        // Jump to raw index 2 ("t2") inside collapsed ToolGroup("t1", 1..4).
-        let landed = state.scroll_to_transcript_item_in_thread(&list_state, &remote_thread, 2, true);
+        // Jump to raw index 2 ("t2") inside folded TurnProcess("turn:u1") -> ToolGroup("t1", 1..4).
+        let landed = state.scroll_to_transcript_item_in_thread(
+            &list_state,
+            &mut anchor,
+            &remote_thread,
+            2,
+            true,
+        );
         assert_eq!(landed, Some(1));
+        assert!(state.is_turn_process_expanded("remote-thr-1", "turn:u1"));
         assert!(state.is_tool_group_expanded("remote-thr-1", "t1"));
+        assert!(!state.is_turn_process_expanded("other-thr", "turn:u1"));
         assert!(!state.is_tool_group_expanded("other-thr", "t1"));
         assert!(!list_state.is_following_tail());
+        assert!(!anchor.is_at_bottom());
         assert_eq!(list_state.logical_scroll_top().item_ix, 1);
 
         // Subsequent pre-render `sync_with_thread` must NOT snap back to bottom (`P1-1`).
@@ -4940,7 +6081,7 @@ mod tests {
         state.sync_with_thread(&list_state, &thread);
         assert_eq!(list_state.item_count(), 3);
 
-        // Insert a second tool in the middle (same total display row count = 3, row 1 becomes ToolGroup).
+        // Insert a second tool in the middle (same total display row count = 3; TurnProcess now wraps ToolGroup).
         thread
             .transcript
             .insert(2, make_tool("t2", ToolCategory::Exec, "run_command"));
@@ -4951,16 +6092,24 @@ mod tests {
         assert_eq!(total, 3);
         assert_eq!(
             row,
-            TranscriptDisplayRow::ToolGroup {
-                group_key: "t1".to_string(),
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:u1".to_string(),
                 range: 1..3,
+                items: vec![ProcessDisplayItem::ToolGroup {
+                    group_key: "t1".to_string(),
+                    range: 1..3,
+                }],
             }
         );
         assert!(state.cache.borrow().dirty);
         assert_eq!(
             state.cache.borrow().projection.rows[1],
-            TranscriptDisplayRow::Single {
-                transcript_index: 1,
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:u1".to_string(),
+                range: 1..2,
+                items: vec![ProcessDisplayItem::Single {
+                    transcript_index: 1,
+                }],
             }
         );
 
@@ -4970,9 +6119,13 @@ mod tests {
         assert_eq!(list_state.item_count(), 3);
         assert_eq!(
             state.cache.borrow().projection.rows[1],
-            TranscriptDisplayRow::ToolGroup {
-                group_key: "t1".to_string(),
+            TranscriptDisplayRow::TurnProcess {
+                turn_key: "turn:u1".to_string(),
                 range: 1..3,
+                items: vec![ProcessDisplayItem::ToolGroup {
+                    group_key: "t1".to_string(),
+                    range: 1..3,
+                }],
             }
         );
     }
@@ -4993,11 +6146,17 @@ mod tests {
         state.reset_for_thread(&list_state, &mut anchor, Some(&thread), None);
         assert_eq!(list_state.item_count(), 2);
 
-        // Expand initial group ("t2").
-        assert!(state.toggle_tool_group(&list_state, "thr-hist", "t2", Some(&thread)));
+        // Expand initial nested group ("t2").
+        assert!(state.toggle_tool_group(
+            &list_state,
+            &mut anchor,
+            "thr-hist",
+            "t2",
+            Some(&thread)
+        ));
         assert!(state.is_tool_group_expanded("thr-hist", "t2"));
 
-        // First prepend: [u0, t1] merges with [t2, t3] -> ToolGroup("t1", 1..4).
+        // First prepend: [u0, t1] merges with [t2, t3] -> TurnProcess("turn:u0") with ToolGroup("t1", 1..4).
         let mut page1 = vec![
             TranscriptItem::user("u0", "历史消息", "09:50"),
             make_tool("t1", ToolCategory::Agent, "reasoning"),
@@ -5010,7 +6169,13 @@ mod tests {
         assert!(!state.is_tool_group_expanded("thr-hist", "t2"));
 
         // User collapses the migrated group ("t1").
-        assert!(!state.toggle_tool_group(&list_state, "thr-hist", "t1", Some(&thread)));
+        assert!(!state.toggle_tool_group(
+            &list_state,
+            &mut anchor,
+            "thr-hist",
+            "t1",
+            Some(&thread)
+        ));
         assert!(!state.is_tool_group_expanded("thr-hist", "t1"));
 
         // Second prepend: [t0] merges at front -> ToolGroup("t0", 1..5); must STAY collapsed (`P2-2`).
@@ -5088,7 +6253,7 @@ mod tests {
             DisplayListPatch::Reset(proj_a.rows.len())
         );
 
-        // Same-length middle row upgrade (Single -> ToolGroup) produces targeted Remeasure.
+        // Same-length middle row upgrade (TurnProcess item_count 1 -> 2) produces targeted Remeasure.
         let before_mid = vec![
             TranscriptItem::user("u1", "hi", "10:00"),
             make_tool("t1", ToolCategory::Read, "read_file"),
@@ -5113,5 +6278,413 @@ mod tests {
             ),
             DisplayListPatch::Remeasure(1..2)
         );
+    }
+
+    #[test]
+    fn turn_process_stays_live_while_executing_and_auto_folds_once_final_reply_streams() {
+        let mut thread = make_thread(
+            "thr-live",
+            vec![
+                TranscriptItem::user("u1", "实现思考过程隔离", "10:00"),
+                make_tool("r1", ToolCategory::Agent, "reasoning"),
+                make_tool("t1", ToolCategory::Read, "read_file"),
+                TranscriptItem::assistant("mid-1", "已读完源码，开始修改。", "10:01", false),
+                make_tool("t2", ToolCategory::Edit, "edit_file"),
+                make_tool("t3", ToolCategory::Exec, "run_command"),
+            ],
+        );
+
+        // Phase 1: turn is still executing (trailing tool calls, no final reply yet) -> live rows.
+        let proj_live = build_transcript_display_projection(&thread.transcript);
+        assert_eq!(
+            proj_live.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::ToolGroup {
+                    group_key: "r1".to_string(),
+                    range: 1..3,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 3,
+                },
+                TranscriptDisplayRow::ToolGroup {
+                    group_key: "t2".to_string(),
+                    range: 4..6,
+                },
+            ]
+        );
+        assert!(projection_matches_transcript(&proj_live, &thread.transcript));
+
+        let state = ToolGroupViewState::new(Some("thr-live".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let anchor = ScrollAnchorState::AtBottom;
+        state.sync_with_thread(&list_state, &thread);
+        assert_eq!(list_state.item_count(), 4);
+
+        // Phase 2: final assistant reply starts streaming -> everything above folds into TurnProcess("turn:u1").
+        thread.transcript.push(TranscriptItem::assistant(
+            "final-1",
+            "已完成全部改动：",
+            "10:02",
+            true,
+        ));
+        state.apply_tail_stream_update(
+            &list_state,
+            &anchor,
+            StreamApplyResult::AppendedNew { index: 6 },
+        );
+        state.sync_with_thread(&list_state, &thread);
+
+        let proj_folded = build_transcript_display_projection(&thread.transcript);
+        assert_eq!(
+            proj_folded.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u1".to_string(),
+                    range: 1..6,
+                    items: vec![
+                        ProcessDisplayItem::ToolGroup {
+                            group_key: "r1".to_string(),
+                            range: 1..3,
+                        },
+                        ProcessDisplayItem::Single {
+                            transcript_index: 3,
+                        },
+                        ProcessDisplayItem::ToolGroup {
+                            group_key: "t2".to_string(),
+                            range: 4..6,
+                        },
+                    ],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 6,
+                },
+            ]
+        );
+        assert_eq!(proj_folded.item_to_row, vec![0, 1, 1, 1, 1, 1, 2]);
+        assert!(projection_matches_transcript(&proj_folded, &thread.transcript));
+        assert_eq!(list_state.item_count(), 3);
+        // Collapsed by default once final reply starts streaming.
+        assert!(!state.is_turn_process_expanded("thr-live", "turn:u1"));
+    }
+
+    #[test]
+    fn manual_expand_turn_process_survives_streaming_deltas_and_detaches_scroll_anchor() {
+        let mut thread = make_thread(
+            "thr-stream",
+            vec![
+                TranscriptItem::user("u1", "帮我重构投影逻辑", "10:00"),
+                make_tool("r1", ToolCategory::Agent, "reasoning"),
+                make_tool("t1", ToolCategory::Read, "read_file"),
+                make_tool("t2", ToolCategory::Edit, "edit_file"),
+                TranscriptItem::assistant("final-1", "第一段流式回复", "10:01", true),
+            ],
+        );
+        let state = ToolGroupViewState::new(Some("thr-stream".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let mut anchor = ScrollAnchorState::AtBottom;
+        state.reset_for_thread(&list_state, &mut anchor, Some(&thread), None);
+        assert_eq!(list_state.item_count(), 3);
+        assert!(anchor.is_at_bottom());
+        assert!(list_state.is_following_tail());
+        assert!(!state.is_turn_process_expanded("thr-stream", "turn:u1"));
+
+        // User manually expands the folded turn process while final reply is still streaming.
+        assert!(state.toggle_turn_process(
+            &list_state,
+            &mut anchor,
+            "thr-stream",
+            "turn:u1",
+            Some(&thread)
+        ));
+        assert!(state.is_turn_process_expanded("thr-stream", "turn:u1"));
+        assert!(!list_state.is_following_tail());
+        assert!(!anchor.is_at_bottom());
+        assert_eq!(list_state.logical_scroll_top().item_ix, 1);
+
+        // Subsequent streaming deltas arrive on `final-1`: manual expansion must stay open and
+        // viewport must NOT be yanked back to bottom.
+        thread.transcript[4].append_assistant_delta("\n第二段流式回复继续输出...");
+        state.apply_tail_stream_update(
+            &list_state,
+            &anchor,
+            StreamApplyResult::UpdatedExisting { index: 4 },
+        );
+        state.sync_with_thread(&list_state, &thread);
+        assert!(state.is_turn_process_expanded("thr-stream", "turn:u1"));
+        assert!(!list_state.is_following_tail());
+        assert!(!anchor.is_at_bottom());
+
+        // Expanding a nested ToolGroup inside the open TurnProcess works seamlessly.
+        assert!(state.toggle_tool_group(
+            &list_state,
+            &mut anchor,
+            "thr-stream",
+            "r1",
+            Some(&thread)
+        ));
+        assert!(state.is_tool_group_expanded("thr-stream", "r1"));
+        assert_eq!(
+            state
+                .cache
+                .borrow()
+                .projection
+                .display_row_for_group_key("r1"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn multiple_turns_fold_independently_and_pure_text_turn_has_no_empty_process_section() {
+        let items = vec![
+            // Turn 1: tools + final reply -> folded TurnProcess("turn:u1") + Single(a1)
+            TranscriptItem::user("u1", "第一轮提问", "10:00"),
+            make_tool("t1a", ToolCategory::Agent, "reasoning"),
+            make_tool("t1b", ToolCategory::Read, "read_file"),
+            TranscriptItem::assistant("a1", "第一轮最终回复", "10:01", false),
+            // Turn 2: pure text Q&A -> NO empty process row
+            TranscriptItem::user("u2", "纯文本闲聊", "10:02"),
+            TranscriptItem::assistant("a2", "好的，没问题。", "10:02", false),
+            // Turn 3: intermediate assistant text + newer final reply -> folded TurnProcess("turn:u3") + Single(a3-final)
+            TranscriptItem::user("u3", "再确认一下方案", "10:03"),
+            TranscriptItem::assistant("a3-mid", "先核对一下细节…", "10:03", false),
+            TranscriptItem::assistant("a3-final", "最终确认方案如下。", "10:04", false),
+            // Turn 4: currently executing tools -> stays live (not folded)
+            TranscriptItem::user("u4", "开始第四轮", "10:05"),
+            make_tool("t4a", ToolCategory::Read, "read_file"),
+            make_tool("t4b", ToolCategory::Exec, "run_command"),
+        ];
+
+        let proj = build_transcript_display_projection(&items);
+        assert_eq!(
+            proj.rows,
+            vec![
+                // Turn 1
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u1".to_string(),
+                    range: 1..3,
+                    items: vec![ProcessDisplayItem::ToolGroup {
+                        group_key: "t1a".to_string(),
+                        range: 1..3,
+                    }],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 3,
+                },
+                // Turn 2 (pure text, zero process row)
+                TranscriptDisplayRow::Single {
+                    transcript_index: 4,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 5,
+                },
+                // Turn 3
+                TranscriptDisplayRow::Single {
+                    transcript_index: 6,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u3".to_string(),
+                    range: 7..8,
+                    items: vec![ProcessDisplayItem::Single {
+                        transcript_index: 7,
+                    }],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 8,
+                },
+                // Turn 4 (live)
+                TranscriptDisplayRow::Single {
+                    transcript_index: 9,
+                },
+                TranscriptDisplayRow::ToolGroup {
+                    group_key: "t4a".to_string(),
+                    range: 10..12,
+                },
+            ]
+        );
+        assert!(projection_matches_transcript(&proj, &items));
+
+        let thread = make_thread("thr-multi", items);
+        let state = ToolGroupViewState::new(Some("thr-multi".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let mut anchor = ScrollAnchorState::AtBottom;
+        state.reset_for_thread(&list_state, &mut anchor, Some(&thread), None);
+
+        // Expanding Turn 1 leaves Turn 3 folded independently.
+        assert!(state.toggle_turn_process(
+            &list_state,
+            &mut anchor,
+            "thr-multi",
+            "turn:u1",
+            Some(&thread)
+        ));
+        assert!(state.is_turn_process_expanded("thr-multi", "turn:u1"));
+        assert!(!state.is_turn_process_expanded("thr-multi", "turn:u3"));
+    }
+
+    #[test]
+    fn search_jump_into_folded_turn_process_auto_expands_turn_and_nested_tool_group() {
+        let thread = make_thread(
+            "thr-search",
+            vec![
+                TranscriptItem::user("u1", "查一下配置问题", "10:00"),
+                make_tool("t1", ToolCategory::Agent, "reasoning"),
+                make_tool("t2", ToolCategory::Read, "read_file"),
+                TranscriptItem::assistant("mid-note", "中间排查记录：命中关键词", "10:01", false),
+                TranscriptItem::assistant("final-reply", "最终结论", "10:02", false),
+            ],
+        );
+        let state = ToolGroupViewState::new(Some("thr-search".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let mut anchor = ScrollAnchorState::AtBottom;
+        state.reset_for_thread(&list_state, &mut anchor, Some(&thread), None);
+        assert_eq!(list_state.item_count(), 3);
+        assert!(!state.is_turn_process_expanded("thr-search", "turn:u1"));
+        assert!(!state.is_tool_group_expanded("thr-search", "t1"));
+
+        // Jumping to intermediate note (raw index 3) expands TurnProcess("turn:u1") only.
+        let landed_note = state.scroll_to_transcript_item_in_thread(
+            &list_state,
+            &mut anchor,
+            &thread,
+            3,
+            true,
+        );
+        assert_eq!(landed_note, Some(1));
+        assert!(state.is_turn_process_expanded("thr-search", "turn:u1"));
+        assert!(!state.is_tool_group_expanded("thr-search", "t1"));
+        assert!(!anchor.is_at_bottom());
+
+        // Collapse turn again, then jump to raw index 2 ("t2" inside nested ToolGroup("t1")).
+        assert!(!state.toggle_turn_process(
+            &list_state,
+            &mut anchor,
+            "thr-search",
+            "turn:u1",
+            Some(&thread)
+        ));
+        let landed_tool = state.scroll_to_transcript_item_in_thread(
+            &list_state,
+            &mut anchor,
+            &thread,
+            2,
+            true,
+        );
+        assert_eq!(landed_tool, Some(1));
+        assert!(state.is_turn_process_expanded("thr-search", "turn:u1"));
+        assert!(state.is_tool_group_expanded("thr-search", "t1"));
+    }
+
+    #[test]
+    fn leading_turn_without_user_message_migrates_turn_expansion_on_history_prepend() {
+        let mut thread = make_thread(
+            "thr-leading",
+            vec![
+                make_tool("t2", ToolCategory::Read, "read_file"),
+                make_tool("t3", ToolCategory::Exec, "run_command"),
+                TranscriptItem::assistant("a1", "首回合回复", "10:00", false),
+            ],
+        );
+        let state = ToolGroupViewState::new(Some("thr-leading".into()));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let mut anchor = ScrollAnchorState::AtBottom;
+        state.reset_for_thread(&list_state, &mut anchor, Some(&thread), None);
+        assert_eq!(list_state.item_count(), 2);
+
+        // Leading user-less turn uses first item's ID as turn_key ("turn:t2").
+        assert!(state.toggle_turn_process(
+            &list_state,
+            &mut anchor,
+            "thr-leading",
+            "turn:t2",
+            Some(&thread)
+        ));
+        assert!(state.is_turn_process_expanded("thr-leading", "turn:t2"));
+
+        // Prepend [u0, t1]: turn_key migrates from "turn:t2" -> "turn:u0" and remains expanded.
+        let mut page = vec![
+            TranscriptItem::user("u0", "更早的问题", "09:55"),
+            make_tool("t1", ToolCategory::Agent, "reasoning"),
+        ];
+        page.append(&mut thread.transcript);
+        thread.transcript = page;
+        state.apply_history_prepend(&list_state, &mut anchor, &thread, 2, Some(("a1".into(), 0.0)));
+        assert_eq!(list_state.item_count(), 3);
+        assert!(state.is_turn_process_expanded("thr-leading", "turn:u0"));
+        assert!(!state.is_turn_process_expanded("thr-leading", "turn:t2"));
+
+        // Collapse "turn:u0" and prepend another older turn -> must stay collapsed (no resurrection).
+        assert!(!state.toggle_turn_process(
+            &list_state,
+            &mut anchor,
+            "thr-leading",
+            "turn:u0",
+            Some(&thread)
+        ));
+        let mut earlier = vec![
+            TranscriptItem::user("u-prev", "上一轮", "09:50"),
+            TranscriptItem::assistant("a-prev", "上一轮回复", "09:51", false),
+        ];
+        earlier.append(&mut thread.transcript);
+        thread.transcript = earlier;
+        state.apply_history_prepend(&list_state, &mut anchor, &thread, 2, Some(("a1".into(), 0.0)));
+        assert!(!state.is_turn_process_expanded("thr-leading", "turn:u0"));
+        assert!(!state.is_turn_process_expanded("thr-leading", "turn:t2"));
+    }
+
+    #[test]
+    fn pending_interaction_prevents_premature_folding_until_resolved() {
+        let mut items = vec![
+            TranscriptItem::user("u1", "执行危险命令", "10:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_approval("int-1", false),
+            TranscriptItem::assistant("a1", "等待你的审批", "10:01", false),
+        ];
+
+        // Pending interaction inside process range must NOT be hidden inside a folded TurnProcess.
+        let proj_pending = build_transcript_display_projection(&items);
+        assert!(
+            proj_pending
+                .rows
+                .iter()
+                .all(|row| !matches!(row, TranscriptDisplayRow::TurnProcess { .. }))
+        );
+        assert!(projection_matches_transcript(&proj_pending, &items));
+
+        // Once the interaction is resolved, the preceding process folds cleanly above the final reply.
+        items[2] = make_approval("int-1", true);
+        let proj_resolved = build_transcript_display_projection(&items);
+        assert_eq!(
+            proj_resolved.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u1".to_string(),
+                    range: 1..3,
+                    items: vec![
+                        ProcessDisplayItem::Single {
+                            transcript_index: 1,
+                        },
+                        ProcessDisplayItem::Single {
+                            transcript_index: 2,
+                        },
+                    ],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 3,
+                },
+            ]
+        );
+        assert!(projection_matches_transcript(&proj_resolved, &items));
     }
 }

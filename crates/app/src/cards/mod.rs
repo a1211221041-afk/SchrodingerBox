@@ -18,7 +18,7 @@ use gpui_kit_assets::IconName;
 use workbench_core::model::{
     ApprovalDetail, DiffLineKind, InteractionCard, InteractionPayload,
     QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
-    UnifiedDiffFile, extract_markdown_artifact_path,
+    TranscriptItem, UnifiedDiffFile, extract_markdown_artifact_path,
 };
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 
@@ -1217,6 +1217,430 @@ fn render_tool_group_status_badge(
             .text_color(theme.signal_success)
             .into_any_element(),
     }
+}
+
+/// Precomputed summary metadata for a completed turn's folded thinking & execution process (`WO-006`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnProcessSummary {
+    pub total_steps: usize,
+    pub reasoning_count: usize,
+    pub tool_count: usize,
+    pub intermediate_text_count: usize,
+    pub interaction_count: usize,
+    pub notice_count: usize,
+    pub failed_count: usize,
+    pub distinct_kinds: Vec<ToolGroupKind>,
+    pub breakdown: String,
+    pub diff_stats: Option<(usize, usize)>,
+    pub total_duration_label: Option<String>,
+}
+
+/// Aggregates reasoning, tool calls, intermediate assistant notes, interactions, diff stats, and
+/// duration across all items inside one turn's folded process range (`WO-006`).
+pub fn summarize_turn_process(items: &[TranscriptItem]) -> TurnProcessSummary {
+    let total_steps = items.len();
+    let mut reasoning_count = 0usize;
+    let mut tool_count = 0usize;
+    let mut intermediate_text_count = 0usize;
+    let mut interaction_count = 0usize;
+    let mut notice_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut distinct_kinds: Vec<ToolGroupKind> = Vec::new();
+    let mut kind_counts: Vec<(ToolGroupKind, usize)> = Vec::new();
+    let mut total_add = 0usize;
+    let mut total_del = 0usize;
+    let mut has_diff = false;
+    let mut total_duration_ms = 0u64;
+    let mut has_duration = false;
+
+    for item in items {
+        match item {
+            TranscriptItem::ToolCall(record) => {
+                if record.status == ToolStatus::Failed {
+                    failed_count += 1;
+                }
+                let kind = ToolGroupKind::from_record(record);
+                if kind == ToolGroupKind::Reasoning {
+                    reasoning_count += 1;
+                } else {
+                    tool_count += 1;
+                }
+                if let Some((_, count)) = kind_counts.iter_mut().find(|(k, _)| *k == kind) {
+                    *count += 1;
+                } else {
+                    distinct_kinds.push(kind);
+                    kind_counts.push((kind, 1));
+                }
+                if let Some((add, del)) = record.diff_stats() {
+                    has_diff = true;
+                    total_add += add;
+                    total_del += del;
+                }
+                if let Some(ms) = record.duration_ms {
+                    has_duration = true;
+                    total_duration_ms = total_duration_ms.saturating_add(ms);
+                }
+            }
+            TranscriptItem::AssistantMessage { .. } => {
+                intermediate_text_count += 1;
+            }
+            TranscriptItem::Interaction { .. } => {
+                interaction_count += 1;
+            }
+            TranscriptItem::SystemNotice { .. } => {
+                notice_count += 1;
+            }
+            TranscriptItem::UserMessage { .. } => {}
+        }
+    }
+
+    let mut parts: Vec<String> = kind_counts
+        .iter()
+        .map(|(kind, count)| format!("{count} {}", kind.count_noun()))
+        .collect();
+    if intermediate_text_count > 0 {
+        parts.push(format!("{intermediate_text_count} 条过程说明"));
+    }
+    if interaction_count > 0 {
+        parts.push(format!("{interaction_count} 次交互"));
+    }
+    if notice_count > 0 {
+        parts.push(format!("{notice_count} 条状态提示"));
+    }
+    let breakdown = parts.join(" · ");
+
+    TurnProcessSummary {
+        total_steps,
+        reasoning_count,
+        tool_count,
+        intermediate_text_count,
+        interaction_count,
+        notice_count,
+        failed_count,
+        distinct_kinds,
+        breakdown,
+        diff_stats: has_diff.then_some((total_add, total_del)),
+        total_duration_label: has_duration.then(|| format_group_duration_ms(total_duration_ms)),
+    }
+}
+
+/// Renders the isolated "思考与执行过程 · 已结束" collapsible block shown above a turn's final
+/// assistant reply (`WO-006`).
+///
+/// - **Collapsed (default)**: restrained single-line recessed capsule visually subordinate to the
+///   formal final reply below it, displaying the "思考与执行过程" label, "已结束" badge, optional
+///   failure badge, aggregate step/tool breakdown, diff/duration stats, and expand chevron.
+/// - **Expanded**: quiet framed isolation container with top collapse header, left rail, nested
+///   WO-005 tool groups / standalone cards / intermediate process notes, and bottom one-click
+///   collapse bar separating the process archive from the final reply below.
+#[allow(clippy::too_many_arguments)]
+pub fn render_turn_process_card(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    turn_key: &str,
+    summary: &TurnProcessSummary,
+    expanded: bool,
+    has_search_hit: bool,
+    expanded_children: Vec<AnyElement>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> AnyElement {
+    let success_sig = theme.signal(SignalPriority::Success);
+    let error_sig = theme.signal(SignalPriority::Error);
+    let has_failed = summary.failed_count > 0;
+    let border_color = if has_search_hit {
+        theme.search_match_border()
+    } else if has_failed {
+        theme.signal_error.opacity(0.36)
+    } else {
+        theme.line
+    };
+    let rail_color = if has_failed {
+        theme.signal_error.opacity(0.45)
+    } else {
+        theme.line_strong
+    };
+
+    let toggle_thread = thread_id.to_string();
+    let toggle_turn = turn_key.to_string();
+    let toggle_shell = shell.clone();
+    let secondary_duration = if summary.diff_stats.is_none() {
+        summary.total_duration_label.clone()
+    } else {
+        None
+    };
+
+    let header_bg = if has_search_hit {
+        theme.caution.opacity(0.08)
+    } else {
+        match theme.mode {
+            ThemeMode::Light => theme.inset.opacity(0.68),
+            ThemeMode::Dark => theme.inset.opacity(0.56),
+        }
+    };
+
+    let header_row = div()
+        .id(SharedString::from(format!("turn-process-hdr-{turn_key}")))
+        .w_full()
+        .min_h(px(38.))
+        .px(px(11.))
+        .py(px(6.))
+        .when(!expanded, |el| el.bg(header_bg))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
+        .on_click(move |_, _window, cx| {
+            cx.stop_propagation();
+            let _ = toggle_shell.update(cx, |this, cx| {
+                this.toggle_turn_process(toggle_thread.clone(), toggle_turn.clone(), cx);
+            });
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .child(
+                    svg()
+                        .path(if has_failed {
+                            IconName::CircleAlert.path()
+                        } else {
+                            IconName::CircleCheck.path()
+                        })
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(if has_failed {
+                            error_sig.dot
+                        } else {
+                            theme.signal_success
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .flex_shrink_0()
+                        .child("思考与执行过程"),
+                )
+                // "已结束" status badge
+                .child(
+                    div()
+                        .h(px(18.))
+                        .px(px(6.))
+                        .rounded(theme.r_chip)
+                        .bg(success_sig.bg)
+                        .border_1()
+                        .border_color(success_sig.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(success_sig.ink)
+                                .child("已结束"),
+                        ),
+                )
+                .when(has_failed, |row| {
+                    row.child(
+                        div()
+                            .h(px(18.))
+                            .px(px(5.5))
+                            .rounded(theme.r_chip)
+                            .bg(error_sig.bg)
+                            .border_1()
+                            .border_color(error_sig.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(error_sig.ink)
+                                    .child(format!("{} 项失败", summary.failed_count)),
+                            ),
+                    )
+                })
+                .when(!summary.breakdown.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .child(summary.breakdown.clone()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .flex_shrink_0()
+                .when_some(summary.diff_stats, |row, (add, del)| {
+                    row.child(render_diff_stat_pair(theme, add, del))
+                })
+                .when_some(secondary_duration, |row, dur| {
+                    row.child(
+                        div()
+                            .font(theme.fonts.mono_font.clone())
+                            .font_features(theme.tabular_nums())
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .flex_shrink_0()
+                            .child(dur),
+                    )
+                })
+                .child(
+                    div()
+                        .h(px(21.))
+                        .px(px(7.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child(if expanded { "收起" } else { "展开" }),
+                        )
+                        .child(
+                            svg()
+                                .path(if expanded {
+                                    IconName::ChevronUp.path()
+                                } else {
+                                    IconName::ChevronRight.path()
+                                })
+                                .size(px(11.5))
+                                .text_color(theme.text_faint),
+                        ),
+                ),
+        );
+
+    if !expanded {
+        return div()
+            .id(SharedString::from(format!("turn-process-{turn_key}")))
+            .w_full()
+            .rounded(theme.r_shell)
+            .border_1()
+            .border_color(border_color)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(header_row)
+            .into_any_element();
+    }
+
+    let container_bg = match theme.mode {
+        ThemeMode::Light => theme.inset.opacity(0.42),
+        ThemeMode::Dark => theme.inset.opacity(0.38),
+    };
+    let bottom_thread = thread_id.to_string();
+    let bottom_turn = turn_key.to_string();
+    let bottom_shell = shell;
+    let total_steps = summary.total_steps;
+
+    div()
+        .id(SharedString::from(format!("turn-process-{turn_key}")))
+        .w_full()
+        .rounded(theme.r_shell)
+        .bg(container_bg)
+        .border_1()
+        .border_color(border_color)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(header_row)
+        // Isolated process body with subtle vertical timeline rail
+        .child(
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(theme.line)
+                .p(px(10.))
+                .flex()
+                .flex_row()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(2.))
+                        .my(px(4.))
+                        .rounded_full()
+                        .bg(rail_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .children(expanded_children),
+                ),
+        )
+        // Bottom one-click collapse strip separating process archive from the final reply below
+        .child(
+            div()
+                .id(SharedString::from(format!("turn-process-ftr-{turn_key}")))
+                .w_full()
+                .h(px(27.))
+                .border_t_1()
+                .border_color(theme.line)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
+                .on_click(move |_, _window, cx| {
+                    cx.stop_propagation();
+                    let _ = bottom_shell.update(cx, |this, cx| {
+                        this.toggle_turn_process(bottom_thread.clone(), bottom_turn.clone(), cx);
+                    });
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .child(
+                    svg()
+                        .path(IconName::ChevronUp.path())
+                        .size(px(11.5))
+                        .text_color(theme.text_faint),
+                )
+                .child(
+                    div()
+                        .font_features(theme.tabular_nums())
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(format!("收起思考与执行过程（共 {total_steps} 项）")),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_tool_status_cluster(
@@ -2644,6 +3068,94 @@ mod tests {
         assert_eq!(empty.status, ToolGroupAggregateStatus::AllSucceeded);
         assert!(empty.distinct_kinds.is_empty());
         assert!(empty.category_breakdown.is_empty());
+        assert_eq!(empty.diff_stats, None);
+        assert_eq!(empty.total_duration_label, None);
+    }
+
+    #[test]
+    fn summarize_turn_process_aggregates_reasoning_tools_notes_and_failures() {
+        let mut edit_rec = sample_tool(
+            "t-edit",
+            ToolCategory::Edit,
+            "edit_file",
+            "crates/app/src/thread/mod.rs",
+            ToolStatus::Succeeded,
+            Some(300),
+        );
+        edit_rec.payload = ToolPayload::Diff {
+            files: vec![UnifiedDiffFile {
+                path: "crates/app/src/thread/mod.rs".to_string(),
+                additions: 42,
+                deletions: 7,
+                hunks: Vec::new(),
+                confirmed: true,
+            }],
+        };
+
+        let items = vec![
+            TranscriptItem::tool_call(sample_tool(
+                "t-reason",
+                ToolCategory::Agent,
+                "reasoning",
+                "分析 turn 隔离方案",
+                ToolStatus::Succeeded,
+                Some(200),
+            )),
+            TranscriptItem::assistant("a-mid", "先读取源码核对结构。", "10:00", false),
+            TranscriptItem::tool_call(sample_tool(
+                "t-read",
+                ToolCategory::Read,
+                "read_file",
+                "crates/app/src/thread/mod.rs",
+                ToolStatus::Succeeded,
+                Some(100),
+            )),
+            TranscriptItem::tool_call(edit_rec),
+            TranscriptItem::tool_call(sample_tool(
+                "t-exec-fail",
+                ToolCategory::Exec,
+                "run_command",
+                "git diff",
+                ToolStatus::Failed,
+                Some(400),
+            )),
+            TranscriptItem::system_notice("n-1", "已重试一次", "10:01"),
+        ];
+
+        let summary = summarize_turn_process(&items);
+        assert_eq!(summary.total_steps, 6);
+        assert_eq!(summary.reasoning_count, 1);
+        assert_eq!(summary.tool_count, 3);
+        assert_eq!(summary.intermediate_text_count, 1);
+        assert_eq!(summary.interaction_count, 0);
+        assert_eq!(summary.notice_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(
+            summary.distinct_kinds,
+            vec![
+                ToolGroupKind::Reasoning,
+                ToolGroupKind::Read,
+                ToolGroupKind::Edit,
+                ToolGroupKind::Exec,
+            ]
+        );
+        assert_eq!(
+            summary.breakdown,
+            "1 次思考 · 1 次读文件 · 1 次编辑 · 1 次命令 · 1 条过程说明 · 1 条状态提示"
+        );
+        assert_eq!(summary.diff_stats, Some((42, 7)));
+        assert_eq!(summary.total_duration_label.as_deref(), Some("1s"));
+    }
+
+    #[test]
+    fn summarize_turn_process_handles_empty_slice() {
+        let empty = summarize_turn_process(&[]);
+        assert_eq!(empty.total_steps, 0);
+        assert_eq!(empty.reasoning_count, 0);
+        assert_eq!(empty.tool_count, 0);
+        assert_eq!(empty.intermediate_text_count, 0);
+        assert_eq!(empty.failed_count, 0);
+        assert!(empty.breakdown.is_empty());
         assert_eq!(empty.diff_stats, None);
         assert_eq!(empty.total_duration_label, None);
     }
