@@ -404,6 +404,9 @@ impl RadiusScale {
     };
 }
 
+/// Minimum enforced UI/prose/code font size in DIP (`WO-003`).
+pub const MIN_FONT_SIZE_DIP: f32 = 15.0;
+
 /// Typography size & line-height scale (DIP).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TypographyScale {
@@ -421,17 +424,53 @@ pub struct TypographyScale {
 
 impl TypographyScale {
     pub const DEFAULT: Self = Self {
-        caption_size: 11.0,
-        caption_line_height: 16.0,
-        ui_sm_size: 12.0,
-        ui_sm_line_height: 18.0,
-        ui_size: 13.0,
-        ui_line_height: 20.0,
-        prose_size: 14.5,
+        caption_size: 15.0,
+        caption_line_height: 21.0,
+        ui_sm_size: 15.0,
+        ui_sm_line_height: 22.0,
+        ui_size: 15.5,
+        ui_line_height: 23.0,
+        prose_size: 16.0,
         prose_line_height_ratio: 1.7,
-        code_size: 12.5,
-        code_line_height: 19.0,
+        code_size: 15.5,
+        code_line_height: 23.5,
     };
+
+    pub const fn clamp_min_font_size(size: f32) -> f32 {
+        if size < MIN_FONT_SIZE_DIP {
+            MIN_FONT_SIZE_DIP
+        } else {
+            size
+        }
+    }
+
+    const fn clamp_line_height(line_height: f32, font_size: f32) -> f32 {
+        if line_height < font_size {
+            font_size
+        } else {
+            line_height
+        }
+    }
+
+    pub const fn clamped(self) -> Self {
+        let caption_size = Self::clamp_min_font_size(self.caption_size);
+        let ui_sm_size = Self::clamp_min_font_size(self.ui_sm_size);
+        let ui_size = Self::clamp_min_font_size(self.ui_size);
+        let prose_size = Self::clamp_min_font_size(self.prose_size);
+        let code_size = Self::clamp_min_font_size(self.code_size);
+        Self {
+            caption_size,
+            caption_line_height: Self::clamp_line_height(self.caption_line_height, caption_size),
+            ui_sm_size,
+            ui_sm_line_height: Self::clamp_line_height(self.ui_sm_line_height, ui_sm_size),
+            ui_size,
+            ui_line_height: Self::clamp_line_height(self.ui_line_height, ui_size),
+            prose_size,
+            prose_line_height_ratio: self.prose_line_height_ratio,
+            code_size,
+            code_line_height: Self::clamp_line_height(self.code_line_height, code_size),
+        }
+    }
 
     pub const fn prose_line_height_dip(self) -> f32 {
         self.prose_size * self.prose_line_height_ratio
@@ -628,13 +667,52 @@ mod tests {
     #[test]
     fn typography_prose_line_height_matches_spec() {
         let typo = TypographyScale::DEFAULT;
-        assert_eq!(typo.caption_size, 11.0);
-        assert_eq!(typo.ui_size, 13.0);
-        assert_eq!(typo.prose_size, 14.5);
-        assert!((typo.prose_line_height_dip() - 24.65).abs() < 0.01);
+        assert!(typo.caption_size >= MIN_FONT_SIZE_DIP);
+        assert!(typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+        assert!(typo.ui_size >= MIN_FONT_SIZE_DIP);
+        assert!(typo.prose_size >= MIN_FONT_SIZE_DIP);
+        assert!(typo.code_size >= MIN_FONT_SIZE_DIP);
+        assert_eq!(typo.caption_size, 15.0);
+        assert_eq!(typo.ui_sm_size, 15.0);
+        assert_eq!(typo.ui_size, 15.5);
+        assert_eq!(typo.prose_size, 16.0);
+        assert_eq!(typo.code_size, 15.5);
+        assert!((typo.prose_line_height_dip() - 27.2).abs() < 0.01);
+        assert!(typo.caption_line_height > typo.caption_size);
+        assert!(typo.ui_sm_line_height > typo.ui_sm_size);
+        assert!(typo.ui_line_height > typo.ui_size);
+        assert!(typo.code_line_height > typo.code_size);
         assert_eq!(UI_FONT_STACK[0], "Mona Sans");
         assert!(UI_FONT_STACK.contains(&"Microsoft YaHei UI"));
         assert!(MONO_FONT_STACK.contains(&"Consolas"));
+    }
+
+    #[test]
+    fn wo_003_typography_scale_enforces_15px_floor_and_clamping() {
+        assert_eq!(MIN_FONT_SIZE_DIP, 15.0);
+        assert_eq!(TypographyScale::clamp_min_font_size(9.5), 15.0);
+        assert_eq!(TypographyScale::clamp_min_font_size(14.9), 15.0);
+        assert_eq!(TypographyScale::clamp_min_font_size(15.0), 15.0);
+        assert_eq!(TypographyScale::clamp_min_font_size(18.5), 18.5);
+
+        let undersized = TypographyScale {
+            caption_size: 10.0,
+            caption_line_height: 21.0,
+            ui_sm_size: 11.5,
+            ui_sm_line_height: 22.0,
+            ui_size: 13.0,
+            ui_line_height: 23.0,
+            prose_size: 14.5,
+            prose_line_height_ratio: 1.7,
+            code_size: 12.0,
+            code_line_height: 22.5,
+        };
+        let clamped = undersized.clamped();
+        assert_eq!(clamped.caption_size, 15.0);
+        assert_eq!(clamped.ui_sm_size, 15.0);
+        assert_eq!(clamped.ui_size, 15.0);
+        assert_eq!(clamped.prose_size, 15.0);
+        assert_eq!(clamped.code_size, 15.0);
     }
 
     #[test]

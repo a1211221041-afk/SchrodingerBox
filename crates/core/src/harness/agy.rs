@@ -3374,8 +3374,10 @@ fn extract_acp_diff_files(content: &[Value], confirmed: bool) -> Vec<UnifiedDiff
                 out.push(UnifiedDiffFile::from_whole_file_change(path, old, false, confirmed));
             }
             (Some(old), Some(new)) => {
-                let unified = build_simple_unified_diff(old, new);
-                out.push(UnifiedDiffFile::from_unified_diff(path, &unified, confirmed));
+                let unified = build_unified_diff(old, new);
+                if !unified.is_empty() {
+                    out.push(UnifiedDiffFile::from_unified_diff(path, &unified, confirmed));
+                }
             }
             (None, None) => {}
         }
@@ -3383,9 +3385,179 @@ fn extract_acp_diff_files(content: &[Value], confirmed: bool) -> Vec<UnifiedDiff
     out
 }
 
-fn build_simple_unified_diff(old_text: &str, new_text: &str) -> String {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
+const UNIFIED_DIFF_CONTEXT_LINES: usize = 3;
+/// Caps Myers O(ND) search depth so pathological full-file rewrites degrade safely
+/// without unbounded trace memory allocation (`WO-011`).
+const MYERS_MAX_EDIT_DISTANCE: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineDiffOp {
+    Equal,
+    Delete,
+    Insert,
+}
+
+enum DiffEntry<'a> {
+    Equal {
+        old_idx: usize,
+        new_idx: usize,
+        text: &'a str,
+    },
+    Delete {
+        old_idx: usize,
+        text: &'a str,
+    },
+    Insert {
+        new_idx: usize,
+        text: &'a str,
+    },
+}
+
+fn normalize_diff_newlines(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Computes a shortest line-level edit script via Myers O(ND) algorithm with a bounded
+/// edit-distance guard (`MYERS_MAX_EDIT_DISTANCE`).
+fn compute_myers_line_ops(old_lines: &[&str], new_lines: &[&str]) -> Vec<LineDiffOp> {
+    let n = old_lines.len();
+    let m = new_lines.len();
+    if n == 0 {
+        return vec![LineDiffOp::Insert; m];
+    }
+    if m == 0 {
+        return vec![LineDiffOp::Delete; n];
+    }
+
+    let max_d = (n + m).min(MYERS_MAX_EDIT_DISTANCE);
+    let offset = max_d as isize;
+    let mut v = vec![0usize; 2 * max_d + 1];
+    // Compact trace: for each edit depth `d`, stores only the `d + 1` active diagonals
+    // `k = -d, -d + 2, ..., d` so trace memory stays O(D^2) for the actual edit distance D.
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_d: Option<usize> = None;
+
+    for d in 0..=max_d {
+        let d_isize = d as isize;
+        let mut hit = false;
+        let mut k = -d_isize;
+        while k <= d_isize {
+            let mut x = if d == 0 {
+                0
+            } else if k == -d_isize
+                || (k != d_isize
+                    && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize])
+            {
+                v[(offset + k + 1) as usize]
+            } else {
+                v[(offset + k - 1) as usize] + 1
+            };
+            let mut y = (x as isize - k) as usize;
+            while x < n && y < m && old_lines[x] == new_lines[y] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            if x == n && y == m {
+                hit = true;
+                break;
+            }
+            k += 2;
+        }
+
+        if hit {
+            found_d = Some(d);
+            break;
+        }
+
+        let mut snapshot = Vec::with_capacity(d + 1);
+        let mut sk = -d_isize;
+        while sk <= d_isize {
+            snapshot.push(v[(offset + sk) as usize]);
+            sk += 2;
+        }
+        trace.push(snapshot);
+    }
+
+    let Some(final_d) = found_d else {
+        // Edit distance exceeds `MYERS_MAX_EDIT_DISTANCE`: degrade safely to a single
+        // delete-then-insert block for the trimmed middle window.
+        let mut fallback = Vec::with_capacity(n + m);
+        fallback.resize(n, LineDiffOp::Delete);
+        fallback.resize(n + m, LineDiffOp::Insert);
+        return fallback;
+    };
+
+    let mut ops_rev = Vec::with_capacity(n + m);
+    let mut x = n;
+    let mut y = m;
+
+    for step in (1..=final_d).rev() {
+        let prev = &trace[step - 1];
+        let prev_d = (step - 1) as isize;
+        let get_prev = |diag: isize| -> usize { prev[((diag + prev_d) / 2) as usize] };
+
+        let k = x as isize - y as isize;
+        let step_isize = step as isize;
+        let prev_k = if k == -step_isize
+            || (k != step_isize && get_prev(k - 1) < get_prev(k + 1))
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = get_prev(prev_k);
+        let prev_y = (prev_x as isize - prev_k) as usize;
+
+        while x > prev_x && y > prev_y {
+            ops_rev.push(LineDiffOp::Equal);
+            x -= 1;
+            y -= 1;
+        }
+        if x == prev_x {
+            ops_rev.push(LineDiffOp::Insert);
+        } else {
+            ops_rev.push(LineDiffOp::Delete);
+        }
+        x = prev_x;
+        y = prev_y;
+    }
+
+    while x > 0 && y > 0 {
+        ops_rev.push(LineDiffOp::Equal);
+        x -= 1;
+        y -= 1;
+    }
+    debug_assert_eq!(x, 0);
+    debug_assert_eq!(y, 0);
+
+    ops_rev.reverse();
+    ops_rev
+}
+
+/// Builds a multi-hunk unified diff with 3 context lines (merging adjacent/overlapping hunks)
+/// after normalizing `\r\n` / `\r` line endings. Returns an empty string when line contents match.
+fn build_unified_diff(old_text: &str, new_text: &str) -> String {
+    let old_norm = normalize_diff_newlines(old_text);
+    let new_norm = normalize_diff_newlines(new_text);
+    let old_lines: Vec<&str> = old_norm.lines().collect();
+    let new_lines: Vec<&str> = new_norm.lines().collect();
+
     let mut prefix = 0usize;
     while prefix < old_lines.len()
         && prefix < new_lines.len()
@@ -3393,6 +3565,7 @@ fn build_simple_unified_diff(old_text: &str, new_text: &str) -> String {
     {
         prefix += 1;
     }
+
     let mut old_end = old_lines.len();
     let mut new_end = new_lines.len();
     while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
@@ -3400,39 +3573,171 @@ fn build_simple_unified_diff(old_text: &str, new_text: &str) -> String {
         new_end -= 1;
     }
 
-    let ctx_start = prefix.saturating_sub(2);
-    let ctx_old_end = (old_end + 2).min(old_lines.len());
-    let ctx_new_end = (new_end + 2).min(new_lines.len());
+    if old_end == prefix && new_end == prefix {
+        return String::new();
+    }
 
-    let old_count = ctx_old_end.saturating_sub(ctx_start);
-    let new_count = ctx_new_end.saturating_sub(ctx_start);
-    let mut out = format!(
-        "@@ -{},{} +{},{} @@",
-        ctx_start + 1,
-        old_count,
-        ctx_start + 1,
-        new_count
-    );
-    for line in &old_lines[ctx_start..prefix] {
-        out.push('\n');
-        out.push(' ');
-        out.push_str(line);
+    let mid_ops = compute_myers_line_ops(&old_lines[prefix..old_end], &new_lines[prefix..new_end]);
+    let suffix_len = old_lines.len() - old_end;
+
+    let mut entries: Vec<DiffEntry<'_>> =
+        Vec::with_capacity(prefix + mid_ops.len() + suffix_len);
+    for (idx, &text) in old_lines.iter().enumerate().take(prefix) {
+        entries.push(DiffEntry::Equal {
+            old_idx: idx,
+            new_idx: idx,
+            text,
+        });
     }
-    for line in &old_lines[prefix..old_end] {
-        out.push('\n');
-        out.push('-');
-        out.push_str(line);
+
+    // Emit middle edit script while normalizing each contiguous change run to Deletions first,
+    // then Insertions, for standard unified diff readability.
+    let mut old_cursor = prefix;
+    let mut new_cursor = prefix;
+    let mut pending_deletes: Vec<DiffEntry<'_>> = Vec::new();
+    let mut pending_inserts: Vec<DiffEntry<'_>> = Vec::new();
+    fn flush_pending<'a>(
+        entries: &mut Vec<DiffEntry<'a>>,
+        deletes: &mut Vec<DiffEntry<'a>>,
+        inserts: &mut Vec<DiffEntry<'a>>,
+    ) {
+        entries.append(deletes);
+        entries.append(inserts);
     }
-    for line in &new_lines[prefix..new_end] {
-        out.push('\n');
-        out.push('+');
-        out.push_str(line);
+
+    for op in mid_ops {
+        match op {
+            LineDiffOp::Equal => {
+                flush_pending(&mut entries, &mut pending_deletes, &mut pending_inserts);
+                entries.push(DiffEntry::Equal {
+                    old_idx: old_cursor,
+                    new_idx: new_cursor,
+                    text: old_lines[old_cursor],
+                });
+                old_cursor += 1;
+                new_cursor += 1;
+            }
+            LineDiffOp::Delete => {
+                pending_deletes.push(DiffEntry::Delete {
+                    old_idx: old_cursor,
+                    text: old_lines[old_cursor],
+                });
+                old_cursor += 1;
+            }
+            LineDiffOp::Insert => {
+                pending_inserts.push(DiffEntry::Insert {
+                    new_idx: new_cursor,
+                    text: new_lines[new_cursor],
+                });
+                new_cursor += 1;
+            }
+        }
     }
-    for line in &old_lines[old_end..ctx_old_end] {
-        out.push('\n');
-        out.push(' ');
-        out.push_str(line);
+    flush_pending(&mut entries, &mut pending_deletes, &mut pending_inserts);
+
+    for (offset_idx, &text) in old_lines[old_end..].iter().enumerate() {
+        entries.push(DiffEntry::Equal {
+            old_idx: old_end + offset_idx,
+            new_idx: new_end + offset_idx,
+            text,
+        });
     }
+
+    // Collect contiguous changed entry ranges and expand each by `UNIFIED_DIFF_CONTEXT_LINES`,
+    // merging overlapping or directly adjacent hunk windows.
+    let mut hunk_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        if matches!(entries[idx], DiffEntry::Equal { .. }) {
+            idx += 1;
+            continue;
+        }
+        let change_start = idx;
+        while idx < entries.len() && !matches!(entries[idx], DiffEntry::Equal { .. }) {
+            idx += 1;
+        }
+        let change_end = idx;
+        let win_start = change_start.saturating_sub(UNIFIED_DIFF_CONTEXT_LINES);
+        let win_end = (change_end + UNIFIED_DIFF_CONTEXT_LINES).min(entries.len());
+
+        if let Some(last) = hunk_ranges.last_mut()
+            && win_start <= last.1
+        {
+            last.1 = last.1.max(win_end);
+        } else {
+            hunk_ranges.push((win_start, win_end));
+        }
+    }
+
+    if hunk_ranges.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    for (hunk_ix, (win_start, win_end)) in hunk_ranges.into_iter().enumerate() {
+        let slice = &entries[win_start..win_end];
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        let mut first_old: Option<usize> = None;
+        let mut first_new: Option<usize> = None;
+
+        for entry in slice {
+            match *entry {
+                DiffEntry::Equal {
+                    old_idx, new_idx, ..
+                } => {
+                    if first_old.is_none() {
+                        first_old = Some(old_idx + 1);
+                    }
+                    if first_new.is_none() {
+                        first_new = Some(new_idx + 1);
+                    }
+                    old_count += 1;
+                    new_count += 1;
+                }
+                DiffEntry::Delete { old_idx, .. } => {
+                    if first_old.is_none() {
+                        first_old = Some(old_idx + 1);
+                    }
+                    old_count += 1;
+                }
+                DiffEntry::Insert { new_idx, .. } => {
+                    if first_new.is_none() {
+                        first_new = Some(new_idx + 1);
+                    }
+                    new_count += 1;
+                }
+            }
+        }
+
+        let old_start = first_old.unwrap_or(0);
+        let new_start = first_new.unwrap_or(0);
+        if hunk_ix > 0 {
+            out.push('\n');
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!("@@ -{old_start},{old_count} +{new_start},{new_count} @@"),
+        );
+        for entry in slice {
+            out.push('\n');
+            match *entry {
+                DiffEntry::Equal { text, .. } => {
+                    out.push(' ');
+                    out.push_str(text);
+                }
+                DiffEntry::Delete { text, .. } => {
+                    out.push('-');
+                    out.push_str(text);
+                }
+                DiffEntry::Insert { text, .. } => {
+                    out.push('+');
+                    out.push_str(text);
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -5439,5 +5744,184 @@ mod tests {
 
         let _ = client2.shutdown(Duration::from_secs(2));
         let _ = srv2.join();
+    }
+
+    fn apply_unified_diff_to_lines(old_lines: &[String], parsed: &UnifiedDiffFile) -> Vec<String> {
+        let mut result = Vec::new();
+        let mut cursor_old_1based = 1usize;
+
+        for hunk in &parsed.hunks {
+            let hunk_start_old = hunk
+                .lines
+                .iter()
+                .find_map(|line| line.old_line.map(|n| n as usize))
+                .unwrap_or(cursor_old_1based);
+
+            while cursor_old_1based < hunk_start_old {
+                result.push(old_lines[cursor_old_1based - 1].clone());
+                cursor_old_1based += 1;
+            }
+
+            for line in &hunk.lines {
+                match line.kind {
+                    crate::model::DiffLineKind::Context => {
+                        assert_eq!(
+                            old_lines[cursor_old_1based - 1], line.content,
+                            "context line must match old file at line {cursor_old_1based}"
+                        );
+                        result.push(line.content.clone());
+                        cursor_old_1based += 1;
+                    }
+                    crate::model::DiffLineKind::Removed => {
+                        assert_eq!(
+                            old_lines[cursor_old_1based - 1], line.content,
+                            "removed line must match old file at line {cursor_old_1based}"
+                        );
+                        cursor_old_1based += 1;
+                    }
+                    crate::model::DiffLineKind::Added => {
+                        result.push(line.content.clone());
+                    }
+                }
+            }
+        }
+
+        while cursor_old_1based <= old_lines.len() {
+            result.push(old_lines[cursor_old_1based - 1].clone());
+            cursor_old_1based += 1;
+        }
+        result
+    }
+
+    #[test]
+    fn wo011_unified_diff_head_and_tail_edits_emit_two_small_hunks() {
+        let mut old_lines: Vec<String> = (0..1002).map(|i| format!("line-{i:04}")).collect();
+        let mut new_lines = old_lines.clone();
+        old_lines[0] = "head-old".to_string();
+        new_lines[0] = "head-new".to_string();
+        old_lines[1001] = "tail-old".to_string();
+        new_lines[1001] = "tail-new".to_string();
+
+        let old_text = old_lines.join("\n");
+        let new_text = new_lines.join("\n");
+
+        let unified = build_unified_diff(&old_text, &new_text);
+        let parsed = UnifiedDiffFile::from_unified_diff("src/huge.rs", &unified, true);
+
+        assert_eq!(parsed.hunks.len(), 2, "head+tail edit should yield 2 hunks");
+        assert_eq!(parsed.additions, 2);
+        assert_eq!(parsed.deletions, 2);
+        assert_eq!(parsed.hunks[0].header, "@@ -1,4 +1,4 @@");
+        assert_eq!(parsed.hunks[1].header, "@@ -999,4 +999,4 @@");
+        assert_eq!(apply_unified_diff_to_lines(&old_lines, &parsed), new_lines);
+    }
+
+    #[test]
+    fn wo011_unified_diff_normalizes_crlf_and_cr_without_false_changes() {
+        let lf = "alpha\nbeta\ngamma\n";
+        let crlf = "alpha\r\nbeta\r\ngamma\r\n";
+        let cr = "alpha\rbeta\rgamma\r";
+
+        assert!(build_unified_diff(lf, crlf).is_empty());
+        assert!(build_unified_diff(crlf, lf).is_empty());
+        assert!(build_unified_diff(lf, cr).is_empty());
+
+        let extracted = extract_acp_diff_files(
+            &[json!({
+                "type": "diff",
+                "path": "src/crlf.rs",
+                "oldText": crlf,
+                "newText": lf,
+            })],
+            true,
+        );
+        assert!(
+            extracted.is_empty(),
+            "CRLF-only difference must not create a false diff file entry"
+        );
+
+        let crlf_edited = "alpha\r\nbeta-changed\r\ngamma\r\n";
+        let unified = build_unified_diff(lf, crlf_edited);
+        let parsed = UnifiedDiffFile::from_unified_diff("src/crlf.rs", &unified, true);
+        assert_eq!(parsed.hunks.len(), 1);
+        assert_eq!(parsed.additions, 1);
+        assert_eq!(parsed.deletions, 1);
+    }
+
+    #[test]
+    fn wo011_unified_diff_merges_overlapping_and_adjacent_hunks() {
+        let base: Vec<String> = (1..=20).map(|i| format!("row-{i}")).collect();
+
+        // 6 unchanged lines between line 1 and line 8 -> windows [0..5] and [5..13] touch -> 1 hunk.
+        let mut merged_new = base.clone();
+        merged_new[0] = "row-1-mod".to_string();
+        merged_new[7] = "row-8-mod".to_string();
+        let merged_diff = build_unified_diff(&base.join("\n"), &merged_new.join("\n"));
+        let merged = UnifiedDiffFile::from_unified_diff("src/merge.rs", &merged_diff, true);
+        assert_eq!(merged.hunks.len(), 1);
+        assert_eq!(merged.additions, 2);
+        assert_eq!(merged.deletions, 2);
+        assert_eq!(apply_unified_diff_to_lines(&base, &merged), merged_new);
+
+        // 7 unchanged lines between line 1 and line 9 -> windows [0..5] and [6..14] stay separate -> 2 hunks.
+        let mut split_new = base.clone();
+        split_new[0] = "row-1-mod".to_string();
+        split_new[8] = "row-9-mod".to_string();
+        let split_diff = build_unified_diff(&base.join("\n"), &split_new.join("\n"));
+        let split = UnifiedDiffFile::from_unified_diff("src/split.rs", &split_diff, true);
+        assert_eq!(split.hunks.len(), 2);
+        assert_eq!(split.additions, 2);
+        assert_eq!(split.deletions, 2);
+        assert_eq!(apply_unified_diff_to_lines(&base, &split), split_new);
+    }
+
+    #[test]
+    fn wo011_unified_diff_handles_add_delete_identical_and_large_fallback() {
+        // Pure addition (empty -> non-empty)
+        let added_raw = build_unified_diff("", "one\ntwo\nthree\n");
+        let added = UnifiedDiffFile::from_unified_diff("src/new.rs", &added_raw, true);
+        assert_eq!(added.hunks.len(), 1);
+        assert_eq!(added.hunks[0].header, "@@ -0,0 +1,3 @@");
+        assert_eq!(added.additions, 3);
+        assert_eq!(added.deletions, 0);
+        assert_eq!(
+            apply_unified_diff_to_lines(&[], &added),
+            vec!["one".to_string(), "two".to_string(), "three".to_string()]
+        );
+
+        // Pure deletion (non-empty -> empty)
+        let deleted_raw = build_unified_diff("one\ntwo\nthree\n", "");
+        let deleted = UnifiedDiffFile::from_unified_diff("src/old.rs", &deleted_raw, true);
+        assert_eq!(deleted.hunks.len(), 1);
+        assert_eq!(deleted.hunks[0].header, "@@ -1,3 +0,0 @@");
+        assert_eq!(deleted.additions, 0);
+        assert_eq!(deleted.deletions, 3);
+        assert!(
+            apply_unified_diff_to_lines(
+                &["one".to_string(), "two".to_string(), "three".to_string()],
+                &deleted
+            )
+            .is_empty()
+        );
+
+        // Identical files (including empty == empty)
+        assert!(build_unified_diff("", "").is_empty());
+        assert!(build_unified_diff("same\nfile\n", "same\nfile\n").is_empty());
+
+        // Pathological rewrite exceeding MYERS_MAX_EDIT_DISTANCE degrades cleanly and reconstructs exact output.
+        let mut old_big = vec!["keep-top".to_string()];
+        old_big.extend((0..1200).map(|i| format!("old-unique-{i}")));
+        old_big.push("keep-bottom".to_string());
+
+        let mut new_big = vec!["keep-top".to_string()];
+        new_big.extend((0..1200).map(|i| format!("new-unique-{i}")));
+        new_big.push("keep-bottom".to_string());
+
+        let fallback_raw = build_unified_diff(&old_big.join("\n"), &new_big.join("\n"));
+        let fallback = UnifiedDiffFile::from_unified_diff("src/rewrite.rs", &fallback_raw, true);
+        assert_eq!(fallback.hunks.len(), 1);
+        assert_eq!(fallback.additions, 1200);
+        assert_eq!(fallback.deletions, 1200);
+        assert_eq!(apply_unified_diff_to_lines(&old_big, &fallback), new_big);
     }
 }

@@ -25,8 +25,52 @@ use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 use crate::layout::{WorkbenchShell, question_input_key};
 use crate::theme::GpuiTheme;
 
+/// Default per-file rendered diff line cap to keep GPUI main-thread layout responsive
+/// when inspecting large diffs (`WO-011`).
+pub const DEFAULT_DIFF_MAX_RENDER_LINES: usize = 400;
+
+/// Line-budget rendering plan for a single [`UnifiedDiffFile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRenderPlan {
+    /// Ordered `(hunk_index, visible_line_count)` pairs included within the line budget.
+    pub visible_hunks: Vec<(usize, usize)>,
+    pub total_lines: usize,
+    pub shown_lines: usize,
+    pub omitted_lines: usize,
+}
+
+/// Computes which hunks and how many lines of each hunk should be rendered within `max_lines`.
+pub fn plan_diff_render_lines(
+    file: &UnifiedDiffFile,
+    max_lines: Option<usize>,
+) -> DiffRenderPlan {
+    let total_lines: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let limit = max_lines.unwrap_or(usize::MAX);
+    let mut remaining = limit;
+    let mut visible_hunks = Vec::new();
+    let mut shown_lines = 0usize;
+
+    for (hunk_ix, hunk) in file.hunks.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let take = hunk.lines.len().min(remaining);
+        visible_hunks.push((hunk_ix, take));
+        shown_lines += take;
+        remaining -= take;
+    }
+
+    DiffRenderPlan {
+        visible_hunks,
+        total_lines,
+        shown_lines,
+        omitted_lines: total_lines.saturating_sub(shown_lines),
+    }
+}
+
 /// Shared read-only inline unified Diff file block reused by M0-08 expanded edit tool cards,
 /// M0-09 file-change approval previews, and M0-11 right-panel "改动" grouped diffs.
+#[allow(clippy::too_many_arguments)]
 pub fn render_unified_diff_file(
     theme: &GpuiTheme,
     element_id: SharedString,
@@ -34,6 +78,8 @@ pub fn render_unified_diff_file(
     collapsed: bool,
     collapsible_toggle: Option<(WeakEntity<WorkbenchShell>, String)>,
     compact: bool,
+    show_all_lines: bool,
+    expand_all_toggle: Option<(WeakEntity<WorkbenchShell>, String)>,
 ) -> impl IntoElement {
     let added_bg = match theme.mode {
         ThemeMode::Light => theme.good.opacity(0.11),
@@ -43,16 +89,26 @@ pub fn render_unified_diff_file(
         ThemeMode::Light => theme.bad.opacity(0.11),
         ThemeMode::Dark => theme.bad.opacity(0.16),
     };
-    let line_font_size = if compact { 11.5 } else { theme.typo.code_size };
-    let line_height = if compact { 17.5 } else { theme.typo.code_line_height };
+    let line_font_size = if compact {
+        theme.typo.caption_size
+    } else {
+        theme.typo.code_size
+    };
+    let line_height = if compact {
+        theme.typo.caption_line_height
+    } else {
+        theme.typo.code_line_height
+    };
     let path_display = match file.first_line_hint() {
         Some(line) if !compact => format!("{}:{line}", file.path),
         _ => file.path.clone(),
     };
     let is_clickable = collapsible_toggle.is_some();
+    let header_id = SharedString::from(format!("{element_id}-hdr"));
+    let expand_btn_id = SharedString::from(format!("{element_id}-expand-toggle"));
 
     let header = div()
-        .id(SharedString::from(format!("{element_id}-hdr")))
+        .id(header_id)
         .h(px(32.))
         .px(px(10.))
         .bg(theme.raised)
@@ -119,6 +175,137 @@ pub fn render_unified_diff_file(
         .flex_col()
         .child(header)
         .when(!collapsed, |card| {
+            let plan = plan_diff_render_lines(
+                file,
+                (!show_all_lines).then_some(DEFAULT_DIFF_MAX_RENDER_LINES),
+            );
+            let truncation_footer: Option<AnyElement> = if plan.omitted_lines > 0 {
+                let summary_text = format!(
+                    "已默认仅显示前 {} 行，剩余 {} 行已折叠（共 {} 行）",
+                    plan.shown_lines, plan.omitted_lines, plan.total_lines
+                );
+                let expand_label = format!("显示全部 {} 行", plan.total_lines);
+                Some(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .bg(theme.raised.opacity(0.75))
+                        .font(theme.fonts.ui_font.clone())
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .font_features(theme.tabular_nums())
+                                .text_color(theme.text_muted)
+                                .child(summary_text),
+                        )
+                        .when_some(expand_all_toggle, |row, (shell, full_key)| {
+                            row.child(
+                                div()
+                                    .id(expand_btn_id)
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .flex_shrink_0()
+                                    .on_click(move |_, _window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = shell.update(cx, |this, cx| {
+                                            this.toggle_diff_file_full_expand(
+                                                full_key.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .line_height(px(theme.typo.ui_sm_line_height))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .font_features(theme.tabular_nums())
+                                            .text_color(theme.text)
+                                            .child(expand_label),
+                                    ),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            } else if show_all_lines && plan.total_lines > DEFAULT_DIFF_MAX_RENDER_LINES {
+                expand_all_toggle.map(|(shell, full_key)| {
+                    let summary_text = format!("已展开全部 {} 行", plan.total_lines);
+                    let collapse_label =
+                        format!("收起至前 {} 行", DEFAULT_DIFF_MAX_RENDER_LINES);
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .bg(theme.raised.opacity(0.75))
+                        .font(theme.fonts.ui_font.clone())
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .font_features(theme.tabular_nums())
+                                .text_color(theme.text_muted)
+                                .child(summary_text),
+                        )
+                        .child(
+                            div()
+                                .id(expand_btn_id)
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex_shrink_0()
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = shell.update(cx, |this, cx| {
+                                        this.toggle_diff_file_full_expand(full_key.clone(), cx);
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .line_height(px(theme.typo.ui_sm_line_height))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .font_features(theme.tabular_nums())
+                                        .text_color(theme.text)
+                                        .child(collapse_label),
+                                ),
+                        )
+                        .into_any_element()
+                })
+            } else {
+                None
+            };
+
             card.child(
                 div()
                     .w_full()
@@ -130,90 +317,99 @@ pub fn render_unified_diff_file(
                     .line_height(px(line_height))
                     .flex()
                     .flex_col()
-                    .children(file.hunks.iter().enumerate().map(|(hunk_ix, hunk)| {
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .when(hunk_ix > 0, |el| el.border_t_1().border_color(theme.line))
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(3.))
-                                    .bg(theme.raised.opacity(0.65))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_faint)
-                                    .truncate()
-                                    .child(hunk.header.clone()),
-                            )
-                            .children(hunk.lines.iter().map(|line| {
-                                let (row_bg, marker, marker_color, text_color) = match line.kind {
-                                    DiffLineKind::Added => {
-                                        (Some(added_bg), "+", theme.good_ink, theme.text)
-                                    }
-                                    DiffLineKind::Removed => {
-                                        (Some(removed_bg), "-", theme.bad, theme.text)
-                                    }
-                                    DiffLineKind::Context => {
-                                        (None, " ", theme.text_ghost, theme.text_muted)
-                                    }
-                                };
-                                let line_no = match line.kind {
-                                    DiffLineKind::Removed => line
-                                        .old_line
-                                        .map(|n| format!("{n:>4}"))
-                                        .unwrap_or_else(|| "    ".to_string()),
-                                    DiffLineKind::Added | DiffLineKind::Context => line
-                                        .new_line
-                                        .or(line.old_line)
-                                        .map(|n| format!("{n:>4}"))
-                                        .unwrap_or_else(|| "    ".to_string()),
-                                };
-                                let code_text = if line.content.is_empty() {
-                                    " ".to_string()
-                                } else {
-                                    line.content.clone()
-                                };
+                    .children(plan.visible_hunks.into_iter().enumerate().map(
+                        |(vis_ix, (hunk_ix, line_limit))| {
+                            let hunk = &file.hunks[hunk_ix];
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .when(vis_ix > 0, |el| el.border_t_1().border_color(theme.line))
+                                .child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(3.))
+                                        .bg(theme.raised.opacity(0.65))
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                        .child(hunk.header.clone()),
+                                )
+                                .children(hunk.lines.iter().take(line_limit).map(|line| {
+                                    let (row_bg, marker, marker_color, text_color) =
+                                        match line.kind {
+                                            DiffLineKind::Added => {
+                                                (Some(added_bg), "+", theme.good_ink, theme.text)
+                                            }
+                                            DiffLineKind::Removed => {
+                                                (Some(removed_bg), "-", theme.bad, theme.text)
+                                            }
+                                            DiffLineKind::Context => {
+                                                (None, " ", theme.text_ghost, theme.text_muted)
+                                            }
+                                        };
+                                    let line_no = match line.kind {
+                                        DiffLineKind::Removed => line
+                                            .old_line
+                                            .map(|n| format!("{n:>4}"))
+                                            .unwrap_or_else(|| "    ".to_string()),
+                                        DiffLineKind::Added | DiffLineKind::Context => line
+                                            .new_line
+                                            .or(line.old_line)
+                                            .map(|n| format!("{n:>4}"))
+                                            .unwrap_or_else(|| "    ".to_string()),
+                                    };
+                                    let code_text = if line.content.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        line.content.clone()
+                                    };
 
-                                div()
-                                    .w_full()
-                                    .px(px(8.))
-                                    .py(px(1.))
-                                    .when_some(row_bg, |r, bg| r.bg(bg))
-                                    .flex()
-                                    .flex_row()
-                                    .items_start()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .w(px(34.))
-                                            .flex_shrink_0()
-                                            .font_features(theme.tabular_nums())
-                                            .text_size(px(10.5))
-                                            .text_color(match line.kind {
-                                                DiffLineKind::Added => theme.good_ink.opacity(0.85),
-                                                DiffLineKind::Removed => theme.bad.opacity(0.85),
-                                                DiffLineKind::Context => theme.text_faint,
-                                            })
-                                            .child(line_no),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(10.))
-                                            .flex_shrink_0()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(marker_color)
-                                            .child(marker),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_color(text_color)
-                                            .child(code_text),
-                                    )
-                            }))
-                    })),
+                                    div()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(1.))
+                                        .when_some(row_bg, |r, bg| r.bg(bg))
+                                        .flex()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(42.))
+                                                .flex_shrink_0()
+                                                .font_features(theme.tabular_nums())
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(match line.kind {
+                                                    DiffLineKind::Added => {
+                                                        theme.good_ink.opacity(0.85)
+                                                    }
+                                                    DiffLineKind::Removed => {
+                                                        theme.bad.opacity(0.85)
+                                                    }
+                                                    DiffLineKind::Context => theme.text_faint,
+                                                })
+                                                .child(line_no),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(10.))
+                                                .flex_shrink_0()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(marker_color)
+                                                .child(marker),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_color(text_color)
+                                                .child(code_text),
+                                        )
+                                }))
+                        },
+                    ))
+                    .when_some(truncation_footer, |body, footer| body.child(footer)),
             )
         })
 }
@@ -363,7 +559,7 @@ pub fn render_tool_call_card(
                     row.child(
                         div()
                             .id(btn_id)
-                            .h(px(22.))
+                            .h(px(26.))
                             .px(px(8.))
                             .rounded(theme.r_chip)
                             .bg(theme.panel)
@@ -391,7 +587,7 @@ pub fn render_tool_call_card(
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child("预览"),
@@ -762,8 +958,8 @@ pub fn render_tool_call_group_card(
                                         let sig = theme.signal(SignalPriority::Running);
                                         row.child(
                                             div()
-                                                .px(px(5.))
-                                                .h(px(17.))
+                                                .px(px(6.))
+                                                .h(px(24.))
                                                 .rounded(theme.r_chip)
                                                 .bg(sig.bg)
                                                 .border_1()
@@ -774,7 +970,7 @@ pub fn render_tool_call_group_card(
                                                 .child(
                                                     div()
                                                         .font(theme.fonts.mono_font.clone())
-                                                        .text_size(px(10.5))
+                                                        .text_size(px(theme.typo.caption_size))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(sig.ink)
                                                         .child(tool_name),
@@ -816,7 +1012,7 @@ pub fn render_tool_call_group_card(
                     // Expand action chip
                     .child(
                         div()
-                            .h(px(22.))
+                            .h(px(26.))
                             .px(px(7.))
                             .rounded(theme.r_chip)
                             .bg(theme.panel)
@@ -829,7 +1025,7 @@ pub fn render_tool_call_group_card(
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
                                     .child("展开"),
@@ -951,7 +1147,7 @@ pub fn render_tool_call_group_card(
                         .child(render_tool_group_status_badge(theme, &summary))
                         .child(
                             div()
-                                .h(px(20.))
+                                .h(px(26.))
                                 .px(px(6.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
@@ -963,7 +1159,7 @@ pub fn render_tool_call_group_card(
                                 .gap(px(3.))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
                                         .child("收起"),
@@ -1026,7 +1222,7 @@ pub fn render_tool_call_group_card(
                 div()
                     .id(SharedString::from(format!("tool-group-ftr-{group_key}")))
                     .w_full()
-                    .h(px(26.))
+                    .h(px(30.))
                     .border_t_1()
                     .border_color(theme.line)
                     .cursor_pointer()
@@ -1052,7 +1248,7 @@ pub fn render_tool_call_group_card(
                     .child(
                         div()
                             .font_features(theme.tabular_nums())
-                            .text_size(px(10.5))
+                            .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_muted)
                             .child(format!("收起以上 {total_count} 项工具调用")),
                     ),
@@ -1113,8 +1309,8 @@ fn render_tool_group_icon_stack(
         )
         .child(
             div()
-                .px(px(5.5))
-                .h(px(19.))
+                .px(px(6.))
+                .h(px(24.))
                 .rounded(theme.r_chip)
                 .bg(theme.panel)
                 .border_1()
@@ -1126,7 +1322,7 @@ fn render_tool_group_icon_stack(
                     div()
                         .font(theme.fonts.mono_font.clone())
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_muted)
                         .child(total_count.to_string()),
@@ -1147,7 +1343,7 @@ fn render_tool_group_status_badge(
                 "运行中".to_string()
             };
             div()
-                .h(px(20.))
+                .h(px(26.))
                 .px(px(6.))
                 .rounded(theme.r_chip)
                 .bg(sig.bg)
@@ -1173,7 +1369,7 @@ fn render_tool_group_status_badge(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(sig.ink)
                         .child(label),
@@ -1183,7 +1379,7 @@ fn render_tool_group_status_badge(
         ToolGroupAggregateStatus::PartialError => {
             let sig = theme.signal(SignalPriority::Error);
             div()
-                .h(px(20.))
+                .h(px(26.))
                 .px(px(6.))
                 .rounded(theme.r_chip)
                 .bg(sig.bg)
@@ -1203,7 +1399,7 @@ fn render_tool_group_status_badge(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(sig.ink)
                         .child(format!("{} 项失败", summary.failed_count)),
@@ -1433,7 +1629,7 @@ pub fn render_turn_process_card(
                 // "已结束" status badge
                 .child(
                     div()
-                        .h(px(18.))
+                        .h(px(24.))
                         .px(px(6.))
                         .rounded(theme.r_chip)
                         .bg(success_sig.bg)
@@ -1445,7 +1641,7 @@ pub fn render_turn_process_card(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(success_sig.ink)
                                 .child("已结束"),
@@ -1454,8 +1650,8 @@ pub fn render_turn_process_card(
                 .when(has_failed, |row| {
                     row.child(
                         div()
-                            .h(px(18.))
-                            .px(px(5.5))
+                            .h(px(24.))
+                            .px(px(6.))
                             .rounded(theme.r_chip)
                             .bg(error_sig.bg)
                             .border_1()
@@ -1468,7 +1664,7 @@ pub fn render_turn_process_card(
                             .child(
                                 div()
                                     .font_features(theme.tabular_nums())
-                                    .text_size(px(10.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(error_sig.ink)
                                     .child(format!("{} 项失败", summary.failed_count)),
@@ -1512,7 +1708,7 @@ pub fn render_turn_process_card(
                 })
                 .child(
                     div()
-                        .h(px(21.))
+                        .h(px(26.))
                         .px(px(7.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
@@ -1524,7 +1720,7 @@ pub fn render_turn_process_card(
                         .gap(px(3.))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)
                                 .child(if expanded { "收起" } else { "展开" }),
@@ -1609,7 +1805,7 @@ pub fn render_turn_process_card(
             div()
                 .id(SharedString::from(format!("turn-process-ftr-{turn_key}")))
                 .w_full()
-                .h(px(27.))
+                .h(px(30.))
                 .border_t_1()
                 .border_color(theme.line)
                 .cursor_pointer()
@@ -1635,7 +1831,7 @@ pub fn render_turn_process_card(
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
-                        .text_size(px(10.5))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
                         .child(format!("收起思考与执行过程（共 {total_steps} 项）")),
                 ),
@@ -1774,7 +1970,7 @@ fn render_tool_expanded_body(
                                 row.child(
                                     div()
                                         .px(px(6.))
-                                        .h(px(18.))
+                                        .h(px(24.))
                                         .rounded(theme.r_chip)
                                         .bg(sig.bg)
                                         .flex()
@@ -1784,7 +1980,7 @@ fn render_tool_expanded_body(
                                             div()
                                                 .font(theme.fonts.mono_font.clone())
                                                 .font_features(theme.tabular_nums())
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(sig.ink)
                                                 .child(format!("exit {code}")),
                                         ),
@@ -1795,7 +1991,7 @@ fn render_tool_expanded_body(
                         col.child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .truncate()
                                 .child(format!("cwd: {dir}")),
@@ -1808,8 +2004,8 @@ fn render_tool_expanded_body(
                     div()
                         .w_full()
                         .font(theme.fonts.mono_font.clone())
-                        .text_size(px(11.5))
-                        .line_height(px(17.5))
+                        .text_size(px(theme.typo.code_size))
+                        .line_height(px(theme.typo.code_line_height))
                         .text_color(theme.text_muted)
                         .child(output.clone()),
                 )
@@ -1832,6 +2028,8 @@ fn render_tool_expanded_body(
                     false,
                     None,
                     false,
+                    false,
+                    None,
                 )
             }))
             .into_any_element(),
@@ -1868,7 +2066,7 @@ fn render_tool_expanded_body(
                         row.child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(10.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .flex_shrink_0()
                                 .child(range.to_string()),
@@ -1882,8 +2080,8 @@ fn render_tool_expanded_body(
                     .border_t_1()
                     .border_color(theme.line)
                     .font(theme.fonts.mono_font.clone())
-                    .text_size(px(11.5))
-                    .line_height(px(17.5))
+                    .text_size(px(theme.typo.code_size))
+                    .line_height(px(theme.typo.code_line_height))
                     .text_color(theme.text_muted)
                     .child(preview.clone()),
             )
@@ -1895,8 +2093,8 @@ fn render_tool_expanded_body(
             .bg(theme.inset)
             .p(px(12.))
             .font(theme.fonts.mono_font.clone())
-            .text_size(px(11.5))
-            .line_height(px(17.5))
+            .text_size(px(theme.typo.code_size))
+            .line_height(px(theme.typo.code_line_height))
             .text_color(theme.text_muted)
             .child(detail.clone())
             .into_any_element(),
@@ -2035,7 +2233,7 @@ pub fn render_interaction_card(
                                     row.child(
                                         div()
                                             .px(px(6.))
-                                            .h(px(18.))
+                                            .h(px(24.))
                                             .rounded(theme.r_chip)
                                             .bg(theme.inset)
                                             .border_1()
@@ -2044,7 +2242,7 @@ pub fn render_interaction_card(
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme.text_muted)
                                                     .child(format!("@{host_label}")),
@@ -2055,7 +2253,7 @@ pub fn render_interaction_card(
                                     row.child(
                                         div()
                                             .px(px(6.))
-                                            .h(px(18.))
+                                            .h(px(24.))
                                             .rounded(theme.r_chip)
                                             .bg(pending_sig.bg)
                                             .border_1()
@@ -2064,7 +2262,7 @@ pub fn render_interaction_card(
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(pending_sig.ink)
                                                     .child("已从收件箱定位"),
@@ -2203,6 +2401,8 @@ fn render_approval_body(
                     false,
                     None,
                     true,
+                    false,
+                    None,
                 )
             }))
         })
@@ -2575,8 +2775,8 @@ fn render_prompt_section(
                         .min_w(px(0.))
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(17.))
+                                .px(px(6.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.panel)
                                 .border_1()
@@ -2588,7 +2788,7 @@ fn render_prompt_section(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
                                         .font_features(theme.tabular_nums())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
                                         .child(format!("Q{}", prompt_index + 1)),
@@ -2607,8 +2807,8 @@ fn render_prompt_section(
                 )
                 .child(
                     div()
-                        .px(px(5.))
-                        .h(px(16.))
+                        .px(px(6.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
                         .border_1()
@@ -2618,7 +2818,7 @@ fn render_prompt_section(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(mode_badge),
                         ),
@@ -2781,7 +2981,7 @@ fn render_question_options_list(
 fn render_question_input_box(theme: &GpuiTheme, input_entity: Entity<InputState>) -> impl IntoElement {
     div()
         .w_full()
-        .h(px(32.))
+        .h(px(34.))
         .px(px(10.))
         .rounded(theme.r_control)
         .bg(theme.panel)
@@ -2789,11 +2989,12 @@ fn render_question_input_box(theme: &GpuiTheme, input_entity: Entity<InputState>
         .border_color(theme.line)
         .flex()
         .items_center()
-        .text_size(px(theme.typo.ui_sm_size))
+        .text_size(px(theme.typo.ui_size))
         .child(
             Input::new(&input_entity)
                 .appearance(false)
-                .bordered(false),
+                .bordered(false)
+                .text_size(px(theme.typo.ui_size)),
         )
 }
 
@@ -2810,12 +3011,13 @@ fn render_question_textarea_box(
         .border_1()
         .border_color(theme.line)
         .font(theme.fonts.mono_font.clone())
-        .text_size(px(theme.typo.code_size))
-        .line_height(px(theme.typo.code_line_height))
+        .text_size(px(theme.typo.ui_size))
+        .line_height(px(theme.typo.ui_line_height))
         .child(
             Textarea::new(&textarea_entity)
                 .appearance(false)
-                .bordered(false),
+                .bordered(false)
+                .text_size(px(theme.typo.ui_size)),
         )
 }
 
@@ -3158,5 +3360,35 @@ mod tests {
         assert!(empty.breakdown.is_empty());
         assert_eq!(empty.diff_stats, None);
         assert_eq!(empty.total_duration_label, None);
+    }
+
+    #[test]
+    fn plan_diff_render_lines_truncates_large_multi_hunk_diff_and_supports_full_expand() {
+        let mut raw = String::from("@@ -1,250 +1,250 @@");
+        for i in 1..=250 {
+            raw.push_str(&format!("\n+hunk1-line-{i}"));
+        }
+        raw.push_str("\n@@ -500,250 +500,250 @@");
+        for i in 1..=250 {
+            raw.push_str(&format!("\n+hunk2-line-{i}"));
+        }
+        raw.push_str("\n@@ -900,50 +900,50 @@");
+        for i in 1..=50 {
+            raw.push_str(&format!("\n+hunk3-line-{i}"));
+        }
+
+        let file = UnifiedDiffFile::from_unified_diff("src/large.rs", &raw, true);
+
+        let capped = plan_diff_render_lines(&file, Some(DEFAULT_DIFF_MAX_RENDER_LINES));
+        assert_eq!(capped.total_lines, 550);
+        assert_eq!(capped.shown_lines, 400);
+        assert_eq!(capped.omitted_lines, 150);
+        assert_eq!(capped.visible_hunks, vec![(0, 250), (1, 150)]);
+
+        let full = plan_diff_render_lines(&file, None);
+        assert_eq!(full.total_lines, 550);
+        assert_eq!(full.shown_lines, 550);
+        assert_eq!(full.omitted_lines, 0);
+        assert_eq!(full.visible_hunks, vec![(0, 250), (1, 250), (2, 50)]);
     }
 }

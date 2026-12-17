@@ -562,6 +562,15 @@ pub fn question_input_key(interaction_id: &str, prompt_index: Option<usize>) -> 
     }
 }
 
+/// Sentinel prefix stored inside `collapsed_diff_files` to track per-file "show all diff lines"
+/// expansion state without altering file-collapse keys (`WO-011`).
+pub const DIFF_FULL_EXPAND_KEY_PREFIX: &str = "\0full-diff:";
+
+/// Builds the state key tracking whether a large unified diff file is expanded past the default cap.
+pub fn diff_full_expand_key(scope: &str, path: &str) -> String {
+    format!("{DIFF_FULL_EXPAND_KEY_PREFIX}{scope}:{path}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceQuickMenuTarget {
     Header,
@@ -1939,6 +1948,13 @@ impl WorkbenchShell {
             self.dispatch_core_command(UiCommand::DismissDisconnectRetry { thread_id });
         } else {
             self.store.clear_disconnect_banner(&thread_id);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_diff_file_full_expand(&mut self, full_key: String, cx: &mut Context<Self>) {
+        if !self.collapsed_diff_files.remove(&full_key) {
+            self.collapsed_diff_files.insert(full_key);
         }
         cx.notify();
     }

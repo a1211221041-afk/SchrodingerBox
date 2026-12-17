@@ -374,14 +374,14 @@ fn render_engine_reclaim_row(
                         .child(
                             div()
                                 .px(px(6.))
-                                .h(px(18.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(sig.bg)
                                 .flex()
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(sig.ink)
                                         .child(status_text),
@@ -391,7 +391,7 @@ fn render_engine_reclaim_row(
                 .child(
                     div()
                         .id(SharedString::from(format!("settings-reclaim-{key}")))
-                        .h(px(26.))
+                        .h(px(28.))
                         .px(px(10.))
                         .rounded(theme.r_control)
                         .bg(if is_reclaiming {
