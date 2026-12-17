@@ -3271,3 +3271,166 @@ fn v4_19_header_composer_status_workspace_switch_and_review_followup_guards() {
     assert!(compose_src.contains("paste_clipboard_item_into_composer"));
 }
 
+#[test]
+fn v4_07_command_palette_prefix_never_triggers_remote_or_sqlite_search() {
+    use super::palette::{
+        PaletteCommandKind, PaletteKeyAction, PaletteQueryDispatchPlan, decide_palette_key_action,
+        filter_palette_commands, is_palette_command_mode, plan_palette_query_change,
+        search_store_threads_in_memory,
+    };
+
+    assert!(!is_palette_command_mode("设置"));
+    assert!(is_palette_command_mode(">"));
+    assert!(is_palette_command_mode("  > 设置"));
+
+    assert!(matches!(
+        plan_palette_query_change("> 设置"),
+        PaletteQueryDispatchPlan::CommandMode { ref commands }
+            if commands.contains(&PaletteCommandKind::OpenSettings)
+    ));
+    assert!(matches!(
+        plan_palette_query_change("   >新建 Codex"),
+        PaletteQueryDispatchPlan::CommandMode { ref commands }
+            if commands.contains(&PaletteCommandKind::NewThreadCodex)
+    ));
+    assert_eq!(
+        plan_palette_query_change("workbench-core"),
+        PaletteQueryDispatchPlan::LocalSearch {
+            query: "workbench-core".to_string()
+        }
+    );
+
+    let matched = filter_palette_commands("> 设置");
+    assert!(
+        matched
+            .iter()
+            .any(|spec| spec.kind == PaletteCommandKind::OpenSettings),
+        "command filtering must match >设置 locally"
+    );
+
+    let motion_matched = filter_palette_commands(">减弱动态");
+    assert!(
+        motion_matched
+            .iter()
+            .any(|spec| spec.kind == PaletteCommandKind::ToggleReduceMotion)
+    );
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let mut thread = store.threads[0].clone();
+    thread.id = "t-local-palette".into();
+    thread.title = "本地 Alpha 搜索会话".into();
+    store.threads.clear();
+    store.threads.push(thread);
+
+    let (in_mem_threads, in_mem_results) = search_store_threads_in_memory(&store, "Alpha", 10);
+    assert_eq!(in_mem_threads.len(), 1);
+    assert_eq!(in_mem_threads[0].id, "t-local-palette");
+    assert!(
+        in_mem_results
+            .get("t-local-palette")
+            .is_some_and(|r| r.title_matched)
+    );
+
+    // IME composing guard must never swallow Esc/Enter/Up/Down.
+    assert_eq!(
+        decide_palette_key_action(true, true, 5, "escape", false),
+        PaletteKeyAction::PassThrough
+    );
+    assert_eq!(
+        decide_palette_key_action(true, true, 5, "enter", false),
+        PaletteKeyAction::PassThrough
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "up", false),
+        PaletteKeyAction::MovePrev
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "down", false),
+        PaletteKeyAction::MoveNext
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "enter", false),
+        PaletteKeyAction::AcceptSelected
+    );
+    assert_eq!(
+        decide_palette_key_action(true, false, 5, "escape", false),
+        PaletteKeyAction::Dismiss
+    );
+}
+
+#[test]
+fn v4_07_main_window_esc_layering_and_ime_guard() {
+    use super::view::{MainWindowEscAction, decide_main_window_esc_action};
+
+    // Layer 1: IME composing always passes through above everything else.
+    assert_eq!(
+        decide_main_window_esc_action(
+            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true, true
+        ),
+        MainWindowEscAction::PassThroughIme
+    );
+    // Layer 2: Ctrl+K palette closes before completion / popups / confirms.
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, true, true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true, true
+        ),
+        MainWindowEscAction::CloseCommandPalette
+    );
+    // Mention / slash popups beat dangerous confirmation & modal.
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, true, true, false, false, false, false, false, false, true, true, false,
+            false, false, true, true
+        ),
+        MainWindowEscAction::DismissMentionMenu
+    );
+    // Dangerous confirmation beats closing Slash template manager modal.
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, false, false, false, true, true,
+            false, false, false, true, true
+        ),
+        MainWindowEscAction::CancelDangerousConfirm
+    );
+    // Modal closes before drawer / toast / text selection.
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, false, false, false, false, true,
+            false, false, true, true, true
+        ),
+        MainWindowEscAction::CloseSlashTemplateModal
+    );
+    // Drawer > Toast > TextSelection > None.
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, true, true, true
+        ),
+        MainWindowEscAction::CloseResponsiveDrawer
+    );
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, true, true
+        ),
+        MainWindowEscAction::DismissToast
+    );
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, true
+        ),
+        MainWindowEscAction::ClearTextSelection
+    );
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false
+        ),
+        MainWindowEscAction::None
+    );
+}
+
+

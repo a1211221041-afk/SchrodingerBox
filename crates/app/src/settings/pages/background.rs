@@ -18,6 +18,9 @@ pub fn render_page(
 ) -> impl IntoElement {
     let bg_enabled = window_view.snapshot().background_host_mode;
     let err_sig = theme.signal(SignalPriority::Error);
+    let fh_quit = window_view
+        .focus_rings()
+        .handle("settings-explicit-quit-app", cx);
 
     div()
         .flex()
@@ -124,30 +127,36 @@ pub fn render_page(
                                 ),
                         )
                         .child(
-                            div()
-                                .id("settings-explicit-quit-app")
-                                .px(px(12.))
-                                .h(px(30.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .bg(err_sig.bg)
-                                .border_1()
-                                .border_color(err_sig.border)
-                                .hover(move |s| s.bg(err_sig.dot.opacity(0.22)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request_explicit_quit(cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(err_sig.ink)
-                                        .child("彻底退出"),
-                                ),
+                            crate::theme::with_neutral_focus(
+                                div()
+                                    .id("settings-explicit-quit-app")
+                                    .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                    .px(px(12.))
+                                    .h(px(30.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .bg(err_sig.bg)
+                                    .border_1()
+                                    .border_color(err_sig.border)
+                                    .hover(move |s| s.bg(err_sig.dot.opacity(0.22)))
+                                    .active(|s| s.bg(theme.press_danger_bg()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_explicit_quit(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(err_sig.ink)
+                                            .child("彻底退出"),
+                                    ),
+                                &fh_quit,
+                                theme,
+                            ),
                         ),
                 ),
         )
@@ -178,6 +187,7 @@ fn close_policy_card(
             theme.line
         })
         .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.set_background_host_mode(target_enabled, cx);
         }))

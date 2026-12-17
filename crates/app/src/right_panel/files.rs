@@ -523,6 +523,7 @@ pub fn render_files_tab(
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -617,14 +618,15 @@ pub fn render_files_tab(
                                     .rounded(tree_theme.r_control)
                                     .when(is_active_file, |item| item.bg(tree_theme.active))
                                     .when(!is_folder && !is_placeholder, |item| {
-                                        item.cursor_pointer().on_click(move |_, _, cx| {
-                                            let _ = row_shell.update(cx, |this, cx| {
-                                                this.open_workspace_file_preview(
-                                                    click_path.clone(),
-                                                    cx,
-                                                );
-                                            });
-                                        })
+                                        item.cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let _ = row_shell.update(cx, |this, cx| {
+                                                    this.open_workspace_file_preview(
+                                                        click_path.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            })
                                     })
                                     .child(
                                         div()
@@ -825,6 +827,7 @@ fn render_file_preview_pane(
                         .border_color(theme.line)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -922,6 +925,7 @@ fn render_file_preview_pane(
                                     .border_color(theme.line_strong)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
                                     .flex()
                                     .items_center()
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -949,6 +953,7 @@ fn render_file_preview_pane(
                                     .rounded(theme.r_control)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
                                     .flex()
                                     .items_center()
                                     .justify_center()

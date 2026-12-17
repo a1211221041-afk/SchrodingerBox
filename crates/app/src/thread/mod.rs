@@ -44,7 +44,7 @@ use crate::thread::annotations::{TranscriptTextViewCache, render_anchor_jump_pil
 use crate::window::{drag_spacer, render_window_controls};
 
 const LIST_OVERDRAW_PX: f32 = 360.0;
-const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1800);
+const COPIED_FEEDBACK_DURATION: Duration = crate::theme::INLINE_CHECK_DURATION;
 
 /// Stateful GPUI controller bridging `workbench_core`'s pure transcript state machines
 /// (`ScrollAnchorState`, `StreamDeltaBatcher`) with `gpui::ListState` and `gpui-component`
@@ -319,6 +319,7 @@ pub struct ThreadSheetProps<'a> {
     pub header_more_menu_open: bool,
     pub list_state: ListState,
     pub transcript_focus: FocusHandle,
+    pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub show_jump_to_bottom: bool,
     pub show_load_earlier: bool,
     pub archived_pages_remaining: usize,
@@ -437,6 +438,7 @@ pub fn render_thread_sheet(
             active_harness,
             props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::Header),
             props.header_more_menu_open,
+            props.focus_rings,
             window,
             cx,
         ))
@@ -617,6 +619,7 @@ fn render_agy_plan_strip(
                 .px(px(14.))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_agy_plan_expanded(thread_id.clone(), cx);
                 }))
@@ -950,6 +953,7 @@ fn render_disconnect_recovery_banner(
                         .cursor_pointer()
                         .bg(theme.ink)
                         .hover(|s| s.opacity(0.9))
+                        .active(|s| s.bg(theme.press_ink_bg()))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -979,6 +983,7 @@ fn render_disconnect_recovery_banner(
                         .border_1()
                         .border_color(theme.line)
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1120,6 +1125,7 @@ fn render_thread_fork_strip(
                             .border_color(theme.line)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                            .active(|s| s.bg(theme.active))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1181,6 +1187,7 @@ fn render_thread_header(
     active_harness: HarnessKind,
     workspace_menu_open: bool,
     more_menu_open: bool,
+    focus_rings: &crate::theme::FocusRingRegistry,
     window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -1197,6 +1204,11 @@ fn render_thread_header(
     let has_unread_changes = active_thread.is_some_and(|t| t.has_unread_changes);
     let harness_label = active_harness.label();
     let is_compact_header = metrics.is_drawer_mode || metrics.main_width < 480.0;
+    let press_bg = theme.press_bg();
+    let fh_reopen = focus_rings.handle("btn-reopen-sidebar", cx);
+    let fh_ws = focus_rings.handle("btn-thread-header-workspace", cx);
+    let fh_more = focus_rings.handle("btn-thread-header-more", cx);
+    let fh_right = focus_rings.handle("btn-toggle-right-panel", cx);
 
     // Exact 48 DIP header: `项目名 / 会话名 [Harness] [⋯] [◨]`
     div()
@@ -1213,25 +1225,30 @@ fn render_thread_header(
         // Reopen sidebar button when left sidebar is collapsed
         .when(!metrics.sidebar_visible, |header| {
             header.child(
-                div()
-                    .id("btn-reopen-sidebar")
-                    .w(px(WINDOW_CONTROL_SIZE))
-                    .h(px(WINDOW_CONTROL_SIZE))
-                    .rounded(theme.r_control)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_sidebar(window, cx);
-                    }))
-                    .child(
-                        svg()
-                            .path(IconName::PanelLeftOpen.path())
-                            .size(px(15.))
-                            .text_color(theme.text_muted),
-                    ),
+                crate::theme::with_neutral_focus(
+                    div()
+                        .id("btn-reopen-sidebar")
+                        .w(px(WINDOW_CONTROL_SIZE))
+                        .h(px(WINDOW_CONTROL_SIZE))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(move |s| s.bg(press_bg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_sidebar(window, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::PanelLeftOpen.path())
+                                .size(px(15.))
+                                .text_color(theme.text_muted),
+                        ),
+                    &fh_reopen,
+                    theme,
+                ),
             )
         })
         // Clickable `项目名` / `会话名` [@主机名] [Harness] (with R-003 overflow_hidden protection)
@@ -1244,17 +1261,25 @@ fn render_thread_header(
                 .min_w(px(0.))
                 .overflow_hidden()
                 .child(
-                    div()
-                        .id("btn-thread-header-workspace")
-                        .h(px(26.))
-                        .px(px(7.))
-                        .rounded(theme.r_control)
-                        .cursor_pointer()
-                        .when(workspace_menu_open, |el| el.bg(theme.active))
-                        .when(!workspace_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_workspace_quick_menu(WorkspaceQuickMenuTarget::Header, cx);
-                        }))
+                    crate::theme::with_neutral_focus(
+                        div()
+                            .id("btn-thread-header-workspace")
+                            .h(px(26.))
+                            .px(px(7.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .when(workspace_menu_open, |el| el.bg(theme.active))
+                            .when(!workspace_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
+                            .active(move |s| s.bg(press_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_workspace_quick_menu(
+                                    WorkspaceQuickMenuTarget::Header,
+                                    cx,
+                                );
+                            })),
+                        &fh_ws,
+                        theme,
+                    )
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1375,72 +1400,82 @@ fn render_thread_header(
         .child(drag_spacer(chrome_mode))
         // `[⋯]` session secondary actions menu trigger (fork, reference, copy ID, inspect, close remote)
         .child(
-            div()
-                .id("btn-thread-header-more")
-                .w(px(WINDOW_CONTROL_SIZE))
-                .h(px(WINDOW_CONTROL_SIZE))
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .when(more_menu_open, |el| el.bg(theme.active))
-                .when(!more_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_header_more_menu(cx);
-                }))
-                .child(
-                    svg()
-                        .path(IconName::Ellipsis.path())
-                        .size(px(15.))
-                        .text_color(if more_menu_open {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        }),
-                ),
+            crate::theme::with_neutral_focus(
+                div()
+                    .id("btn-thread-header-more")
+                    .w(px(WINDOW_CONTROL_SIZE))
+                    .h(px(WINDOW_CONTROL_SIZE))
+                    .rounded(theme.r_control)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .when(more_menu_open, |el| el.bg(theme.active))
+                    .when(!more_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
+                    .active(move |s| s.bg(press_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_header_more_menu(cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::Ellipsis.path())
+                            .size(px(15.))
+                            .text_color(if more_menu_open {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            }),
+                    ),
+                &fh_more,
+                theme,
+            ),
         )
         // `[◨]` right session inspector toggle with unread-changes indicator dot
         .child(
-            div()
-                .id("btn-toggle-right-panel")
-                .relative()
-                .w(px(WINDOW_CONTROL_SIZE))
-                .h(px(WINDOW_CONTROL_SIZE))
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .hover(|s| s.bg(theme.hover))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_right_panel(window, cx);
-                }))
-                .child(
-                    svg()
-                        .path(right_toggle_icon.path())
-                        .size(px(15.))
-                        .text_color(if metrics.right_panel_visible {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        }),
-                )
-                .when(has_unread_changes, |btn| {
-                    btn.child(
-                        div()
-                            .id("thread-header-right-unread-dot")
-                            .absolute()
-                            .top(px(5.))
-                            .right(px(5.))
-                            .w(px(7.))
-                            .h(px(7.))
-                            .rounded_full()
-                            .bg(theme.signal_running),
+            crate::theme::with_neutral_focus(
+                div()
+                    .id("btn-toggle-right-panel")
+                    .relative()
+                    .w(px(WINDOW_CONTROL_SIZE))
+                    .h(px(WINDOW_CONTROL_SIZE))
+                    .rounded(theme.r_control)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(move |s| s.bg(press_bg))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_right_panel(window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(right_toggle_icon.path())
+                            .size(px(15.))
+                            .text_color(if metrics.right_panel_visible {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            }),
                     )
-                }),
+                    .when(has_unread_changes, |btn| {
+                        btn.child(
+                            div()
+                                .id("thread-header-right-unread-dot")
+                                .absolute()
+                                .top(px(5.))
+                                .right(px(5.))
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(theme.signal_running),
+                        )
+                    }),
+                &fh_right,
+                theme,
+            ),
         )
         // Windows caption controls relocate here when right panel is collapsed
         .when(
@@ -1610,6 +1645,7 @@ fn render_empty_state(
                                     theme.line
                                 })
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_workspace_quick_menu(
                                         WorkspaceQuickMenuTarget::EmptyState,
@@ -1813,6 +1849,7 @@ pub fn render_workspace_quick_menu(
                                 .cursor_pointer()
                                 .when(is_selected, |row| row.bg(theme.active))
                                 .when(!is_selected, |row| row.hover(|s| s.bg(theme.hover)))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.switch_workspace_from_quick_menu(
                                         ws_id.clone(),
@@ -1895,6 +1932,7 @@ pub fn render_workspace_quick_menu(
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.dismiss_workspace_quick_menu(cx);
                             this.prompt_open_local_workspace(window, cx);
@@ -1926,6 +1964,7 @@ pub fn render_workspace_quick_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss_workspace_quick_menu(cx);
                                 this.open_projects_panel(window, cx);
@@ -2045,6 +2084,7 @@ pub fn render_header_more_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.dismiss_header_more_menu(cx);
                                 this.fork_thread(
@@ -2081,6 +2121,7 @@ pub fn render_header_more_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dismiss_header_more_menu(cx);
                                 this.attach_reference_to_active_composer(attach_ref.clone(), cx);
@@ -2111,6 +2152,7 @@ pub fn render_header_more_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dismiss_header_more_menu(cx);
                                 this.copy_text_to_clipboard(
@@ -2145,6 +2187,7 @@ pub fn render_header_more_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss_header_more_menu(cx);
                                 this.open_right_panel_session_tab(window, cx);
@@ -2176,6 +2219,7 @@ pub fn render_header_more_menu(
                                 .rounded(theme.r_control)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.dismiss_header_more_menu(cx);
                                     this.close_remote_thread_view(window, cx);
@@ -2209,6 +2253,7 @@ pub fn render_header_more_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss_header_more_menu(cx);
                                 this.start_new_thread(None, window, cx);
@@ -2239,6 +2284,7 @@ pub fn render_header_more_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss_header_more_menu(cx);
                                 this.open_right_panel_session_tab(window, cx);
@@ -2539,6 +2585,7 @@ fn render_thread_transcript_body(
                             .items_center()
                             .gap(px(6.))
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_earlier_history(cx);
                             }))
@@ -2587,6 +2634,7 @@ fn render_thread_transcript_body(
                             .items_center()
                             .gap(px(6.))
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.jump_transcript_to_bottom(cx);
                             }))
@@ -3060,6 +3108,7 @@ fn render_readonly_user_annotations(
                 .border_color(theme.line)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     GlobalState::suppress_text_selection(cx);
                     cx.stop_propagation();
@@ -3286,6 +3335,7 @@ fn render_assistant_message(
                                     })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -3435,6 +3485,7 @@ fn render_message_copy_button(
         .gap(px(4.))
         .when(copied, |el| el.bg(theme.good.opacity(0.12)))
         .when(!copied, |el| el.hover(|s| s.bg(theme.hover)))
+        .active(|s| s.bg(theme.active))
         .on_click(move |_, _window, cx| {
             cx.stop_propagation();
             let _ = shell.update(cx, |this, cx| {
@@ -3486,6 +3537,7 @@ fn render_message_fork_button(
         .items_center()
         .gap(px(4.))
         .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
         .on_click(move |_, window, cx| {
             let _ = shell.update(cx, |this, cx| {
                 this.fork_thread(tid.clone(), Some(mid.clone()), None, window, cx);

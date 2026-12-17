@@ -1483,6 +1483,15 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette.open {
+            if !self.palette_input.read(cx).is_composing() && self.palette.active_item_count() > 0
+            {
+                self.palette.step_selection(-1);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if self.apply_autocomplete_key_action("up", false, false, window, cx) {
             cx.stop_propagation();
         }
@@ -1494,6 +1503,15 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette.open {
+            if !self.palette_input.read(cx).is_composing() && self.palette.active_item_count() > 0
+            {
+                self.palette.step_selection(1);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if self.apply_autocomplete_key_action("down", false, false, window, cx) {
             cx.stop_propagation();
         }
@@ -1505,6 +1523,10 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette.open {
+            cx.stop_propagation();
+            return;
+        }
         if self.apply_autocomplete_key_action("tab", false, false, window, cx) {
             cx.stop_propagation();
         }
@@ -1516,6 +1538,17 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette.open {
+            if !self.palette_input.read(cx).is_composing()
+                && !action.shift
+                && !action.secondary
+                && self.palette.active_item_count() > 0
+            {
+                self.activate_palette_selected(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.apply_autocomplete_key_action("enter", action.shift, action.secondary, window, cx) {
             cx.stop_propagation();
         }
@@ -1527,8 +1560,36 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_input_composing(cx) {
+            return;
+        }
+        if self.palette.open {
+            self.close_command_palette(true, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.apply_autocomplete_key_action("escape", false, false, window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        if self.pending_slash_template_delete_confirm.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.slash_template_modal_open {
+            self.close_slash_template_manager(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.peer_manager_open {
+            self.close_peer_manager_modal(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.annotation_popover.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -1558,6 +1619,110 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Strict Chinese IME guard: NEVER intercept keys while any input is composing!
+        if self.is_any_input_composing(cx) {
+            return;
+        }
+        let mods = &event.keystroke.modifiers;
+        let ctrl_only = (mods.control || mods.platform) && !mods.alt;
+
+        // Global main-window shortcuts (`Ctrl+K`, `Ctrl+,`, `Ctrl+N`, `Ctrl+Shift+N`, `Ctrl+O`)
+        // handled in capture phase so they fire cleanly from any focused child control (`V4-07`).
+        if ctrl_only
+            && !mods.shift
+            && (event.keystroke.key == "," || event.keystroke.key.eq_ignore_ascii_case("comma"))
+        {
+            if self.palette.open {
+                self.close_command_palette(false, window, cx);
+            }
+            cx.stop_propagation();
+            self.open_settings(None, cx);
+            return;
+        }
+        if ctrl_only
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("k")
+            && !self.slash_template_modal_open
+            && !self.peer_manager_open
+        {
+            cx.stop_propagation();
+            self.toggle_command_palette(window, cx);
+            return;
+        }
+        if ctrl_only
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("n")
+            && !self.slash_template_modal_open
+            && !self.peer_manager_open
+            && !self.palette.open
+        {
+            cx.stop_propagation();
+            self.start_new_thread(None, window, cx);
+            return;
+        }
+        if ctrl_only
+            && mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("n")
+            && !self.slash_template_modal_open
+            && !self.peer_manager_open
+            && !self.palette.open
+        {
+            cx.stop_propagation();
+            let vw = f32::from(window.viewport_size().width);
+            self.layout.ensure_sidebar_visible(vw);
+            self.new_thread_menu_open = true;
+            self.workspace_quick_menu = None;
+            self.header_more_menu_open = false;
+            self.composer_menu = None;
+            self.thread_context_menu = None;
+            self.workspace_context_menu = None;
+            cx.notify();
+            return;
+        }
+        if ctrl_only
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("o")
+            && !self.slash_template_modal_open
+            && !self.peer_manager_open
+            && !self.palette.open
+        {
+            cx.stop_propagation();
+            self.prompt_open_local_workspace(window, cx);
+            return;
+        }
+
+        if self.palette.open {
+            let ctrl_or_alt = mods.control || mods.alt || mods.platform;
+            match super::palette::decide_palette_key_action(
+                true,
+                self.palette_input.read(cx).is_composing(),
+                self.palette.active_item_count(),
+                &event.keystroke.key,
+                ctrl_or_alt,
+            ) {
+                super::palette::PaletteKeyAction::PassThrough => {}
+                super::palette::PaletteKeyAction::MovePrev => {
+                    self.palette.step_selection(-1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                super::palette::PaletteKeyAction::MoveNext => {
+                    self.palette.step_selection(1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                super::palette::PaletteKeyAction::AcceptSelected => {
+                    self.activate_palette_selected(window, cx);
+                    cx.stop_propagation();
+                }
+                super::palette::PaletteKeyAction::Dismiss => {
+                    self.close_command_palette(true, window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            return;
+        }
+
         if self.slash_template_modal_open || self.peer_manager_open {
             return;
         }
@@ -1571,7 +1736,6 @@ impl WorkbenchShell {
         if is_composing {
             return;
         }
-        let mods = &event.keystroke.modifiers;
         // Local Ctrl+V screenshot / image paste (`V3-14`): intercept only when clipboard holds
         // image content; ordinary text paste falls through untouched to Textarea.
         if (mods.control || mods.platform)
@@ -1904,7 +2068,28 @@ impl WorkbenchShell {
         }
         self.edit_slash_template(template, window, cx);
         self.slash_template_feedback = Some((false, format!("已保存模板 /{saved_name}")));
+        self.mark_inline_check("slash-template-save", cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已保存模板 /{saved_name}"),
+            cx,
+        );
         cx.notify();
+    }
+
+    pub fn request_delete_slash_template(
+        &mut self,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_slash_template_delete_confirm = Some(name);
+        cx.notify();
+    }
+
+    pub fn cancel_delete_slash_template_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.pending_slash_template_delete_confirm.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn delete_slash_template(
@@ -1913,12 +2098,18 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_slash_template_delete_confirm = None;
         self.store.delete_slash_template_local(&name);
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::DeleteSlashTemplate { name: name.clone() });
         }
         self.begin_new_slash_template(window, cx);
         self.slash_template_feedback = Some((false, format!("已删除模板 /{name}")));
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已删除模板 /{name}"),
+            cx,
+        );
         cx.notify();
     }
 }

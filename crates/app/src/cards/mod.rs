@@ -16,7 +16,7 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    ApprovalDetail, ApprovalTargetKind, DiffLineKind, InteractionCard, InteractionPayload,
+    ApprovalDetail, DiffLineKind, InteractionCard, InteractionPayload,
     QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
     UnifiedDiffFile, extract_markdown_artifact_path,
 };
@@ -66,6 +66,7 @@ pub fn render_unified_diff_file(
             };
             row.cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(move |_, _window, cx| {
                     cx.stop_propagation();
                     let _ = shell.update(cx, |this, cx| {
@@ -294,6 +295,7 @@ pub fn render_tool_call_card(
                 .overflow_hidden()
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(move |_, _window, cx| {
                     cx.stop_propagation();
                     let _ = toggle_shell.update(cx, |this, cx| {
@@ -369,6 +371,7 @@ pub fn render_tool_call_card(
                             .border_color(theme.line_strong)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -848,6 +851,7 @@ pub fn render_interaction_card(
                 thread_id,
                 card,
                 detail,
+                remote_host_label,
                 shell.clone(),
             )
             .into_any_element(),
@@ -869,10 +873,13 @@ fn render_approval_body(
     thread_id: &str,
     card: &InteractionCard,
     detail: &ApprovalDetail,
+    remote_host_label: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let resolved_summary = card.resolution_summary();
     let positive = card.resolution.as_ref().is_some_and(|r| r.is_positive());
+    let press_ink_bg = theme.press_ink_bg();
+    let press_danger_bg = theme.press_danger_bg();
 
     let approve_shell = shell.clone();
     let approve_thread = thread_id.to_string();
@@ -897,10 +904,11 @@ fn render_approval_body(
                     .child(reason.to_string()),
             )
         })
-        // Command preview well (for Command approval)
-        .when(detail.target == ApprovalTargetKind::Command, |col| {
-            col.when_some(detail.command.as_deref(), |c, cmd| {
-                c.child(
+        // Command, target directory (`cwd`), and remote host metadata (`V4-08`)
+        .when(
+            detail.command.is_some() || detail.cwd.is_some() || remote_host_label.is_some(),
+            |col| {
+                col.child(
                     div()
                         .w_full()
                         .p(px(10.))
@@ -911,26 +919,40 @@ fn render_approval_body(
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .text_size(px(theme.typo.code_size))
-                                .text_color(theme.text)
-                                .child(format!("$ {cmd}")),
-                        )
+                        .when_some(remote_host_label, |well, host| {
+                            well.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child(format!("来源远端主机：@{host}")),
+                            )
+                        })
+                        .when_some(detail.command.as_deref(), |well, cmd| {
+                            well.child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .text_size(px(theme.typo.code_size))
+                                    .text_color(theme.text)
+                                    .child(format!("$ {cmd}")),
+                            )
+                        })
                         .when_some(detail.cwd.as_deref(), |well, dir| {
                             well.child(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
                                     .text_size(px(theme.typo.ui_sm_size))
-                                    .text_color(theme.text_faint)
-                                    .truncate()
-                                    .child(format!("cwd: {dir}")),
+                                    .text_color(theme.text_muted)
+                                    .child(format!("目标目录：{dir}")),
                             )
                         }),
                 )
-            })
-        })
+            },
+        )
         // File diff preview (for FileChange approval)
         .when(!detail.diff_files.is_empty(), |col| {
             col.children(detail.diff_files.iter().enumerate().map(|(ix, file)| {
@@ -957,6 +979,7 @@ fn render_approval_body(
                     .child(
                         div()
                             .id(SharedString::from(format!("btn-approve-{}", card.id)))
+                            .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
                             .h(px(30.))
                             .px(px(14.))
                             .rounded(theme.r_control)
@@ -967,6 +990,7 @@ fn render_approval_body(
                             .items_center()
                             .gap(px(5.))
                             .hover(|s| s.opacity(0.9))
+                            .active(move |s| s.bg(press_ink_bg))
                             .on_click(move |_, _window, cx| {
                                 cx.stop_propagation();
                                 let _ = approve_shell.update(cx, |this, cx| {
@@ -996,6 +1020,7 @@ fn render_approval_body(
                     .child(
                         div()
                             .id(SharedString::from(format!("btn-reject-{}", card.id)))
+                            .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
                             .h(px(30.))
                             .px(px(14.))
                             .rounded(theme.r_control)
@@ -1008,6 +1033,7 @@ fn render_approval_body(
                             .items_center()
                             .gap(px(5.))
                             .hover(|s| s.bg(err_sig.bg))
+                            .active(move |s| s.bg(press_danger_bg))
                             .on_click(move |_, _window, cx| {
                                 cx.stop_propagation();
                                 let _ = reject_shell.update(cx, |this, cx| {
@@ -1149,8 +1175,10 @@ fn render_question_body(
                             .items_center()
                             .gap(px(5.))
                             .when(can_submit, |btn| {
+                                let press_ink_bg = theme.press_ink_bg();
                                 btn.cursor_pointer()
                                     .hover(|s| s.opacity(0.9))
+                                    .active(move |s| s.bg(press_ink_bg))
                                     .on_click(move |_, _window, cx| {
                                         cx.stop_propagation();
                                         let _ = submit_shell.update(cx, |this, cx| {
@@ -1199,6 +1227,7 @@ fn render_question_body(
                             .items_center()
                             .gap(px(4.))
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(move |_, _window, cx| {
                                 cx.stop_propagation();
                                 let _ = cancel_shell.update(cx, |this, cx| {
@@ -1414,6 +1443,7 @@ fn render_question_options_list(
                                 s.bg(theme.hover)
                             }
                         })
+                        .active(|s| s.bg(theme.active))
                         .on_click(move |_, _window, cx| {
                             cx.stop_propagation();
                             let _ = opt_shell.update(cx, |this, cx| {

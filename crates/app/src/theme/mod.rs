@@ -1,16 +1,24 @@
 //! GPUI visual tokens derived from `workbench_core::theme` (`shadcn/ui` Zinc Dark & Light).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global,
-    HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, Styled as _, point, px, rems, rgb,
+    App, BoxShadow, FocusHandle, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global,
+    HighlightStyle, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, div, point, px, rems, rgb,
+    svg,
 };
-use gpui_base::{ReduceMotionPreference, set_reduce_motion_preference};
+use gpui_base::{
+    ReduceMotionPreference, apply_system_reduce_motion, set_reduce_motion_preference,
+};
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
+use gpui_kit_assets::IconName;
 use workbench_core::model::HarnessKind;
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory,
@@ -19,6 +27,12 @@ use workbench_core::theme::{
 
 pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
 pub const UI_PREFERENCES_FILE: &str = "ui-preferences.conf";
+/// Duration for inline checkmark confirmation on copy/save buttons (`V4-08`: 1.5s auto-restore).
+pub const INLINE_CHECK_DURATION: Duration = Duration::from_millis(1500);
+/// Default non-blocking Toast lifetime (`V4-08`).
+pub const TOAST_DEFAULT_DURATION: Duration = Duration::from_millis(2600);
+/// Minimum hit size (height/width) for destructive or high-risk actions (`V4-08`: >= 28 DIP).
+pub const MIN_DANGEROUS_HIT_SIZE: f32 = 28.0;
 
 /// DirectWrite OpenType `tnum` (tabular lining figures) feature set preventing horizontal jitter
 /// on live counters, elapsed timers, context percentages, memory metrics, and diff stats (`V4-05`).
@@ -777,6 +791,40 @@ impl GpuiTheme {
         self.bad.opacity(0.14)
     }
 
+    /// Restrained neutral gray outer focus ring color (`V4-07`: 1px/2px neutral ring, never garish).
+    pub fn focus_ring_color(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Light => self.text_faint.opacity(0.85),
+            ThemeMode::Dark => self.text_muted.opacity(0.75),
+        }
+    }
+
+    /// 1.5 DIP outer neutral focus ring shadow that draws without shifting layout borders (`V4-07`).
+    pub fn focus_ring_shadow(&self) -> BoxShadow {
+        BoxShadow {
+            color: self.focus_ring_color(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.5),
+            inset: false,
+        }
+    }
+
+    /// Immediate next-frame press background for neutral surface controls (`V4-08`).
+    pub fn press_bg(&self) -> Hsla {
+        self.active
+    }
+
+    /// Immediate next-frame press background for primary `theme.ink` buttons (`V4-08`).
+    pub fn press_ink_bg(&self) -> Hsla {
+        self.ink.opacity(0.82)
+    }
+
+    /// Immediate next-frame press background for danger/destructive buttons (`V4-08`).
+    pub fn press_danger_bg(&self) -> Hsla {
+        self.signal_error.opacity(0.24)
+    }
+
     /// Persistent soft highlight tint for unsent draft annotations (`V3-11`).
     pub fn annotation_draft_highlight(&self) -> Hsla {
         match self.mode {
@@ -1107,6 +1155,36 @@ pub fn set_motion_preference(motion: MotionPreference, cx: &mut App) {
     });
 }
 
+/// Toggles reduced motion explicitly from keyboard/command-palette actions (`V4-07`/`V4-09`).
+/// Returns the new effective `cx.reduce_motion()` value.
+pub fn toggle_reduce_motion_preference(cx: &mut App) -> bool {
+    let next = if cx.reduce_motion() {
+        MotionPreference::Allow
+    } else {
+        MotionPreference::Reduce
+    };
+    set_motion_preference(next, cx);
+    cx.reduce_motion()
+}
+
+/// Synchronizes `gpui_base` system reduced-motion state (via Windows `SPI_GETCLIENTAREAANIMATION`)
+/// whenever the active preference is [`MotionPreference::System`], rebuilding `GpuiTheme` and
+/// refreshing all open windows if the effective state changed (`V4-09`).
+pub fn sync_system_reduce_motion(cx: &mut App) -> bool {
+    if current_ui_preferences(cx).motion != MotionPreference::System {
+        return false;
+    }
+    apply_system_reduce_motion(cx);
+    let effective = cx.reduce_motion();
+    let changed = cx
+        .try_global::<GpuiTheme>()
+        .is_none_or(|t| t.reduce_motion != effective);
+    if changed {
+        rebuild_theme_and_refresh_windows(cx);
+    }
+    changed
+}
+
 pub fn set_default_harness_preference(harness: HarnessKind, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| {
         prefs.default_harness = harness;
@@ -1335,6 +1413,243 @@ fn apply_theme_mode_with_persist(mode: ThemeMode, persist: bool, cx: &mut App) {
         comp.highlight_theme = highlight_theme;
     });
     cx.refresh_windows();
+}
+
+/// Semantic tone for lightweight non-blocking Toast notifications (`V4-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Success,
+    #[allow(dead_code)]
+    Warning,
+    Error,
+}
+
+impl ToastTone {
+    pub const fn icon(self) -> IconName {
+        match self {
+            Self::Info => IconName::Info,
+            Self::Success => IconName::CircleCheck,
+            Self::Warning => IconName::CircleAlert,
+            Self::Error => IconName::CircleX,
+        }
+    }
+
+    pub const fn priority(self) -> SignalPriority {
+        match self {
+            Self::Info => SignalPriority::Idle,
+            Self::Success => SignalPriority::Success,
+            Self::Warning => SignalPriority::Pending,
+            Self::Error => SignalPriority::Error,
+        }
+    }
+}
+
+/// Single active non-blocking Toast message (`V4-08`: at most 1 visible at a time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastItem {
+    pub id: u64,
+    pub tone: ToastTone,
+    pub message: String,
+    pub created_at: Instant,
+    pub duration: Duration,
+}
+
+/// Pure, deterministic state machine governing at most 1 active Toast (`V4-08`).
+#[derive(Debug, Clone, Default)]
+pub struct ToastController {
+    next_id: u64,
+    current: Option<ToastItem>,
+}
+
+impl ToastController {
+    pub fn show(&mut self, tone: ToastTone, message: impl Into<String>) -> u64 {
+        self.show_with_duration(tone, message, TOAST_DEFAULT_DURATION)
+    }
+
+    pub fn show_with_duration(
+        &mut self,
+        tone: ToastTone,
+        message: impl Into<String>,
+        duration: Duration,
+    ) -> u64 {
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.current = Some(ToastItem {
+            id,
+            tone,
+            message: message.into(),
+            created_at: Instant::now(),
+            duration,
+        });
+        id
+    }
+
+    pub fn current(&self) -> Option<&ToastItem> {
+        self.current.as_ref()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.current.is_some()
+    }
+
+    pub fn dismiss(&mut self) -> bool {
+        self.current.take().is_some()
+    }
+
+    pub fn dismiss_if_id(&mut self, id: u64) -> bool {
+        if self.current.as_ref().is_some_and(|item| item.id == id) {
+            self.current = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Pure state machine for 1.5s inline checkmark feedback on copy/save triggers (`V4-08`).
+#[derive(Debug, Clone, Default)]
+pub struct InlineCheckState {
+    next_seq: u64,
+    active_key: Option<String>,
+    active_seq: u64,
+}
+
+impl InlineCheckState {
+    pub fn trigger(&mut self, key: impl Into<String>) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.active_seq = self.next_seq;
+        self.active_key = Some(key.into());
+        self.active_seq
+    }
+
+    pub fn active_key(&self) -> Option<&str> {
+        self.active_key.as_deref()
+    }
+
+    pub fn is_active(&self, key: &str) -> bool {
+        self.active_key.as_deref() == Some(key)
+    }
+
+    pub fn clear_if_seq(&mut self, seq: u64) -> bool {
+        if self.active_key.is_some() && self.active_seq == seq {
+            self.active_key = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Registry issuing stable keyboard-navigable `FocusHandle`s for buttons and list rows (`V4-07`).
+#[derive(Default)]
+pub struct FocusRingRegistry {
+    handles: RefCell<BTreeMap<String, FocusHandle>>,
+}
+
+impl FocusRingRegistry {
+    pub fn handle(&self, key: &str, cx: &App) -> FocusHandle {
+        if let Some(existing) = self.handles.borrow().get(key) {
+            return existing.clone();
+        }
+        let handle = cx.focus_handle().tab_index(0).tab_stop(true);
+        self.handles
+            .borrow_mut()
+            .insert(key.to_string(), handle.clone());
+        handle
+    }
+}
+
+/// Attaches a tab-navigable `FocusHandle` and restrained neutral outer focus ring (`V4-07`).
+pub fn with_neutral_focus<T: InteractiveElement + Styled>(
+    el: T,
+    handle: &FocusHandle,
+    theme: &GpuiTheme,
+) -> T {
+    let ring = theme.focus_ring_shadow();
+    el.track_focus(handle)
+        .focus_visible(move |s| s.shadow(vec![ring]))
+}
+
+/// Renders the single floating non-blocking Toast pill anchored cleanly at top-center (`V4-08`).
+pub fn render_toast_overlay<F>(
+    theme: &GpuiTheme,
+    item: &ToastItem,
+    id_prefix: &'static str,
+    on_dismiss: F,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+{
+    let sig = theme.signal(item.tone.priority());
+    let icon_color = if item.tone == ToastTone::Info {
+        theme.text_muted
+    } else {
+        sig.ink
+    };
+    let border_color = if item.tone == ToastTone::Info {
+        theme.line_strong
+    } else {
+        sig.border
+    };
+    let press_bg = theme.press_bg();
+
+    div()
+        .id(SharedString::from(format!("{id_prefix}-toast-host")))
+        .absolute()
+        .top(px(56.))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .px(px(16.))
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-toast-pill")))
+                .max_w(px(460.))
+                .min_h(px(32.))
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(theme.r_control)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(border_color)
+                .shadow(theme.sh_floating.clone())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(move |s| s.bg(press_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(on_dismiss)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    svg()
+                        .path(item.tone.icon().path())
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(icon_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(item.message.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(theme.text_faint)
+                        .flex_shrink_0()
+                        .child("Esc"),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -1662,6 +1977,100 @@ mod tests {
         assert_eq!(reloaded.density, UiDensity::Comfortable);
         assert_eq!(reloaded.motion, MotionPreference::Allow);
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn v4_08_toast_and_inline_check_lifecycle_respect_single_slot_and_duration() {
+        assert_eq!(INLINE_CHECK_DURATION, Duration::from_millis(1500));
+        const { assert!(MIN_DANGEROUS_HIT_SIZE >= 28.0) };
+
+        let mut toast = ToastController::default();
+        assert!(!toast.is_visible());
+        let seq1 = toast.show(ToastTone::Info, "已复制会话 ID");
+        assert!(toast.is_visible());
+        assert_eq!(
+            toast.current().map(|t| t.message.as_str()),
+            Some("已复制会话 ID")
+        );
+
+        let seq2 = toast.show(ToastTone::Success, "已保存模板");
+        assert!(seq2 > seq1);
+        assert_eq!(
+            toast.current().map(|t| t.message.as_str()),
+            Some("已保存模板")
+        );
+        // Stale timer from toast #1 must not clear toast #2.
+        assert!(!toast.dismiss_if_id(seq1));
+        assert!(toast.is_visible());
+        // Active seq #2 timer clears cleanly.
+        assert!(toast.dismiss_if_id(seq2));
+        assert!(!toast.is_visible());
+
+        let mut inline = InlineCheckState::default();
+        let c1 = inline.trigger("settings-save-path-codex");
+        assert!(inline.is_active("settings-save-path-codex"));
+        let c2 = inline.trigger("settings-btn-save-slash-template");
+        assert!(!inline.is_active("settings-save-path-codex"));
+        assert!(inline.is_active("settings-btn-save-slash-template"));
+        assert!(!inline.clear_if_seq(c1));
+        assert!(inline.is_active("settings-btn-save-slash-template"));
+        assert!(inline.clear_if_seq(c2));
+        assert!(!inline.is_active("settings-btn-save-slash-template"));
+    }
+
+    #[test]
+    fn v4_09_motion_preference_system_sync_and_toggle() {
+        use std::sync::{Arc, Mutex};
+
+        let unique = format!(
+            "wishing-machine-motion-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let theme_path_clone = theme_path.clone();
+        let verified = Arc::new(Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_clone), cx);
+            apply_theme_mode(ThemeMode::Dark, cx);
+
+            // Follow System -> toggle_reduce_motion_preference switches deterministically
+            set_motion_preference(MotionPreference::System, cx);
+            assert_eq!(current_ui_preferences(cx).motion, MotionPreference::System);
+            let _ = sync_system_reduce_motion(cx);
+            assert_eq!(cx.global::<GpuiTheme>().reduce_motion, cx.reduce_motion());
+
+            let next_reduced = toggle_reduce_motion_preference(cx);
+            assert_eq!(next_reduced, cx.reduce_motion());
+            assert_eq!(cx.global::<GpuiTheme>().reduce_motion, next_reduced);
+
+            set_motion_preference(MotionPreference::Reduce, cx);
+            assert!(cx.reduce_motion());
+            assert!(cx.global::<GpuiTheme>().reduce_motion);
+
+            let after_toggle = toggle_reduce_motion_preference(cx);
+            assert!(!after_toggle);
+            assert!(!cx.reduce_motion());
+            assert!(!cx.global::<GpuiTheme>().reduce_motion);
+
+            *verified_flag.lock().unwrap() = true;
+            cx.quit();
+        });
+
+        assert!(
+            *verified.lock().unwrap(),
+            "headless motion sync verification must run"
+        );
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

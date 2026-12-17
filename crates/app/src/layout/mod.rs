@@ -8,6 +8,7 @@ mod compose;
 mod events;
 mod files;
 mod navigation;
+mod palette;
 #[allow(dead_code)] // `open_peer_manager_modal` left unreferenced after wo-070/071 moved peer config to Settings
 mod peers;
 #[cfg(test)]
@@ -24,7 +25,10 @@ use std::time::{Duration, Instant};
 use compose::SubmitGuardState;
 #[cfg(test)]
 use compose::{PendingSubmitKind, SUBMIT_GUARD_TIMEOUT};
-use gpui::{AppContext as _, Context, Entity, Global, ScrollHandle, Subscription, Task, WeakEntity, Window};
+use gpui::{
+    AppContext as _, Context, Entity, Focusable as _, Global, ScrollHandle, Subscription, Task,
+    WeakEntity, Window,
+};
 use gpui_base::TextSelectionScopeId;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::tree::TreeEvent;
@@ -243,12 +247,23 @@ pub struct WorkbenchShell {
     draft_save_task: Option<Task<()>>,
     pending_draft_flush: Option<DraftPayload>,
     search_debounce_task: Option<Task<()>>,
+    sidebar_search_awaiting_result: bool,
     pending_history_anchor: Option<(String, Option<(String, f32)>)>,
     last_core_error: Option<String>,
     initial_state_loaded: bool,
     reclaim_reports_seen: u64,
     memory_reports_seen: u64,
     search_input: Entity<InputState>,
+    palette_input: Entity<InputState>,
+    palette: palette::CommandPaletteState,
+    palette_search_task: Option<Task<()>>,
+    sidebar_scroll: ScrollHandle,
+    focus_rings: crate::theme::FocusRingRegistry,
+    toast: crate::theme::ToastController,
+    toast_timer_task: Option<Task<()>>,
+    inline_check: crate::theme::InlineCheckState,
+    inline_check_task: Option<Task<()>>,
+    pending_slash_template_delete_confirm: Option<String>,
     workspace_path_input: Entity<InputState>,
     pairing_code_input: Entity<InputState>,
     relay_url_input: Entity<InputState>,
@@ -414,6 +429,10 @@ impl WorkbenchShell {
                 .placeholder("搜索标题与聊天正文…")
                 .clean_on_escape()
         });
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索会话标题与正文，或输入 > 执行应用命令…")
+        });
         let workspace_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(r"输入本地路径，如 D:\Projects\demo")
@@ -480,11 +499,22 @@ impl WorkbenchShell {
                 let active = window.is_window_active();
                 this.window_is_active = active;
                 this.on_window_activation_changed(active, cx);
+                if active {
+                    cx.defer(|cx| {
+                        let _ = crate::theme::sync_system_reduce_motion(cx);
+                    });
+                }
             }),
             cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = state.read(cx).value().to_string();
                     this.on_search_query_changed(query, cx);
+                }
+            }),
+            cx.subscribe_in(&palette_input, window, |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) && this.palette.open {
+                    let query = state.read(cx).value().to_string();
+                    this.on_palette_query_changed(query, cx);
                 }
             }),
             cx.subscribe_in(
@@ -850,12 +880,23 @@ impl WorkbenchShell {
             draft_save_task: None,
             pending_draft_flush: None,
             search_debounce_task: None,
+            sidebar_search_awaiting_result: false,
             pending_history_anchor: None,
             last_core_error: None,
             initial_state_loaded: false,
             reclaim_reports_seen: 0,
             memory_reports_seen: 0,
             search_input,
+            palette_input,
+            palette: palette::CommandPaletteState::default(),
+            palette_search_task: None,
+            sidebar_scroll: ScrollHandle::new(),
+            focus_rings: crate::theme::FocusRingRegistry::default(),
+            toast: crate::theme::ToastController::default(),
+            toast_timer_task: None,
+            inline_check: crate::theme::InlineCheckState::default(),
+            inline_check_task: None,
+            pending_slash_template_delete_confirm: None,
             workspace_path_input,
             pairing_code_input,
             relay_url_input,
@@ -983,7 +1024,77 @@ impl WorkbenchShell {
     }
 
     pub fn copied_feedback_key(&self) -> Option<&str> {
-        self.transcript.copied_feedback_key()
+        self.transcript
+            .copied_feedback_key()
+            .or_else(|| self.inline_check.active_key())
+    }
+
+    pub fn preferred_restore_focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        self.composer_textarea.read(cx).focus_handle(cx)
+    }
+
+    pub fn is_any_input_composing(&self, cx: &gpui::App) -> bool {
+        self.composer_textarea.read(cx).is_composing()
+            || self.palette_input.read(cx).is_composing()
+            || self.search_input.read(cx).is_composing()
+            || self.workspace_path_input.read(cx).is_composing()
+            || self.pairing_code_input.read(cx).is_composing()
+            || self.relay_url_input.read(cx).is_composing()
+            || self.annotation_input.read(cx).is_composing()
+            || self.slash_template_name_input.read(cx).is_composing()
+            || self.slash_template_desc_input.read(cx).is_composing()
+            || self.slash_template_model_input.read(cx).is_composing()
+            || self.slash_template_body_textarea.read(cx).is_composing()
+            || self
+                .question_inputs
+                .values()
+                .any(|inp| inp.read(cx).is_composing())
+            || self
+                .question_textareas
+                .values()
+                .any(|ta| ta.read(cx).is_composing())
+    }
+
+    pub fn show_toast(
+        &mut self,
+        tone: crate::theme::ToastTone,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let toast_id = self.toast.show(tone, message);
+        let duration = crate::theme::TOAST_DEFAULT_DURATION;
+        self.toast_timer_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.toast.dismiss_if_id(toast_id) {
+                    this.toast_timer_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if self.toast.dismiss() {
+            self.toast_timer_task = None;
+            cx.notify();
+        }
+    }
+
+    pub fn mark_inline_check(&mut self, key: impl Into<String>, cx: &mut Context<Self>) {
+        let seq = self.inline_check.trigger(key);
+        let duration = crate::theme::INLINE_CHECK_DURATION;
+        self.inline_check_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.inline_check.clear_if_seq(seq) {
+                    this.inline_check_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     pub fn question_input_for(&self, interaction_id: &str) -> Option<Entity<InputState>> {

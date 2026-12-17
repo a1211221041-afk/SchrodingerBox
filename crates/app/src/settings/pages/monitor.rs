@@ -105,6 +105,7 @@ pub fn render_page(
                                         .border_1()
                                         .border_color(theme.line_strong)
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -144,6 +145,7 @@ pub fn render_page(
                                             theme.line_strong
                                         })
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -411,6 +413,7 @@ fn render_engine_reclaim_row(
                         .when(!is_reclaiming, |btn| {
                             btn.cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.reclaim_idle_process(harness, cx);
                                 }))

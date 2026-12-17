@@ -288,6 +288,7 @@ fn render_local_identity_and_tailscale_card(
                         .border_color(theme.line)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -401,6 +402,7 @@ fn render_pairing_actions_card(
                                         .border_color(theme.line_strong)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -581,6 +583,7 @@ fn render_pairing_actions_card(
                                     .when(has_code_input, |btn| {
                                         btn.cursor_pointer()
                                             .hover(|s| s.opacity(0.9))
+                                            .active(|s| s.bg(theme.press_ink_bg()))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_pairing_code(window, cx);
                                             }))
@@ -691,6 +694,7 @@ fn render_relay_card(
                         .cursor_pointer()
                         .bg(theme.ink)
                         .hover(|s| s.opacity(0.9))
+                        .active(|s| s.bg(theme.press_ink_bg()))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -832,6 +836,7 @@ fn render_paired_peers_card(
                                             .border_color(theme.line_strong)
                                             .cursor_pointer()
                                             .hover(|s| s.bg(theme.hover))
+                                            .active(|s| s.bg(theme.active))
                                             .flex()
                                             .items_center()
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -848,8 +853,9 @@ fn render_paired_peers_card(
                                 .child(
                                     div()
                                         .id(("settings-revoke-peer", idx))
-                                        .h(px(24.))
-                                        .px(px(8.))
+                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .h(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .px(px(10.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.panel)
                                         .border_1()
@@ -860,8 +866,10 @@ fn render_paired_peers_card(
                                         })
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .flex()
                                         .items_center()
+                                        .justify_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_paired_peer_revoked(
                                                 host_revoke.clone(),
@@ -884,16 +892,19 @@ fn render_paired_peers_card(
                                 .child(
                                     div()
                                         .id(("settings-unpair-peer", idx))
-                                        .h(px(24.))
-                                        .px(px(8.))
+                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .h(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .px(px(10.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.signal_error.opacity(0.12))
                                         .border_1()
                                         .border_color(theme.signal_error.opacity(0.42))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.signal_error.opacity(0.2)))
+                                        .active(|s| s.bg(theme.press_danger_bg()))
                                         .flex()
                                         .items_center()
+                                        .justify_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.request_unpair_peer(
                                                 host_unpair.clone(),
@@ -975,6 +986,7 @@ fn render_shared_summary_card(
                     .border_color(theme.line_strong)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
                     .flex()
                     .items_center()
                     .flex_shrink_0()

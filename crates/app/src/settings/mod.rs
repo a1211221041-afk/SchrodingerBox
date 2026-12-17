@@ -248,8 +248,14 @@ pub struct SettingsWindow {
     consume_pairing_expanded: bool,
     pairing_countdown_task: Option<Task<()>>,
     pending_unpair_confirmation: Option<(String, String)>,
+    pending_delete_template_confirmation: Option<String>,
     copied_key: Option<String>,
     copied_reset_task: Option<Task<()>>,
+    inline_check: crate::theme::InlineCheckState,
+    inline_check_task: Option<Task<()>>,
+    toast: crate::theme::ToastController,
+    toast_timer_task: Option<Task<()>>,
+    focus_rings: crate::theme::FocusRingRegistry,
     tailnet_ips: Vec<String>,
     tailnet_probing: bool,
     tailnet_probed_once: bool,
@@ -437,6 +443,13 @@ impl SettingsWindow {
                     }
                 },
             ),
+            cx.observe_window_activation(window, |_this, window, cx| {
+                if window.is_window_active() {
+                    cx.defer(|cx| {
+                        let _ = crate::theme::sync_system_reduce_motion(cx);
+                    });
+                }
+            }),
             cx.on_release(|this, cx| {
                 this.force_stop_monitor_live_on_release(cx);
             }),
@@ -479,8 +492,14 @@ impl SettingsWindow {
             consume_pairing_expanded: false,
             pairing_countdown_task: None,
             pending_unpair_confirmation: None,
+            pending_delete_template_confirmation: None,
             copied_key: None,
             copied_reset_task: None,
+            inline_check: crate::theme::InlineCheckState::default(),
+            inline_check_task: None,
+            toast: crate::theme::ToastController::default(),
+            toast_timer_task: None,
+            focus_rings: crate::theme::FocusRingRegistry::default(),
             tailnet_ips: Vec::new(),
             tailnet_probing: false,
             tailnet_probed_once: false,
@@ -632,6 +651,9 @@ impl SettingsWindow {
         if section != SettingsSection::Peers {
             self.pending_unpair_confirmation = None;
         }
+        if section != SettingsSection::Engines {
+            self.pending_delete_template_confirmation = None;
+        }
         crate::remember_last_settings_section(section, cx);
         window.set_window_title(&section.window_title());
         self.sync_pairing_countdown_task(cx);
@@ -685,8 +707,14 @@ impl SettingsWindow {
                 self.probe_tailnet_status(cx);
             }
         }
-        if let Some(fb) = outcome.feedback {
-            self.feedback = Some(fb);
+        if let Some((is_error, msg)) = outcome.feedback {
+            if is_error {
+                self.feedback = Some((true, msg.clone()));
+                self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+            } else {
+                self.feedback = None;
+                self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+            }
         }
         if outcome.changed || should_stamp_memory_time {
             cx.notify();
@@ -776,6 +804,58 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn focus_rings(&self) -> &crate::theme::FocusRingRegistry {
+        &self.focus_rings
+    }
+
+    pub fn is_inline_checked(&self, key: &str) -> bool {
+        self.inline_check.is_active(key)
+    }
+
+    pub fn show_toast(
+        &mut self,
+        tone: crate::theme::ToastTone,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.toast.show(tone, message);
+        self.toast_timer_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(crate::theme::TOAST_DEFAULT_DURATION)
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.toast.dismiss_if_id(seq) {
+                    this.toast_timer_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_timer_task = None;
+        if self.toast.dismiss() {
+            cx.notify();
+        }
+    }
+
+    pub fn mark_inline_check(&mut self, key: impl Into<String>, cx: &mut Context<Self>) {
+        let seq = self.inline_check.trigger(key);
+        self.inline_check_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(crate::theme::INLINE_CHECK_DURATION)
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.inline_check.clear_if_seq(seq) {
+                    this.inline_check_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     pub fn copy_text_to_clipboard(
         &mut self,
         key: String,
@@ -785,7 +865,9 @@ impl SettingsWindow {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied_key = Some(key.clone());
         self.copied_reset_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            cx.background_executor()
+                .timer(crate::theme::INLINE_CHECK_DURATION)
+                .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.copied_key.as_deref() == Some(key.as_str()) {
                     this.copied_key = None;
@@ -968,8 +1050,12 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         crate::create_new_thread_in_main_window(workspace_id, cx);
-        self.feedback = Some((false, "已通知主窗口在该项目新建会话".to_string()));
-        cx.notify();
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已通知主窗口在该项目新建会话",
+            cx,
+        );
     }
 
     pub fn open_workspace_in_explorer(&mut self, path: String, cx: &mut Context<Self>) {
@@ -1108,15 +1194,16 @@ impl SettingsWindow {
                 PeerConnectionStatus::Idle
             };
         }
-        self.feedback = Some((
-            false,
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Info,
             if revoked {
                 format!("已临时吊销远程主机 {host_id} 的连接信任")
             } else {
                 format!("已恢复远程主机 {host_id} 的连接信任")
             },
-        ));
-        cx.notify();
+            cx,
+        );
     }
 
     pub fn request_unpair_peer(
@@ -1200,20 +1287,25 @@ impl SettingsWindow {
         cx.defer(move |cx| {
             crate::layout::apply_main_shell_default_harness(harness, cx);
         });
-        self.feedback = Some((
-            false,
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Success,
             format!(
                 "已将新任务默认引擎设为 {}（仅对后续新建任务生效，不影响当前运行中任务）",
                 harness.label()
             ),
-        ));
-        cx.notify();
+            cx,
+        );
     }
 
     pub fn refresh_engine_probes(&mut self, cx: &mut Context<Self>) {
         self.engine_probes = collect_engine_probes(cx);
-        self.feedback = Some((false, "已重新探测本机 Codex / Pi / agy 可执行路径".to_string()));
-        cx.notify();
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "已重新探测本机 Codex / Pi / agy 可执行路径",
+            cx,
+        );
     }
 
     pub fn save_harness_binary_path(
@@ -1240,7 +1332,9 @@ impl SettingsWindow {
                         harness.label()
                     )
                 };
-                self.feedback = Some((false, msg));
+                self.feedback = None;
+                self.mark_inline_check(format!("settings-save-path-{}", harness.code()), cx);
+                self.show_toast(crate::theme::ToastTone::Success, msg, cx);
             }
             Err(err) => {
                 self.feedback = Some((true, err));
@@ -1259,14 +1353,15 @@ impl SettingsWindow {
         self.harness_path_input(harness)
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.engine_probes = collect_engine_probes(cx);
-        self.feedback = Some((
-            false,
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Info,
             format!(
                 "已恢复 {} 自动探测（仅对后续新建任务生效，不影响当前运行中任务）",
                 harness.label()
             ),
-        ));
-        cx.notify();
+            cx,
+        );
     }
 
     pub fn begin_new_slash_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1398,11 +1493,26 @@ impl SettingsWindow {
         }
 
         self.edit_slash_template(template, window, cx);
-        self.feedback = Some((
-            false,
+        self.feedback = None;
+        self.mark_inline_check("settings-btn-save-slash-template", cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
             format!("已保存模板 /{saved_name}，主窗 `/` 补全已同步"),
-        ));
-        cx.notify();
+            cx,
+        );
+    }
+
+    pub fn request_delete_slash_template(&mut self, name: String, cx: &mut Context<Self>) {
+        if !name.trim().is_empty() {
+            self.pending_delete_template_confirmation = Some(name);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_delete_template_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.pending_delete_template_confirmation.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn delete_slash_template(
@@ -1411,6 +1521,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_delete_template_confirmation = None;
         self.snapshot
             .slash_templates
             .retain(|t| !t.name.eq_ignore_ascii_case(&name));
@@ -1424,8 +1535,12 @@ impl SettingsWindow {
             });
         }
         self.begin_new_slash_template(window, cx);
-        self.feedback = Some((false, format!("已删除模板 /{name}，主窗 `/` 补全已同步")));
-        cx.notify();
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已删除模板 /{name}，主窗 `/` 补全已同步"),
+            cx,
+        );
     }
 
     pub fn set_background_host_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -1514,8 +1629,12 @@ impl SettingsWindow {
             self.snapshot.peer_statuses.remove(&host_id);
         }
         crate::notify_main_window_peer_unpaired(host_id.clone(), cx);
-        self.feedback = Some((false, format!("已请求解除与主机 {host_id} 的配对")));
-        cx.notify();
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            format!("已请求解除与主机 {host_id} 的配对"),
+            cx,
+        );
     }
 
     pub fn refresh_memory_telemetry(&mut self, cx: &mut Context<Self>) {
@@ -1594,6 +1713,152 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    fn is_any_input_composing(&self, cx: &gpui::App) -> bool {
+        self.workspace_path_input.read(cx).is_composing()
+            || self.pairing_code_input.read(cx).is_composing()
+            || self.relay_url_input.read(cx).is_composing()
+            || self.codex_path_input.read(cx).is_composing()
+            || self.pi_path_input.read(cx).is_composing()
+            || self.agy_path_input.read(cx).is_composing()
+            || self.tpl_name_input.read(cx).is_composing()
+            || self.tpl_desc_input.read(cx).is_composing()
+            || self.tpl_model_input.read(cx).is_composing()
+            || self.tpl_body_textarea.read(cx).is_composing()
+    }
+
+    fn slash_template_form_baseline(&self) -> (String, String, Option<HarnessKind>, String, Option<ThinkingLevel>, String) {
+        if let Some(orig) = self.tpl_editing_original_name.as_deref()
+            && let Some(tpl) = self
+                .snapshot
+                .slash_templates
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(orig))
+        {
+            return (
+                tpl.name.clone(),
+                tpl.description.clone(),
+                tpl.harness,
+                tpl.model.clone().unwrap_or_default(),
+                tpl.thinking,
+                tpl.body.clone(),
+            );
+        }
+        (String::new(), String::new(), None, String::new(), None, String::new())
+    }
+
+    fn has_unsaved_edits(&self, cx: &gpui::App) -> bool {
+        if self.relay_url_guard.is_dirty() {
+            return true;
+        }
+        let prefs = current_ui_preferences(cx);
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            let current = self.harness_path_input(harness).read(cx).value().to_string();
+            let saved = prefs.custom_binary_path(harness).unwrap_or("");
+            if current.trim() != saved.trim() {
+                return true;
+            }
+        }
+        let (base_name, base_desc, base_harness, base_model, base_thinking, base_body) =
+            self.slash_template_form_baseline();
+        if self.tpl_name_input.read(cx).value().as_str() != base_name
+            || self.tpl_desc_input.read(cx).value().as_str() != base_desc
+            || self.tpl_harness != base_harness
+            || self.tpl_model_input.read(cx).value().as_str() != base_model
+            || self.tpl_thinking != base_thinking
+            || self.tpl_body_textarea.read(cx).value().as_str() != base_body
+        {
+            return true;
+        }
+        !self.workspace_path_input.read(cx).value().trim().is_empty()
+            || !self.pairing_code_input.read(cx).value().trim().is_empty()
+    }
+
+    fn revert_unsaved_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.relay_url_guard.is_dirty() {
+            let saved_relay = self.snapshot.peer_relay_url.clone().unwrap_or_default();
+            self.relay_url_guard = DraftFieldGuard::new(saved_relay.clone());
+            self.relay_url_input
+                .update(cx, |inp, cx| inp.set_value(saved_relay, window, cx));
+        }
+        let prefs = current_ui_preferences(cx);
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            let saved = prefs
+                .custom_binary_path(harness)
+                .unwrap_or("")
+                .to_string();
+            let inp = self.harness_path_input(harness).clone();
+            if inp.read(cx).value().trim() != saved.trim() {
+                inp.update(cx, |state, cx| state.set_value(saved, window, cx));
+            }
+        }
+        let (base_name, base_desc, base_harness, base_model, base_thinking, base_body) =
+            self.slash_template_form_baseline();
+        self.tpl_harness = base_harness;
+        self.tpl_thinking = base_thinking;
+        self.tpl_name_input
+            .update(cx, |inp, cx| inp.set_value(base_name, window, cx));
+        self.tpl_desc_input
+            .update(cx, |inp, cx| inp.set_value(base_desc, window, cx));
+        self.tpl_model_input
+            .update(cx, |inp, cx| inp.set_value(base_model, window, cx));
+        self.tpl_body_textarea
+            .update(cx, |ta, cx| ta.set_value(base_body, window, cx));
+        if !self.workspace_path_input.read(cx).value().is_empty() {
+            self.workspace_path_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        if !self.pairing_code_input.read(cx).value().is_empty() {
+            self.pairing_code_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        self.focus_handle.focus(window, cx);
+        self.show_toast(crate::theme::ToastTone::Info, "已还原未保存的修改", cx);
+    }
+
+    fn handle_settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let action = decide_settings_esc_action(
+            self.is_any_input_composing(cx),
+            self.pending_unpair_confirmation.is_some()
+                || self.pending_delete_template_confirmation.is_some(),
+            self.has_unsaved_edits(cx),
+            self.toast.is_visible(),
+        );
+        match action {
+            SettingsEscAction::PassThroughIme => false,
+            SettingsEscAction::CancelDangerousConfirm => {
+                self.pending_unpair_confirmation = None;
+                self.pending_delete_template_confirmation = None;
+                cx.notify();
+                true
+            }
+            SettingsEscAction::RevertUnsavedEdits => {
+                self.revert_unsaved_edits(window, cx);
+                true
+            }
+            SettingsEscAction::DismissToast => {
+                self.dismiss_toast(cx);
+                true
+            }
+            SettingsEscAction::CloseWindow => {
+                self.stop_monitor_live_polling(cx);
+                self.pairing_countdown_task = None;
+                window.remove_window();
+                true
+            }
+        }
+    }
+
+    fn on_capture_escape(
+        &mut self,
+        _: &gpui_component::input::Escape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.handle_settings_escape(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
     fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1602,15 +1867,9 @@ impl SettingsWindow {
     ) {
         let mods = &event.keystroke.modifiers;
         if !mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("escape") {
-            if self.pending_unpair_confirmation.take().is_some() {
+            if self.handle_settings_escape(window, cx) {
                 cx.stop_propagation();
-                cx.notify();
-                return;
             }
-            cx.stop_propagation();
-            self.stop_monitor_live_polling(cx);
-            self.pairing_countdown_task = None;
-            window.remove_window();
             return;
         }
         let is_close_shortcut =
@@ -1621,6 +1880,36 @@ impl SettingsWindow {
             self.pairing_countdown_task = None;
             window.remove_window();
         }
+    }
+}
+
+/// Ordered `Esc` handling stack inside the Settings window (`V4-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsEscAction {
+    PassThroughIme,
+    CancelDangerousConfirm,
+    RevertUnsavedEdits,
+    DismissToast,
+    CloseWindow,
+}
+
+/// Resolves the highest-priority `Esc` action in the Settings window cleanly.
+pub fn decide_settings_esc_action(
+    is_composing: bool,
+    has_dangerous_confirm: bool,
+    has_unsaved_edits: bool,
+    toast_visible: bool,
+) -> SettingsEscAction {
+    if is_composing {
+        SettingsEscAction::PassThroughIme
+    } else if has_dangerous_confirm {
+        SettingsEscAction::CancelDangerousConfirm
+    } else if has_unsaved_edits {
+        SettingsEscAction::RevertUnsavedEdits
+    } else if toast_visible {
+        SettingsEscAction::DismissToast
+    } else {
+        SettingsEscAction::CloseWindow
     }
 }
 
@@ -1676,57 +1965,64 @@ impl Render for SettingsWindow {
 
             for &section in group.sections() {
                 let selected = section == active_section;
+                let fh_nav = self.focus_rings.handle(section.nav_element_id(), cx);
+                let press_bg = theme.press_bg();
                 group_box = group_box.child(
-                    div()
-                        .id(section.nav_element_id())
-                        .h(px(32.))
-                        .px(px(8.))
-                        .rounded(theme.r_control)
-                        .cursor_pointer()
-                        .bg(if selected {
-                            theme.active
-                        } else {
-                            gpui::Hsla::transparent_black()
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            theme.line_strong
-                        } else {
-                            gpui::Hsla::transparent_black()
-                        })
-                        .hover(|s| s.bg(theme.hover))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_section(section, window, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path(section.icon().path())
-                                .size(px(14.))
-                                .text_color(if selected {
-                                    theme.text
-                                } else {
-                                    theme.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(if selected {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::MEDIUM
-                                })
-                                .text_color(if selected {
-                                    theme.text
-                                } else {
-                                    theme.text_muted
-                                })
-                                .child(section.label()),
-                        ),
+                    crate::theme::with_neutral_focus(
+                        div()
+                            .id(section.nav_element_id())
+                            .h(px(32.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .bg(if selected {
+                                theme.active
+                            } else {
+                                gpui::Hsla::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                theme.line_strong
+                            } else {
+                                gpui::Hsla::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.hover))
+                            .active(move |s| s.bg(press_bg))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_section(section, window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(section.icon().path())
+                                    .size(px(14.))
+                                    .text_color(if selected {
+                                        theme.text
+                                    } else {
+                                        theme.text_muted
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(if selected {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(if selected {
+                                        theme.text
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(section.label()),
+                            ),
+                        &fh_nav,
+                        &theme,
+                    ),
                 );
             }
             nav_col = nav_col.child(group_box);
@@ -1734,7 +2030,13 @@ impl Render for SettingsWindow {
 
         let feedback = self.feedback.clone();
         let pending_unpair = self.pending_unpair_confirmation.clone();
+        let pending_delete_tpl = self.pending_delete_template_confirmation.clone();
+        let active_toast = self.toast.current().cloned();
+        let on_capture_escape = cx.listener(Self::on_capture_escape);
         let on_key_down = cx.listener(Self::on_key_down);
+        let on_dismiss_toast = cx.listener(|this, _, _, cx| {
+            this.dismiss_toast(cx);
+        });
         let page_content = pages::render_active_page(active_section, &theme, self, window, cx);
 
         div()
@@ -1748,6 +2050,7 @@ impl Render for SettingsWindow {
             .flex()
             .flex_row()
             .overflow_hidden()
+            .capture_action(on_capture_escape)
             .on_key_down(on_key_down)
             .child(nav_col)
             .child(
@@ -1856,6 +2159,7 @@ impl Render for SettingsWindow {
                                         .child(
                                             div()
                                                 .id("btn-cancel-unpair-confirm")
+                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
                                                 .h(px(30.))
                                                 .px(px(12.))
                                                 .rounded(theme.r_control)
@@ -1864,6 +2168,7 @@ impl Render for SettingsWindow {
                                                 .border_color(theme.line_strong)
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme.hover))
+                                                .active(|s| s.bg(theme.active))
                                                 .flex()
                                                 .items_center()
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1879,6 +2184,7 @@ impl Render for SettingsWindow {
                                         .child(
                                             div()
                                                 .id("btn-confirm-unpair-peer")
+                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
                                                 .h(px(30.))
                                                 .px(px(12.))
                                                 .rounded(theme.r_control)
@@ -1887,6 +2193,7 @@ impl Render for SettingsWindow {
                                                 .border_color(err_sig.border)
                                                 .cursor_pointer()
                                                 .hover(|s| s.opacity(0.88))
+                                                .active(|s| s.bg(theme.press_danger_bg()))
                                                 .flex()
                                                 .items_center()
                                                 .on_click(cx.listener(
@@ -1909,6 +2216,144 @@ impl Render for SettingsWindow {
                                 ),
                         ),
                 )
+            })
+            .when_some(pending_delete_tpl, |root, tpl_name| {
+                let err_sig = theme.signal(SignalPriority::Error);
+                let confirm_name = tpl_name.clone();
+                root.child(
+                    div()
+                        .id("settings-delete-template-confirm-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.bg.opacity(0.68))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(24.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.cancel_delete_template_confirmation(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("settings-delete-template-confirm-dialog")
+                                .w(px(400.))
+                                .max_w_full()
+                                .p(px(16.))
+                                .rounded(theme.r_dock)
+                                .bg(theme.floating)
+                                .border_1()
+                                .border_color(err_sig.border)
+                                .shadow(theme.sh_dock.clone())
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            svg()
+                                                .path(IconName::ShieldAlert.path())
+                                                .size(px(16.))
+                                                .text_color(err_sig.ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_size))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.text)
+                                                .child(format!("确认删除自定义 `/` 模板 /{tpl_name}？")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_color(theme.text_muted)
+                                        .child("将从本地配置移除该自定义模板，并立即同步主窗口的 `/` 补全列表，删除后无法撤销。"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("btn-cancel-delete-tpl-confirm")
+                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                .h(px(30.))
+                                                .px(px(12.))
+                                                .rounded(theme.r_control)
+                                                .bg(theme.panel)
+                                                .border_1()
+                                                .border_color(theme.line_strong)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .active(|s| s.bg(theme.active))
+                                                .flex()
+                                                .items_center()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_delete_template_confirmation(cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .text_color(theme.text)
+                                                        .child("取消"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-confirm-delete-tpl")
+                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                .h(px(30.))
+                                                .px(px(12.))
+                                                .rounded(theme.r_control)
+                                                .bg(err_sig.bg)
+                                                .border_1()
+                                                .border_color(err_sig.border)
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.88))
+                                                .active(|s| s.bg(theme.press_danger_bg()))
+                                                .flex()
+                                                .items_center()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_slash_template(
+                                                            confirm_name.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(err_sig.ink)
+                                                        .child("确认删除"),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .when_some(active_toast, |root, toast_item| {
+                root.child(crate::theme::render_toast_overlay(
+                    &theme,
+                    &toast_item,
+                    "settings",
+                    on_dismiss_toast,
+                ))
             })
     }
 }
@@ -2131,6 +2576,30 @@ mod tests {
         assert!(
             *verified.lock().unwrap(),
             "headless settings lifecycle verification must execute"
+        );
+    }
+
+    #[test]
+    fn v4_07_settings_window_esc_layering_and_ime_guard() {
+        assert_eq!(
+            decide_settings_esc_action(true, true, true, true),
+            SettingsEscAction::PassThroughIme
+        );
+        assert_eq!(
+            decide_settings_esc_action(false, true, true, true),
+            SettingsEscAction::CancelDangerousConfirm
+        );
+        assert_eq!(
+            decide_settings_esc_action(false, false, true, true),
+            SettingsEscAction::RevertUnsavedEdits
+        );
+        assert_eq!(
+            decide_settings_esc_action(false, false, false, true),
+            SettingsEscAction::DismissToast
+        );
+        assert_eq!(
+            decide_settings_esc_action(false, false, false, false),
+            SettingsEscAction::CloseWindow
         );
     }
 }

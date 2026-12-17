@@ -8,7 +8,6 @@ use gpui::{
 use gpui_base::TextSelection;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, THREAD_HEADER_HEIGHT};
-use workbench_core::model::SidebarNavTab;
 
 use crate::composer::{ComposerAgyModeState, DraggedThreadRef};
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
@@ -17,15 +16,117 @@ use crate::sidebar::{
     SidebarRenderProps, SidebarRowPressTarget, render_new_thread_harness_menu, render_sidebar,
     render_thread_context_menu, render_workspace_context_menu,
 };
-use crate::theme::{GpuiTheme, toggle_theme_mode};
+use crate::theme::{GpuiTheme, ToastTone, render_toast_overlay, toggle_theme_mode};
 use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
 use crate::thread::{
     ThreadSheetProps, render_header_more_menu, render_thread_sheet, render_workspace_quick_menu,
 };
 
+use super::palette::render_command_palette_modal;
 use super::{WorkbenchShell, WorkspaceQuickMenuTarget};
 
 const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
+
+/// Strict Apple HIG `Esc` priority layers in the main window (`V4-07`):
+/// 1. IME composing (`PassThroughIme`)
+/// 2. `/` & `@` autocomplete, dropdown/context menus, or `Ctrl+K` palette
+/// 3. Dangerous confirmation dialog
+/// 4. Modals / annotation popover / responsive drawer / Toast / text selection
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainWindowEscAction {
+    PassThroughIme,
+    CloseCommandPalette,
+    DismissMentionMenu,
+    DismissSlashMenu,
+    DismissHeaderMoreMenu,
+    DismissWorkspaceQuickMenu,
+    DismissNewThreadMenu,
+    DismissWorkspaceContextMenu,
+    DismissThreadContextMenu,
+    DismissComposerMenu,
+    CancelDangerousConfirm,
+    CloseSlashTemplateModal,
+    ClosePeerManagerModal,
+    DismissAnnotationPopover,
+    CloseResponsiveDrawer,
+    DismissToast,
+    ClearTextSelection,
+    None,
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn decide_main_window_esc_action(
+    is_composing: bool,
+    palette_open: bool,
+    mention_menu_open: bool,
+    slash_menu_open: bool,
+    header_more_menu_open: bool,
+    workspace_quick_menu_open: bool,
+    new_thread_menu_open: bool,
+    workspace_context_menu_open: bool,
+    thread_context_menu_open: bool,
+    composer_menu_open: bool,
+    dangerous_confirm_open: bool,
+    slash_template_modal_open: bool,
+    peer_manager_open: bool,
+    annotation_popover_open: bool,
+    drawer_open: bool,
+    toast_visible: bool,
+    has_clearable_selection: bool,
+) -> MainWindowEscAction {
+    if is_composing {
+        return MainWindowEscAction::PassThroughIme;
+    }
+    if palette_open {
+        return MainWindowEscAction::CloseCommandPalette;
+    }
+    if mention_menu_open {
+        return MainWindowEscAction::DismissMentionMenu;
+    }
+    if slash_menu_open {
+        return MainWindowEscAction::DismissSlashMenu;
+    }
+    if header_more_menu_open {
+        return MainWindowEscAction::DismissHeaderMoreMenu;
+    }
+    if workspace_quick_menu_open {
+        return MainWindowEscAction::DismissWorkspaceQuickMenu;
+    }
+    if new_thread_menu_open {
+        return MainWindowEscAction::DismissNewThreadMenu;
+    }
+    if workspace_context_menu_open {
+        return MainWindowEscAction::DismissWorkspaceContextMenu;
+    }
+    if thread_context_menu_open {
+        return MainWindowEscAction::DismissThreadContextMenu;
+    }
+    if composer_menu_open {
+        return MainWindowEscAction::DismissComposerMenu;
+    }
+    if dangerous_confirm_open {
+        return MainWindowEscAction::CancelDangerousConfirm;
+    }
+    if slash_template_modal_open {
+        return MainWindowEscAction::CloseSlashTemplateModal;
+    }
+    if peer_manager_open {
+        return MainWindowEscAction::ClosePeerManagerModal;
+    }
+    if annotation_popover_open {
+        return MainWindowEscAction::DismissAnnotationPopover;
+    }
+    if drawer_open {
+        return MainWindowEscAction::CloseResponsiveDrawer;
+    }
+    if toast_visible {
+        return MainWindowEscAction::DismissToast;
+    }
+    if has_clearable_selection {
+        return MainWindowEscAction::ClearTextSelection;
+    }
+    MainWindowEscAction::None
+}
 
 pub(super) struct TabSlideAnim {
     from: f32,
@@ -287,11 +388,15 @@ impl WorkbenchShell {
         if let Some(core_tab) = tab.to_core_tab() {
             self.layout.set_right_panel_tab(core_tab);
         }
-        self.tab_anim = Some(TabSlideAnim {
-            from: current_pos,
-            to: tab.index() as f32,
-            started_at: Instant::now(),
-        });
+        self.tab_anim = if cx.reduce_motion() {
+            None
+        } else {
+            Some(TabSlideAnim {
+                from: current_pos,
+                to: tab.index() as f32,
+                started_at: Instant::now(),
+            })
+        };
         self.clear_active_unread_changes_if_viewing_in_window(window);
         if tab == RightPanelViewTab::Files {
             self.ensure_right_files_root_loaded(cx);
@@ -319,6 +424,9 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_input_composing(cx) {
+            return;
+        }
         let mods = &event.keystroke.modifiers;
 
         if mods.control
@@ -361,14 +469,8 @@ impl WorkbenchShell {
         }
 
         if mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
-            let vw = f32::from(window.viewport_size().width);
-            self.layout.ensure_sidebar_visible(vw);
-            self.composer_menu = None;
-            self.store.set_nav_tab(SidebarNavTab::Threads);
-            self.layout.set_sidebar_nav(SidebarNavTab::Threads);
-            self.search_input
-                .update(cx, |input, cx| input.focus(window, cx));
-            cx.notify();
+            cx.stop_propagation();
+            self.toggle_command_palette(window, cx);
             return;
         }
 
@@ -383,68 +485,116 @@ impl WorkbenchShell {
             let selected = TextSelection::selected_text(window, cx);
             if !selected.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.show_toast(ToastTone::Success, "已复制所选文本", cx);
                 cx.stop_propagation();
                 return;
             }
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
-            if self.slash_template_modal_open {
-                self.close_slash_template_manager(cx);
-                return;
-            }
-            if self.peer_manager_open {
-                self.close_peer_manager_modal(cx);
-                return;
-            }
-            if self.annotation_popover.take().is_some() {
-                cx.notify();
-                return;
-            }
-            if self.header_more_menu_open {
-                self.header_more_menu_open = false;
-                cx.notify();
-                return;
-            }
-            if self.workspace_quick_menu.take().is_some() {
-                cx.notify();
-                return;
-            }
-            if self.new_thread_menu_open {
-                self.new_thread_menu_open = false;
-                cx.notify();
-                return;
-            }
-            if self.workspace_context_menu.take().is_some() {
-                cx.notify();
-                return;
-            }
-            if self.thread_context_menu.take().is_some() {
-                cx.notify();
-                return;
-            }
-            if !self.composer_textarea.read(cx).is_composing() {
-                if self.is_mention_menu_open(cx) {
+            let vw = f32::from(window.viewport_size().width);
+            let vh = f32::from(window.viewport_size().height);
+            let drawer_open = self.layout.metrics(vw, vh).is_drawer_mode
+                && (self.layout.sidebar_user_open
+                    || self.layout.right_panel_user_open.unwrap_or(false));
+            let has_clearable_selection = !self.is_any_text_input_focused(window, cx)
+                && TextSelection::has_selection(window, cx);
+
+            match decide_main_window_esc_action(
+                self.is_any_input_composing(cx),
+                self.palette.open,
+                self.is_mention_menu_open(cx),
+                self.is_slash_menu_open(cx),
+                self.header_more_menu_open,
+                self.workspace_quick_menu.is_some(),
+                self.new_thread_menu_open,
+                self.workspace_context_menu.is_some(),
+                self.thread_context_menu.is_some(),
+                self.composer_menu.is_some(),
+                self.pending_slash_template_delete_confirm.is_some(),
+                self.slash_template_modal_open,
+                self.peer_manager_open,
+                self.annotation_popover.is_some(),
+                drawer_open,
+                self.toast.is_visible(),
+                has_clearable_selection,
+            ) {
+                MainWindowEscAction::PassThroughIme | MainWindowEscAction::None => {}
+                MainWindowEscAction::CloseCommandPalette => {
+                    self.close_command_palette(true, window, cx);
+                    cx.stop_propagation();
+                }
+                MainWindowEscAction::DismissMentionMenu => {
                     self.dismiss_mention_menu(cx);
-                    return;
+                    cx.stop_propagation();
                 }
-                if self.is_slash_menu_open(cx) {
+                MainWindowEscAction::DismissSlashMenu => {
                     self.dismiss_slash_menu(cx);
-                    return;
+                    cx.stop_propagation();
                 }
-            }
-            if self.composer_menu.take().is_some() {
-                cx.notify();
-                return;
-            }
-            if self.layout.close_drawer() {
-                cx.notify();
-                return;
-            }
-            if !self.is_any_text_input_focused(window, cx) && TextSelection::has_selection(window, cx)
-            {
-                TextSelection::clear(window, cx);
-                cx.notify();
+                MainWindowEscAction::DismissHeaderMoreMenu => {
+                    self.header_more_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::DismissWorkspaceQuickMenu => {
+                    self.workspace_quick_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::DismissNewThreadMenu => {
+                    self.new_thread_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::DismissWorkspaceContextMenu => {
+                    self.workspace_context_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::DismissThreadContextMenu => {
+                    self.thread_context_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::DismissComposerMenu => {
+                    self.composer_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::CancelDangerousConfirm => {
+                    self.pending_slash_template_delete_confirm = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::CloseSlashTemplateModal => {
+                    self.close_slash_template_manager(cx);
+                    cx.stop_propagation();
+                }
+                MainWindowEscAction::ClosePeerManagerModal => {
+                    self.close_peer_manager_modal(cx);
+                    cx.stop_propagation();
+                }
+                MainWindowEscAction::DismissAnnotationPopover => {
+                    self.annotation_popover = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::CloseResponsiveDrawer => {
+                    if self.layout.close_drawer() {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+                MainWindowEscAction::DismissToast => {
+                    self.dismiss_toast(cx);
+                    cx.stop_propagation();
+                }
+                MainWindowEscAction::ClearTextSelection => {
+                    TextSelection::clear(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }
         }
     }
@@ -598,7 +748,7 @@ impl Render for WorkbenchShell {
         let chrome_mode = self.layout.chrome_mode;
         let resizing = self.resizing_right;
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
-        let active_scope = if self.peer_manager_open || self.slash_template_modal_open {
+        let active_scope = if self.peer_manager_open || self.slash_template_modal_open || self.palette.open {
             self.peer_modal_selection_scope
         } else {
             self.transcript.selection_scope
@@ -631,6 +781,7 @@ impl Render for WorkbenchShell {
             );
         }
         let can_show_floating_annotate = self.annotation_popover.is_none()
+            && !self.palette.open
             && !self.peer_manager_open
             && !self.slash_template_modal_open
             && self.thread_context_menu.is_none()
@@ -740,6 +891,26 @@ impl Render for WorkbenchShell {
         let slash_template_modal_open = self.slash_template_modal_open;
         let slash_template_harness = self.slash_template_harness;
         let slash_template_thinking = self.slash_template_thinking;
+        let toast_item = self.toast.current().cloned();
+        let pending_slash_delete_confirm = self.pending_slash_template_delete_confirm.clone();
+        let slash_saved_inline = self.inline_check.is_active("slash-template-save");
+        let copied_feedback_key = self.copied_feedback_key().map(str::to_string);
+        let palette_modal = if self.palette.open {
+            let palette_input = self.palette_input.clone();
+            let mut palette_state = std::mem::take(&mut self.palette);
+            let modal = render_command_palette_modal(
+                &theme,
+                &mut palette_state,
+                &palette_input,
+                &self.store,
+                window,
+                cx,
+            );
+            self.palette = palette_state;
+            Some(modal)
+        } else {
+            None
+        };
 
         // Borrow store & shell caches directly without per-frame cloning (`V4-01`).
         let default_new_thread_harness =
@@ -757,6 +928,8 @@ impl Render for WorkbenchShell {
         let collapsed_parent_threads = &self.collapsed_parent_threads;
         let peer_host_groups = &self.peer_host_groups;
         let search_input = &self.search_input;
+        let sidebar_scroll = &self.sidebar_scroll;
+        let focus_rings = &self.focus_rings;
         let workspace_path_input = &self.workspace_path_input;
         let composer_textarea = &self.composer_textarea;
         let annotation_input = &self.annotation_input;
@@ -824,6 +997,8 @@ impl Render for WorkbenchShell {
                         peer_host_groups,
                         search_input,
                         workspace_path_input,
+                        sidebar_scroll,
+                        focus_rings,
                     },
                     window,
                     cx,
@@ -852,6 +1027,7 @@ impl Render for WorkbenchShell {
                     archived_pages_remaining,
                     agy_plan_expanded: active_agy_plan_expanded,
                     core_error,
+                    focus_rings,
                     shell: weak_shell.clone(),
                 },
                 window,
@@ -906,6 +1082,8 @@ impl Render for WorkbenchShell {
                             collapsed_diff_files,
                             agy_background_expanded,
                             files: right_files,
+                            copied_key: copied_feedback_key.as_deref(),
+                            focus_rings,
                             shell: weak_shell.clone(),
                         },
                         window,
@@ -966,6 +1144,8 @@ impl Render for WorkbenchShell {
                                 peer_host_groups,
                                 search_input,
                                 workspace_path_input,
+                                sidebar_scroll,
+                                focus_rings,
                             },
                             window,
                             cx,
@@ -996,6 +1176,8 @@ impl Render for WorkbenchShell {
                                 collapsed_diff_files,
                                 agy_background_expanded,
                                 files: right_files,
+                                copied_key: copied_feedback_key.as_deref(),
+                                focus_rings,
                                 shell: weak_shell.clone(),
                             },
                             window,
@@ -1079,9 +1261,24 @@ impl Render for WorkbenchShell {
                         selected_harness: slash_template_harness,
                         selected_thinking: slash_template_thinking,
                         feedback: slash_template_feedback,
+                        pending_delete_confirm: pending_slash_delete_confirm.as_deref(),
+                        saved_inline_check: slash_saved_inline,
                     },
                     window,
                     cx,
+                ))
+            })
+            // Independent centered `Ctrl+K` quick-search & `>` application command palette (`V4-07`)
+            .when_some(palette_modal, |root, modal| root.child(modal))
+            // Unified non-blocking Toast notification (at most 1, auto-dismiss + Esc, `V4-08`)
+            .when_some(toast_item, |root, item| {
+                root.child(render_toast_overlay(
+                    &theme,
+                    &item,
+                    "main-shell",
+                    cx.listener(|this, _, _, cx| {
+                        this.dismiss_toast(cx);
+                    }),
                 ))
             })
     }

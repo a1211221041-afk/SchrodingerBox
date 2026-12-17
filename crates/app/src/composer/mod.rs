@@ -350,6 +350,9 @@ pub fn render_composer_card(
     let model_popover_left = if is_empty_placement { 122.0 } else { 44.0 };
     let thinking_popover_left = if is_empty_placement { 226.0 } else { 148.0 };
     let agy_mode_popover_left = if is_empty_placement { 306.0 } else { 228.0 };
+    let press_bg = theme.press_bg();
+    let press_ink_bg = theme.press_ink_bg();
+    let press_danger_bg = theme.press_danger_bg();
     let _ = (props.workspace_name, props.turn_metrics);
 
     div()
@@ -520,6 +523,7 @@ pub fn render_composer_card(
                                                 })
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme.hover))
+                                                .active(move |s| s.bg(press_bg))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_composer_menu(
                                                         ComposerPopupMenu::Plus,
@@ -562,6 +566,7 @@ pub fn render_composer_card(
                                                     })
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(theme.hover))
+                                                    .active(move |s| s.bg(press_bg))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_composer_menu(
                                                             ComposerPopupMenu::Harness,
@@ -622,6 +627,7 @@ pub fn render_composer_card(
                                                 })
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme.hover))
+                                                .active(move |s| s.bg(press_bg))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_composer_menu(
                                                         ComposerPopupMenu::Model,
@@ -681,6 +687,7 @@ pub fn render_composer_card(
                                                 })
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme.hover))
+                                                .active(move |s| s.bg(press_bg))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_composer_menu(
                                                         ComposerPopupMenu::Thinking,
@@ -740,6 +747,7 @@ pub fn render_composer_card(
                                                     .border_color(badge_border)
                                                     .cursor_pointer()
                                                     .hover(|s| s.opacity(0.9))
+                                                    .active(move |s| s.bg(press_bg))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_composer_menu(
                                                             ComposerPopupMenu::AgyMode,
@@ -813,6 +821,7 @@ pub fn render_composer_card(
                                                     .hover(|s| {
                                                         s.bg(theme.signal_error.opacity(0.22))
                                                     })
+                                                    .active(move |s| s.bg(press_danger_bg))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.stop_active_turn(cx);
                                                     }))
@@ -854,6 +863,7 @@ pub fn render_composer_card(
                                                     .when(send_enabled, |btn| {
                                                         btn.cursor_pointer()
                                                             .hover(|s| s.opacity(0.9))
+                                                            .active(move |s| s.bg(press_ink_bg))
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.submit_composer(
@@ -1019,6 +1029,7 @@ fn render_annotation_cards_slot(
                                                 .border_color(theme.signal_pending.opacity(0.45))
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme.signal_pending.opacity(0.25)))
+                                                .active(|s| s.bg(theme.signal_pending.opacity(0.34)))
                                                 .flex()
                                                 .items_center()
                                                 .flex_shrink_0()
@@ -1067,6 +1078,7 @@ fn render_annotation_cards_slot(
                                         .rounded(theme.r_chip)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1092,6 +1104,7 @@ fn render_annotation_cards_slot(
                                         .rounded(theme.r_chip)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1197,6 +1210,7 @@ fn render_image_chips_slot(
                                 .rounded(theme.r_chip)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1303,6 +1317,7 @@ fn render_confirmed_slash_chip_slot(
                                 .rounded(theme.r_chip)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1444,6 +1459,7 @@ fn render_reference_chips_slot(
                                 .justify_center()
                                 .flex_shrink_0()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.request_insert_thread_reference_excerpt(
                                         excerpt_ref.clone(),
@@ -1471,6 +1487,7 @@ fn render_reference_chips_slot(
                                 .justify_center()
                                 .flex_shrink_0()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.remove_draft_reference(remove_uri.clone(), cx);
                                 }))
@@ -1558,6 +1575,7 @@ fn render_plus_popover(
                 .rounded(theme.r_control)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_slash_menu_manual(window, cx);
                 }))
@@ -1613,6 +1631,7 @@ fn render_plus_popover(
                 .rounded(theme.r_control)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_mention_menu_manual(window, cx);
                 }))
@@ -1668,6 +1687,7 @@ fn render_plus_popover(
                 .rounded(theme.r_control)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_slash_template_manager(window, cx);
                 }))
@@ -1766,6 +1786,7 @@ fn render_harness_popover(
                 .cursor_pointer()
                 .when(is_selected, |row| row.bg(theme.active))
                 .when(!is_selected, |row| row.hover(|s| s.bg(theme.hover)))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_new_thread_harness(harness, cx);
                 }))
@@ -1875,6 +1896,7 @@ fn render_model_popover(
                         .rounded(theme.r_chip)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.refresh_active_harness_models(active_harness, cx);
                         }))
@@ -1911,6 +1933,7 @@ fn render_model_popover(
                 .cursor_pointer()
                 .when(is_selected, |row| row.bg(theme.active))
                 .when(!is_selected, |row| row.hover(|s| s.bg(theme.hover)))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_model(model_id.clone(), cx);
                 }))
@@ -2001,6 +2024,7 @@ fn render_thinking_popover(
                 .cursor_pointer()
                 .when(is_selected, |row| row.bg(theme.active))
                 .when(!is_selected, |row| row.hover(|s| s.bg(theme.hover)))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_thinking_level(level, cx);
                 }))
@@ -2130,6 +2154,7 @@ fn render_agy_mode_popover(
                     row.cursor_pointer()
                         .when(is_selected, |r| r.bg(sel_bg))
                         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_agy_session_mode(mode_id.clone(), cx);
                         }))

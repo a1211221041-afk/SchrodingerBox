@@ -122,6 +122,7 @@ fn render_add_workspace_card(
                         .bg(theme.ink)
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.9))
+                        .active(|s| s.bg(theme.press_ink_bg()))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -172,6 +173,7 @@ fn render_add_workspace_card(
                         .when(has_path_input, |btn| {
                             btn.cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_workspace_path(window, cx);
                                 }))
@@ -252,6 +254,7 @@ fn render_workspace_list_pane(
                     theme.line
                 })
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
@@ -489,6 +492,7 @@ fn render_workspace_detail_pane(
                                 .bg(theme.ink)
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
+                                .active(|s| s.bg(theme.press_ink_bg()))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -524,6 +528,7 @@ fn render_workspace_detail_pane(
                                 .border_color(theme.line_strong)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -587,6 +592,7 @@ fn render_workspace_detail_pane(
                                         theme.line
                                     })
                                     .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -654,6 +660,7 @@ fn render_workspace_detail_pane(
                                         .bg(theme.ink)
                                         .cursor_pointer()
                                         .hover(|s| s.opacity(0.9))
+                                        .active(|s| s.bg(theme.press_ink_bg()))
                                         .flex()
                                         .items_center()
                                         .flex_shrink_0()
@@ -713,6 +720,7 @@ fn render_workspace_detail_pane(
                                 .border_color(border)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -778,6 +786,7 @@ fn render_workspace_detail_pane(
                                         s.bg(theme.hover)
                                     }
                                 })
+                                .active(|s| s.bg(theme.active))
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()

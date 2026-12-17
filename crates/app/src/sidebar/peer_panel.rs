@@ -246,6 +246,7 @@ pub fn render_peer_manager_modal(
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_peer_manager_modal(cx);
                                 }))
@@ -717,6 +718,7 @@ fn render_relay_config_card(
                         .border_color(theme.line_strong)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -818,6 +820,7 @@ fn render_consume_pairing_card(
                         .when(has_code_input, |btn| {
                             btn.cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_pairing_code(window, cx);
                                 }))
@@ -949,8 +952,9 @@ fn render_paired_peers_card(
                                         .id(SharedString::from(format!(
                                             "btn-peer-toggle-revoke-{idx}"
                                         )))
-                                        .h(px(22.))
-                                        .px(px(7.))
+                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .h(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .px(px(8.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.panel)
                                         .border_1()
@@ -961,6 +965,7 @@ fn render_paired_peers_card(
                                         })
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .flex()
                                         .items_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -989,14 +994,16 @@ fn render_paired_peers_card(
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("btn-peer-remove-{idx}")))
-                                        .h(px(22.))
-                                        .px(px(7.))
+                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .h(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                        .px(px(8.))
                                         .rounded(theme.r_chip)
                                         .bg(theme.signal_error.opacity(0.12))
                                         .border_1()
                                         .border_color(theme.signal_error.opacity(0.4))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.signal_error.opacity(0.2)))
+                                        .active(|s| s.bg(theme.signal_error.opacity(0.3)))
                                         .flex()
                                         .items_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1288,6 +1295,7 @@ pub fn small_copy_button(
         })
         .cursor_pointer()
         .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
         .flex()
         .flex_row()
         .items_center()

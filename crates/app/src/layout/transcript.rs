@@ -806,8 +806,12 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.transcript.mark_copied(feedback_key, cx);
-        cx.notify();
+        if feedback_key == "header-session-id" {
+            self.show_toast(crate::theme::ToastTone::Success, "已复制会话 ID", cx);
+        } else {
+            self.transcript.mark_copied(feedback_key, cx);
+            cx.notify();
+        }
     }
 
     pub fn clear_copied_feedback(&mut self, cx: &mut Context<Self>) {

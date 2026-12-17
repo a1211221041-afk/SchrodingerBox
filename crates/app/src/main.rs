@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Global, QuitMode, WeakEntity, WindowHandle};
+use gpui::{App, AppContext as _, Global, QuitMode, WeakEntity, WeakFocusHandle, WindowHandle};
 use gpui_component::Root;
 use gpui_kit_assets::icon_assets;
 use workbench_core::command::{CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
@@ -343,6 +343,7 @@ pub struct AppHostState {
     settings_window: Option<WindowHandle<Root>>,
     opening_settings: bool,
     settings_view: Option<WeakEntity<SettingsWindow>>,
+    saved_main_focus: Option<WeakFocusHandle>,
     last_settings_section: SettingsSection,
     last_active_thread_id: Option<String>,
     pending_new_thread_workspace_id: Option<String>,
@@ -738,6 +739,19 @@ pub fn open_or_focus_settings(section: Option<SettingsSection>, cx: &mut App) {
 
     let options = build_settings_window_options(target_section.label(), cx);
     cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            if !cx.has_global::<AppHostState>() {
+                return;
+            }
+            let main_window = cx.global::<AppHostState>().main_window;
+            let captured = main_window.and_then(|handle| {
+                handle
+                    .update(cx, |_, window, cx| window.focused(cx).map(|h| h.downgrade()))
+                    .ok()
+                    .flatten()
+            });
+            cx.global_mut::<AppHostState>().saved_main_focus = captured;
+        });
         let opened = cx
             .open_window(options, move |window, cx| {
                 let view = cx.new(|cx| {
@@ -865,6 +879,30 @@ fn execute_explicit_app_exit(cx: &mut App) {
         });
     }
     cx.quit();
+}
+
+fn restore_main_window_focus(
+    main_window: Option<WindowHandle<Root>>,
+    active_shell: Option<WeakEntity<WorkbenchShell>>,
+    saved_focus: Option<WeakFocusHandle>,
+    cx: &mut App,
+) {
+    let Some(handle) = main_window else {
+        return;
+    };
+    let fallback_focus = active_shell
+        .and_then(|weak| weak.upgrade())
+        .map(|shell| shell.read(cx).preferred_restore_focus_handle(cx));
+    let target_focus = saved_focus
+        .and_then(|weak| weak.upgrade())
+        .or(fallback_focus);
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        cx.activate(true);
+        if let Some(ref focus) = target_focus {
+            window.focus(focus, cx);
+        }
+    });
 }
 
 /// Evaluates `WindowClosePolicy` when the user closes the main window (`on_window_should_close`).
@@ -1165,6 +1203,7 @@ fn main() {
             settings_window: None,
             opening_settings: false,
             settings_view: None,
+            saved_main_focus: None,
             last_settings_section: SettingsSection::default(),
             last_active_thread_id: None,
             pending_new_thread_workspace_id: None,
@@ -1214,10 +1253,23 @@ fn main() {
 
             match plan.target {
                 DualWindowCloseTarget::SettingsWindow if settings_matches => {
-                    let host = cx.global_mut::<AppHostState>();
-                    host.settings_window = None;
-                    host.settings_view = None;
-                    host.opening_settings = false;
+                    let (main_handle, active_shell, saved_focus, explicit_exit) = {
+                        let host = cx.global_mut::<AppHostState>();
+                        host.settings_window = None;
+                        host.settings_view = None;
+                        host.opening_settings = false;
+                        (
+                            host.main_window,
+                            host.active_shell.clone(),
+                            host.saved_main_focus.take(),
+                            host.explicit_exit_requested,
+                        )
+                    };
+                    if !explicit_exit && main_handle.is_some() {
+                        cx.defer(move |cx| {
+                            restore_main_window_focus(main_handle, active_shell, saved_focus, cx);
+                        });
+                    }
                 }
                 DualWindowCloseTarget::MainWindow if main_matches => {
                     if plan.flush_main_draft {

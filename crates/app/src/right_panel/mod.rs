@@ -56,6 +56,8 @@ pub struct RightPanelRenderProps<'a> {
     pub collapsed_diff_files: &'a BTreeSet<String>,
     pub agy_background_expanded: bool,
     pub files: &'a RightPanelFilesState,
+    pub copied_key: Option<&'a str>,
+    pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
@@ -388,6 +390,7 @@ pub fn render_right_panel(
                         show_icons,
                         confirmed_file_count,
                         has_unread_changes,
+                        props.focus_rings,
                         cx,
                     ))
                 })
@@ -405,26 +408,33 @@ pub fn render_right_panel(
                 .child(drag_spacer(props.chrome_mode))
                 // Drawer close X (ultra-narrow drawer mode) or native titlebar panel close X
                 .when(metrics.show_right_panel_close_x, |header| {
+                    let fh_close = props.focus_rings.handle("btn-close-right-panel", cx);
+                    let press_bg = theme.press_bg();
                     header.child(
-                        div()
-                            .id("btn-close-right-panel")
-                            .w(px(WINDOW_CONTROL_SIZE))
-                            .h(px(WINDOW_CONTROL_SIZE))
-                            .rounded(theme.r_control)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme.hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_right_panel(window, cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::X.path())
-                                    .size(px(14.))
-                                    .text_color(theme.text_muted),
-                            ),
+                        crate::theme::with_neutral_focus(
+                            div()
+                                .id("btn-close-right-panel")
+                                .w(px(WINDOW_CONTROL_SIZE))
+                                .h(px(WINDOW_CONTROL_SIZE))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(move |s| s.bg(press_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_right_panel(window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(14.))
+                                        .text_color(theme.text_muted),
+                                ),
+                            &fh_close,
+                            theme,
+                        ),
                     )
                 })
                 // Windows caption controls occupy the right end when right panel is open in Custom chrome mode
@@ -458,6 +468,7 @@ pub fn render_right_panel(
                         false,
                         confirmed_file_count,
                         has_unread_changes,
+                        props.focus_rings,
                         cx,
                     )),
             )
@@ -514,6 +525,8 @@ pub fn render_right_panel(
                         props.store,
                         active_thread,
                         props.agy_background_expanded,
+                        props.copied_key,
+                        props.focus_rings,
                         cx,
                     ))
                 })
@@ -530,9 +543,13 @@ fn render_tab_strip(
     show_icon: bool,
     confirmed_file_count: usize,
     has_unread_changes: bool,
+    focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let slider_left = TAB_TRACK_PAD + slider_position * (tab_width + TAB_ITEM_GAP);
+    let fh_changes = focus_rings.handle("tab-right-changes", cx);
+    let fh_files = focus_rings.handle("tab-right-files", cx);
+    let fh_session = focus_rings.handle("tab-right-session", cx);
     div()
         .relative()
         .p(px(TAB_TRACK_PAD))
@@ -569,6 +586,7 @@ fn render_tab_strip(
             tab_width,
             (confirmed_file_count > 0).then_some(confirmed_file_count),
             has_unread_changes,
+            &fh_changes,
             theme,
             cx,
         ))
@@ -580,6 +598,7 @@ fn render_tab_strip(
             tab_width,
             None,
             false,
+            &fh_files,
             theme,
             cx,
         ))
@@ -591,6 +610,7 @@ fn render_tab_strip(
             tab_width,
             None,
             false,
+            &fh_session,
             theme,
             cx,
         ))
@@ -605,6 +625,7 @@ fn tab_button(
     tab_width: f32,
     badge_count: Option<usize>,
     unread_dot: bool,
+    focus_handle: &gpui::FocusHandle,
     theme: &GpuiTheme,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -625,71 +646,78 @@ fn tab_button(
             c.to_string()
         }
     });
+    let press_bg = theme.press_bg();
 
-    div()
-        .id(id)
-        .relative()
-        .w(px(tab_width))
-        .h(px(28.))
-        .rounded(theme.r_control)
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(3.))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.select_right_tab(tab, window, cx);
-        }))
-        .when_some(icon, |row, ic| {
-            row.child(svg().path(ic.path()).size(px(12.)).text_color(icon_color))
-        })
-        .child(
-            div()
-                .text_size(px(theme.typo.ui_sm_size))
-                .font_weight(if selected {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
-                .text_color(fg)
-                .child(tab.label()),
-        )
-        .when_some(badge_text, |row, text| {
-            row.child(
+    crate::theme::with_neutral_focus(
+        div()
+            .id(id)
+            .relative()
+            .w(px(tab_width))
+            .h(px(28.))
+            .rounded(theme.r_control)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .active(move |s| s.bg(press_bg))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(3.))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_right_tab(tab, window, cx);
+            }))
+            .when_some(icon, |row, ic| {
+                row.child(svg().path(ic.path()).size(px(12.)).text_color(icon_color))
+            })
+            .child(
                 div()
-                    .px(px(4.))
-                    .h(px(15.))
-                    .rounded(theme.r_chip)
-                    .bg(theme.panel)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .font_features(theme.tabular_nums())
-                            .child(text),
-                    ),
+                    .text_size(px(theme.typo.ui_sm_size))
+                    .font_weight(if selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .child(tab.label()),
             )
-        })
-        // Electric cyan unread-changes dot in the top-right corner of the "改动" tab (`M1-06`).
-        .when(unread_dot, |row| {
-            row.child(
-                div()
-                    .id("right-changes-unread-dot")
-                    .absolute()
-                    .top(px(3.))
-                    .right(px(4.))
-                    .w(px(7.))
-                    .h(px(7.))
-                    .rounded_full()
-                    .bg(theme.signal_running),
-            )
-        })
+            .when_some(badge_text, |row, text| {
+                row.child(
+                    div()
+                        .px(px(4.))
+                        .h(px(15.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_muted)
+                                .font_features(theme.tabular_nums())
+                                .child(text),
+                        ),
+                )
+            })
+            // Electric cyan unread-changes dot in the top-right corner of the "改动" tab (`M1-06`).
+            .when(unread_dot, |row| {
+                row.child(
+                    div()
+                        .id("right-changes-unread-dot")
+                        .absolute()
+                        .top(px(3.))
+                        .right(px(4.))
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(theme.signal_running),
+                )
+            }),
+        focus_handle,
+        theme,
+    )
 }
 
 fn render_session_tab(
@@ -697,9 +725,15 @@ fn render_session_tab(
     store: &WorkbenchStore,
     active_thread: Option<&ThreadSummary>,
     agy_background_expanded: bool,
+    copied_key: Option<&str>,
+    focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let ctx = build_session_context(store);
+    let session_id_copied = copied_key == Some("right-session-id");
+    let fh_copy_sid = focus_rings.handle("btn-copy-session-id", cx);
+    let fh_open_monitor = focus_rings.handle("btn-session-open-monitor", cx);
+    let press_bg = theme.press_bg();
     let agy_listening = ctx
         .agy_background
         .as_ref()
@@ -911,40 +945,69 @@ fn render_session_tab(
                                 )
                                 .when_some(session_id_for_copy, |row, sid| {
                                     row.child(
-                                        div()
-                                            .id("btn-copy-session-id")
-                                            .h(px(20.))
-                                            .px(px(6.))
-                                            .rounded(theme.r_control)
-                                            .bg(theme.panel)
-                                            .border_1()
-                                            .border_color(theme.line)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(theme.hover))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .flex_shrink_0()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.copy_text_to_clipboard(
-                                                    "right-session-id".to_string(),
-                                                    sid.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path(IconName::Copy.path())
-                                                    .size(px(10.))
-                                                    .text_color(theme.text_muted),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.))
-                                                    .text_color(theme.text_muted)
-                                                    .child("复制"),
-                                            ),
+                                        crate::theme::with_neutral_focus(
+                                            div()
+                                                .id("btn-copy-session-id")
+                                                .h(px(20.))
+                                                .px(px(6.))
+                                                .rounded(theme.r_control)
+                                                .bg(if session_id_copied {
+                                                    theme.good.opacity(0.12)
+                                                } else {
+                                                    theme.panel
+                                                })
+                                                .border_1()
+                                                .border_color(if session_id_copied {
+                                                    theme.good.opacity(0.45)
+                                                } else {
+                                                    theme.line
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .active(move |s| s.bg(press_bg))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .flex_shrink_0()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_text_to_clipboard(
+                                                        "right-session-id".to_string(),
+                                                        sid.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path(if session_id_copied {
+                                                            IconName::Check.path()
+                                                        } else {
+                                                            IconName::Copy.path()
+                                                        })
+                                                        .size(px(10.))
+                                                        .text_color(if session_id_copied {
+                                                            theme.good_ink
+                                                        } else {
+                                                            theme.text_muted
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .text_color(if session_id_copied {
+                                                            theme.good_ink
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .child(if session_id_copied {
+                                                            "已复制"
+                                                        } else {
+                                                            "复制"
+                                                        }),
+                                                ),
+                                            &fh_copy_sid,
+                                            theme,
+                                        ),
                                     )
                                 }),
                         ),
@@ -975,68 +1038,73 @@ fn render_session_tab(
         ))
         // 5. P0 Red Line 8: zero fabricated per-session memory; link via cx.defer to SettingsSection::Monitor
         .child(
-            div()
-                .id("btn-session-open-monitor")
-                .w_full()
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(theme.r_shell)
-                .bg(theme.inset)
-                .border_1()
-                .border_color(theme.line)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_settings(Some(SettingsSection::Monitor), cx);
-                }))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .min_w(px(0.))
-                        .child(
-                            svg()
-                                .path(IconName::Activity.path())
-                                .size(px(14.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_muted),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text)
-                                        .child("查看系统监控 ↗"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.text_faint)
-                                        .truncate()
-                                        .child("全局进程树与内存遥测已移至设置窗口"),
-                                ),
-                        ),
-                )
-                .child(
-                    svg()
-                        .path(IconName::ChevronRight.path())
-                        .size(px(13.))
-                        .flex_shrink_0()
-                        .text_color(theme.text_faint),
-                ),
+            crate::theme::with_neutral_focus(
+                div()
+                    .id("btn-session-open-monitor")
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(theme.r_shell)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(move |s| s.bg(press_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings(Some(SettingsSection::Monitor), cx);
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w(px(0.))
+                            .child(
+                                svg()
+                                    .path(IconName::Activity.path())
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child("查看系统监控 ↗"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_faint)
+                                            .truncate()
+                                            .child("全局进程树与内存遥测已移至设置窗口"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        svg()
+                            .path(IconName::ChevronRight.path())
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(theme.text_faint),
+                    ),
+                &fh_open_monitor,
+                theme,
+            ),
         )
 }
 
@@ -1148,6 +1216,7 @@ fn render_hierarchy_row(
         .when(clickable, |row| {
             row.cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_thread(tid.clone(), None, window, cx);
                 }))
@@ -1305,6 +1374,7 @@ fn render_session_background_section(
                 .border_1()
                 .border_color(theme.line)
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.jump_to_transcript_tool_item(jump_id.clone(), cx);
                 }))
@@ -1519,6 +1589,7 @@ fn render_agy_background_card(
                 .px(px(2.))
                 .py(px(1.))
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_agy_background_card_expanded(cx);
                 }))
@@ -1612,6 +1683,7 @@ fn render_agy_background_card(
                             .border_1()
                             .border_color(theme.line)
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.jump_to_transcript_tool_item(jump_id.clone(), cx);
                             }))
@@ -1705,6 +1777,7 @@ fn render_agy_background_card(
                             .border_1()
                             .border_color(theme.line)
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.jump_to_transcript_tool_item(jump_id.clone(), cx);
                             }))

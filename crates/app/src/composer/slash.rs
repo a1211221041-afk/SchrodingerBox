@@ -132,6 +132,8 @@ pub struct SlashTemplateModalProps<'a> {
     pub selected_harness: Option<HarnessKind>,
     pub selected_thinking: Option<ThinkingLevel>,
     pub feedback: Option<&'a (bool, String)>,
+    pub pending_delete_confirm: Option<&'a str>,
+    pub saved_inline_check: bool,
 }
 
 /// Renders the floating unified `/` completion popover anchored cleanly above the composer dock.
@@ -662,6 +664,11 @@ pub fn render_slash_template_modal(
 ) -> impl IntoElement {
     let is_editing = props.editing_original_name.is_some();
     let delete_target = props.editing_original_name.map(str::to_string);
+    let pending_delete_confirm = props.pending_delete_confirm.map(str::to_string);
+    let saved_inline_check = props.saved_inline_check;
+    let press_bg = theme.press_bg();
+    let press_ink_bg = theme.press_ink_bg();
+    let press_danger_bg = theme.press_danger_bg();
 
     div()
         .id("slash-template-modal-backdrop")
@@ -678,6 +685,7 @@ pub fn render_slash_template_modal(
         .child(
             div()
                 .id("slash-template-modal-card")
+                .relative()
                 .w(px(680.))
                 .max_w_full()
                 .max_h(px(580.))
@@ -830,6 +838,7 @@ pub fn render_slash_template_modal(
                                                     .when(!active, |r| {
                                                         r.hover(|s| s.bg(theme.hover))
                                                     })
+                                                    .active(move |s| s.bg(press_bg))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.edit_slash_template(
@@ -1112,6 +1121,7 @@ pub fn render_slash_template_modal(
                                                     div()
                                                         .id("btn-delete-slash-template")
                                                         .px(px(10.))
+                                                        .min_w(px(28.))
                                                         .h(px(28.))
                                                         .rounded(theme.r_control)
                                                         .bg(del_sig.bg)
@@ -1121,11 +1131,11 @@ pub fn render_slash_template_modal(
                                                         .hover(move |s| {
                                                             s.bg(del_sig.dot.opacity(0.22))
                                                         })
+                                                        .active(move |s| s.bg(press_danger_bg))
                                                         .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.delete_slash_template(
+                                                            move |this, _, _, cx| {
+                                                                this.request_delete_slash_template(
                                                                     name_to_del.clone(),
-                                                                    window,
                                                                     cx,
                                                                 );
                                                             },
@@ -1163,6 +1173,7 @@ pub fn render_slash_template_modal(
                                                         .border_color(theme.line)
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(theme.hover))
+                                                        .active(move |s| s.bg(press_bg))
                                                         .on_click(cx.listener(
                                                             |this, _, _, cx| {
                                                                 this.close_slash_template_manager(
@@ -1187,9 +1198,22 @@ pub fn render_slash_template_modal(
                                                         .px(px(12.))
                                                         .h(px(28.))
                                                         .rounded(theme.r_control)
-                                                        .bg(theme.ink)
+                                                        .bg(if saved_inline_check {
+                                                            theme.signal_success.opacity(0.16)
+                                                        } else {
+                                                            theme.ink
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if saved_inline_check {
+                                                            theme.signal_success.opacity(0.48)
+                                                        } else {
+                                                            theme.ink
+                                                        })
                                                         .cursor_pointer()
-                                                        .hover(|s| s.opacity(0.9))
+                                                        .when(!saved_inline_check, |btn| {
+                                                            btn.hover(|s| s.opacity(0.9))
+                                                                .active(move |s| s.bg(press_ink_bg))
+                                                        })
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
                                                                 this.save_slash_template_form(
@@ -1198,7 +1222,17 @@ pub fn render_slash_template_modal(
                                                             },
                                                         ))
                                                         .flex()
+                                                        .flex_row()
                                                         .items_center()
+                                                        .gap(px(4.))
+                                                        .when(saved_inline_check, |btn| {
+                                                            btn.child(
+                                                                svg()
+                                                                    .path(IconName::Check.path())
+                                                                    .size(px(12.))
+                                                                    .text_color(theme.good_ink),
+                                                            )
+                                                        })
                                                         .child(
                                                             div()
                                                                 .text_size(px(
@@ -1207,14 +1241,156 @@ pub fn render_slash_template_modal(
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
-                                                                .text_color(theme.ink_fg)
-                                                                .child("保存模板"),
+                                                                .text_color(if saved_inline_check {
+                                                                    theme.good_ink
+                                                                } else {
+                                                                    theme.ink_fg
+                                                                })
+                                                                .child(if saved_inline_check {
+                                                                    "已保存"
+                                                                } else {
+                                                                    "保存模板"
+                                                                }),
                                                         ),
                                                 ),
                                         ),
                                 ),
                         ),
-                ),
+                )
+                .when_some(pending_delete_confirm, |card, target_name| {
+                    let err_sig = theme.signal(SignalPriority::Error);
+                    let confirm_name = target_name.clone();
+                    card.child(
+                        div()
+                            .id("slash-template-delete-confirm-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(theme.bg.opacity(0.72))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p(px(20.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.cancel_delete_slash_template_confirm(cx);
+                            }))
+                            .child(
+                                div()
+                                    .id("slash-template-delete-confirm-dialog")
+                                    .w(px(380.))
+                                    .max_w_full()
+                                    .p(px(16.))
+                                    .rounded(theme.r_dock)
+                                    .bg(theme.floating)
+                                    .border_1()
+                                    .border_color(err_sig.border)
+                                    .shadow(theme.sh_dock.clone())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::ShieldAlert.path())
+                                                    .size(px(15.))
+                                                    .text_color(err_sig.ink),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.typo.ui_size))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text)
+                                                    .child("确认删除自定义模板？"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .text_color(theme.text_muted)
+                                            .child(format!(
+                                                "将永久删除自定义 `/` 模板「/{target_name}」并立即从主窗补全列表中移除，此操作不可撤销。"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .id("btn-cancel-delete-slash-template")
+                                                    .h(px(30.))
+                                                    .min_w(px(28.))
+                                                    .px(px(12.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(theme.panel)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .active(move |s| s.bg(press_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_delete_slash_template_confirm(
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.caption_size))
+                                                            .text_color(theme.text)
+                                                            .child("取消"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-confirm-delete-slash-template")
+                                                    .h(px(30.))
+                                                    .min_w(px(28.))
+                                                    .px(px(12.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(err_sig.bg)
+                                                    .border_1()
+                                                    .border_color(err_sig.border)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| {
+                                                        s.bg(err_sig.dot.opacity(0.22))
+                                                    })
+                                                    .active(move |s| s.bg(press_danger_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.delete_slash_template(
+                                                                confirm_name.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.caption_size))
+                                                            .font_weight(
+                                                                gpui::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(err_sig.ink)
+                                                            .child("确认删除"),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                }),
         )
 }
 

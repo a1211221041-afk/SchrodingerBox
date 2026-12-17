@@ -166,14 +166,32 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::SearchResults(page) => {
-                if page.query != self.store.filter.search_query
-                    || page.inbox_only != self.store.filter.inbox_only
+                let mut handled = false;
+                if self.palette.open
+                    && !page.inbox_only
+                    && !super::palette::is_palette_command_mode(&self.palette.query)
+                    && self.palette.awaiting_query.as_deref() == Some(page.query.as_str())
                 {
-                    return false;
+                    self.palette.apply_search_page(&page);
+                    handled = true;
                 }
-                let append = page.page > 0;
-                self.store.apply_search_page(page, append);
-                true
+                if self.sidebar_search_awaiting_result
+                    && page.query == self.store.filter.search_query
+                    && page.inbox_only == self.store.filter.inbox_only
+                {
+                    self.sidebar_search_awaiting_result = false;
+                    let append = page.page > 0;
+                    self.store.apply_search_page(page, append);
+                    handled = true;
+                } else if !handled
+                    && page.query == self.store.filter.search_query
+                    && page.inbox_only == self.store.filter.inbox_only
+                {
+                    let append = page.page > 0;
+                    self.store.apply_search_page(page, append);
+                    handled = true;
+                }
+                handled
             }
             CoreEvent::OlderTranscriptPageLoaded(page) => {
                 if self.store.active_thread_id.as_deref() != Some(page.thread_id.as_str()) {

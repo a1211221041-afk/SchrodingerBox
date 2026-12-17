@@ -338,6 +338,7 @@ fn render_file_row(
         .cursor_pointer()
         .when(is_selected, |r| r.bg(theme.active))
         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+        .active(|s| s.bg(theme.active))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_mention_menu_index(idx, window, cx);
         }))
@@ -412,6 +413,7 @@ fn render_thread_row(
         .cursor_pointer()
         .when(is_selected, |r| r.bg(theme.active))
         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+        .active(|s| s.bg(theme.active))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_mention_menu_index(idx, window, cx);
         }))
@@ -520,6 +522,7 @@ fn render_pinned_message_row(
         .cursor_pointer()
         .when(is_selected, |r| r.bg(theme.active))
         .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+        .active(|s| s.bg(theme.active))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_mention_menu_index(idx, window, cx);
         }))

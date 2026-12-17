@@ -49,6 +49,7 @@ pub fn render_page(
                         .border_1()
                         .border_color(theme.line_strong)
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -244,30 +245,45 @@ fn render_engine_probe_row(
                 .items_center()
                 .gap(px(6.))
                 .child(div().flex_1().min_w(px(0.)).child(Input::new(path_input).small()))
-                .child(
+                .child({
+                    let path_saved = window_view
+                        .is_inline_checked(&format!("settings-save-path-{key}"));
+                    let sig = theme.signal(SignalPriority::Success);
                     div()
                         .id(SharedString::from(format!("settings-save-path-{key}")))
                         .h(px(28.))
                         .px(px(10.))
                         .rounded(theme.r_control)
                         .cursor_pointer()
-                        .bg(theme.ink)
+                        .bg(if path_saved { sig.bg } else { theme.ink })
+                        .when(path_saved, |b| b.border_1().border_color(sig.border))
                         .hover(|s| s.opacity(0.9))
+                        .active(|s| s.bg(theme.press_ink_bg()))
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
+                        .gap(px(4.))
                         .flex_shrink_0()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.save_harness_binary_path(harness, window, cx);
                         }))
+                        .when(path_saved, |b| {
+                            b.child(
+                                svg()
+                                    .path(IconName::Check.path())
+                                    .size(px(11.))
+                                    .text_color(sig.ink),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.ink_fg)
-                                .child("保存路径"),
-                        ),
-                )
+                                .text_color(if path_saved { sig.ink } else { theme.ink_fg })
+                                .child(if path_saved { "已保存" } else { "保存路径" }),
+                        )
+                })
                 .when(has_custom, |row| {
                     row.child(
                         div()
@@ -280,6 +296,7 @@ fn render_engine_probe_row(
                             .border_1()
                             .border_color(theme.line_strong)
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -365,6 +382,7 @@ fn render_slash_template_manager_card(
                                 .border_color(theme.line_strong)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -409,6 +427,7 @@ fn render_slash_template_manager_card(
                                 .cursor_pointer()
                                 .when(active, |r| r.bg(theme.active))
                                 .when(!active, |r| r.hover(|s| s.bg(theme.hover)))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.edit_slash_template(edit_tpl.clone(), window, cx);
                                 }))
@@ -596,6 +615,7 @@ fn render_slash_template_manager_card(
                                         wrap.child(
                                             div()
                                                 .id("settings-btn-delete-slash-template")
+                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
                                                 .px(px(10.))
                                                 .h(px(28.))
                                                 .rounded(theme.r_control)
@@ -604,11 +624,11 @@ fn render_slash_template_manager_card(
                                                 .border_color(del_sig.border)
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(del_sig.dot.opacity(0.22)))
+                                                .active(|s| s.bg(theme.press_danger_bg()))
                                                 .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.delete_slash_template(
+                                                    move |this, _, _, cx| {
+                                                        this.request_delete_slash_template(
                                                             del_name.clone(),
-                                                            window,
                                                             cx,
                                                         );
                                                     },
@@ -625,32 +645,53 @@ fn render_slash_template_manager_card(
                                         )
                                     }),
                                 )
-                                .child(
+                                .child({
+                                    let tpl_saved = window_view
+                                        .is_inline_checked("settings-btn-save-slash-template");
+                                    let sig = theme.signal(SignalPriority::Success);
                                     div()
                                         .id("settings-btn-save-slash-template")
                                         .px(px(12.))
                                         .h(px(28.))
                                         .rounded(theme.r_control)
-                                        .bg(theme.ink)
+                                        .bg(if tpl_saved { sig.bg } else { theme.ink })
+                                        .when(tpl_saved, |b| b.border_1().border_color(sig.border))
                                         .cursor_pointer()
                                         .hover(|s| s.opacity(0.9))
+                                        .active(|s| s.bg(theme.press_ink_bg()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.save_slash_template_form(window, cx);
                                         }))
                                         .flex()
+                                        .flex_row()
                                         .items_center()
+                                        .gap(px(4.))
+                                        .when(tpl_saved, |b| {
+                                            b.child(
+                                                svg()
+                                                    .path(IconName::Check.path())
+                                                    .size(px(11.))
+                                                    .text_color(sig.ink),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.ink_fg)
-                                                .child(if is_editing {
+                                                .text_color(if tpl_saved {
+                                                    sig.ink
+                                                } else {
+                                                    theme.ink_fg
+                                                })
+                                                .child(if tpl_saved {
+                                                    "已保存"
+                                                } else if is_editing {
                                                     "保存修改"
                                                 } else {
                                                     "创建模板"
                                                 }),
-                                        ),
-                                ),
+                                        )
+                                }),
                         ),
                 ),
         )

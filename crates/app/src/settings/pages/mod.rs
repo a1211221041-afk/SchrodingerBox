@@ -6,7 +6,8 @@ pub mod peers;
 pub mod workspaces;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 
 use crate::settings::{SettingsSection, SettingsWindow};
@@ -155,6 +156,7 @@ pub(super) fn render_choice_pill(
             theme.line
         })
         .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
         .flex()
         .items_center()
         .justify_center()

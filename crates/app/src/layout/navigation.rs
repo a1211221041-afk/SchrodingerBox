@@ -387,6 +387,7 @@ impl WorkbenchShell {
             self.search_debounce_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(SEARCH_QUERY_DEBOUNCE).await;
                 let _ = weak.update(cx, |this, _| {
+                    this.sidebar_search_awaiting_result = true;
                     this.dispatch_core_command(UiCommand::SearchThreads {
                         query: query.clone(),
                         inbox_only,
@@ -431,6 +432,7 @@ impl WorkbenchShell {
         if self.core_handle.is_some() {
             let query = self.store.filter.search_query.clone();
             let inbox_only = self.store.filter.inbox_only;
+            self.sidebar_search_awaiting_result = true;
             self.dispatch_core_command(UiCommand::SearchThreads {
                 query,
                 inbox_only,
@@ -649,6 +651,18 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let query = self.store.filter.search_query.clone();
+        self.select_thread_at_search_hit_with_query(thread_id, hit, query, window, cx);
+    }
+
+    pub fn select_thread_at_search_hit_with_query(
+        &mut self,
+        thread_id: String,
+        hit: TranscriptSearchHit,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.composer_menu = None;
         self.flush_pending_draft_save();
         let was_remote = self.store.active_remote_thread.is_some();
@@ -660,7 +674,7 @@ impl WorkbenchShell {
             thread_id: thread_id.clone(),
             item_seq: hit.item_seq,
             item_id: hit.item_id,
-            query: self.store.filter.search_query.clone(),
+            query,
             source_highlight: hit.source_highlight,
         };
         if self.store.select_thread(&thread_id, None) {
@@ -992,5 +1006,253 @@ impl WorkbenchShell {
         self.sync_right_files_workspace_state(cx);
         crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
         cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // V4-07: Independent `Ctrl+K` quick-search & `>` application command palette
+    // -------------------------------------------------------------------------
+
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open {
+            self.close_command_palette(true, window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.header_more_menu_open = false;
+        self.workspace_quick_menu = None;
+        self.new_thread_menu_open = false;
+        self.workspace_context_menu = None;
+        self.thread_context_menu = None;
+        self.annotation_popover = None;
+        self.palette_search_task = None;
+
+        self.palette.saved_focus = window.focused(cx).map(|h| h.downgrade());
+        self.palette.saved_sidebar_scroll = Some(self.sidebar_scroll.offset());
+        self.palette.open = true;
+        self.palette.query.clear();
+        self.palette.selected_index = 0;
+        self.palette.scroll_to_selected = true;
+        self.palette.seed_from_store(&self.store);
+
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+
+        // When sidebar currently holds an active filter, `self.store.threads` only holds filtered
+        // rows; fetch unfiltered local recent threads exclusively for the palette without touching
+        // `self.store`.
+        if self.core_handle.is_some() && self.store.filter.is_active() {
+            self.palette.awaiting_query = Some(String::new());
+            self.dispatch_core_command(UiCommand::SearchThreads {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: super::palette::PALETTE_SEARCH_PAGE_SIZE,
+            });
+        } else {
+            self.palette.awaiting_query = None;
+        }
+        cx.notify();
+    }
+
+    pub fn close_command_palette(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette.open {
+            return;
+        }
+        self.palette.open = false;
+        self.palette.awaiting_query = None;
+        self.palette_search_task = None;
+
+        if let Some(saved_scroll) = self.palette.saved_sidebar_scroll.take() {
+            self.sidebar_scroll.set_offset(saved_scroll);
+        }
+        let saved_focus = self.palette.saved_focus.take();
+        if restore_focus {
+            if let Some(handle) = saved_focus.and_then(|weak| weak.upgrade()) {
+                window.focus(&handle, cx);
+            } else {
+                let fallback = self.preferred_restore_focus_handle(cx);
+                window.focus(&fallback, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_palette_query_changed(
+        &mut self,
+        raw_query: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette.query = raw_query.clone();
+        self.palette.selected_index = 0;
+        self.palette.scroll_to_selected = true;
+
+        match super::palette::plan_palette_query_change(&raw_query) {
+            super::palette::PaletteQueryDispatchPlan::CommandMode { .. } => {
+                // `>` prefix: strictly local command mode; cancel any pending local search and
+                // NEVER touch SQLite search or remote hosts.
+                self.palette_search_task = None;
+                self.palette.awaiting_query = None;
+                cx.notify();
+            }
+            super::palette::PaletteQueryDispatchPlan::LocalSearch { query } => {
+                if self.core_handle.is_some() {
+                    if query.trim().is_empty() && !self.store.filter.is_active() {
+                        self.palette_search_task = None;
+                        self.palette.awaiting_query = None;
+                        self.palette.seed_from_store(&self.store);
+                        cx.notify();
+                        return;
+                    }
+                    let target_query = query.clone();
+                    self.palette.awaiting_query = Some(target_query.clone());
+                    self.palette_search_task = Some(cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(SEARCH_QUERY_DEBOUNCE).await;
+                        let _ = weak.update(cx, |this, _| {
+                            if !this.palette.open
+                                || super::palette::is_palette_command_mode(&this.palette.query)
+                            {
+                                return;
+                            }
+                            this.palette.awaiting_query = Some(target_query.clone());
+                            this.dispatch_core_command(UiCommand::SearchThreads {
+                                query: target_query,
+                                inbox_only: false,
+                                page: 0,
+                                page_size: super::palette::PALETTE_SEARCH_PAGE_SIZE,
+                            });
+                        });
+                    }));
+                } else {
+                    self.palette_search_task = None;
+                    self.palette.awaiting_query = None;
+                    let (threads, results) = super::palette::search_store_threads_in_memory(
+                        &self.store,
+                        &query,
+                        super::palette::PALETTE_SEARCH_PAGE_SIZE,
+                    );
+                    self.palette.threads = threads;
+                    self.palette.results_by_thread = results;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn activate_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette.open {
+            return;
+        }
+        if super::palette::is_palette_command_mode(&self.palette.query) {
+            let cmds = super::palette::filter_palette_commands(&self.palette.query);
+            if let Some(spec) = cmds.get(self.palette.selected_index) {
+                self.execute_palette_command(spec.kind, window, cx);
+            }
+        } else if let Some(thread) = self.palette.threads.get(self.palette.selected_index).cloned() {
+            let hit = self
+                .palette
+                .results_by_thread
+                .get(&thread.id)
+                .and_then(|r| r.body_hit.clone());
+            self.activate_palette_thread_result(thread.id, hit, window, cx);
+        }
+    }
+
+    pub fn activate_palette_thread_result(
+        &mut self,
+        thread_id: String,
+        hit: Option<TranscriptSearchHit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.palette.query.clone();
+        self.close_command_palette(false, window, cx);
+        if let Some(hit) = hit {
+            self.select_thread_at_search_hit_with_query(thread_id, hit, query, window, cx);
+        } else {
+            self.select_thread(thread_id, None, window, cx);
+        }
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.focus(window, cx));
+    }
+
+    pub fn execute_palette_command(
+        &mut self,
+        kind: super::palette::PaletteCommandKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::palette::PaletteCommandKind;
+        use crate::settings::SettingsSection;
+        use crate::theme::ToastTone;
+        use workbench_core::theme::ThemeMode;
+
+        let restores_previous_focus = matches!(
+            kind,
+            PaletteCommandKind::ToggleTheme
+                | PaletteCommandKind::ToggleReduceMotion
+                | PaletteCommandKind::ToggleRightPanel
+        );
+        self.close_command_palette(restores_previous_focus, window, cx);
+
+        match kind {
+            PaletteCommandKind::NewThreadCodex => {
+                self.start_new_thread_with_harness(None, HarnessKind::Codex, window, cx);
+            }
+            PaletteCommandKind::NewThreadPi => {
+                self.start_new_thread_with_harness(None, HarnessKind::Pi, window, cx);
+            }
+            PaletteCommandKind::NewThreadAgy => {
+                self.start_new_thread_with_harness(None, HarnessKind::Agy, window, cx);
+            }
+            PaletteCommandKind::OpenSettings => {
+                self.open_settings(Some(SettingsSection::Appearance), cx);
+            }
+            PaletteCommandKind::OpenWorkspaces => {
+                self.open_settings(Some(SettingsSection::Workspaces), cx);
+            }
+            PaletteCommandKind::OpenPeers => {
+                self.open_settings(Some(SettingsSection::Peers), cx);
+            }
+            PaletteCommandKind::OpenMonitor => {
+                self.open_settings(Some(SettingsSection::Monitor), cx);
+            }
+            PaletteCommandKind::OpenLocalDir => {
+                self.prompt_open_local_workspace(window, cx);
+            }
+            PaletteCommandKind::ToggleTheme => {
+                self.toggle_theme(window, cx);
+                let msg = if self.theme_mode == ThemeMode::Dark {
+                    "已切换至深色主题"
+                } else {
+                    "已切换至浅色主题"
+                };
+                self.show_toast(ToastTone::Info, msg, cx);
+            }
+            PaletteCommandKind::ToggleReduceMotion => {
+                let reduced = crate::theme::toggle_reduce_motion_preference(cx);
+                let msg = if reduced {
+                    "已开启减弱动态"
+                } else {
+                    "已恢复完整动态"
+                };
+                self.show_toast(ToastTone::Info, msg, cx);
+                window.refresh();
+                cx.notify();
+            }
+            PaletteCommandKind::ToggleRightPanel => {
+                self.toggle_right_panel(window, cx);
+            }
+        }
     }
 }

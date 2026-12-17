@@ -20,6 +20,8 @@ pub fn render_page(
 ) -> impl IntoElement {
     let current_mode = window_view.snapshot().theme_mode;
     let prefs = current_ui_preferences(cx);
+    let fh_dark = window_view.focus_rings().handle("settings-theme-dark", cx);
+    let fh_light = window_view.focus_rings().handle("settings-theme-light", cx);
 
     div()
         .flex()
@@ -45,6 +47,7 @@ pub fn render_page(
                             "低眩光深灰纸面与高对比前景",
                             IconName::Moon,
                             current_mode == ThemeMode::Dark,
+                            &fh_dark,
                             theme,
                             cx,
                         ))
@@ -55,6 +58,7 @@ pub fn render_page(
                             "干净中性浅色纸面与清晰边框",
                             IconName::Sun,
                             current_mode == ThemeMode::Light,
+                            &fh_light,
                             theme,
                             cx,
                         )),
@@ -250,28 +254,34 @@ fn theme_option_card(
     desc: &'static str,
     icon: IconName,
     selected: bool,
+    focus_handle: &gpui::FocusHandle,
     theme: &GpuiTheme,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let preview = render_theme_mini_preview(mode, theme);
 
-    div()
-        .id(id)
-        .flex_1()
-        .p(px(12.))
-        .rounded(theme.r_control)
-        .cursor_pointer()
-        .bg(if selected { theme.active } else { theme.inset })
-        .border_1()
-        .border_color(if selected {
-            theme.brand
-        } else {
-            theme.line
-        })
-        .hover(|s| s.bg(theme.hover))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.select_theme_mode(mode, window, cx);
-        }))
+    crate::theme::with_neutral_focus(
+        div()
+            .id(id)
+            .flex_1()
+            .p(px(12.))
+            .rounded(theme.r_control)
+            .cursor_pointer()
+            .bg(if selected { theme.active } else { theme.inset })
+            .border_1()
+            .border_color(if selected {
+                theme.brand
+            } else {
+                theme.line
+            })
+            .hover(|s| s.bg(theme.hover))
+            .active(|s| s.bg(theme.active))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_theme_mode(mode, window, cx);
+            })),
+        focus_handle,
+        theme,
+    )
         .flex()
         .flex_col()
         .gap(px(8.))

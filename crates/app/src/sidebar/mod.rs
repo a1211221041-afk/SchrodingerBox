@@ -594,6 +594,8 @@ pub struct SidebarRenderProps<'a> {
     pub peer_host_groups: &'a PeerHostGroupState,
     pub search_input: &'a Entity<InputState>,
     pub workspace_path_input: &'a Entity<InputState>,
+    pub sidebar_scroll: &'a gpui::ScrollHandle,
+    pub focus_rings: &'a crate::theme::FocusRingRegistry,
 }
 
 pub fn render_sidebar(
@@ -617,6 +619,16 @@ pub fn render_sidebar(
     } else {
         "新会话"
     };
+    let press_bg = theme.press_bg();
+    let press_ink_bg = theme.press_ink_bg();
+    let fh_toggle_theme = props.focus_rings.handle("btn-toggle-theme", cx);
+    let fh_collapse_sidebar = props.focus_rings.handle("btn-collapse-sidebar", cx);
+    let fh_new_thread = props.focus_rings.handle("btn-new-thread", cx);
+    let fh_new_thread_menu = props.focus_rings.handle("btn-new-thread-harness-menu", cx);
+    let fh_inbox_filter = props.focus_rings.handle("btn-sidebar-inbox-filter", cx);
+    let fh_nav_ws = props.focus_rings.handle("btn-sidebar-nav-workspaces", cx);
+    let fh_nav_peers = props.focus_rings.handle("btn-sidebar-nav-peers", cx);
+    let fh_nav_settings = props.focus_rings.handle("btn-sidebar-nav-settings", cx);
 
     div()
         .id("workbench-sidebar")
@@ -669,49 +681,59 @@ pub fn render_sidebar(
                 .child(drag_spacer(props.chrome_mode))
                 // Runtime Dark / Light theme switch
                 .child(
-                    div()
-                        .id("btn-toggle-theme")
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded(theme.r_control)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(theme.text_muted)
-                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_theme(window, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path(theme_icon.path())
-                                .size(px(14.))
-                                .text_color(theme.text_muted),
-                        ),
+                    crate::theme::with_neutral_focus(
+                        div()
+                            .id("btn-toggle-theme")
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded(theme.r_control)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                            .active(move |s| s.bg(press_bg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(theme_icon.path())
+                                    .size(px(14.))
+                                    .text_color(theme.text_muted),
+                            ),
+                        &fh_toggle_theme,
+                        theme,
+                    ),
                 )
                 // Collapse sidebar button
                 .child(
-                    div()
-                        .id("btn-collapse-sidebar")
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded(theme.r_control)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(theme.text_muted)
-                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_sidebar(window, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::PanelLeftClose.path())
-                                .size(px(14.))
-                                .text_color(theme.text_muted),
-                        ),
+                    crate::theme::with_neutral_focus(
+                        div()
+                            .id("btn-collapse-sidebar")
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded(theme.r_control)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                            .active(move |s| s.bg(press_bg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_sidebar(window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::PanelLeftClose.path())
+                                    .size(px(14.))
+                                    .text_color(theme.text_muted),
+                            ),
+                        &fh_collapse_sidebar,
+                        theme,
+                    ),
                 ),
         )
         // Top split new-thread button + search box (`V4-16`)
@@ -734,22 +756,27 @@ pub fn render_sidebar(
                         .items_center()
                         .overflow_hidden()
                         .child(
-                            div()
-                                .id("btn-new-thread")
-                                .flex_1()
-                                .min_w(px(0.))
-                                .h_full()
-                                .px(px(10.))
-                                .cursor_pointer()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .hover(|s| s.opacity(0.9))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_new_thread(None, window, cx);
-                                }))
+                            crate::theme::with_neutral_focus(
+                                div()
+                                    .id("btn-new-thread")
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .px(px(10.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .hover(|s| s.opacity(0.9))
+                                    .active(move |s| s.bg(press_ink_bg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_new_thread(None, window, cx);
+                                    })),
+                                &fh_new_thread,
+                                theme,
+                            )
                                 .child(
                                     div()
                                         .flex()
@@ -799,29 +826,34 @@ pub fn render_sidebar(
                                 .flex_shrink_0(),
                         )
                         .child(
-                            div()
-                                .id("btn-new-thread-harness-menu")
-                                .w(px(28.))
-                                .h_full()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .hover(|s| s.bg(theme.ink_fg.opacity(0.12)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_new_thread_harness_menu(cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(if props.new_thread_menu_open {
-                                            IconName::ChevronUp.path()
-                                        } else {
-                                            IconName::ChevronDown.path()
-                                        })
-                                        .size(px(12.))
-                                        .text_color(theme.ink_fg),
-                                ),
+                            crate::theme::with_neutral_focus(
+                                div()
+                                    .id("btn-new-thread-harness-menu")
+                                    .w(px(28.))
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .hover(|s| s.bg(theme.ink_fg.opacity(0.12)))
+                                    .active(|s| s.bg(theme.ink_fg.opacity(0.22)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_new_thread_harness_menu(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(if props.new_thread_menu_open {
+                                                IconName::ChevronUp.path()
+                                            } else {
+                                                IconName::ChevronDown.path()
+                                            })
+                                            .size(px(12.))
+                                            .text_color(theme.ink_fg),
+                                    ),
+                                &fh_new_thread_menu,
+                                theme,
+                            ),
                         ),
                 )
                 // Live search input + compact inbox filter toggle
@@ -883,6 +915,7 @@ pub fn render_sidebar(
                                             .items_center()
                                             .justify_center()
                                             .hover(|s| s.bg(theme.hover))
+                                            .active(move |s| s.bg(press_bg))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.clear_sidebar_search(window, cx);
                                             }))
@@ -905,41 +938,46 @@ pub fn render_sidebar(
                                 }),
                         )
                         .child(
-                            div()
-                                .id("btn-sidebar-inbox-filter")
-                                .w(px(32.))
-                                .h(px(32.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .bg(if inbox_active {
-                                    theme.active
-                                } else {
-                                    theme.inset
-                                })
-                                .border_1()
-                                .border_color(if inbox_active {
-                                    theme.line_strong
-                                } else {
-                                    theme.line
-                                })
-                                .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_inbox_filter(cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::Inbox.path())
-                                        .size(px(13.))
-                                        .text_color(if inbox_active {
-                                            theme.text
-                                        } else {
-                                            theme.text_muted
-                                        }),
-                                ),
+                            crate::theme::with_neutral_focus(
+                                div()
+                                    .id("btn-sidebar-inbox-filter")
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .bg(if inbox_active {
+                                        theme.active
+                                    } else {
+                                        theme.inset
+                                    })
+                                    .border_1()
+                                    .border_color(if inbox_active {
+                                        theme.line_strong
+                                    } else {
+                                        theme.line
+                                    })
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(move |s| s.bg(press_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_inbox_filter(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Inbox.path())
+                                            .size(px(13.))
+                                            .text_color(if inbox_active {
+                                                theme.text
+                                            } else {
+                                                theme.text_muted
+                                            }),
+                                    ),
+                                &fh_inbox_filter,
+                                theme,
+                            ),
                         ),
                 ),
         )
@@ -962,6 +1000,7 @@ pub fn render_sidebar(
         .child(
             div()
                 .id("sidebar-scroll-body")
+                .track_scroll(props.sidebar_scroll)
                 .flex_1()
                 .min_h(px(0.))
                 .px(px(10.))
@@ -989,6 +1028,7 @@ pub fn render_sidebar(
                     "btn-sidebar-nav-workspaces",
                     "工作区",
                     SettingsSection::Workspaces,
+                    &fh_nav_ws,
                     theme,
                     cx,
                 ))
@@ -1002,6 +1042,7 @@ pub fn render_sidebar(
                     "btn-sidebar-nav-peers",
                     "多主机",
                     SettingsSection::Peers,
+                    &fh_nav_peers,
                     theme,
                     cx,
                 ))
@@ -1015,6 +1056,7 @@ pub fn render_sidebar(
                     "btn-sidebar-nav-settings",
                     "设置",
                     SettingsSection::Appearance,
+                    &fh_nav_settings,
                     theme,
                     cx,
                 )),
@@ -1025,23 +1067,30 @@ fn sidebar_footer_settings_link(
     id: &'static str,
     label: &'static str,
     section: SettingsSection,
+    focus_handle: &gpui::FocusHandle,
     theme: &GpuiTheme,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(6.))
-        .py(px(3.))
-        .rounded(theme.r_chip)
-        .cursor_pointer()
-        .text_size(px(theme.typo.caption_size))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(theme.text_muted)
-        .hover(|s| s.bg(theme.hover).text_color(theme.text))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_settings(Some(section), cx);
-        }))
-        .child(label)
+    let press_bg = theme.press_bg();
+    crate::theme::with_neutral_focus(
+        div()
+            .id(id)
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(theme.r_chip)
+            .cursor_pointer()
+            .text_size(px(theme.typo.caption_size))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme.text_muted)
+            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+            .active(move |s| s.bg(press_bg))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_settings(Some(section), cx);
+            }))
+            .child(label),
+        focus_handle,
+        theme,
+    )
 }
 
 fn render_threads_body(
@@ -1094,6 +1143,7 @@ fn render_threads_body(
                         .border_1()
                         .border_color(theme.line)
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1195,6 +1245,7 @@ fn render_threads_body(
                                                 theme.panel.opacity(0.0)
                                             })
                                             .hover(|s| s.bg(theme.hover))
+                                            .active(|s| s.bg(theme.active))
                                             .on_mouse_down(
                                                 MouseButton::Right,
                                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1234,6 +1285,7 @@ fn render_threads_body(
                                                     .justify_center()
                                                     .flex_shrink_0()
                                                     .hover(|s| s.bg(theme.hover))
+                                                    .active(|s| s.bg(theme.active))
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation();
                                                     })
@@ -1330,6 +1382,7 @@ fn render_threads_body(
                                                     .items_center()
                                                     .justify_center()
                                                     .hover(|s| s.bg(theme.hover))
+                                                    .active(|s| s.bg(theme.active))
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation();
                                                     })
@@ -1412,6 +1465,7 @@ fn render_threads_body(
                                         .items_center()
                                         .justify_center()
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.load_more_search_results(cx);
                                         }))
@@ -1451,6 +1505,7 @@ fn render_threads_body(
                                                     .border_color(theme.line)
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(theme.hover))
+                                                    .active(|s| s.bg(theme.active))
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
@@ -1521,6 +1576,7 @@ fn render_threads_body(
                                                     .justify_center()
                                                     .flex_shrink_0()
                                                     .hover(|s| s.bg(theme.hover))
+                                                    .active(|s| s.bg(theme.active))
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.toggle_inline_workspace_path_input(
                                                             window, cx,
@@ -1593,6 +1649,7 @@ fn render_threads_body(
                                                         .when(has_path, |btn| {
                                                             btn.cursor_pointer()
                                                                 .hover(|s| s.opacity(0.9))
+                                                                .active(|s| s.bg(theme.active))
                                                                 .on_click(cx.listener(
                                                                     |this, _, window, cx| {
                                                                         this.submit_local_workspace(
@@ -1682,6 +1739,7 @@ fn render_remote_host_group(
                     theme.line
                 })
                 .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1754,6 +1812,7 @@ fn render_remote_host_group(
                             .justify_center()
                             .flex_shrink_0()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -1842,6 +1901,7 @@ fn render_remote_host_group(
                                         .items_center()
                                         .flex_shrink_0()
                                         .hover(|s| s.bg(theme.hover))
+                                        .active(|s| s.bg(theme.active))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.refresh_remote_host_threads(
                                                 host_retry.clone(),
@@ -1907,6 +1967,7 @@ fn render_remote_host_group(
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.load_more_remote_host_threads(
                                         host_more.clone(),
@@ -1976,6 +2037,7 @@ fn render_remote_thread_row(
         })
         .when(is_selected, |el| el.bg(theme.active))
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
+        .active(|s| s.bg(theme.active))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -2228,6 +2290,7 @@ fn render_needs_you_section(
                         })
                         .when(is_selected, |el| el.bg(theme.active))
                         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, window, cx| match &source_click {
                             NeedsYouSource::Local { thread_id, .. } => {
                                 this.select_thread(
@@ -2359,6 +2422,7 @@ fn render_needs_you_section(
                     .rounded(theme.r_control)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2462,6 +2526,7 @@ fn render_remote_inbox_row(
         })
         .when(is_selected, |el| el.bg(theme.active))
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
+        .active(|s| s.bg(theme.active))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_remote_thread_at_interaction(
                 host_id.clone(),
@@ -2646,6 +2711,7 @@ fn render_thread_row(
         })
         .when(is_selected, |el| el.bg(theme.active))
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
+        .active(|s| s.bg(theme.active))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -3111,6 +3177,7 @@ pub fn render_thread_context_menu(
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.attach_reference_to_active_composer(attach_ref.clone(), cx);
                         }))
@@ -3140,6 +3207,7 @@ pub fn render_thread_context_menu(
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.fork_thread(
                                 fork_tid.clone(),
@@ -3261,6 +3329,7 @@ fn render_empty_filter_notice(
                     .flex()
                     .items_center()
                     .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_sidebar_filters(window, cx);
                     }))
@@ -3349,6 +3418,7 @@ pub fn render_new_thread_harness_menu(
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_new_thread_with_harness(None, harness, window, cx);
                             }))
@@ -3472,6 +3542,7 @@ pub fn render_workspace_context_menu(
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.dismiss_workspace_context_menu(cx);
                             this.start_new_thread(Some(ws_id_new.clone()), window, cx);
@@ -3502,6 +3573,7 @@ pub fn render_workspace_context_menu(
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dismiss_workspace_context_menu(cx);
                             this.open_workspace_in_explorer(ws_path_explorer.clone(), cx);
@@ -3532,6 +3604,7 @@ pub fn render_workspace_context_menu(
                         .rounded(theme.r_control)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dismiss_workspace_context_menu(cx);
                             this.open_settings(Some(SettingsSection::Workspaces), cx);
