@@ -788,6 +788,83 @@ pub fn format_user_message_markdown(raw: &str) -> UserMessageMarkdown {
     }
 }
 
+/// Matches `gpui_base::text::state::MAX_SYNC_FULL_REPLACE_BYTES` (4 KiB): full replacements at or
+/// below this size parse synchronously in `TextViewState::set_text`, whereas larger ones parse
+/// asynchronously on the background parser thread.
+const TEXT_VIEW_SYNC_REPLACE_LIMIT: usize = 4 * 1024;
+
+/// Fast check for whether `text` already contains a GFM table header + delimiter pair
+/// (e.g. `| A | B |\n| --- | --- |` or `A | B\n--- | ---`, including inside blockquotes).
+///
+/// Used on streaming newline deltas so GFM tables reparse cleanly without sacrificing the
+/// zero-rebuild `push_str` path for ordinary prose, lists, or code containing `|`.
+fn contains_gfm_table(text: &str) -> bool {
+    if !text.contains('|') || !text.contains('-') || !text.contains('\n') {
+        return false;
+    }
+    let mut prev_has_pipe = false;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (_, inner) = strip_blockquote_markers(line);
+        if prev_has_pipe && is_table_delimiter_row(inner) {
+            return true;
+        }
+        prev_has_pipe = inner.contains('|');
+    }
+    false
+}
+
+/// Returns `true` when a streaming append should force a full `TextViewState` reparse instead of
+/// `TextViewState::push_str` (`WO-015`).
+///
+/// Only triggers when the incoming `delta` contains a line break and the accumulated Markdown
+/// already contains a GFM table header + delimiter row; non-table streams keep the zero-rebuild
+/// `push_str` fast path.
+fn should_reparse_streaming_markdown_table(display: &str, delta: &str) -> bool {
+    delta.contains('\n') && contains_gfm_table(display)
+}
+
+/// Conservative check run once when a streaming message finalizes (`is_streaming: true -> false`).
+///
+/// Any multi-line message containing `|` (including GFM tables whose final row had no trailing
+/// newline) forces one authoritative full reparse on completion.
+fn may_contain_markdown_table(text: &str) -> bool {
+    text.contains('|') && text.contains('\n')
+}
+
+/// Forces `TextViewState` to execute a full from-scratch Markdown reparse of `text` without
+/// recreating the `Entity<TextViewState>` (`WO-015`).
+///
+/// `gpui-base`'s `TextViewState::set_text` returns early when `self.text == text` and redirects
+/// to incremental `push_str` whenever `text` starts with `self.text`. Pivoting through a
+/// non-prefix intermediate value bypasses both shortcuts:
+/// - For `text.len() <= 4 KiB`, `set_text("")` + `set_text(text)` completes synchronously within
+///   the same `Entity::update` closure with zero intermediate blank frame.
+/// - For `text.len() > 4 KiB`, pivoting through a `text.len() + 1` sentinel stays above the sync
+///   replace threshold so the currently painted document is never blanked while the background
+///   parser completes the authoritative full replacement.
+fn force_full_reparse_text_view(
+    tv: &mut TextViewState,
+    text: &str,
+    cx: &mut Context<TextViewState>,
+) {
+    if text.is_empty() {
+        tv.set_text("", cx);
+        return;
+    }
+    if text.len() <= TEXT_VIEW_SYNC_REPLACE_LIMIT {
+        tv.set_text("", cx);
+        tv.set_text(text, cx);
+    } else {
+        let prefix = if text.starts_with('\n') { ' ' } else { '\n' };
+        let mut sentinel = String::with_capacity(text.len() + 1);
+        sentinel.push(prefix);
+        sentinel.push_str(text);
+        tv.set_text(&sentinel, cx);
+        tv.set_text(text, cx);
+    }
+}
+
 /// Cached `TextViewState` and source-to-display offset map for one message in the active thread.
 pub struct CachedMessageTextView {
     pub state: Entity<TextViewState>,
@@ -891,7 +968,9 @@ impl TranscriptTextViewCache {
     }
 
     /// Appends a streaming delta directly via `TextViewState::push_str` without rebuilding the
-    /// entity or reparsing earlier blocks from scratch.
+    /// entity or reparsing earlier blocks from scratch, except when a streaming GFM table receives
+    /// a newline delta (`WO-015`), in which case it forces a full reparse so table rows cannot
+    /// fracture into plain paragraphs mid-stream.
     pub fn push_stream_delta(&mut self, item_id: &str, delta: &str, cx: &mut App) -> bool {
         if delta.is_empty() {
             return false;
@@ -905,9 +984,16 @@ impl TranscriptTextViewCache {
         entry.raw_content.push_str(delta);
         entry.linkified.display.push_str(delta);
         entry.is_streaming = true;
-        entry.state.update(cx, |tv, cx| {
-            tv.push_str(delta, cx);
-        });
+        if should_reparse_streaming_markdown_table(&entry.linkified.display, delta) {
+            let next_display = entry.linkified.display.clone();
+            entry.state.update(cx, |tv, cx| {
+                force_full_reparse_text_view(tv, &next_display, cx);
+            });
+        } else {
+            entry.state.update(cx, |tv, cx| {
+                tv.push_str(delta, cx);
+            });
+        }
         true
     }
 
@@ -1023,7 +1109,8 @@ impl TranscriptTextViewCache {
                 return entry.state.clone();
             }
 
-            // Streaming append fast path: extend incrementally via `push_str`.
+            // Streaming append fast path: extend incrementally via `push_str`, except when a
+            // streaming GFM table receives a newline delta (`WO-015`).
             if is_streaming
                 && entry.user_markdown.is_none()
                 && entry.linkified.edits.is_empty()
@@ -1033,25 +1120,42 @@ impl TranscriptTextViewCache {
                 entry.raw_content.push_str(delta);
                 entry.linkified.display.push_str(delta);
                 entry.is_streaming = true;
-                entry.state.update(cx, |tv, cx| {
-                    tv.push_str(delta, cx);
-                });
+                if should_reparse_streaming_markdown_table(&entry.linkified.display, delta) {
+                    let next_display = entry.linkified.display.clone();
+                    entry.state.update(cx, |tv, cx| {
+                        force_full_reparse_text_view(tv, &next_display, cx);
+                    });
+                } else {
+                    entry.state.update(cx, |tv, cx| {
+                        tv.push_str(delta, cx);
+                    });
+                }
                 return entry.state.clone();
             }
 
             // Full update (e.g., stream finished and anchors became eligible, or text replaced).
+            // When finalizing a streamed message that may contain a Markdown table (`WO-015`),
+            // force one authoritative full reparse even if `display_changed == false`.
+            let was_streaming = entry.is_streaming;
             let next_linkified =
                 linkify_annotation_anchors_markdown(raw_content, item_id, effective_anchor_max);
             let display_changed = next_linkified.display != entry.display_text();
+            let force_table_reparse = was_streaming
+                && !is_streaming
+                && may_contain_markdown_table(&next_linkified.display);
             entry.raw_content = raw_content.to_string();
             entry.is_streaming = is_streaming;
             entry.user_markdown = None;
             entry.linkified = next_linkified;
-            if display_changed {
+            if display_changed || force_table_reparse {
                 entry.applied_highlight_sig.clear();
                 let next_display = entry.linkified.display.clone();
                 entry.state.update(cx, |tv, cx| {
-                    tv.set_text(&next_display, cx);
+                    if force_table_reparse {
+                        force_full_reparse_text_view(tv, &next_display, cx);
+                    } else {
+                        tv.set_text(&next_display, cx);
+                    }
                 });
             }
             return entry.state.clone();
@@ -1827,6 +1931,9 @@ mod tests {
             //    plain copy without trailing spaces, and annotation highlight/reveal alignment.
             verify_wo_013_user_message_linebreaks_headless(&theme, cx);
 
+            // 8. WO-015: Long Markdown table streaming across fragmented chunks + finalization.
+            verify_wo_015_markdown_table_streaming_headless(cx);
+
             *verified_flag.lock().unwrap() = true;
             cx.quit();
         });
@@ -1932,6 +2039,169 @@ mod tests {
             tv_blanks.read(cx).selected_text(),
             "第一段\n\n第二段\n\n\n第三段\n"
         );
+    }
+
+    fn verify_wo_015_markdown_table_streaming_headless(cx: &mut App) {
+        let mut cache = TranscriptTextViewCache::default();
+
+        // 1. Repro Figure 1: long 14-row GFM table (WO-001..WO-014) streamed across awkward
+        //    mid-row chunk boundaries (including mid-row 4 `WO-004` split) and finalized with
+        //    identical display text (`display_changed == false`).
+        let chunks = [
+            "已完成工单总览如下：\n\n| 工单 | 核心改动 | 审查 | 状态 |\n",
+            "| --- | --- | --- |",
+            " --- |\n| WO-001 | 默认模型配置 | R-1 approve | 已合并 |\n",
+            "| WO-002 | 窗口最小尺寸约束 | R-1 approve | 已合并 |\n| WO-003 | 工具执行摘要折叠 | R-1 approve | 已合并 |\n",
+            "| WO-004 | 将每个工具拆分",
+            "为独立卡片 | R-2 approve | 已合并 |\n",
+            "| WO-005 | 流式日志虚拟化 | R-1 approve | 已合并 |\n| WO-006 | 搜索高亮定位 | R-1 approve | 已合并 |\n",
+            "| WO-007 | 侧栏项目排序 | R-1 approve | 已合并 |\n| WO-008 | 终端输出复制 | R-1 approve | 已合并 |\n",
+            "| WO-009 | 会话恢复兜底 | R-1 approve | 已合并 |\n| WO-010 | 右栏预览缓存 | R-1 approve | 已合并 |\n",
+            "| WO-011 | 主题切换平滑过渡 | R-1 approve | 已合并 |\n| WO-012 | 默认思考档位继承 | R-1 approve | 已合并 |\n",
+            "| WO-013 | 用户消息保留换行 | R-1 approve | 已合并 |\n",
+            "| WO-014 | 任务运行中会话排队模式 | R-1 approve | 已合并 |",
+        ];
+        let full_table_md: String = chunks.concat();
+        assert!(
+            full_table_md.len() <= TEXT_VIEW_SYNC_REPLACE_LIMIT,
+            "repro table fixture should exercise synchronous full reparse"
+        );
+
+        let reference_tv = cx.new(|cx| TextViewState::markdown(&full_table_md, cx));
+        let expected_rendered = reference_tv.read(cx).rendered_text().as_str().to_string();
+        assert!(
+            !expected_rendered.contains('|'),
+            "reference parsed GFM table must not leak raw pipe delimiters into rendered text"
+        );
+        assert!(expected_rendered.contains("WO-004"));
+        assert!(expected_rendered.contains("将每个工具拆分为独立卡片"));
+        assert!(expected_rendered.contains("WO-014"));
+
+        // Start streaming with chunk 0.
+        let mut accumulated = chunks[0].to_string();
+        let tv = cache.ensure_message("thr-wo015", "msg-table", &accumulated, true, 0, cx);
+        let initial_entity_id = tv.entity_id();
+
+        // Stream chunks 1..=9 via `push_stream_delta`.
+        for chunk in &chunks[1..=9] {
+            accumulated.push_str(chunk);
+            assert!(cache.push_stream_delta("msg-table", chunk, cx));
+        }
+
+        // Mid-stream check right after row 4..12 newline deltas: row 4 must already be intact in
+        // the parsed table with zero raw `|` delimiters leaked as plain paragraph text.
+        let mid_rendered = tv.read(cx).rendered_text().as_str().to_string();
+        assert!(
+            !mid_rendered.contains('|'),
+            "mid-stream table refresh must prevent row 4..12 from fracturing into raw pipe text: {mid_rendered:?}"
+        );
+        assert!(mid_rendered.contains("WO-004"));
+        assert!(mid_rendered.contains("将每个工具拆分为独立卡片"));
+        assert!(mid_rendered.contains("WO-012"));
+
+        // Feed chunk 10 (contains `\n`) through `ensure_message`'s streaming append branch.
+        accumulated.push_str(chunks[10]);
+        let tv_streaming =
+            cache.ensure_message("thr-wo015", "msg-table", &accumulated, true, 0, cx);
+        assert_eq!(
+            tv_streaming.entity_id(),
+            initial_entity_id,
+            "streaming table refresh must reuse the cached Entity<TextViewState>"
+        );
+        assert!(
+            tv_streaming
+                .read(cx)
+                .rendered_text()
+                .as_str()
+                .contains("WO-013"),
+            "ensure_message streaming newline branch must refresh GFM table synchronously"
+        );
+
+        // Feed final row `WO-014` without trailing newline (keeps `push_str` path during streaming).
+        accumulated.push_str(chunks[11]);
+        assert!(cache.push_stream_delta("msg-table", chunks[11], cx));
+        assert_eq!(accumulated, full_table_md);
+
+        // Finalize (`is_streaming: true -> false`) with identical display text (`display_changed == false`):
+        // must still force an authoritative full reparse so the final row `WO-014` and full table
+        // match the fresh reference parse byte-for-byte.
+        let tv_final =
+            cache.ensure_message("thr-wo015", "msg-table", &full_table_md, false, 0, cx);
+        assert_eq!(
+            tv_final.entity_id(),
+            initial_entity_id,
+            "finalizing streamed table must reuse the same Entity<TextViewState>"
+        );
+        assert_eq!(
+            tv_final.read(cx).rendered_text().as_str(),
+            expected_rendered.as_str(),
+            "finalized streamed table must match fresh full parse without truncated rows or raw pipes"
+        );
+        let wo014_start = full_table_md.find("WO-014").expect("WO-014 present");
+        assert!(
+            cache.reveal_source_range("msg-table", wo014_start..wo014_start + "WO-014".len(), cx),
+            "source range on the last streamed table row must resolve cleanly after finalization"
+        );
+
+        // 2. Pipe-less-edge GFM table where a chunk lands right after `\n` before the row's first `|`
+        //    (temporarily closing the table into a trailing Paragraph during streaming), then completes.
+        let no_outer_chunks = [
+            "工单 | 说明 | 状态\n--- | --- | ---\nWO-001 | 初始化 | 已合并\nWO-002 | 样式 | 已合并\n",
+            "WO-003 | 折叠 | 已合并\nWO-004",
+            " | 拆分为独立卡片 | 已合并\nWO-005 | 流式修复 | 已合并",
+        ];
+        let full_no_outer: String = no_outer_chunks.concat();
+        let ref_no_outer = cx.new(|cx| TextViewState::markdown(&full_no_outer, cx));
+        let expected_no_outer = ref_no_outer.read(cx).rendered_text().as_str().to_string();
+        assert!(!expected_no_outer.contains('|'));
+
+        let tv_no_outer = cache.ensure_message(
+            "thr-wo015",
+            "msg-table-no-outer",
+            no_outer_chunks[0],
+            true,
+            0,
+            cx,
+        );
+        assert!(cache.push_stream_delta("msg-table-no-outer", no_outer_chunks[1], cx));
+        assert!(cache.push_stream_delta("msg-table-no-outer", no_outer_chunks[2], cx));
+        let tv_no_outer_final = cache.ensure_message(
+            "thr-wo015",
+            "msg-table-no-outer",
+            &full_no_outer,
+            false,
+            0,
+            cx,
+        );
+        assert_eq!(tv_no_outer_final.entity_id(), tv_no_outer.entity_id());
+        assert_eq!(
+            tv_no_outer_final.read(cx).rendered_text().as_str(),
+            expected_no_outer.as_str(),
+            "table split mid-row before first pipe must recover completely on newline refresh & finalization"
+        );
+
+        // 3. Large (`> 4 KiB`) table message must pivot via the non-blanking sentinel branch without
+        //    clearing the already-rendered document while async replacement runs.
+        let small_prefix = "| 编号 | 描述 |\n| --- | --- |\n| R-001 | 初始行 |\n";
+        let tv_large = cache.ensure_message("thr-wo015", "msg-table-large", small_prefix, true, 0, cx);
+        let before_large = tv_large.read(cx).rendered_text().as_str().to_string();
+        assert!(before_large.contains("初始行"));
+        let mut large_delta = String::new();
+        for i in 2..=120 {
+            large_delta.push_str(&format!(
+                "| R-{i:03} | 这是一段用于超过四千字节同步替换阈值的长表格单元格内容 |\n"
+            ));
+        }
+        let full_large = format!("{small_prefix}{large_delta}");
+        assert!(full_large.len() > TEXT_VIEW_SYNC_REPLACE_LIMIT);
+        assert!(cache.push_stream_delta("msg-table-large", &large_delta, cx));
+        assert!(
+            !tv_large.read(cx).rendered_text().as_str().is_empty(),
+            "forcing full reparse above 4 KiB must not synchronously blank the currently painted document"
+        );
+        let tv_large_final =
+            cache.ensure_message("thr-wo015", "msg-table-large", &full_large, false, 0, cx);
+        assert_eq!(tv_large_final.entity_id(), tv_large.entity_id());
     }
 
     #[test]
@@ -2106,5 +2376,36 @@ mod tests {
                 raw_start
             );
         }
+    }
+
+    #[test]
+    fn wo_015_gfm_table_detection_distinguishes_tables_from_ordinary_pipes_and_code() {
+        // Positive GFM table forms (standard, alignment colons, no outer pipes, CRLF, blockquote).
+        assert!(contains_gfm_table("| 工单 | 状态 |\n| --- | --- |\n| WO-001 | 完成 |"));
+        assert!(contains_gfm_table("| 左 | 中 | 右 |\n| :--- | :---: | ---: |\n| a | b | c |"));
+        assert!(contains_gfm_table("A | B\n--- | ---\n1 | 2"));
+        assert!(contains_gfm_table("| A | B |\r\n| --- | --- |\r\n| 1 | 2 |"));
+        assert!(contains_gfm_table("> | A | B |\n> | --- | --- |\n> | 1 | 2 |"));
+
+        // Negative forms: prose, code with `||`/`-`, horizontal rule after pipe line, single line.
+        assert!(!contains_gfm_table("普通多行正文\n第二行\n- 列表项"));
+        assert!(!contains_gfm_table("```rust\nif a || b {\n    let x = y - 1;\n}\n```"));
+        assert!(!contains_gfm_table("cmd1 | cmd2\n---"));
+        assert!(!contains_gfm_table("| 单行无换行 | --- |"));
+
+        // Streaming reparse gate: only fires when a GFM table receives a newline delta.
+        let table_md = "| 工单 | 状态 |\n| --- | --- |\n| WO-001 | 完成 |\n";
+        assert!(should_reparse_streaming_markdown_table(table_md, " | 完成 |\n"));
+        assert!(!should_reparse_streaming_markdown_table(table_md, " | 完成 |"));
+        assert!(!should_reparse_streaming_markdown_table(
+            "```rust\nif a || b {\n    let x = 1 - 2;\n}\n```",
+            "\n}\n"
+        ));
+
+        // Finalization gate: catches any multi-line message containing `|`.
+        assert!(may_contain_markdown_table("| A | B |\n| --- | --- |\n| 1 | 2 |"));
+        assert!(may_contain_markdown_table("A | B\nC | D"));
+        assert!(!may_contain_markdown_table("单行含 | 管道符"));
+        assert!(!may_contain_markdown_table("多行普通文本\n没有管道符"));
     }
 }
