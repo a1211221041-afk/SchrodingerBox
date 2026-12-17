@@ -426,9 +426,16 @@ impl WorkbenchShell {
         });
 
         let initial_thread_id = store.active_thread_id.clone();
-        let initial_count = store.active_thread().map_or(0, |t| t.transcript.len());
+        let initial_count = store.active_thread().map_or(0, |t| {
+            crate::thread::build_transcript_display_projection(&t.transcript)
+                .rows
+                .len()
+        });
         let mut transcript =
             TranscriptController::new(initial_thread_id, initial_count, cx.weak_entity(), cx);
+        if let Some(thread) = store.active_thread() {
+            transcript.sync_with_thread(thread);
+        }
         if let (Some(thread), Some(target_id)) = (
             store.active_thread(),
             store.focused_interaction_id.as_deref(),

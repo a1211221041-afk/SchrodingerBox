@@ -5,7 +5,9 @@
 
 pub mod annotations;
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,13 +29,13 @@ use workbench_core::model::{
     ActiveRemoteThreadState, AgyBackgroundStatus, AgyPlanSnapshot, AgyPlanStepStatus,
     DraftAnnotation, FORK_DISK_DISCLAIMER, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand,
     StreamApplyResult, StreamDeltaBatcher, ThreadForkInfo, ThreadReference, ThreadRunState,
-    ThreadSummary, ThreadWorktreeInfo, TranscriptItem, WorkbenchStore, format_fork_origin_summary,
-    parse_workbench_anchor_url, resolve_assistant_annotation_context,
+    ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore,
+    format_fork_origin_summary, parse_workbench_anchor_url, resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::theme::SignalPriority;
 
-use crate::cards::{render_interaction_card, render_tool_call_card};
+use crate::cards::{render_interaction_card, render_tool_call_card, render_tool_call_group_card};
 use crate::composer::{
     ComposerCardProps, ComposerPlacement, ComposerPopupMenu, format_composer_status_strip,
     format_reference_chip_title, format_reference_host_tag, render_composer_card,
@@ -45,6 +47,222 @@ use crate::window::{drag_spacer, render_window_controls};
 
 const LIST_OVERDRAW_PX: f32 = 360.0;
 const COPIED_FEEDBACK_DURATION: Duration = crate::theme::INLINE_CHECK_DURATION;
+
+/// Logical display row rendered by the virtualized transcript `ListState` (`WO-005`).
+///
+/// Adjacent runs of `>= 2` [`TranscriptItem::ToolCall`] items (including `reasoning` items)
+/// collapse into a single [`Self::ToolGroup`] row whose stable `group_key` is the first member's
+/// item ID. Isolated single tool calls and all non-tool items remain [`Self::Single`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptDisplayRow {
+    Single {
+        transcript_index: usize,
+    },
+    ToolGroup {
+        group_key: String,
+        range: Range<usize>,
+    },
+}
+
+impl TranscriptDisplayRow {
+    pub fn first_transcript_index(&self) -> usize {
+        match self {
+            Self::Single { transcript_index } => *transcript_index,
+            Self::ToolGroup { range, .. } => range.start,
+        }
+    }
+
+    pub fn item_count(&self) -> usize {
+        match self {
+            Self::Single { .. } => 1,
+            Self::ToolGroup { range, .. } => range.len(),
+        }
+    }
+}
+
+/// Complete projection between raw `thread.transcript` indices and virtualized display rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptDisplayProjection {
+    pub rows: Vec<TranscriptDisplayRow>,
+    pub row_keys: Vec<String>,
+    pub item_to_row: Vec<usize>,
+}
+
+impl TranscriptDisplayProjection {
+    pub fn display_row_for_transcript_index(&self, raw_index: usize) -> Option<usize> {
+        self.item_to_row.get(raw_index).copied()
+    }
+
+    pub fn display_row_for_group_key(&self, group_key: &str) -> Option<usize> {
+        self.rows.iter().position(|row| match row {
+            TranscriptDisplayRow::ToolGroup { group_key: key, .. } => key == group_key,
+            TranscriptDisplayRow::Single { .. } => false,
+        })
+    }
+}
+
+/// Projects a raw transcript slice into virtualized display rows, merging consecutive runs of
+/// `>= 2` [`TranscriptItem::ToolCall`] records while leaving isolated single tool calls untouched.
+pub fn build_transcript_display_projection(items: &[TranscriptItem]) -> TranscriptDisplayProjection {
+    let mut rows = Vec::with_capacity(items.len());
+    let mut row_keys = Vec::with_capacity(items.len());
+    let mut item_to_row = vec![0usize; items.len()];
+
+    let mut i = 0usize;
+    while i < items.len() {
+        let row_idx = rows.len();
+        if matches!(items[i], TranscriptItem::ToolCall(_)) {
+            let start = i;
+            let mut end = i + 1;
+            while end < items.len() && matches!(items[end], TranscriptItem::ToolCall(_)) {
+                end += 1;
+            }
+            if end - start >= 2 {
+                let group_key = items[start].id().to_string();
+                rows.push(TranscriptDisplayRow::ToolGroup {
+                    group_key: group_key.clone(),
+                    range: start..end,
+                });
+                row_keys.push(group_key);
+                for slot in &mut item_to_row[start..end] {
+                    *slot = row_idx;
+                }
+            } else {
+                rows.push(TranscriptDisplayRow::Single {
+                    transcript_index: start,
+                });
+                row_keys.push(items[start].id().to_string());
+                item_to_row[start] = row_idx;
+            }
+            i = end;
+        } else {
+            rows.push(TranscriptDisplayRow::Single {
+                transcript_index: i,
+            });
+            row_keys.push(items[i].id().to_string());
+            item_to_row[i] = row_idx;
+            i += 1;
+        }
+    }
+
+    TranscriptDisplayProjection {
+        rows,
+        row_keys,
+        item_to_row,
+    }
+}
+
+/// Minimal virtual-list mutation needed to transform `old_rows` into `new_rows` without disturbing
+/// untouched rows or active text selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayListPatch {
+    None,
+    Reset(usize),
+    Remeasure(Range<usize>),
+    Splice {
+        old_range: Range<usize>,
+        new_count: usize,
+    },
+}
+
+pub fn compute_display_list_patch(
+    old_rows: &[TranscriptDisplayRow],
+    old_keys: &[String],
+    old_list_count: usize,
+    new_rows: &[TranscriptDisplayRow],
+    new_keys: &[String],
+    same_thread: bool,
+) -> DisplayListPatch {
+    if !same_thread || old_list_count != old_rows.len() {
+        return DisplayListPatch::Reset(new_rows.len());
+    }
+
+    let old_len = old_rows.len();
+    let new_len = new_rows.len();
+    let min_len = old_len.min(new_len);
+
+    let mut prefix = 0usize;
+    while prefix < min_len
+        && old_keys[prefix] == new_keys[prefix]
+        && old_rows[prefix].item_count() == new_rows[prefix].item_count()
+    {
+        prefix += 1;
+    }
+
+    if prefix == old_len && prefix == new_len {
+        return DisplayListPatch::None;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < (old_len - prefix).min(new_len - prefix) {
+        let old_ix = old_len - 1 - suffix;
+        let new_ix = new_len - 1 - suffix;
+        if old_keys[old_ix] == new_keys[new_ix]
+            && old_rows[old_ix].item_count() == new_rows[new_ix].item_count()
+        {
+            suffix += 1;
+        } else {
+            break;
+        }
+    }
+
+    let old_end = old_len - suffix;
+    let new_end = new_len - suffix;
+    if old_end - prefix == new_end - prefix {
+        if prefix < old_end {
+            DisplayListPatch::Remeasure(prefix..old_end)
+        } else {
+            DisplayListPatch::None
+        }
+    } else {
+        DisplayListPatch::Splice {
+            old_range: prefix..old_end,
+            new_count: new_end - prefix,
+        }
+    }
+}
+
+/// Thread-scoped state key preventing tool group expansion collisions across threads.
+pub fn tool_group_state_key(thread_id: &str, group_key: &str) -> String {
+    format!("{thread_id}\0{group_key}")
+}
+
+/// Preserves expanded state when upward history pagination merges an older trailing tool call
+/// ahead of an already-expanded group (shifting its leading item ID).
+pub fn migrate_expanded_tool_groups_for_prepend(
+    expanded: &mut BTreeSet<String>,
+    thread_id: &str,
+    items: &[TranscriptItem],
+    rows: &[TranscriptDisplayRow],
+) {
+    for row in rows {
+        let TranscriptDisplayRow::ToolGroup { group_key, range } = row else {
+            continue;
+        };
+        let canonical = tool_group_state_key(thread_id, group_key);
+        if expanded.contains(&canonical) {
+            continue;
+        }
+        let had_expanded_member = range.clone().skip(1).any(|idx| {
+            items
+                .get(idx)
+                .is_some_and(|it| expanded.contains(&tool_group_state_key(thread_id, it.id())))
+        });
+        if had_expanded_member {
+            expanded.insert(canonical);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TranscriptDisplayCache {
+    thread_id: Option<String>,
+    projection: TranscriptDisplayProjection,
+    dirty: bool,
+    pending_remeasure_transcript_indices: Vec<usize>,
+    pending_scroll_to_transcript_index: Option<usize>,
+    pending_scroll_to_bottom: bool,
+}
 
 /// Stateful GPUI controller bridging `workbench_core`'s pure transcript state machines
 /// (`ScrollAnchorState`, `StreamDeltaBatcher`) with `gpui::ListState` and `gpui-component`
@@ -62,6 +280,8 @@ pub struct TranscriptController {
     stream_flush_task: Option<Task<()>>,
     copied_feedback_key: Option<String>,
     copied_clear_task: Option<Task<()>>,
+    display_cache: RefCell<TranscriptDisplayCache>,
+    expanded_tool_groups: RefCell<BTreeSet<String>>,
 }
 
 impl TranscriptController {
@@ -87,7 +307,7 @@ impl TranscriptController {
         });
 
         Self {
-            active_thread_id: initial_thread_id,
+            active_thread_id: initial_thread_id.clone(),
             list_state,
             scroll_anchor: ScrollAnchorState::AtBottom,
             selection_scope: TextSelectionScopeId::default(),
@@ -99,6 +319,11 @@ impl TranscriptController {
             stream_flush_task: None,
             copied_feedback_key: None,
             copied_clear_task: None,
+            display_cache: RefCell::new(TranscriptDisplayCache {
+                thread_id: initial_thread_id,
+                ..Default::default()
+            }),
+            expanded_tool_groups: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -114,6 +339,191 @@ impl TranscriptController {
         self.stream_flush_task.is_some()
     }
 
+    /// Synchronizes the virtualized `ListState` and cached display projection with `thread`.
+    /// Uses minimal prefix/suffix diffing so streaming deltas never reset earlier rows or selection.
+    pub fn sync_with_thread(&self, thread: &ThreadSummary) {
+        let new_projection = build_transcript_display_projection(&thread.transcript);
+        let mut cache = self.display_cache.borrow_mut();
+        let same_thread = cache.thread_id.as_deref() == Some(thread.id.as_str());
+        let patch = compute_display_list_patch(
+            &cache.projection.rows,
+            &cache.projection.row_keys,
+            self.list_state.item_count(),
+            &new_projection.rows,
+            &new_projection.row_keys,
+            same_thread,
+        );
+
+        match patch {
+            DisplayListPatch::None => {}
+            DisplayListPatch::Reset(count) => {
+                self.list_state.reset(count);
+            }
+            DisplayListPatch::Remeasure(range) => {
+                self.list_state.remeasure_items(range);
+            }
+            DisplayListPatch::Splice {
+                old_range,
+                new_count,
+            } => {
+                self.list_state.splice(old_range, new_count);
+            }
+        }
+
+        let pending_remeasures = std::mem::take(&mut cache.pending_remeasure_transcript_indices);
+        let pending_scroll_item = cache.pending_scroll_to_transcript_index.take();
+        let pending_scroll_bottom = std::mem::take(&mut cache.pending_scroll_to_bottom);
+
+        cache.thread_id = Some(thread.id.clone());
+        cache.projection = new_projection;
+        cache.dirty = false;
+
+        let mut remeasured_rows = BTreeSet::new();
+        for raw_idx in pending_remeasures {
+            if let Some(display_ix) = cache.projection.display_row_for_transcript_index(raw_idx)
+                && display_ix < cache.projection.rows.len()
+                && remeasured_rows.insert(display_ix)
+            {
+                self.list_state.remeasure_items(display_ix..display_ix + 1);
+            }
+        }
+
+        if let Some(raw_idx) = pending_scroll_item
+            && let Some(display_ix) = cache.projection.display_row_for_transcript_index(raw_idx)
+            && let Some(row) = cache.projection.rows.get(display_ix)
+        {
+            if let TranscriptDisplayRow::ToolGroup { group_key, .. } = row {
+                let state_key = tool_group_state_key(&thread.id, group_key);
+                if self.expanded_tool_groups.borrow_mut().insert(state_key) {
+                    self.list_state.remeasure_items(display_ix..display_ix + 1);
+                }
+            }
+            self.list_state.pause_following_tail();
+            self.list_state.scroll_to(ListOffset {
+                item_ix: display_ix,
+                offset_in_item: px(0.),
+            });
+            return;
+        }
+
+        if pending_scroll_bottom && !cache.projection.rows.is_empty() {
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
+        }
+    }
+
+    /// Reads one display row safely during `gpui::list` item rendering (never mutates `ListState`).
+    pub(crate) fn display_row_at(
+        &self,
+        thread: &ThreadSummary,
+        display_ix: usize,
+    ) -> Option<(TranscriptDisplayRow, usize)> {
+        let mut cache = self.display_cache.borrow_mut();
+        let needs_refresh = cache.dirty
+            || cache.thread_id.as_deref() != Some(thread.id.as_str())
+            || cache.projection.item_to_row.len() != thread.transcript.len();
+        if needs_refresh {
+            cache.thread_id = Some(thread.id.clone());
+            cache.projection = build_transcript_display_projection(&thread.transcript);
+        }
+        let total = cache.projection.rows.len();
+        cache
+            .projection
+            .rows
+            .get(display_ix)
+            .cloned()
+            .map(|row| (row, total))
+    }
+
+    pub fn is_tool_group_expanded(&self, thread_id: &str, group_key: &str) -> bool {
+        self.expanded_tool_groups
+            .borrow()
+            .contains(&tool_group_state_key(thread_id, group_key))
+    }
+
+    pub fn toggle_tool_group(
+        &self,
+        thread_id: &str,
+        group_key: &str,
+        active_thread: Option<&ThreadSummary>,
+    ) -> bool {
+        let key = tool_group_state_key(thread_id, group_key);
+        let now_expanded = {
+            let mut set = self.expanded_tool_groups.borrow_mut();
+            if set.remove(&key) {
+                false
+            } else {
+                set.insert(key);
+                true
+            }
+        };
+        if let Some(thread) = active_thread.filter(|t| t.id == thread_id) {
+            self.sync_with_thread(thread);
+            let display_ix = self
+                .display_cache
+                .borrow()
+                .projection
+                .display_row_for_group_key(group_key);
+            if let Some(ix) = display_ix {
+                self.list_state.remeasure_items(ix..ix + 1);
+            }
+        }
+        now_expanded
+    }
+
+    /// Scrolls the active thread's virtual list to raw `transcript_index`, automatically expanding
+    /// the enclosing tool-call group when `expand_group` is `true` and the target is folded.
+    pub fn scroll_to_transcript_item_in_thread(
+        &mut self,
+        thread: &ThreadSummary,
+        transcript_index: usize,
+        expand_group: bool,
+    ) -> Option<usize> {
+        self.sync_with_thread(thread);
+        let (display_ix, group_to_expand) = {
+            let cache = self.display_cache.borrow();
+            let display_ix = cache
+                .projection
+                .display_row_for_transcript_index(transcript_index)?;
+            let group_key = match cache.projection.rows.get(display_ix) {
+                Some(TranscriptDisplayRow::ToolGroup { group_key, .. }) if expand_group => {
+                    Some(group_key.clone())
+                }
+                _ => None,
+            };
+            (display_ix, group_key)
+        };
+        if let Some(group_key) = group_to_expand {
+            let state_key = tool_group_state_key(&thread.id, &group_key);
+            if self.expanded_tool_groups.borrow_mut().insert(state_key) {
+                self.list_state.remeasure_items(display_ix..display_ix + 1);
+            }
+        }
+        self.list_state.pause_following_tail();
+        self.list_state.scroll_to(ListOffset {
+            item_ix: display_ix,
+            offset_in_item: px(0.),
+        });
+        Some(display_ix)
+    }
+
+    /// Remeasures the display row owning `transcript_index` after synchronizing with `thread`.
+    pub fn remeasure_transcript_item_in_thread(
+        &self,
+        thread: &ThreadSummary,
+        transcript_index: usize,
+    ) {
+        self.sync_with_thread(thread);
+        let display_ix = self
+            .display_cache
+            .borrow()
+            .projection
+            .display_row_for_transcript_index(transcript_index);
+        if let Some(ix) = display_ix {
+            self.list_state.remeasure_items(ix..ix + 1);
+        }
+    }
+
     /// Resets virtual list bookkeeping and synchronously evicts all cached `Entity<TextViewState>`
     /// instances & highlight caches when switching active thread (or entering empty state).
     pub fn reset_for_thread(
@@ -123,20 +533,37 @@ impl TranscriptController {
     ) {
         let next_tid = thread.map(|t| t.id.clone());
         self.active_thread_id = next_tid.clone();
-        self.text_views.evict_for_thread_switch(next_tid);
+        self.text_views.evict_for_thread_switch(next_tid.clone());
         self.focused_annotation_id = None;
         self.scroll_anchor = ScrollAnchorState::AtBottom;
 
-        let count = thread.map_or(0, |t| t.transcript.len());
+        let projection = thread
+            .map(|t| build_transcript_display_projection(&t.transcript))
+            .unwrap_or_default();
+        let count = projection.rows.len();
+        {
+            let mut cache = self.display_cache.borrow_mut();
+            cache.thread_id = next_tid;
+            cache.projection = projection;
+            cache.dirty = false;
+            cache.pending_remeasure_transcript_indices.clear();
+            cache.pending_scroll_to_transcript_index = None;
+            cache.pending_scroll_to_bottom = false;
+        }
         self.list_state.reset(count);
 
         if let (Some(thread), Some(target_id)) = (thread, focused_interaction_id)
             && let Some(ScrollCommand::RevealItem { index }) =
                 self.scroll_anchor.focus_interaction(&thread.transcript, target_id)
+            && let Some(display_ix) = self
+                .display_cache
+                .borrow()
+                .projection
+                .display_row_for_transcript_index(index)
         {
             self.list_state.set_follow_mode(FollowMode::Normal);
             self.list_state.scroll_to(ListOffset {
-                item_ix: index,
+                item_ix: display_ix,
                 offset_in_item: px(0.),
             });
             return;
@@ -148,14 +575,45 @@ impl TranscriptController {
         }
     }
 
-    /// Scrolls the virtualized transcript list to `index` and pauses tail-following so an
-    /// annotation anchor jump (`reveal_range`) can bring the exact source line into view.
+    /// Scrolls the virtualized transcript list to raw `index` and pauses tail-following so an
+    /// annotation anchor jump (`reveal_range`) or search hit can bring the exact row into view.
+    /// If the target falls inside a collapsed tool group, that group is automatically expanded.
     pub fn scroll_to_item(&mut self, index: usize) {
-        self.list_state.pause_following_tail();
-        self.list_state.scroll_to(ListOffset {
-            item_ix: index,
-            offset_in_item: px(0.),
-        });
+        let resolved = {
+            let cache = self.display_cache.borrow();
+            if !cache.dirty
+                && self.list_state.item_count() == cache.projection.rows.len()
+                && let Some(display_ix) = cache.projection.display_row_for_transcript_index(index)
+            {
+                let group_key = match cache.projection.rows.get(display_ix) {
+                    Some(TranscriptDisplayRow::ToolGroup { group_key, .. }) => {
+                        cache.thread_id.as_ref().map(|tid| (tid.clone(), group_key.clone()))
+                    }
+                    _ => None,
+                };
+                Some((display_ix, group_key))
+            } else {
+                None
+            }
+        };
+
+        if let Some((display_ix, group_to_expand)) = resolved {
+            if let Some((tid, group_key)) = group_to_expand {
+                let state_key = tool_group_state_key(&tid, &group_key);
+                if self.expanded_tool_groups.borrow_mut().insert(state_key) {
+                    self.list_state.remeasure_items(display_ix..display_ix + 1);
+                }
+            }
+            self.list_state.pause_following_tail();
+            self.list_state.scroll_to(ListOffset {
+                item_ix: display_ix,
+                offset_in_item: px(0.),
+            });
+        } else {
+            let mut cache = self.display_cache.borrow_mut();
+            cache.pending_scroll_to_transcript_index = Some(index);
+            cache.dirty = true;
+        }
     }
 
     /// Scrolls the already-active thread's virtual list to reveal `interaction_id`.
@@ -164,13 +622,19 @@ impl TranscriptController {
         thread: &ThreadSummary,
         interaction_id: &str,
     ) {
+        self.sync_with_thread(thread);
         if let Some(ScrollCommand::RevealItem { index }) = self
             .scroll_anchor
             .focus_interaction(&thread.transcript, interaction_id)
+            && let Some(display_ix) = self
+                .display_cache
+                .borrow()
+                .projection
+                .display_row_for_transcript_index(index)
         {
             self.list_state.pause_following_tail();
             self.list_state.scroll_to(ListOffset {
-                item_ix: index,
+                item_ix: display_ix,
                 offset_in_item: px(0.),
             });
         }
@@ -178,69 +642,127 @@ impl TranscriptController {
 
     /// Reconciles `ScrollAnchorState` from `ListState` after a user scroll event settles.
     pub fn sync_scroll_anchor(&mut self, thread: Option<&ThreadSummary>) {
+        if let Some(thread) = thread {
+            self.sync_with_thread(thread);
+        }
         let max_scroll_y = self.list_state.max_offset_for_scrollbar().y;
         let at_bottom = max_scroll_y <= px(0.)
             || self.list_state.is_following_tail()
             || self.list_state.is_scrolled_to_end().unwrap_or(false)
             || (-self.list_state.scroll_px_offset_for_scrollbar().y) >= max_scroll_y - px(1.0);
         let top = self.list_state.logical_scroll_top();
+        let top_raw_ix = self
+            .display_cache
+            .borrow()
+            .projection
+            .rows
+            .get(top.item_ix)
+            .map(TranscriptDisplayRow::first_transcript_index);
         let top_item_id = thread
-            .and_then(|t| t.transcript.get(top.item_ix))
+            .and_then(|t| top_raw_ix.and_then(|ix| t.transcript.get(ix)))
             .map(TranscriptItem::id);
 
         self.scroll_anchor
             .on_user_scroll(at_bottom, top_item_id, f32::from(top.offset_in_item));
     }
 
-    /// Remeasures a single virtual list row after height-changing state updates
+    /// Remeasures the virtual list row containing raw `index` after height-changing state updates
     /// (e.g. expanding/collapsing a tool card or resolving an inline interaction card).
     pub fn remeasure_item(&mut self, index: usize) {
-        self.list_state.remeasure_items(index..index + 1);
+        let resolved = {
+            let cache = self.display_cache.borrow();
+            if !cache.dirty && self.list_state.item_count() == cache.projection.rows.len() {
+                cache.projection.display_row_for_transcript_index(index)
+            } else {
+                None
+            }
+        };
+        if let Some(display_ix) = resolved {
+            self.list_state.remeasure_items(display_ix..display_ix + 1);
+        } else {
+            let mut cache = self.display_cache.borrow_mut();
+            cache.pending_remeasure_transcript_indices.push(index);
+            cache.dirty = true;
+        }
     }
 
     /// Applies a batched tail streaming update without disturbing earlier rows or active selection.
     pub fn apply_tail_stream_update(&mut self, result: StreamApplyResult) {
+        let should_follow = self.scroll_anchor.on_tail_appended() == ScrollCommand::ScrollToBottom;
         match result {
             StreamApplyResult::UpdatedExisting { index } => {
-                self.list_state.remeasure_items(index..index + 1);
+                let resolved = {
+                    let cache = self.display_cache.borrow();
+                    if !cache.dirty && self.list_state.item_count() == cache.projection.rows.len() {
+                        cache.projection.display_row_for_transcript_index(index)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(display_ix) = resolved {
+                    self.list_state.remeasure_items(display_ix..display_ix + 1);
+                    if should_follow {
+                        self.list_state.set_follow_mode(FollowMode::Tail);
+                        self.list_state.scroll_to_end();
+                    }
+                } else {
+                    let mut cache = self.display_cache.borrow_mut();
+                    cache.pending_remeasure_transcript_indices.push(index);
+                    cache.dirty = true;
+                    if should_follow {
+                        cache.pending_scroll_to_bottom = true;
+                    }
+                }
             }
             StreamApplyResult::AppendedNew { index } => {
-                self.list_state.splice(index..index, 1);
+                let mut cache = self.display_cache.borrow_mut();
+                cache.pending_remeasure_transcript_indices.push(index);
+                cache.dirty = true;
+                if should_follow {
+                    cache.pending_scroll_to_bottom = true;
+                }
             }
-        }
-        if self.scroll_anchor.on_tail_appended() == ScrollCommand::ScrollToBottom {
-            self.list_state.set_follow_mode(FollowMode::Tail);
-            self.list_state.scroll_to_end();
         }
     }
 
     /// Appends a user-submitted turn at the tail and snaps back to bottom.
-    pub fn on_user_message_appended(&mut self, new_index: usize) {
-        self.list_state.splice(new_index..new_index, 1);
-        self.jump_to_bottom();
+    pub fn on_user_message_appended(&mut self, _new_index: usize) {
+        let _ = self.scroll_anchor.jump_to_bottom();
+        let mut cache = self.display_cache.borrow_mut();
+        cache.dirty = true;
+        cache.pending_scroll_to_bottom = true;
     }
 
     /// Updates virtualized rows after stopping an active turn (remeasures interrupted tools
-    /// and splices the stop audit notice at `notice_index`).
-    pub fn on_turn_stopped(&mut self, notice_index: usize, interrupted_tools: &[usize]) {
-        for &idx in interrupted_tools {
-            self.list_state.remeasure_items(idx..idx + 1);
-        }
-        self.list_state.splice(notice_index..notice_index, 1);
-        if self.scroll_anchor.on_tail_appended() == ScrollCommand::ScrollToBottom {
-            self.list_state.set_follow_mode(FollowMode::Tail);
-            self.list_state.scroll_to_end();
+    /// and synchronizes the stop audit notice on next render sync).
+    pub fn on_turn_stopped(&mut self, _notice_index: usize, interrupted_tools: &[usize]) {
+        let should_follow = self.scroll_anchor.on_tail_appended() == ScrollCommand::ScrollToBottom;
+        let mut cache = self.display_cache.borrow_mut();
+        cache
+            .pending_remeasure_transcript_indices
+            .extend_from_slice(interrupted_tools);
+        cache.dirty = true;
+        if should_follow {
+            cache.pending_scroll_to_bottom = true;
         }
     }
 
     /// Snapshots the top visible item ID & pixel offset before prepending older history pages.
     pub fn top_anchor_snapshot(&self, thread: &ThreadSummary) -> Option<(String, f32)> {
+        self.sync_with_thread(thread);
         let top = self.list_state.logical_scroll_top();
-        let item = thread.transcript.get(top.item_ix)?;
+        let raw_ix = self
+            .display_cache
+            .borrow()
+            .projection
+            .rows
+            .get(top.item_ix)
+            .map(TranscriptDisplayRow::first_transcript_index)?;
+        let item = thread.transcript.get(raw_ix)?;
         Some((item.id().to_string(), f32::from(top.offset_in_item)))
     }
 
-    /// Splices `prepended_count` older items at the front and applies anchor compensation so
+    /// Splices older display rows at the front and applies anchor compensation so
     /// the reader stays locked on the same message without jumping to top or bottom.
     pub fn apply_history_prepend(
         &mut self,
@@ -251,17 +773,29 @@ impl TranscriptController {
         if prepended_count == 0 {
             return;
         }
-        self.list_state.splice(0..0, prepended_count);
+        let preview_projection = build_transcript_display_projection(&thread.transcript);
+        migrate_expanded_tool_groups_for_prepend(
+            &mut self.expanded_tool_groups.borrow_mut(),
+            &thread.id,
+            &thread.transcript,
+            &preview_projection.rows,
+        );
+        self.sync_with_thread(thread);
         let fallback_ref = fallback_top
             .as_ref()
             .map(|(id, offset)| (id.as_str(), *offset));
         if let ScrollCommand::ScrollToItemOffset { index, offset_px } = self
             .scroll_anchor
             .on_history_prepended(&thread.transcript, fallback_ref)
+            && let Some(display_ix) = self
+                .display_cache
+                .borrow()
+                .projection
+                .display_row_for_transcript_index(index)
         {
             self.list_state.pause_following_tail();
             self.list_state.scroll_to(ListOffset {
-                item_ix: index,
+                item_ix: display_ix,
                 offset_in_item: px(offset_px),
             });
         }
@@ -278,6 +812,9 @@ impl TranscriptController {
     }
 
     pub fn show_load_earlier_banner(&self, thread: &ThreadSummary) -> bool {
+        // Keep virtualized `ListState` & grouped display projection synchronized before `view.rs`
+        // clones `list_state` into `render_thread_sheet`.
+        self.sync_with_thread(thread);
         if !thread.has_more_history() {
             return false;
         }
@@ -484,6 +1021,31 @@ pub fn render_thread_sheet(
             ))
         })
         .when_some(active_thread, |sheet, thread| {
+            // Remote threads bypass `show_load_earlier_banner` in `view.rs`; ensure the shared
+            // `ListState` length stays aligned with the grouped display projection before layout.
+            if active_remote.is_some() {
+                let expected_proj = build_transcript_display_projection(&thread.transcript);
+                let expected_len = expected_proj.rows.len();
+                let current_len = props.list_state.item_count();
+                if expected_len > current_len {
+                    props
+                        .list_state
+                        .splice(current_len..current_len, expected_len - current_len);
+                } else if expected_len < current_len {
+                    props.list_state.splice(expected_len..current_len, 0);
+                } else if let Some(TranscriptDisplayRow::ToolGroup { .. }) =
+                    expected_proj.rows.last()
+                    && expected_len > 0
+                {
+                    props
+                        .list_state
+                        .remeasure_items(expected_len - 1..expected_len);
+                }
+                if !props.show_jump_to_bottom && expected_len > 0 {
+                    props.list_state.set_follow_mode(FollowMode::Tail);
+                    props.list_state.scroll_to_end();
+                }
+            }
             let disconnect_banner = if active_remote.is_none() {
                 store.disconnect_banner_for(&thread.id).cloned()
             } else {
@@ -2482,148 +3044,264 @@ fn render_thread_transcript_body(
                 };
                 let theme = cx.global::<GpuiTheme>().clone();
 
+                enum RowRenderSnapshot {
+                    Single {
+                        thread_id: String,
+                        item: Box<TranscriptItem>,
+                        paired_peers: Vec<PairedPeerRecord>,
+                        focused_interaction_id: Option<String>,
+                        is_search_target: bool,
+                        remote_host_label: Option<String>,
+                        copied_key: Option<String>,
+                        anchor_annotations: Vec<DraftAnnotation>,
+                        question_input: Option<Entity<InputState>>,
+                        question_textarea: Option<Entity<TextareaState>>,
+                        is_first: bool,
+                        is_last: bool,
+                    },
+                    ToolGroup {
+                        thread_id: String,
+                        group_key: String,
+                        records: Vec<ToolCallRecord>,
+                        expanded: bool,
+                        search_target_item_id: Option<String>,
+                        is_first: bool,
+                        is_last: bool,
+                    },
+                }
+
                 // Read lightweight snapshot data first so we never nest `read` + `update` on `shell_entity`.
-                let row_data = {
+                let row_snapshot = {
                     let shell_ref = shell_entity.read(cx);
                     let Some(active_thread) = shell_ref.store().active_display_thread() else {
                         return div().into_any_element();
                     };
-                    let Some(item) = active_thread.transcript.get(ix) else {
+                    let Some((display_row, total_rows)) =
+                        shell_ref.transcript_display_row_at(active_thread, ix)
+                    else {
                         return div().into_any_element();
                     };
-                    let anchor_annotations: Vec<DraftAnnotation> = match item {
-                        TranscriptItem::AssistantMessage {
-                            id,
-                            is_streaming: false,
-                            ..
-                        } => resolve_assistant_annotation_context(&active_thread.transcript, id)
-                            .to_vec(),
-                        _ => Vec::new(),
-                    };
-                    let question_input = item
-                        .interaction_id()
-                        .and_then(|id| shell_ref.question_input_for(id));
-                    let question_textarea = item
-                        .interaction_id()
-                        .and_then(|id| shell_ref.question_textarea_for(id));
-                    let remote_host_label = shell_ref
-                        .store()
-                        .active_remote_thread()
-                        .map(|r| r.host_display_name.clone());
-                    let is_search_target = shell_ref
-                        .store()
-                        .active_search_jump
-                        .as_ref()
-                        .is_some_and(|jump| {
-                            jump.thread_id == active_thread.id && jump.item_id == item.id()
-                        });
-                    (
-                        active_thread.id.clone(),
-                        item.clone(),
-                        shell_ref.store().paired_peers.clone(),
-                        shell_ref.store().focused_interaction_id.clone(),
+                    let is_first = ix == 0;
+                    let is_last = ix + 1 == total_rows;
+                    match display_row {
+                        TranscriptDisplayRow::Single { transcript_index } => {
+                            let Some(item) = active_thread.transcript.get(transcript_index) else {
+                                return div().into_any_element();
+                            };
+                            let anchor_annotations: Vec<DraftAnnotation> = match item {
+                                TranscriptItem::AssistantMessage {
+                                    id,
+                                    is_streaming: false,
+                                    ..
+                                } => resolve_assistant_annotation_context(
+                                    &active_thread.transcript,
+                                    id,
+                                )
+                                .to_vec(),
+                                _ => Vec::new(),
+                            };
+                            let question_input = item
+                                .interaction_id()
+                                .and_then(|id| shell_ref.question_input_for(id));
+                            let question_textarea = item
+                                .interaction_id()
+                                .and_then(|id| shell_ref.question_textarea_for(id));
+                            let remote_host_label = shell_ref
+                                .store()
+                                .active_remote_thread()
+                                .map(|r| r.host_display_name.clone());
+                            let is_search_target = shell_ref
+                                .store()
+                                .active_search_jump
+                                .as_ref()
+                                .is_some_and(|jump| {
+                                    jump.thread_id == active_thread.id && jump.item_id == item.id()
+                                });
+                            RowRenderSnapshot::Single {
+                                thread_id: active_thread.id.clone(),
+                                item: Box::new(item.clone()),
+                                paired_peers: shell_ref.store().paired_peers.clone(),
+                                focused_interaction_id: shell_ref
+                                    .store()
+                                    .focused_interaction_id
+                                    .clone(),
+                                is_search_target,
+                                remote_host_label,
+                                copied_key: shell_ref.copied_feedback_key().map(str::to_string),
+                                anchor_annotations,
+                                question_input,
+                                question_textarea,
+                                is_first,
+                                is_last,
+                            }
+                        }
+                        TranscriptDisplayRow::ToolGroup { group_key, range } => {
+                            let Some(slice) = active_thread.transcript.get(range) else {
+                                return div().into_any_element();
+                            };
+                            let records: Vec<ToolCallRecord> = slice
+                                .iter()
+                                .filter_map(|item| match item {
+                                    TranscriptItem::ToolCall(rec) => Some(rec.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            if records.is_empty() {
+                                return div().into_any_element();
+                            }
+                            let expanded =
+                                shell_ref.is_tool_group_expanded(&active_thread.id, &group_key);
+                            let search_target_item_id = shell_ref
+                                .store()
+                                .active_search_jump
+                                .as_ref()
+                                .filter(|jump| jump.thread_id == active_thread.id)
+                                .and_then(|jump| {
+                                    records
+                                        .iter()
+                                        .any(|rec| rec.id == jump.item_id)
+                                        .then(|| jump.item_id.clone())
+                                });
+                            RowRenderSnapshot::ToolGroup {
+                                thread_id: active_thread.id.clone(),
+                                group_key,
+                                records,
+                                expanded,
+                                search_target_item_id,
+                                is_first,
+                                is_last,
+                            }
+                        }
+                    }
+                };
+
+                match row_snapshot {
+                    RowRenderSnapshot::ToolGroup {
+                        thread_id,
+                        group_key,
+                        records,
+                        expanded,
+                        search_target_item_id,
+                        is_first,
+                        is_last,
+                    } => {
+                        let top_pad = if is_first { px(18.) } else { px(0.) };
+                        let bottom_pad = if is_last { px(24.) } else { px(16.) };
+                        div()
+                            .w_full()
+                            .px(px(26.))
+                            .pt(top_pad)
+                            .pb(bottom_pad)
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div().w_full().max_w(px(760.)).child(
+                                    render_tool_call_group_card(
+                                        &theme,
+                                        &thread_id,
+                                        &group_key,
+                                        &records,
+                                        expanded,
+                                        search_target_item_id.as_deref(),
+                                        list_shell.clone(),
+                                    ),
+                                ),
+                            )
+                            .into_any_element()
+                    }
+                    RowRenderSnapshot::Single {
+                        thread_id,
+                        item,
+                        paired_peers,
+                        focused_interaction_id,
                         is_search_target,
                         remote_host_label,
-                        shell_ref.copied_feedback_key().map(str::to_string),
+                        copied_key,
                         anchor_annotations,
                         question_input,
                         question_textarea,
-                        ix == 0,
-                        ix + 1 == active_thread.transcript.len(),
-                    )
-                };
-
-                let (
-                    thread_id,
-                    item,
-                    paired_peers,
-                    focused_interaction_id,
-                    is_search_target,
-                    remote_host_label,
-                    copied_key,
-                    anchor_annotations,
-                    question_input,
-                    question_textarea,
-                    is_first,
-                    is_last,
-                ) = row_data;
-
-                // Lazily obtain / sync `Entity<TextViewState>` and bounded thumbnails for User messages.
-                let (text_view_state, referenced_anchor_indices, user_image_thumbs) = match &item {
-                    TranscriptItem::UserMessage {
-                        id,
-                        content,
-                        images,
-                        ..
+                        is_first,
+                        is_last,
                     } => {
-                        let (tv, thumbs) = shell_entity.update(cx, |this, cx| {
-                            let tv = if !content.is_empty() {
-                                Some(this.ensure_message_text_view(
-                                    &thread_id, id, content, false, 0, cx,
-                                ))
-                            } else {
-                                None
+                        // Lazily obtain / sync `Entity<TextViewState>` and bounded thumbnails for User messages.
+                        let (text_view_state, referenced_anchor_indices, user_image_thumbs) =
+                            match item.as_ref() {
+                                TranscriptItem::UserMessage {
+                                    id,
+                                    content,
+                                    images,
+                                    ..
+                                } => {
+                                    let (tv, thumbs) = shell_entity.update(cx, |this, cx| {
+                                        let tv = if !content.is_empty() {
+                                            Some(this.ensure_message_text_view(
+                                                &thread_id, id, content, false, 0, cx,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                        let thumbs: Vec<Option<Arc<Image>>> = images
+                                            .iter()
+                                            .map(|att| this.ensure_thread_thumbnail(att))
+                                            .collect();
+                                        (tv, thumbs)
+                                    });
+                                    (tv, Vec::new(), thumbs)
+                                }
+                                TranscriptItem::AssistantMessage {
+                                    id,
+                                    content,
+                                    is_streaming,
+                                    ..
+                                } => {
+                                    let max_idx = anchor_annotations.len();
+                                    let (tv, refs) = shell_entity.update(cx, |this, cx| {
+                                        let tv = this.ensure_message_text_view(
+                                            &thread_id,
+                                            id,
+                                            content,
+                                            *is_streaming,
+                                            max_idx,
+                                            cx,
+                                        );
+                                        let refs = this.referenced_anchor_indices_for(id);
+                                        (tv, refs)
+                                    });
+                                    (Some(tv), refs, Vec::new())
+                                }
+                                _ => (None, Vec::new(), Vec::new()),
                             };
-                            let thumbs: Vec<Option<Arc<Image>>> = images
-                                .iter()
-                                .map(|att| this.ensure_thread_thumbnail(att))
-                                .collect();
-                            (tv, thumbs)
-                        });
-                        (tv, Vec::new(), thumbs)
-                    }
-                    TranscriptItem::AssistantMessage {
-                        id,
-                        content,
-                        is_streaming,
-                        ..
-                    } => {
-                        let max_idx = anchor_annotations.len();
-                        let (tv, refs) = shell_entity.update(cx, |this, cx| {
-                            let tv = this.ensure_message_text_view(
-                                &thread_id,
-                                id,
-                                content,
-                                *is_streaming,
-                                max_idx,
-                                cx,
-                            );
-                            let refs = this.referenced_anchor_indices_for(id);
-                            (tv, refs)
-                        });
-                        (Some(tv), refs, Vec::new())
-                    }
-                    _ => (None, Vec::new(), Vec::new()),
-                };
-                let approve_sweep = match &item {
-                    TranscriptItem::Interaction { card, .. } => cx
-                        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
-                        .and_then(|s| s.approve_card_sweep.as_ref())
-                        .filter(|(cid, _)| cid == &card.id)
-                        .map(|(_, p)| *p),
-                    _ => None,
-                };
+                        let approve_sweep = match item.as_ref() {
+                            TranscriptItem::Interaction { card, .. } => cx
+                                .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+                                .and_then(|s| s.approve_card_sweep.as_ref())
+                                .filter(|(cid, _)| cid == &card.id)
+                                .map(|(_, p)| *p),
+                            _ => None,
+                        };
 
-                render_virtual_transcript_row(
-                    &theme,
-                    &thread_id,
-                    &item,
-                    &paired_peers,
-                    focused_interaction_id.as_deref(),
-                    is_search_target,
-                    remote_host_label.as_deref(),
-                    copied_key.as_deref(),
-                    text_view_state,
-                    &user_image_thumbs,
-                    &anchor_annotations,
-                    &referenced_anchor_indices,
-                    question_input,
-                    question_textarea,
-                    approve_sweep,
-                    is_first,
-                    is_last,
-                    list_shell.clone(),
-                )
+                        render_virtual_transcript_row(
+                            &theme,
+                            &thread_id,
+                            &item,
+                            &paired_peers,
+                            focused_interaction_id.as_deref(),
+                            is_search_target,
+                            remote_host_label.as_deref(),
+                            copied_key.as_deref(),
+                            text_view_state,
+                            &user_image_thumbs,
+                            &anchor_annotations,
+                            &referenced_anchor_indices,
+                            question_input,
+                            question_textarea,
+                            approve_sweep,
+                            is_first,
+                            is_last,
+                            list_shell.clone(),
+                        )
+                    }
+                }
             })
             .flex_1()
             .min_h(px(0.))
@@ -3696,4 +4374,267 @@ fn render_completed_footer(theme: &GpuiTheme, label: &str) -> impl IntoElement {
                 .text_color(theme.text_faint)
                 .child(label.to_string()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::model::{ToolPayload, ToolStatus};
+    use workbench_core::theme::ToolCategory;
+
+    fn make_tool(id: &str, category: ToolCategory, tool_name: &str) -> TranscriptItem {
+        TranscriptItem::tool_call(ToolCallRecord {
+            id: id.to_string(),
+            category,
+            tool_name: tool_name.to_string(),
+            summary: format!("{tool_name} summary"),
+            status: ToolStatus::Succeeded,
+            line_count: None,
+            duration_ms: Some(120),
+            payload: ToolPayload::Text {
+                detail: String::new(),
+            },
+            expanded: false,
+        })
+    }
+
+    #[test]
+    fn projection_keeps_isolated_tool_call_as_single_and_groups_adjacent_runs() {
+        let items = vec![
+            TranscriptItem::user("u1", "请检查并修改", "10:00"),
+            make_tool("t-single", ToolCategory::Read, "read_file"),
+            TranscriptItem::assistant("a1", "先汇报一下", "10:01", false),
+            make_tool("t-g1-a", ToolCategory::Agent, "reasoning"),
+            make_tool("t-g1-b", ToolCategory::Exec, "run_command"),
+            make_tool("t-g1-c", ToolCategory::Edit, "edit_file"),
+            TranscriptItem::system_notice("n1", "已暂停", "10:02"),
+            make_tool("t-g2-a", ToolCategory::Read, "read_file"),
+            make_tool("t-g2-b", ToolCategory::Web, "search_web"),
+        ];
+
+        let proj = build_transcript_display_projection(&items);
+        assert_eq!(
+            proj.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 1,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 2,
+                },
+                TranscriptDisplayRow::ToolGroup {
+                    group_key: "t-g1-a".to_string(),
+                    range: 3..6,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 6,
+                },
+                TranscriptDisplayRow::ToolGroup {
+                    group_key: "t-g2-a".to_string(),
+                    range: 7..9,
+                },
+            ]
+        );
+        assert_eq!(proj.item_to_row, vec![0, 1, 2, 3, 3, 3, 4, 5, 5]);
+        assert_eq!(proj.display_row_for_group_key("t-g1-a"), Some(3));
+        assert_eq!(proj.display_row_for_group_key("t-g2-a"), Some(5));
+        assert_eq!(proj.display_row_for_group_key("t-single"), None);
+    }
+
+    #[test]
+    fn streaming_append_into_tail_group_keeps_group_key_and_uses_remeasure_patch() {
+        let mut items = vec![
+            TranscriptItem::user("u1", "执行测试", "10:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+        ];
+        let proj1 = build_transcript_display_projection(&items);
+        assert_eq!(proj1.rows.len(), 2);
+
+        // Append second adjacent tool -> row 1 upgrades from Single to ToolGroup("t1", 1..3).
+        items.push(make_tool("t2", ToolCategory::Exec, "run_command"));
+        let proj2 = build_transcript_display_projection(&items);
+        assert_eq!(proj2.rows.len(), 2);
+        assert_eq!(
+            proj2.rows[1],
+            TranscriptDisplayRow::ToolGroup {
+                group_key: "t1".to_string(),
+                range: 1..3,
+            }
+        );
+        assert_eq!(
+            compute_display_list_patch(
+                &proj1.rows,
+                &proj1.row_keys,
+                proj1.rows.len(),
+                &proj2.rows,
+                &proj2.row_keys,
+                true,
+            ),
+            DisplayListPatch::Remeasure(1..2)
+        );
+
+        // User expands group "t1", then a third tool streams in -> group_key remains "t1".
+        let mut expanded = BTreeSet::new();
+        expanded.insert(tool_group_state_key("thr-1", "t1"));
+
+        items.push(make_tool("t3", ToolCategory::Edit, "write_file"));
+        let proj3 = build_transcript_display_projection(&items);
+        assert_eq!(proj3.rows.len(), 2);
+        assert_eq!(
+            proj3.rows[1],
+            TranscriptDisplayRow::ToolGroup {
+                group_key: "t1".to_string(),
+                range: 1..4,
+            }
+        );
+        assert!(expanded.contains(&tool_group_state_key("thr-1", "t1")));
+        assert_eq!(
+            compute_display_list_patch(
+                &proj2.rows,
+                &proj2.row_keys,
+                proj2.rows.len(),
+                &proj3.rows,
+                &proj3.row_keys,
+                true,
+            ),
+            DisplayListPatch::Remeasure(1..2)
+        );
+
+        // Appending an assistant reply splices strictly at tail without touching earlier rows.
+        items.push(TranscriptItem::assistant("a1", "已完成", "10:02", false));
+        let proj4 = build_transcript_display_projection(&items);
+        assert_eq!(proj4.rows.len(), 3);
+        assert_eq!(
+            compute_display_list_patch(
+                &proj3.rows,
+                &proj3.row_keys,
+                proj3.rows.len(),
+                &proj4.rows,
+                &proj4.row_keys,
+                true,
+            ),
+            DisplayListPatch::Splice {
+                old_range: 2..2,
+                new_count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn history_prepend_splices_prefix_and_migrates_expanded_boundary_group() {
+        let initial_items = vec![
+            make_tool("t2", ToolCategory::Read, "read_file"),
+            make_tool("t3", ToolCategory::Exec, "run_command"),
+            TranscriptItem::assistant("a1", "正文回复", "10:05", false),
+        ];
+        let old_proj = build_transcript_display_projection(&initial_items);
+        assert_eq!(old_proj.rows.len(), 2);
+
+        let mut expanded = BTreeSet::new();
+        expanded.insert(tool_group_state_key("thr-1", "t2"));
+
+        // Older page prepends User("u0") + Tool("t1"), merging with existing [t2, t3] at boundary.
+        let mut after_prepend = vec![
+            TranscriptItem::user("u0", "历史消息", "09:50"),
+            make_tool("t1", ToolCategory::Agent, "reasoning"),
+        ];
+        after_prepend.extend(initial_items);
+
+        let new_proj = build_transcript_display_projection(&after_prepend);
+        assert_eq!(new_proj.rows.len(), 3);
+        assert_eq!(
+            new_proj.rows[1],
+            TranscriptDisplayRow::ToolGroup {
+                group_key: "t1".to_string(),
+                range: 1..4,
+            }
+        );
+
+        migrate_expanded_tool_groups_for_prepend(
+            &mut expanded,
+            "thr-1",
+            &after_prepend,
+            &new_proj.rows,
+        );
+        assert!(expanded.contains(&tool_group_state_key("thr-1", "t1")));
+
+        // Only the prefix before the untouched trailing Assistant row is spliced.
+        assert_eq!(
+            compute_display_list_patch(
+                &old_proj.rows,
+                &old_proj.row_keys,
+                old_proj.rows.len(),
+                &new_proj.rows,
+                &new_proj.row_keys,
+                true,
+            ),
+            DisplayListPatch::Splice {
+                old_range: 0..1,
+                new_count: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn search_jump_into_collapsed_tool_group_resolves_row_and_auto_expands_group() {
+        let items = vec![
+            TranscriptItem::user("u1", "检查日志", "10:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Exec, "run_command"),
+            make_tool("t3", ToolCategory::Edit, "edit_file"),
+            TranscriptItem::assistant("a1", "结果如下", "10:01", false),
+        ];
+        let proj = build_transcript_display_projection(&items);
+        let list_state = ListState::new(proj.rows.len(), ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        assert_eq!(list_state.item_count(), 3);
+
+        // Search hit targets raw index 2 ("t2") inside collapsed ToolGroup("t1", 1..4).
+        let target_raw_ix = 2usize;
+        let display_ix = proj
+            .display_row_for_transcript_index(target_raw_ix)
+            .expect("mapped display row");
+        assert_eq!(display_ix, 1);
+
+        let mut expanded = BTreeSet::new();
+        if let TranscriptDisplayRow::ToolGroup { group_key, .. } = &proj.rows[display_ix] {
+            expanded.insert(tool_group_state_key("thr-a", group_key));
+        }
+        list_state.remeasure_items(display_ix..display_ix + 1);
+        list_state.scroll_to(ListOffset {
+            item_ix: display_ix,
+            offset_in_item: px(0.),
+        });
+
+        assert!(expanded.contains(&tool_group_state_key("thr-a", "t1")));
+        // Thread isolation: another thread with the same tool ID stays collapsed.
+        assert!(!expanded.contains(&tool_group_state_key("thr-b", "t1")));
+        assert_eq!(list_state.item_count(), 3);
+    }
+
+    #[test]
+    fn thread_switch_patch_resets_list_count_safely() {
+        let thread_a = vec![
+            TranscriptItem::user("u1", "hi", "10:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Exec, "run_command"),
+        ];
+        let thread_b = vec![TranscriptItem::user("u2", "other", "10:05")];
+        let proj_a = build_transcript_display_projection(&thread_a);
+        let proj_b = build_transcript_display_projection(&thread_b);
+
+        assert_eq!(
+            compute_display_list_patch(
+                &proj_a.rows,
+                &proj_a.row_keys,
+                proj_a.rows.len(),
+                &proj_b.rows,
+                &proj_b.row_keys,
+                false,
+            ),
+            DisplayListPatch::Reset(1)
+        );
+    }
 }

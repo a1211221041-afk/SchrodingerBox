@@ -278,6 +278,9 @@ impl WorkbenchShell {
                 .text_views
                 .push_stream_delta(&batch.item_id, &batch.delta, cx);
             self.transcript.apply_tail_stream_update(result);
+            if let Some(thread) = self.store.active_display_thread() {
+                self.transcript.sync_with_thread(thread);
+            }
             if let Some(bench) = self.bench_state.as_mut()
                 && bench.recording
             {
@@ -633,7 +636,12 @@ impl WorkbenchShell {
             return;
         };
 
-        self.transcript.scroll_to_item(row_ix);
+        if let Some(thread) = self.store.active_display_thread() {
+            self.transcript
+                .scroll_to_transcript_item_in_thread(thread, row_ix, true);
+        } else {
+            self.transcript.scroll_to_item(row_ix);
+        }
         self.transcript.focused_annotation_id = Some(ann.id.clone());
         let _ = self.transcript.text_views.ensure_message(
             &thread_id,
@@ -662,6 +670,7 @@ impl WorkbenchShell {
     }
 
     /// Scrolls the active thread's virtual transcript list to reveal a tool card by `tool_item_id` (`V3-13`).
+    /// Automatically expands the enclosing tool-call group when the target item is folded (`WO-005`).
     pub fn jump_to_transcript_tool_item(
         &mut self,
         tool_item_id: String,
@@ -670,9 +679,38 @@ impl WorkbenchShell {
         let Some(row_ix) = resolve_transcript_tool_item_index(&self.store, &tool_item_id) else {
             return false;
         };
-        self.transcript.scroll_to_item(row_ix);
+        if let Some(thread) = self.store.active_display_thread() {
+            self.transcript
+                .scroll_to_transcript_item_in_thread(thread, row_ix, true);
+        } else {
+            self.transcript.scroll_to_item(row_ix);
+        }
         cx.notify();
         true
+    }
+
+    /// Toggles collapsed/expanded state for a grouped run of adjacent tool calls (`WO-005`).
+    pub fn toggle_tool_group(
+        &mut self,
+        thread_id: String,
+        group_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript
+            .toggle_tool_group(&thread_id, &group_key, self.store.active_display_thread());
+        cx.notify();
+    }
+
+    pub fn is_tool_group_expanded(&self, thread_id: &str, group_key: &str) -> bool {
+        self.transcript.is_tool_group_expanded(thread_id, group_key)
+    }
+
+    pub(crate) fn transcript_display_row_at(
+        &self,
+        thread: &workbench_core::model::ThreadSummary,
+        display_ix: usize,
+    ) -> Option<(crate::thread::TranscriptDisplayRow, usize)> {
+        self.transcript.display_row_at(thread, display_ix)
     }
 
     /// Scrolls the active thread to the currently targeted full-text search hit message and calls
@@ -730,7 +768,12 @@ impl WorkbenchShell {
             ))
         });
 
-        self.transcript.scroll_to_item(row_ix);
+        if let Some(thread) = self.store.active_display_thread() {
+            self.transcript
+                .scroll_to_transcript_item_in_thread(thread, row_ix, true);
+        } else {
+            self.transcript.scroll_to_item(row_ix);
+        }
         if let Some((thread_id, item_id, raw_content, is_streaming, anchor_max, source_range)) =
             lookup
         {
@@ -906,8 +949,11 @@ impl WorkbenchShell {
                     }
                 }
             }
-            if is_active_display {
-                self.transcript.remeasure_item(row_idx);
+            if is_active_display
+                && let Some(thread) = self.store.active_display_thread()
+            {
+                self.transcript
+                    .remeasure_transcript_item_in_thread(thread, row_idx);
             }
             cx.notify();
         }
@@ -924,12 +970,13 @@ impl WorkbenchShell {
             self.store
                 .toggle_question_option(&thread_id, &interaction_id, &option_id)
         {
-            if self
+            if let Some(thread) = self
                 .store
                 .active_display_thread()
-                .is_some_and(|t| t.id == thread_id)
+                .filter(|t| t.id == thread_id)
             {
-                self.transcript.remeasure_item(row_idx);
+                self.transcript
+                    .remeasure_transcript_item_in_thread(thread, row_idx);
             }
             cx.notify();
         }
