@@ -683,8 +683,8 @@ fn tab_button(
             .when_some(badge_text, |row, text| {
                 row.child(
                     div()
-                        .px(px(4.))
-                        .h(px(15.))
+                        .px(px(5.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
                         .border_1()
@@ -693,7 +693,7 @@ fn tab_button(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
                                 .font_features(theme.tabular_nums())
@@ -875,7 +875,7 @@ fn render_session_tab(
                         .child(
                             div()
                                 .px(px(7.))
-                                .h(px(20.))
+                                .h(px(24.))
                                 .rounded(theme.r_chip)
                                 .bg(theme.inset)
                                 .border_1()
@@ -948,7 +948,7 @@ fn render_session_tab(
                                         crate::theme::with_neutral_focus(
                                             div()
                                                 .id("btn-copy-session-id")
-                                                .h(px(20.))
+                                                .h(px(26.))
                                                 .px(px(6.))
                                                 .rounded(theme.r_control)
                                                 .bg(if session_id_copied {
@@ -993,7 +993,7 @@ fn render_session_tab(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.))
+                                                        .text_size(px(theme.typo.caption_size))
                                                         .text_color(if session_id_copied {
                                                             theme.good_ink
                                                         } else {
@@ -1088,7 +1088,7 @@ fn render_session_tab(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_faint)
                                             .truncate()
                                             .child("全局进程树与内存遥测已移至设置窗口"),
@@ -1153,7 +1153,7 @@ fn render_session_hierarchy_card(
                     hdr.child(
                         div()
                             .px(px(6.))
-                            .h(px(18.))
+                            .h(px(24.))
                             .rounded(theme.r_chip)
                             .bg(theme.inset)
                             .border_1()
@@ -1162,7 +1162,7 @@ fn render_session_hierarchy_card(
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_muted)
                                     .font_features(theme.tabular_nums())
                                     .child(format!("{} 个子会话", ctx.child_threads.len())),
@@ -1236,8 +1236,8 @@ fn render_hierarchy_row(
                 .gap(px(6.))
                 .child(
                     div()
-                        .px(px(5.))
-                        .h(px(16.))
+                        .px(px(6.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(theme.panel)
                         .border_1()
@@ -1247,7 +1247,7 @@ fn render_hierarchy_row(
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child(role_tag),
                         ),
@@ -1272,7 +1272,7 @@ fn render_hierarchy_row(
                 .flex_shrink_0()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
                         .child(format!("{} · {}", item.harness.label(), item.status_label)),
                 )
@@ -1328,7 +1328,7 @@ fn render_session_background_section(
                 .child(
                     div()
                         .px(px(6.))
-                        .h(px(18.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(if running_count > 0 {
                             run_sig.bg
@@ -1339,7 +1339,7 @@ fn render_session_background_section(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(if running_count > 0 {
                                     run_sig.ink
                                 } else {
@@ -1401,7 +1401,7 @@ fn render_session_background_section(
                         .child(
                             div()
                                 .font(theme.fonts.mono_font.clone())
-                                .text_size(px(11.))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .flex_shrink_0()
@@ -1411,7 +1411,7 @@ fn render_session_background_section(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(11.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_muted)
                                 .truncate()
                                 .child(item.summary.clone()),
@@ -1629,7 +1629,7 @@ fn render_agy_background_card(
                 .child(
                     div()
                         .px(px(6.))
-                        .h(px(18.))
+                        .h(px(24.))
                         .rounded(theme.r_chip)
                         .bg(badge_sig.bg)
                         .flex_shrink_0()
@@ -1637,7 +1637,7 @@ fn render_agy_background_card(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(badge_sig.ink)
                                 .child(badge_text),
@@ -1671,7 +1671,7 @@ fn render_agy_background_card(
                     .when(detail_count == 0, |list| {
                         list.child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
                                 .child("当前无运行中的脱离后台任务或原生子代理"),
                         )
@@ -1719,7 +1719,7 @@ fn render_agy_background_card(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme.text)
                                                     .truncate()
@@ -1735,15 +1735,15 @@ fn render_agy_background_card(
                                             .flex_shrink_0()
                                             .child(
                                                 div()
-                                                    .px(px(5.))
-                                                    .h(px(16.))
+                                                    .px(px(6.))
+                                                    .h(px(24.))
                                                     .rounded(theme.r_chip)
                                                     .bg(run_sig.bg)
                                                     .flex()
                                                     .items_center()
                                                     .child(
                                                         div()
-                                                            .text_size(px(9.5))
+                                                            .text_size(px(theme.typo.caption_size))
                                                             .text_color(run_sig.ink)
                                                             .child(task.status.clone()),
                                                     ),
@@ -1759,7 +1759,7 @@ fn render_agy_background_card(
                             .child(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(10.))
+                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .truncate()
                                     .child(format!("后台任务 · {} · {}", task.tool_name, task.task_id)),
@@ -1813,7 +1813,7 @@ fn render_agy_background_card(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(theme.typo.caption_size))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme.text)
                                                     .truncate()
@@ -1829,15 +1829,15 @@ fn render_agy_background_card(
                                             .flex_shrink_0()
                                             .child(
                                                 div()
-                                                    .px(px(5.))
-                                                    .h(px(16.))
+                                                    .px(px(6.))
+                                                    .h(px(24.))
                                                     .rounded(theme.r_chip)
                                                     .bg(run_sig.bg)
                                                     .flex()
                                                     .items_center()
                                                     .child(
                                                         div()
-                                                            .text_size(px(9.5))
+                                                            .text_size(px(theme.typo.caption_size))
                                                             .text_color(run_sig.ink)
                                                             .child(sub.status.clone()),
                                                     ),
@@ -1859,12 +1859,15 @@ fn render_agy_background_card(
                                     .when_some(role_label, |meta, role| {
                                         meta.child(
                                             div()
-                                                .px(px(4.))
+                                                .px(px(5.))
+                                                .h(px(24.))
                                                 .rounded(theme.r_chip)
                                                 .bg(theme.inset)
                                                 .border_1()
                                                 .border_color(theme.line)
-                                                .text_size(px(9.5))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(theme.typo.caption_size))
                                                 .text_color(theme.text_muted)
                                                 .child(role),
                                         )
@@ -1872,7 +1875,7 @@ fn render_agy_background_card(
                                     .child(
                                         div()
                                             .font(theme.fonts.mono_font.clone())
-                                            .text_size(px(10.))
+                                            .text_size(px(theme.typo.caption_size))
                                             .text_color(theme.text_faint)
                                             .truncate()
                                             .child(format!("agy 子代理 · {}", sub.subagent_id)),
