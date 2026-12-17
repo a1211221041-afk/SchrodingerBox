@@ -705,6 +705,25 @@ impl WorkbenchShell {
         self.transcript.is_tool_group_expanded(thread_id, group_key)
     }
 
+    /// Toggles collapsed/expanded state for one turn's isolated thinking & execution process (`WO-006`).
+    pub fn toggle_turn_process(
+        &mut self,
+        thread_id: String,
+        turn_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript.toggle_turn_process(
+            &thread_id,
+            &turn_key,
+            self.store.active_display_thread(),
+        );
+        cx.notify();
+    }
+
+    pub fn is_turn_process_expanded(&self, thread_id: &str, turn_key: &str) -> bool {
+        self.transcript.is_turn_process_expanded(thread_id, turn_key)
+    }
+
     pub(crate) fn transcript_display_row_at(
         &self,
         thread: &workbench_core::model::ThreadSummary,
