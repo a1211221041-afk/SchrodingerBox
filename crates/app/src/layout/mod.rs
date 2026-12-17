@@ -22,9 +22,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use compose::SubmitGuardState;
+use compose::{SubmitGuardState, ThreadMessageQueueState};
 #[cfg(test)]
-use compose::{PendingSubmitKind, SUBMIT_GUARD_TIMEOUT};
+use compose::{
+    PendingSubmitKind, QUEUED_SUBMIT_ORIGIN_PREFIX, QueuedMessage, ResolvedQueuedSubmission,
+    SUBMIT_GUARD_TIMEOUT, apply_queued_message_to_store_in_memory, enqueue_draft_into_queue,
+    is_queued_submit_origin, is_thread_running_for_queue, merge_queued_messages_for_steer,
+    restore_queued_message_to_store_draft, should_auto_dequeue_after_state_transition,
+};
 use gpui::{
     AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, Global, ScrollHandle,
     Subscription, Task, WeakEntity, Window,
@@ -659,6 +664,8 @@ pub struct WorkbenchShell {
     _remote_sync_poll_task: Option<Task<()>>,
     submit_guard: SubmitGuardState,
     submit_guard_timeout_task: Option<Task<()>>,
+    queued_messages: ThreadMessageQueueState,
+    last_composer_placeholder: &'static str,
     peer_manager_open: bool,
     peer_modal_selection_scope: TextSelectionScopeId,
     issued_pairing_code: Option<IssuedPairingCode>,
@@ -838,7 +845,7 @@ impl WorkbenchShell {
         });
         let composer_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("输入任务或指令…")
+                .placeholder(crate::composer::COMPOSER_PLACEHOLDER_DEFAULT)
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
         });
@@ -960,10 +967,19 @@ impl WorkbenchShell {
                         let text = state.read(cx).value().to_string();
                         this.on_composer_draft_changed(text, cx);
                     }
-                    InputEvent::PressEnter { shift, .. } => {
-                        let snapshot = state.read(cx);
-                        let is_composing = snapshot.is_composing();
-                        if !is_composing && !*shift && this.is_mention_menu_open(cx) {
+                    InputEvent::PressEnter { secondary, shift } => {
+                        let (is_composing, has_text) = {
+                            let snapshot = state.read(cx);
+                            (snapshot.is_composing(), !snapshot.value().trim().is_empty())
+                        };
+                        if is_composing {
+                            return;
+                        }
+                        if *secondary && !*shift {
+                            this.submit_or_steer_all_queued(window, cx);
+                            return;
+                        }
+                        if !*shift && this.is_mention_menu_open(cx) {
                             let overlay = this.compute_mention_overlay_state(cx);
                             if !overlay.projection.selectable_items().is_empty() {
                                 this.select_mention_menu_index(
@@ -974,7 +990,7 @@ impl WorkbenchShell {
                                 return;
                             }
                         }
-                        if !is_composing && !*shift && this.is_slash_menu_open(cx) {
+                        if !*shift && this.is_slash_menu_open(cx) {
                             let overlay = this.compute_slash_overlay_state(cx);
                             if !overlay.projection.selectable_items().is_empty() {
                                 this.select_slash_menu_index(overlay.selected_index, window, cx);
@@ -994,10 +1010,7 @@ impl WorkbenchShell {
                         let action = decide_composer_enter_action(
                             is_composing,
                             *shift,
-                            !snapshot.value().trim().is_empty()
-                                || has_annotations
-                                || has_images
-                                || has_confirmed_slash,
+                            has_text || has_annotations || has_images || has_confirmed_slash,
                         );
                         if action == ComposerEnterAction::Submit {
                             this.submit_composer(window, cx);
@@ -1358,6 +1371,8 @@ impl WorkbenchShell {
             _remote_sync_poll_task: remote_sync_poll_task,
             submit_guard: SubmitGuardState::default(),
             submit_guard_timeout_task: None,
+            queued_messages: ThreadMessageQueueState::default(),
+            last_composer_placeholder: crate::composer::COMPOSER_PLACEHOLDER_DEFAULT,
             peer_manager_open: false,
             peer_modal_selection_scope: TextSelectionScopeId::new(),
             issued_pairing_code: None,

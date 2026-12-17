@@ -21,6 +21,7 @@ use gpui::{
     Window, div, img, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     AgyActiveModeView, AgyModeOption, DraftAnnotation, HarnessKind, ImageAttachment, ModelOption,
@@ -163,6 +164,85 @@ pub enum ComposerPopupMenu {
     Model,
     Thinking,
     AgyMode,
+}
+
+/// Default composer placeholder when idle with no queued messages.
+pub const COMPOSER_PLACEHOLDER_DEFAULT: &str = "输入任务或指令…";
+/// Composer placeholder while the active thread is running with an empty queue (`WO-014`).
+pub const COMPOSER_PLACEHOLDER_RUNNING: &str = "任务运行中，Enter 加入排队…";
+/// Composer placeholder when the active thread has one or more queued messages (`WO-014`).
+#[cfg(target_os = "macos")]
+pub const COMPOSER_PLACEHOLDER_QUEUED: &str = "Cmd+Enter 插话发送全部排队消息";
+/// Composer placeholder when the active thread has one or more queued messages (`WO-014`).
+#[cfg(not(target_os = "macos"))]
+pub const COMPOSER_PLACEHOLDER_QUEUED: &str = "Ctrl+Enter 插话发送全部排队消息";
+
+/// Computes the dynamic composer placeholder reflecting running & queued state (`WO-014`).
+pub const fn build_composer_placeholder(is_running: bool, queued_count: usize) -> &'static str {
+    if queued_count > 0 {
+        COMPOSER_PLACEHOLDER_QUEUED
+    } else if is_running {
+        COMPOSER_PLACEHOLDER_RUNNING
+    } else {
+        COMPOSER_PLACEHOLDER_DEFAULT
+    }
+}
+
+/// Compact per-row render view for one queued message displayed above the bottom composer dock
+/// (`WO-014`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessagePreview {
+    pub id: u64,
+    pub summary: String,
+    pub image_count: usize,
+    pub reference_count: usize,
+    pub annotation_count: usize,
+}
+
+/// Per-render GPUI global snapshot of the active thread's queued messages (`WO-014`).
+///
+/// Populated in `WorkbenchShell::render` before rendering `render_thread_sheet` so
+/// `render_composer_card` can render the docked queue tray without altering `ComposerCardProps`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerQueuedMessagesState {
+    pub is_running: bool,
+    pub items: Vec<QueuedMessagePreview>,
+}
+
+impl Global for ComposerQueuedMessagesState {}
+
+/// Formats a single-line summary preview for a queued message row (`WO-014`).
+pub fn format_queued_message_preview(
+    text: &str,
+    confirmed_slash: Option<&slash::ConfirmedSlashCommand>,
+    image_count: usize,
+    reference_count: usize,
+    annotation_count: usize,
+) -> String {
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut combined = match confirmed_slash {
+        Some(cmd) if single_line.is_empty() => cmd.display_command(),
+        Some(cmd) => format!("{} {}", cmd.display_command(), single_line),
+        None => single_line,
+    };
+    if combined.is_empty() {
+        let mut parts = Vec::new();
+        if image_count > 0 {
+            parts.push(format!("{image_count} 张图片"));
+        }
+        if annotation_count > 0 {
+            parts.push(format!("{annotation_count} 条批注"));
+        }
+        if reference_count > 0 {
+            parts.push(format!("{reference_count} 个引用"));
+        }
+        combined = if parts.is_empty() {
+            "排队消息".to_string()
+        } else {
+            parts.join(" · ")
+        };
+    }
+    combined
 }
 
 /// Render-frame snapshot indicating whether the active harness is currently syncing models (`WO-001`).
@@ -343,6 +423,12 @@ pub fn render_composer_card(
     let confirmed_slash = cx
         .try_global::<slash::ConfirmedSlashCommandState>()
         .and_then(|st| st.active.clone());
+    let queue_state = cx
+        .try_global::<ComposerQueuedMessagesState>()
+        .cloned()
+        .unwrap_or_default();
+    let effective_running = props.is_running || queue_state.is_running;
+    let show_queued_tray = !is_empty_placement && !queue_state.items.is_empty();
     let mention_open = mention_overlay.open && props.open_menu.is_none();
     let slash_open = slash_overlay.open && !mention_open && props.open_menu.is_none();
     let model_label = props
@@ -371,6 +457,8 @@ pub fn render_composer_card(
     div()
         .relative()
         .w_full()
+        .flex()
+        .flex_col()
         // Floating L2 picker popover rendered cleanly above the composer dock (unclipped)
         .when(mention_open, |wrap| {
             wrap.child(mention::render_mention_autocomplete_popover(
@@ -442,6 +530,10 @@ pub fn render_composer_card(
             } else {
                 wrap
             }
+        })
+        // Queued message tray docked cleanly above the bottom composer card (`WO-014`)
+        .when(show_queued_tray, |wrap| {
+            wrap.child(render_queued_messages_tray(theme, &queue_state, cx))
         })
         // Main L2 composer card (also serves as GPUI on_drop target for DraggedThreadRef, M4-08)
         .child({
@@ -876,7 +968,61 @@ pub fn render_composer_card(
                                             )
                                         })
                                         .when(show_stop, |row| {
-                                            row.child(
+                                            row.when(send_enabled, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id(send_btn_id)
+                                                        .h(px(32.))
+                                                        .px(px(10.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(send_bg)
+                                                        .border_1()
+                                                        .border_color(theme.ink)
+                                                        .shadow(send_metallic_shadow.clone())
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap(px(4.))
+                                                        .flex_shrink_0()
+                                                        .hover(|s| s.opacity(0.92))
+                                                        .active(move |s| {
+                                                            s.bg(press_ink_bg)
+                                                                .pt(px(1.))
+                                                                .shadow(Vec::new())
+                                                        })
+                                                        .tooltip(|window, cx| {
+                                                            Tooltip::new(
+                                                                "加入排队（Enter）· Ctrl+Enter 立即插话",
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.submit_composer(window, cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path(IconName::ArrowUp.path())
+                                                                .size(px(13.))
+                                                                .text_color(send_fg),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(
+                                                                    theme.typo.ui_sm_size,
+                                                                ))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(send_fg)
+                                                                .child("排队"),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
                                                 div()
                                                     .id("btn-composer-stop-turn")
                                                     .w(px(COMPOSER_PRIMARY_BTN_WIDTH))
@@ -1002,7 +1148,15 @@ pub fn render_composer_card(
                                                                     gpui::FontWeight::MEDIUM,
                                                                 )
                                                                 .text_color(send_fg)
-                                                                .child("发送"),
+                                                                .child(
+                                                                    if !is_empty_placement
+                                                                        && effective_running
+                                                                    {
+                                                                        "排队"
+                                                                    } else {
+                                                                        "发送"
+                                                                    },
+                                                                ),
                                                         )
                                                     }),
                                             )
@@ -1107,6 +1261,237 @@ pub fn render_composer_card(
                         ),
                 )
         })
+}
+
+fn render_queued_messages_tray(
+    theme: &GpuiTheme,
+    state: &ComposerQueuedMessagesState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let is_running = state.is_running;
+    let press_bg = theme.press_bg();
+    let press_danger_bg = theme.press_danger_bg();
+
+    div()
+        .id("composer-queued-tray")
+        .mx(px(14.))
+        .rounded_tl(theme.r_shell)
+        .rounded_tr(theme.r_shell)
+        .bg(theme.inset)
+        .border_t_1()
+        .border_l_1()
+        .border_r_1()
+        .border_color(theme.line)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("composer-queued-tray-list")
+                .w_full()
+                .max_h(px(184.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(state.items.iter().enumerate().map(|(idx, item)| {
+                    let msg_id = item.id;
+                    let summary = item.summary.clone();
+                    let image_count = item.image_count;
+                    let reference_count = item.reference_count;
+                    let annotation_count = item.annotation_count;
+                    let steer_tooltip = if is_running {
+                        "立即插话（Steer）发送"
+                    } else {
+                        "立即发送"
+                    };
+
+                    div()
+                        .id(SharedString::from(format!("composer-queued-row-{idx}")))
+                        .w_full()
+                        .min_h(px(38.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .when(idx > 0, |row| row.border_t_1().border_color(theme.line))
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path(IconName::MessageSquare.path())
+                                        .size(px(14.))
+                                        .text_color(theme.text_faint)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .text_color(theme.text_muted)
+                                        .truncate()
+                                        .child(summary),
+                                )
+                                .when(image_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .font_features(theme.tabular_nums())
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.text_faint)
+                                                    .child(format!("图 {image_count}")),
+                                            ),
+                                    )
+                                })
+                                .when(reference_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .font_features(theme.tabular_nums())
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.text_faint)
+                                                    .child(format!("引 {reference_count}")),
+                                            ),
+                                    )
+                                })
+                                .when(annotation_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .font_features(theme.tabular_nums())
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.text_faint)
+                                                    .child(format!("注 {annotation_count}")),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                // 1. Edit: remove from queue & restore into composer
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-queued-edit-{idx}")))
+                                        .w(px(28.))
+                                        .h(px(28.))
+                                        .rounded(theme.r_control)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.active))
+                                        .active(move |s| s.bg(press_bg))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("编辑（移出队列并回填输入框）")
+                                                .build(window, cx)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.edit_queued_message(msg_id, window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::Pencil.path())
+                                                .size(px(14.))
+                                                .text_color(theme.text_muted),
+                                        ),
+                                )
+                                // 2. Delete: remove from queue directly
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-queued-delete-{idx}")))
+                                        .w(px(28.))
+                                        .h(px(28.))
+                                        .rounded(theme.r_control)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.signal_error.opacity(0.14)))
+                                        .active(move |s| s.bg(press_danger_bg))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("从队列删除").build(window, cx)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_queued_message(msg_id, window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::X.path())
+                                                .size(px(14.))
+                                                .text_color(theme.text_muted),
+                                        ),
+                                )
+                                // 3. Immediate Steer / Send
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-queued-steer-{idx}")))
+                                        .w(px(28.))
+                                        .h(px(28.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.active))
+                                        .active(move |s| s.bg(press_bg))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(steer_tooltip).build(window, cx)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.steer_queued_message(msg_id, window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::ArrowUp.path())
+                                                .size(px(14.))
+                                                .text_color(theme.text),
+                                        ),
+                                ),
+                        )
+                })),
+        )
 }
 
 fn render_annotation_cards_slot(
@@ -2742,6 +3127,47 @@ mod tests {
         assert!(
             !remote_state.visible,
             "remote agy thread must hide local agy mode escalation capsule"
+        );
+    }
+
+    #[test]
+    fn wo_014_composer_placeholder_and_queued_preview_formatting() {
+        assert_eq!(
+            build_composer_placeholder(false, 0),
+            COMPOSER_PLACEHOLDER_DEFAULT
+        );
+        assert_eq!(
+            build_composer_placeholder(true, 0),
+            COMPOSER_PLACEHOLDER_RUNNING
+        );
+        assert_eq!(
+            build_composer_placeholder(true, 2),
+            COMPOSER_PLACEHOLDER_QUEUED
+        );
+        assert_eq!(
+            build_composer_placeholder(false, 1),
+            COMPOSER_PLACEHOLDER_QUEUED
+        );
+
+        let slash = slash::ConfirmedSlashCommand {
+            name: "review".into(),
+            kind: slash::ConfirmedSlashKind::AgyCommand,
+        };
+        assert_eq!(
+            format_queued_message_preview("第一行\n  第二行", None, 0, 0, 0),
+            "第一行 第二行"
+        );
+        assert_eq!(
+            format_queued_message_preview("检查边界", Some(&slash), 1, 0, 0),
+            "/review 检查边界"
+        );
+        assert_eq!(
+            format_queued_message_preview("   ", Some(&slash), 0, 0, 0),
+            "/review"
+        );
+        assert_eq!(
+            format_queued_message_preview("   ", None, 2, 1, 1),
+            "2 张图片 · 1 条批注 · 1 个引用"
         );
     }
 }

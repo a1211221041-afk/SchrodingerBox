@@ -825,6 +825,8 @@ impl Render for WorkbenchShell {
         cx.set_global(crate::composer::slash::ConfirmedSlashCommandState {
             active: self.active_confirmed_slash_command().cloned(),
         });
+        cx.set_global(self.build_composer_queued_messages_state());
+        self.sync_composer_placeholder(window, cx);
         let active_draft_key = self.store.active_composer_draft_key();
         // Sync persistent annotation & search jump range highlights for the active thread and
         // right-panel file/Artifact preview, and inspect whether a finalized selection should

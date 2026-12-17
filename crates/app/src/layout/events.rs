@@ -351,6 +351,7 @@ impl WorkbenchShell {
                     created_new_thread && origin.is_user() && thread.harness == HarnessKind::Agy;
                 if let Some(ref temp_id) = optimistic_temp_id {
                     self.turn_start_sweep.rekey(temp_id, &target_thread_id);
+                    self.queued_messages.rekey_thread(temp_id, &target_thread_id);
                 } else if origin.is_user() {
                     self.turn_start_sweep.trigger(
                         &target_thread_id,
@@ -394,19 +395,23 @@ impl WorkbenchShell {
                         self.transcript.on_user_message_appended(idx);
                     }
                     self.layout.set_sidebar_nav(self.store.nav_tab);
-                    if outcome.cleared_matching_draft {
+                    let is_queued_origin = super::compose::is_queued_submit_origin(&origin);
+                    if !is_queued_origin && outcome.cleared_matching_draft {
                         self.confirmed_slash_commands
                             .remove(&Some(target_thread_id.clone()));
                     }
                     // Only clear composer when we did not already clear it during 0ms optimistic
-                    // new-thread creation, and only when draft_version still matches.
-                    if optimistic_temp_id.is_none()
+                    // new-thread creation, and only when draft_version still matches (and never
+                    // wipe live typing for an out-of-band queued dispatch receipt).
+                    if !is_queued_origin
+                        && optimistic_temp_id.is_none()
                         && outcome.cleared_matching_draft
                         && is_active_target
                     {
                         self.composer_textarea
                             .update(cx, |textarea, cx| textarea.set_value("", window, cx));
                     }
+                    self.sync_composer_placeholder(window, cx);
                 } else if self.store.active_thread_id.as_deref()
                     == Some(target_thread_id.as_str())
                     && let Some(idx) = outcome.appended_index
@@ -429,6 +434,8 @@ impl WorkbenchShell {
                 {
                     self.transcript.on_turn_stopped(notice_idx, &interrupted);
                 }
+                // WO-014 safety boundary: keep any queued messages after manual stop/cancel.
+                self.sync_composer_placeholder(window, cx);
                 true
             }
             CoreEvent::InteractionRequested {
@@ -632,8 +639,35 @@ impl WorkbenchShell {
                 state,
                 turn_metrics,
             } => {
+                let prev_was_running = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .is_some_and(super::compose::is_thread_running_for_queue);
                 self.store
-                    .apply_thread_state_updated(&thread_id, state, turn_metrics);
+                    .apply_thread_state_updated(&thread_id, state.clone(), turn_metrics);
+                let has_queued = !self.queued_messages.is_empty_for(&thread_id);
+                let is_archived = self.store.is_thread_archived(&thread_id);
+                let has_pending_interactions = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .is_some_and(|t| t.has_pending_interactions());
+                let has_disconnect_banner = self.store.disconnect_banner_for(&thread_id).is_some();
+                if super::compose::should_auto_dequeue_after_state_transition(
+                    prev_was_running,
+                    &state,
+                    has_queued,
+                    is_archived,
+                    has_pending_interactions,
+                    has_disconnect_banner,
+                ) {
+                    self.try_auto_dequeue_next_local(&thread_id, window, cx);
+                } else {
+                    self.sync_composer_placeholder(window, cx);
+                }
                 true
             }
             CoreEvent::TurnMetricsUpdated {
@@ -754,6 +788,7 @@ impl WorkbenchShell {
                     .is_some_and(|v| v.host_id == host_id);
                 self.remote_sync.mark_finished(&host_id);
                 self.peer_host_groups.remove_remote_host(&host_id);
+                self.queued_messages.clear_remote_host(&host_id);
                 self.store.apply_paired_peer_removed(&host_id, peers);
                 if was_viewing {
                     self.reset_transcript_for_thread_switch(None, window, cx);
@@ -866,6 +901,16 @@ impl WorkbenchShell {
                 update,
                 ..
             } => {
+                let prev_remote_running = self
+                    .store
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
+                    .is_some_and(|r| r.summary.state.is_running());
+                let next_remote_state = match &update {
+                    RemoteThreadViewUpdate::ThreadStateUpdated { state, .. } => Some(state.clone()),
+                    _ => None,
+                };
                 if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } = &update
                 {
                     self.remove_question_inputs_for_card(interaction_id);
@@ -887,6 +932,28 @@ impl WorkbenchShell {
                 }
                 if needs_question_inputs {
                     self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                if let Some(state) = next_remote_state {
+                    let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                    let has_queued = !self.queued_messages.is_empty_for(&remote_key);
+                    let has_pending = self
+                        .store
+                        .active_remote_thread
+                        .as_ref()
+                        .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
+                        .is_some_and(|r| r.thread.has_pending_interactions());
+                    if super::compose::should_auto_dequeue_after_state_transition(
+                        prev_remote_running,
+                        &state,
+                        has_queued,
+                        false,
+                        has_pending,
+                        false,
+                    ) {
+                        self.try_auto_dequeue_next_remote(&host_id, &thread_id, window, cx);
+                    } else {
+                        self.sync_composer_placeholder(window, cx);
+                    }
                 }
                 true
             }
@@ -950,21 +1017,26 @@ impl WorkbenchShell {
                 self.submit_guard
                     .on_remote_prompt_submitted(&host_id, &thread_id, &draft_key);
                 self.clear_submit_guard_timeout();
-                let cleared = self
-                    .store
-                    .clear_draft_if_version_matches(Some(&draft_key), draft_version);
-                if cleared {
-                    self.confirmed_slash_commands
-                        .remove(&Some(draft_key.clone()));
+                let is_queued_origin =
+                    draft_key.starts_with(super::compose::QUEUED_SUBMIT_ORIGIN_PREFIX);
+                if !is_queued_origin {
+                    let cleared = self
+                        .store
+                        .clear_draft_if_version_matches(Some(&draft_key), draft_version);
+                    if cleared {
+                        self.confirmed_slash_commands
+                            .remove(&Some(draft_key.clone()));
+                    }
+                    let active_key = self.store.active_composer_draft_key();
+                    if cleared
+                        && active_key.as_deref() == Some(draft_key.as_str())
+                        && !self.composer_textarea.read(cx).is_composing()
+                    {
+                        self.composer_textarea
+                            .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                    }
                 }
-                let active_key = self.store.active_composer_draft_key();
-                if cleared
-                    && active_key.as_deref() == Some(draft_key.as_str())
-                    && !self.composer_textarea.read(cx).is_composing()
-                {
-                    self.composer_textarea
-                        .update(cx, |textarea, cx| textarea.set_value("", window, cx));
-                }
+                self.sync_composer_placeholder(window, cx);
                 true
             }
             CoreEvent::RemoteDelegationsReconciled { .. } => true,
@@ -1035,6 +1107,7 @@ impl WorkbenchShell {
                     })
                     .unwrap_or_else(|| "会话".to_string());
                 let child_count = archived_thread_ids.len().saturating_sub(1);
+                self.queued_messages.clear_threads(&archived_thread_ids);
                 let active_changed = self
                     .store
                     .apply_threads_archived(&archived_thread_ids, archived_threads);

@@ -3944,6 +3944,492 @@ fn wo_009_slash_confirmed_skill_chip_compose_and_submit_new_session() {
 }
 
 #[test]
+fn wo_014_running_submit_enqueues_instead_of_direct_steer_and_preserves_rich_draft_payload() {
+    use crate::composer::slash::{ConfirmedSlashCommand, ConfirmedSlashKind};
+    use workbench_core::model::{
+        DraftAnnotation, ImageAttachment, SlashSkillSource, ThreadReference, ThreadRunState,
+    };
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().expect("active thread");
+    {
+        let thread = store
+            .threads
+            .iter_mut()
+            .find(|t| t.id == tid)
+            .expect("thread");
+        thread.state = ThreadRunState::Running {
+            action_summary: "正在分析代码…".into(),
+        };
+    }
+    let active_thread = store.active_thread().expect("active thread");
+    assert!(is_thread_running_for_queue(active_thread));
+
+    // Agy background-listening-only state is NOT an active foreground turn.
+    let mut agy_bg = active_thread.clone();
+    agy_bg.harness = HarnessKind::Agy;
+    agy_bg.pending_interactions.clear();
+    agy_bg.state = ThreadRunState::Running {
+        action_summary: "后台监听中 · 等待子代理".into(),
+    };
+    assert!(!is_thread_running_for_queue(&agy_bg));
+
+    let transcript_before = store.active_thread().expect("thread").transcript.len();
+
+    // Populate text + reference + annotation + image + confirmed slash chip.
+    store.set_draft_text(Some(&tid), "请顺便核对边界条件".into());
+    let ref_chip = ThreadReference::local("thr-other", "历史排查会话", HarnessKind::Codex);
+    store.attach_draft_reference(Some(&tid), ref_chip.clone());
+    let ann = DraftAnnotation {
+        id: "ann-1".into(),
+        target_item_id: "msg-1".into(),
+        source_start: 0,
+        source_end: 6,
+        quote: "关键结论".into(),
+        note: "这里需要补测".into(),
+        extra_ranges: Vec::new(),
+    };
+    store.upsert_draft_annotation(Some(&tid), ann.clone());
+    let img = ImageAttachment {
+        id: "img-1".into(),
+        rel_path: "img-abc.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: 1024,
+        width: 320,
+        height: 240,
+        sha256: "a".repeat(64),
+        file_name: Some("screen.png".into()),
+    };
+    store
+        .attach_draft_image(Some(&tid), img.clone())
+        .expect("attach image");
+
+    let mut confirmed_slash_commands = BTreeMap::new();
+    let slash_chip = ConfirmedSlashCommand {
+        name: "review".into(),
+        kind: ConfirmedSlashKind::Skill {
+            source: SlashSkillSource::Workspace,
+        },
+    };
+    confirmed_slash_commands.insert(Some(tid.clone()), slash_chip.clone());
+
+    let mut queue = ThreadMessageQueueState::default();
+    let (queued, cleared) = enqueue_draft_into_queue(
+        &mut store,
+        &mut confirmed_slash_commands,
+        &mut queue,
+        &tid,
+        "请顺便核对边界条件".into(),
+    )
+    .expect("enqueue while running");
+
+    // Enqueueing must NOT directly steer/append into the thread transcript.
+    assert_eq!(
+        store.active_thread().expect("thread").transcript.len(),
+        transcript_before
+    );
+    // Live draft and confirmed slash chip are cleared cleanly for the next input.
+    assert!(cleared.text.is_empty());
+    assert!(store.draft_for(Some(&tid)).is_empty());
+    assert!(store.draft_references_for(Some(&tid)).is_empty());
+    assert!(store.draft_annotations_for(Some(&tid)).is_empty());
+    assert!(store.draft_images_for(Some(&tid)).is_empty());
+    assert!(!confirmed_slash_commands.contains_key(&Some(tid.clone())));
+
+    // Queued item retains every piece of rich payload and produces an accurate preview.
+    assert_eq!(queue.len_for(&tid), 1);
+    assert_eq!(queued.text, "请顺便核对边界条件");
+    assert_eq!(queued.references, vec![ref_chip]);
+    assert_eq!(queued.annotations, vec![ann]);
+    assert_eq!(queued.images, vec![img]);
+    assert_eq!(queued.confirmed_slash, Some(slash_chip));
+
+    let previews = queue.previews_for(&tid);
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].summary, "/review 请顺便核对边界条件");
+    assert_eq!(previews[0].image_count, 1);
+    assert_eq!(previews[0].reference_count, 1);
+    assert_eq!(previews[0].annotation_count, 1);
+}
+
+#[test]
+fn wo_014_fifo_auto_dequeue_on_completed_and_safety_boundaries() {
+    use workbench_core::model::ThreadRunState;
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().expect("active thread");
+    let harness = store.active_thread().expect("thread").harness;
+
+    let mut queue = ThreadMessageQueueState::default();
+    queue
+        .enqueue(&tid, "第一条排队消息".into(), vec![], vec![], vec![], None)
+        .expect("enqueue 1");
+    queue
+        .enqueue(&tid, "第二条排队消息".into(), vec![], vec![], vec![], None)
+        .expect("enqueue 2");
+    queue
+        .enqueue(&tid, "第三条排队消息".into(), vec![], vec![], vec![], None)
+        .expect("enqueue 3");
+    assert_eq!(queue.len_for(&tid), 3);
+
+    // Keep an unrelated live draft in composer to verify auto-dequeue never wipes user typing.
+    store.set_draft_text(Some(&tid), "正在输入的第四条草稿".into());
+
+    // 1. Safety boundaries: manual stop (`Idle`), error (`Idle`), `NeedsAttention`, disconnect
+    //    banner, archived thread, or non-running previous state MUST NOT auto-dequeue.
+    assert!(!should_auto_dequeue_after_state_transition(
+        true,
+        &ThreadRunState::Idle,
+        true,
+        false,
+        false,
+        false,
+    ));
+    assert!(!should_auto_dequeue_after_state_transition(
+        true,
+        &ThreadRunState::NeedsAttention,
+        true,
+        false,
+        false,
+        false,
+    ));
+    assert!(!should_auto_dequeue_after_state_transition(
+        true,
+        &ThreadRunState::Completed,
+        true,
+        true,
+        false,
+        false,
+    ));
+    assert!(!should_auto_dequeue_after_state_transition(
+        true,
+        &ThreadRunState::Completed,
+        true,
+        false,
+        true,
+        false,
+    ));
+    assert!(!should_auto_dequeue_after_state_transition(
+        true,
+        &ThreadRunState::Completed,
+        true,
+        false,
+        false,
+        true,
+    ));
+    assert!(!should_auto_dequeue_after_state_transition(
+        false,
+        &ThreadRunState::Completed,
+        true,
+        false,
+        false,
+        false,
+    ));
+    assert_eq!(
+        queue.len_for(&tid),
+        3,
+        "cancel/error/stop must retain full queue"
+    );
+
+    // 2. Normal completion (`Running -> Completed`) auto-dequeues strictly FIFO, one per turn.
+    for expected in ["第一条排队消息", "第二条排队消息", "第三条排队消息"] {
+        assert!(should_auto_dequeue_after_state_transition(
+            true,
+            &ThreadRunState::Completed,
+            !queue.is_empty_for(&tid),
+            false,
+            false,
+            false,
+        ));
+        let next = queue.pop_front(&tid).expect("fifo pop");
+        let resolved =
+            merge_queued_messages_for_steer(std::slice::from_ref(&next), harness).expect("resolve");
+        assert_eq!(resolved.content, expected);
+        // Simulate transition to Completed before next dispatch.
+        store
+            .threads
+            .iter_mut()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .state = ThreadRunState::Completed;
+        let idx =
+            apply_queued_message_to_store_in_memory(&mut store, &tid, resolved).expect("dispatch");
+        let thread = store.threads.iter().find(|t| t.id == tid).expect("thread");
+        match &thread.transcript[idx] {
+            TranscriptItem::UserMessage { content, .. } => assert_eq!(content, expected),
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+        assert!(
+            thread.state.is_running(),
+            "auto-dequeued message must start next running turn"
+        );
+    }
+
+    assert!(queue.is_empty_for(&tid));
+    assert_eq!(
+        store.draft_for(Some(&tid)),
+        "正在输入的第四条草稿",
+        "auto-dequeue must preserve live composer draft"
+    );
+
+    // 3. Archiving clears any remaining queued messages for archived threads.
+    queue
+        .enqueue(&tid, "待归档会话排队".into(), vec![], vec![], vec![], None)
+        .expect("enqueue before archive");
+    queue.clear_threads(std::slice::from_ref(&tid));
+    assert!(queue.is_empty_for(&tid));
+}
+
+#[test]
+fn wo_014_edit_delete_single_steer_and_ctrl_enter_steer_all() {
+    use crate::composer::slash::{ConfirmedSlashCommand, ConfirmedSlashKind};
+    use workbench_core::model::{DraftAnnotation, ThreadReference};
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().expect("active thread");
+    let mut confirmed_slash_commands = BTreeMap::new();
+    let mut queue = ThreadMessageQueueState::default();
+
+    let ref_a = ThreadReference::local("thr-ref-a", "会话 A", HarnessKind::Codex);
+    let ref_b = ThreadReference::local("thr-ref-b", "会话 B", HarnessKind::Pi);
+    let ann_1 = DraftAnnotation {
+        id: "ann-edit-1".into(),
+        target_item_id: "msg-9".into(),
+        source_start: 0,
+        source_end: 4,
+        quote: "原文".into(),
+        note: "补充说明".into(),
+        extra_ranges: Vec::new(),
+    };
+    let slash_cmd = ConfirmedSlashCommand {
+        name: "plan".into(),
+        kind: ConfirmedSlashKind::AgyCommand,
+    };
+
+    let m1 = queue
+        .enqueue(
+            &tid,
+            "第一条".into(),
+            vec![ref_a.clone()],
+            vec![],
+            vec![],
+            None,
+        )
+        .expect("m1");
+    let m2 = queue
+        .enqueue(
+            &tid,
+            "第二条待编辑".into(),
+            vec![ref_a.clone(), ref_b.clone()],
+            vec![ann_1.clone()],
+            vec![],
+            Some(slash_cmd.clone()),
+        )
+        .expect("m2");
+    let m3 = queue
+        .enqueue(&tid, "第三条待删".into(), vec![], vec![], vec![], None)
+        .expect("m3");
+    let m4 = queue
+        .enqueue(
+            &tid,
+            "第四条插话".into(),
+            vec![ref_b.clone()],
+            vec![],
+            vec![],
+            None,
+        )
+        .expect("m4");
+
+    // 1. Delete removes only m3 while preserving order [m1, m2, m4].
+    let deleted = queue.remove_by_id(&tid, m3.id).expect("delete m3");
+    assert_eq!(deleted.text, "第三条待删");
+    let remaining_ids: Vec<u64> = queue.items_for(&tid).iter().map(|m| m.id).collect();
+    assert_eq!(remaining_ids, vec![m1.id, m2.id, m4.id]);
+
+    // 2. Edit removes m2 from queue and restores full payload + confirmed slash chip into draft.
+    let edited_item = queue.remove_by_id(&tid, m2.id).expect("remove m2 for edit");
+    let restored = restore_queued_message_to_store_draft(
+        &mut store,
+        &mut confirmed_slash_commands,
+        &tid,
+        edited_item,
+    );
+    assert_eq!(restored.text, "第二条待编辑");
+    assert_eq!(store.draft_for(Some(&tid)), "第二条待编辑");
+    assert_eq!(store.draft_references_for(Some(&tid)).len(), 2);
+    assert_eq!(store.draft_annotations_for(Some(&tid)), &[ann_1]);
+    assert_eq!(
+        confirmed_slash_commands.get(&Some(tid.clone())),
+        Some(&slash_cmd)
+    );
+    let ids_after_edit: Vec<u64> = queue.items_for(&tid).iter().map(|m| m.id).collect();
+    assert_eq!(ids_after_edit, vec![m1.id, m4.id]);
+
+    // 3. Single-item immediate Steer pops m4 and sends without clearing user's live draft.
+    let steered = queue.remove_by_id(&tid, m4.id).expect("pop m4 for steer");
+    let resolved_single =
+        merge_queued_messages_for_steer(std::slice::from_ref(&steered), HarnessKind::Codex)
+            .expect("resolve single steer");
+    assert_eq!(resolved_single.content, "第四条插话");
+    assert_eq!(resolved_single.references, vec![ref_b.clone()]);
+    let idx = apply_queued_message_to_store_in_memory(&mut store, &tid, resolved_single)
+        .expect("apply single steer");
+    match &store.active_thread().expect("thread").transcript[idx] {
+        TranscriptItem::UserMessage {
+            content,
+            references,
+            ..
+        } => {
+            assert_eq!(content, "第四条插话");
+            assert_eq!(references, &vec![ref_b.clone()]);
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+    assert_eq!(
+        store.draft_for(Some(&tid)),
+        "第二条待编辑",
+        "single steer must not clear live composer draft"
+    );
+
+    // Queued submit origin guard distinguishes queued dispatch from normal composer submit.
+    let queued_origin = SubmitOrigin::User {
+        draft_key: format!("{QUEUED_SUBMIT_ORIGIN_PREFIX}{tid}"),
+        draft_version: 0,
+    };
+    assert!(is_queued_submit_origin(&queued_origin));
+    assert!(!is_queued_submit_origin(&SubmitOrigin::user(Some(&tid), 3)));
+
+    // 4. Ctrl+Enter Steer-All combines remaining queued messages + live composer input and
+    //    deduplicates thread references across items.
+    let mut batch = queue.take_all(&tid);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].id, m1.id);
+    batch.push(QueuedMessage {
+        id: 0,
+        text: "输入框补充内容".into(),
+        references: vec![ref_a.clone(), ref_b.clone()],
+        annotations: vec![],
+        images: vec![],
+        confirmed_slash: Some(slash_cmd),
+    });
+    let merged = merge_queued_messages_for_steer(&batch, HarnessKind::Agy).expect("merge steer all");
+    assert_eq!(
+        merged,
+        ResolvedQueuedSubmission {
+            content: "第一条\n\n/plan 输入框补充内容".into(),
+            references: vec![ref_a, ref_b],
+            annotations: vec![],
+            images: vec![],
+        }
+    );
+    assert!(queue.is_empty_for(&tid));
+}
+
+#[test]
+fn wo_014_cross_thread_queue_isolation_and_ui_wiring_contract() {
+    use crate::composer::{
+        COMPOSER_PLACEHOLDER_DEFAULT, COMPOSER_PLACEHOLDER_QUEUED, COMPOSER_PLACEHOLDER_RUNNING,
+        build_composer_placeholder,
+    };
+
+    let mut queue = ThreadMessageQueueState::default();
+    let thr_a = "thr-alpha";
+    let thr_b = "thr-beta";
+    let remote_c = WorkbenchStore::remote_draft_key("wb-office-01", "rthr-1");
+
+    queue
+        .enqueue(thr_a, "A-1".into(), vec![], vec![], vec![], None)
+        .expect("a1");
+    queue
+        .enqueue(thr_a, "A-2".into(), vec![], vec![], vec![], None)
+        .expect("a2");
+    queue
+        .enqueue(thr_b, "B-1".into(), vec![], vec![], vec![], None)
+        .expect("b1");
+    queue
+        .enqueue(&remote_c, "R-1".into(), vec![], vec![], vec![], None)
+        .expect("r1");
+
+    assert_eq!(queue.len_for(thr_a), 2);
+    assert_eq!(queue.len_for(thr_b), 1);
+    assert_eq!(queue.len_for(&remote_c), 1);
+
+    // Popping Thread A never affects Thread B or Remote C.
+    assert_eq!(queue.pop_front(thr_a).expect("pop a1").text, "A-1");
+    assert_eq!(queue.len_for(thr_a), 1);
+    assert_eq!(queue.len_for(thr_b), 1);
+    assert_eq!(queue.len_for(&remote_c), 1);
+
+    // Removing remote peer only clears that peer's remote queues.
+    queue.clear_remote_host("wb-office-01");
+    assert!(queue.is_empty_for(&remote_c));
+    assert_eq!(queue.len_for(thr_a), 1);
+    assert_eq!(queue.len_for(thr_b), 1);
+
+    // Optimistic thread rekey moves queue intact.
+    queue.rekey_thread(thr_b, "thr-beta-real");
+    assert!(queue.is_empty_for(thr_b));
+    assert_eq!(queue.len_for("thr-beta-real"), 1);
+
+    // Dynamic placeholder tracks per-thread queue + running state.
+    assert_eq!(
+        build_composer_placeholder(true, queue.len_for(thr_a)),
+        COMPOSER_PLACEHOLDER_QUEUED
+    );
+    assert_eq!(
+        build_composer_placeholder(true, 0),
+        COMPOSER_PLACEHOLDER_RUNNING
+    );
+    assert_eq!(
+        build_composer_placeholder(false, 0),
+        COMPOSER_PLACEHOLDER_DEFAULT
+    );
+
+    // Verify UI & typography contract in composer/mod.rs (no hardcoded < 15.0 text sizes in tray).
+    let composer_src = include_str!("../composer/mod.rs");
+    assert!(composer_src.contains("composer-queued-tray"));
+    assert!(composer_src.contains("btn-queued-edit-"));
+    assert!(composer_src.contains("btn-queued-delete-"));
+    assert!(composer_src.contains("btn-queued-steer-"));
+    assert!(composer_src.contains("COMPOSER_PLACEHOLDER_QUEUED"));
+    let tray_start = composer_src
+        .find("fn render_queued_messages_tray")
+        .expect("render_queued_messages_tray must exist");
+    let tray_end = composer_src[tray_start..]
+        .find("fn render_annotation_cards_slot")
+        .map(|off| tray_start + off)
+        .expect("tray section end");
+    let tray_src = &composer_src[tray_start..tray_end];
+    assert!(tray_src.contains("theme.typo.ui_sm_size"));
+    assert!(tray_src.contains("theme.typo.caption_size"));
+    assert!(
+        !tray_src.contains(".text_size(px(9.")
+            && !tray_src.contains(".text_size(px(10.")
+            && !tray_src.contains(".text_size(px(11.")
+            && !tray_src.contains(".text_size(px(12.")
+            && !tray_src.contains(".text_size(px(13.")
+            && !tray_src.contains(".text_size(px(14."),
+        "queued message tray must never hardcode font size < 15.0"
+    );
+
+    // Verify shell wiring across layout modules.
+    let mod_src = include_str!("mod.rs");
+    let compose_src = include_str!("compose.rs");
+    let events_src = include_str!("events.rs");
+    let nav_src = include_str!("navigation.rs");
+    let view_src = include_str!("view.rs");
+    assert!(mod_src.contains("submit_or_steer_all_queued"));
+    assert!(compose_src.contains("edit_queued_message"));
+    assert!(compose_src.contains("delete_queued_message"));
+    assert!(compose_src.contains("steer_queued_message"));
+    assert!(events_src.contains("should_auto_dequeue_after_state_transition"));
+    assert!(events_src.contains("try_auto_dequeue_next_local"));
+    assert!(nav_src.contains("self.queued_messages.clear_threads"));
+    assert!(view_src.contains("build_composer_queued_messages_state"));
+    assert!(view_src.contains("sync_composer_placeholder"));
+}
+
+#[test]
 fn wo_012_per_harness_default_model_and_thinking_inheritance() {
     use crate::theme::{NewSessionModelPolicy, UiPreferences};
     use workbench_core::model::ModelOption;
