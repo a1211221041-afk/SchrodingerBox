@@ -11,8 +11,9 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    AgyCommandsSource, AgySlashCommand, HarnessKind, SlashMenuProjection, SlashPromptTemplate,
-    SlashTriggerMatch, ThinkingLevel,
+    AgyCommandsSource, AgySlashCommand, HarnessKind, HarnessSlashCommand, SlashMenuProjection,
+    SlashPromptTemplate, SlashSkillEntry, SlashSkillSource, SlashTriggerMatch, ThinkingLevel,
+    format_skill_invocation_text,
 };
 
 use crate::layout::WorkbenchShell;
@@ -32,10 +33,16 @@ pub struct SlashMenuOverlayState {
 
 impl gpui::Global for SlashMenuOverlayState {}
 
-/// Kind of confirmed `/` command chip rendered inside the composer (`WO-063`).
+/// Kind of confirmed `/` command chip rendered inside the composer (`WO-063`, `WO-009`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmedSlashKind {
     AgyCommand,
+    HarnessCommand {
+        harness: HarnessKind,
+    },
+    Skill {
+        source: SlashSkillSource,
+    },
     LocalTemplate {
         body: String,
         config_summary: Option<String>,
@@ -57,26 +64,43 @@ impl ConfirmedSlashCommand {
     pub fn kind_badge(&self) -> &str {
         match &self.kind {
             ConfirmedSlashKind::AgyCommand => "agy 指令",
+            ConfirmedSlashKind::HarnessCommand { harness } => match harness {
+                HarnessKind::Codex => "Codex 指令",
+                HarnessKind::Pi => "Pi 指令",
+                HarnessKind::Agy => "agy 指令",
+            },
+            ConfirmedSlashKind::Skill { source, .. } => source.badge_label(),
             ConfirmedSlashKind::LocalTemplate { .. } => "模板",
         }
     }
 
     pub fn config_summary(&self) -> Option<&str> {
         match &self.kind {
-            ConfirmedSlashKind::AgyCommand => None,
+            ConfirmedSlashKind::AgyCommand
+            | ConfirmedSlashKind::HarnessCommand { .. }
+            | ConfirmedSlashKind::Skill { .. } => None,
             ConfirmedSlashKind::LocalTemplate { config_summary, .. } => config_summary.as_deref(),
         }
     }
 
     /// Combines the confirmed command/template with the remaining composer textarea text on submit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compose_submit_text(&self, body_text: &str) -> String {
+        self.compose_submit_text_for_harness(HarnessKind::Agy, body_text)
+    }
+
+    /// Combines the confirmed command/skill/template with `body_text` formatted for `harness` (`WO-009`).
+    pub fn compose_submit_text_for_harness(&self, harness: HarnessKind, body_text: &str) -> String {
         match &self.kind {
-            ConfirmedSlashKind::AgyCommand => {
+            ConfirmedSlashKind::AgyCommand | ConfirmedSlashKind::HarnessCommand { .. } => {
                 if body_text.trim().is_empty() {
                     format!("/{}", self.name)
                 } else {
                     format!("/{} {}", self.name, body_text.trim_start())
                 }
+            }
+            ConfirmedSlashKind::Skill { .. } => {
+                format_skill_invocation_text(harness, &self.name, body_text)
             }
             ConfirmedSlashKind::LocalTemplate { body, .. } => {
                 if body_text.trim().is_empty() {
@@ -155,7 +179,10 @@ pub fn render_slash_autocomplete_popover(
     let proj = &state.projection;
     let query = proj.query.as_str();
     let header_title = if query.is_empty() {
-        "统一 / 指令与本地模板".to_string()
+        match proj.active_harness {
+            Some(h) => format!("{} · / 指令、Skills 与模板", h.label()),
+            None => "统一 / 指令、Skills 与模板".to_string(),
+        }
     } else {
         format!("匹配 /{query}")
     };
@@ -169,6 +196,26 @@ pub fn render_slash_autocomplete_popover(
             let idx = running_idx;
             running_idx += 1;
             (idx, tpl)
+        })
+        .collect();
+    let skill_rows: Vec<(usize, SlashSkillEntry)> = proj
+        .skills
+        .iter()
+        .cloned()
+        .map(|skill| {
+            let idx = running_idx;
+            running_idx += 1;
+            (idx, skill)
+        })
+        .collect();
+    let harness_rows: Vec<(usize, HarnessSlashCommand)> = proj
+        .harness_commands
+        .iter()
+        .cloned()
+        .map(|cmd| {
+            let idx = running_idx;
+            running_idx += 1;
+            (idx, cmd)
         })
         .collect();
     let regular_rows: Vec<(usize, AgySlashCommand)> = proj
@@ -199,12 +246,41 @@ pub fn render_slash_autocomplete_popover(
     let folded_auto_expanded = proj.folded_visible && !query.is_empty();
     let agy_badge_label = proj.agy_source.badge_label();
     let agy_badge_live = proj.agy_source == AgyCommandsSource::LiveSession;
+    let skills_count_badge = if proj.is_scanning_skills {
+        "扫描中…".to_string()
+    } else {
+        format!("{} 项", skill_rows.len())
+    };
+    let harness_section_title = match proj.active_harness {
+        Some(h) => format!("{} 可用指令", h.label()),
+        None => "引擎可用指令".to_string(),
+    };
 
     let mut selected_child_ix = None;
     let mut child_ix = 0usize;
     if !template_rows.is_empty() {
         child_ix += 1; // section_header
         for (idx, _) in &template_rows {
+            if *idx == state.selected_index {
+                selected_child_ix = Some(child_ix);
+            }
+            child_ix += 1;
+        }
+    }
+    if !skill_rows.is_empty() {
+        child_ix += 1; // section_header
+        for (idx, _) in &skill_rows {
+            if *idx == state.selected_index {
+                selected_child_ix = Some(child_ix);
+            }
+            child_ix += 1;
+        }
+    } else if proj.is_scanning_skills {
+        child_ix += 1; // scanning hint
+    }
+    if !harness_rows.is_empty() {
+        child_ix += 1; // section_header
+        for (idx, _) in &harness_rows {
             if *idx == state.selected_index {
                 selected_child_ix = Some(child_ix);
             }
@@ -414,7 +490,47 @@ pub fn render_slash_autocomplete_popover(
                                 )
                         }))
                 })
-                // Section 2: agy native commands & skills
+                // Section 2: Installed Skills (workspace + user directories, WO-009)
+                .when(!skill_rows.is_empty(), |col| {
+                    col.child(section_header(
+                        theme,
+                        "已安装 Skills",
+                        Some(skills_count_badge.as_str()),
+                        false,
+                    ))
+                    .children(skill_rows.into_iter().map(|(idx, skill)| {
+                        render_skill_row(theme, idx, &skill, idx == state.selected_index, cx)
+                    }))
+                })
+                .when(proj.skills.is_empty() && proj.is_scanning_skills, |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .child("正在扫描工作区与本机已安装 Skills…"),
+                    )
+                })
+                // Section 3: Active harness built-in / protocol commands (WO-009)
+                .when(!harness_rows.is_empty(), |col| {
+                    col.child(section_header(
+                        theme,
+                        &harness_section_title,
+                        Some("内置指令"),
+                        false,
+                    ))
+                    .children(harness_rows.into_iter().map(|(idx, cmd)| {
+                        render_harness_command_row(
+                            theme,
+                            idx,
+                            &cmd,
+                            idx == state.selected_index,
+                            cx,
+                        )
+                    }))
+                })
+                // Section 4: agy native commands & skills
                 .when(!regular_rows.is_empty(), |col| {
                     col.child(section_header(
                         theme,
@@ -505,11 +621,11 @@ pub fn render_slash_autocomplete_popover(
                     }))
                 })
                 // Empty state hint
-                .when(proj.is_empty(), |col| {
+                .when(proj.is_empty() && !proj.is_scanning_skills, |col| {
                     let msg = if query.is_empty() {
-                        "当前工作区尚无缓存的 agy 命令或本地模板；可点击右上角「管理模板」创建本地 / 模板（不启动 agy 进程）。"
+                        "当前尚无可用指令、Skills 或本地模板；可点击右上角「管理模板」创建本地 / 模板。"
                     } else {
-                        "未找到匹配的命令或本地模板。"
+                        "未找到匹配的 Skill、指令或本地模板。"
                     };
                     col.child(
                         div()
@@ -528,7 +644,7 @@ fn section_header(
     title: &str,
     badge: Option<&str>,
     badge_live: bool,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     div()
         .px(px(8.))
         .pt(px(4.))
@@ -578,6 +694,161 @@ fn section_header(
                     ),
             )
         })
+}
+
+fn render_skill_row(
+    theme: &GpuiTheme,
+    idx: usize,
+    skill: &SlashSkillEntry,
+    is_selected: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let is_workspace = skill.source == SlashSkillSource::Workspace;
+    let badge_label = skill.source.badge_label().to_string();
+    let ws_sig = theme.signal(SignalPriority::Success);
+    div()
+        .id(SharedString::from(format!("slash-skill-row-{idx}")))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(theme.r_control)
+        .cursor_pointer()
+        .when(is_selected, |r| r.bg(theme.active))
+        .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.select_slash_menu_index(idx, window, cx);
+        }))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(skill.display_command()),
+                )
+                .when(!skill.description.is_empty(), |item| {
+                    item.child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .truncate()
+                            .child(skill.description.clone()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .px(px(5.))
+                .h(px(16.))
+                .rounded(theme.r_chip)
+                .bg(if is_workspace { ws_sig.bg } else { theme.inset })
+                .border_1()
+                .border_color(if is_workspace {
+                    ws_sig.border
+                } else {
+                    theme.line
+                })
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if is_workspace {
+                            ws_sig.ink
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(badge_label),
+                ),
+        )
+}
+
+fn render_harness_command_row(
+    theme: &GpuiTheme,
+    idx: usize,
+    cmd: &HarnessSlashCommand,
+    is_selected: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let badge_label = format!("{} 指令", cmd.harness.label());
+    div()
+        .id(SharedString::from(format!("slash-harness-row-{idx}")))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(theme.r_control)
+        .cursor_pointer()
+        .when(is_selected, |r| r.bg(theme.active))
+        .when(!is_selected, |r| r.hover(|s| s.bg(theme.hover)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.select_slash_menu_index(idx, window, cx);
+        }))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(cmd.display_command()),
+                        )
+                        .when_some(cmd.input_hint.as_ref(), |row, hint| {
+                            row.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_ghost)
+                                    .truncate()
+                                    .child(hint.clone()),
+                            )
+                        }),
+                )
+                .when(!cmd.description.is_empty(), |item| {
+                    item.child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .truncate()
+                            .child(cmd.description.clone()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(theme.text_ghost)
+                .flex_shrink_0()
+                .child(badge_label),
+        )
 }
 
 fn render_agy_command_row(

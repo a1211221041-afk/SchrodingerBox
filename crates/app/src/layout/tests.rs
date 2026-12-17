@@ -3730,5 +3730,214 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
     assert!(engines_src.contains("settings-save-manual-model"));
 }
 
+#[test]
+fn wo_009_new_session_slash_aggregates_skills_harness_commands_and_templates() {
+    use workbench_core::model::{
+        AgyCommandsSource, AgySlashCommand, SlashMenuItem, SlashPromptTemplate, SlashSkillEntry,
+        SlashSkillSource, default_skill_scan_roots, detect_slash_trigger, scan_skills_in_roots,
+    };
+
+    let mut store = WorkbenchStore::empty_state();
+    assert_eq!(store.active_thread_id, None);
+    assert!(store.active_remote_thread.is_none());
+
+    // 1. Missing skill directories degrade safely without panicking.
+    let unique = format!(
+        "gpui-wb-app-wo009-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let root = std::env::temp_dir().join(unique);
+    let ws = root.join("project");
+    let home = root.join("home");
+    assert!(scan_skills_in_roots(&default_skill_scan_roots(Some(&ws), Some(&home))).is_empty());
+
+    // 2. Populate workspace + user skill directories (including a workspace override).
+    let ws_skill = ws.join(".agents").join("skills").join("workorder");
+    let user_skill_dup = home.join(".agents").join("skills").join("workorder");
+    let user_gemini_skill = home.join(".gemini").join("skills").join("cocos-offline-prefab");
+    let user_codex_skill = home.join(".codex").join("skills").join("systematic-debugging");
+    for d in [&ws_skill, &user_skill_dup, &user_gemini_skill, &user_codex_skill] {
+        std::fs::create_dir_all(d).expect("mkdir skill");
+    }
+    std::fs::write(
+        ws_skill.join("SKILL.md"),
+        "---\nname: workorder\ndescription: >\n  工作区覆盖版工单系统，\n  支持建单与验收。\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        user_skill_dup.join("SKILL.md"),
+        "---\nname: workorder\ndescription: 全局版工单系统\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        user_gemini_skill.join("SKILL.md"),
+        "---\nname: cocos-offline-prefab\ndescription: Cocos 离线 Prefab 工具\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        user_codex_skill.join("SKILL.md"),
+        "---\nname: systematic-debugging\ndescription: 根因排查后再修复缺陷\n---\n",
+    )
+    .unwrap();
+
+    let skills: Vec<SlashSkillEntry> =
+        scan_skills_in_roots(&default_skill_scan_roots(Some(&ws), Some(&home)));
+    assert_eq!(skills.len(), 3);
+    assert_eq!(skills[0].name, "workorder");
+    assert_eq!(skills[0].source, SlashSkillSource::Workspace);
+
+    // Add a user-authored local template.
+    store
+        .upsert_slash_template_local(SlashPromptTemplate {
+            name: "quick-check".into(),
+            description: "快速自查模板".into(),
+            body: "请先核对类型与边界再输出总结。".into(),
+            harness: None,
+            model: None,
+            thinking: None,
+        })
+        .unwrap();
+
+    // 3. New session with Codex selected: aggregates local templates + scanned skills + Codex commands.
+    store.set_new_thread_harness(HarnessKind::Codex);
+    let tr = detect_slash_trigger("/", 1).expect("slash trigger at start of new session");
+    let codex_proj = store.build_unified_slash_menu_projection(&tr.query, &skills, false, false);
+    assert_eq!(codex_proj.active_harness, Some(HarnessKind::Codex));
+    assert_eq!(codex_proj.local_templates.len(), 1);
+    assert_eq!(codex_proj.skills.len(), 3);
+    assert!(codex_proj.harness_commands.iter().any(|c| c.name == "review"));
+    assert!(codex_proj.harness_commands.iter().any(|c| c.name == "plan"));
+    assert!(codex_proj.agy_commands.is_empty());
+
+    // 4. Switching new-session harness to Pi switches built-in commands to Pi while retaining skills.
+    store.set_new_thread_harness(HarnessKind::Pi);
+    let pi_proj = store.build_unified_slash_menu_projection("", &skills, false, false);
+    assert_eq!(pi_proj.active_harness, Some(HarnessKind::Pi));
+    assert_eq!(pi_proj.skills.len(), 3);
+    assert!(pi_proj.harness_commands.iter().any(|c| c.name == "tree"));
+    assert!(pi_proj.harness_commands.iter().any(|c| c.name == "reload"));
+    assert!(!pi_proj.harness_commands.iter().any(|c| c.name == "review"));
+
+    // 5. New session with Agy selected (no workspace cache yet): uses Agy built-in fallback commands
+    //    without spawning agy.EXE; once workspace cache arrives, deduplicates overlapping skills.
+    store.set_new_thread_harness(HarnessKind::Agy);
+    let agy_fallback = store.build_unified_slash_menu_projection("", &skills, false, false);
+    assert_eq!(agy_fallback.agy_source, AgyCommandsSource::Empty);
+    assert!(agy_fallback.harness_commands.iter().any(|c| c.name == "goal"));
+    assert_eq!(agy_fallback.skills.len(), 3);
+
+    let ws_id = store.active_workspace_id.clone();
+    store.apply_agy_commands_updated(
+        ws_id,
+        None,
+        vec![
+            AgySlashCommand::new("workorder", "ACP duplicate skill", None),
+            AgySlashCommand::new("plan", "规划模式", Some("[goal]".into())),
+            AgySlashCommand::new("boost", "高耗命令", None),
+        ],
+    );
+    let agy_cached = store.build_unified_slash_menu_projection("", &skills, false, false);
+    assert_eq!(agy_cached.agy_source, AgyCommandsSource::WorkspaceCache);
+    assert!(agy_cached.harness_commands.is_empty());
+    assert!(
+        !agy_cached.agy_commands.iter().any(|c| c.name == "workorder"),
+        "ACP command overlapping with discovered skill must be deduplicated"
+    );
+    assert!(agy_cached.agy_commands.iter().any(|c| c.name == "plan"));
+    assert!(!agy_cached.folded_visible);
+
+    // 6. Fuzzy subsequence search hits `systematic-debugging` via `/syd`.
+    let fuzzy_tr = detect_slash_trigger("/syd", 4).expect("detect /syd");
+    let fuzzy_proj =
+        store.build_unified_slash_menu_projection(&fuzzy_tr.query, &skills, false, false);
+    let items = fuzzy_proj.selectable_items();
+    assert!(matches!(
+        items.first(),
+        Some(SlashMenuItem::Skill(skill)) if skill.name == "systematic-debugging"
+    ));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wo_009_confirmed_skill_and_harness_command_chip_compose_and_submit_new_session() {
+    use crate::composer::slash::{
+        ConfirmedSlashCommand, ConfirmedSlashKind, strip_slash_trigger_for_chip,
+    };
+    use workbench_core::model::{SlashSkillSource, detect_slash_trigger};
+
+    // 1. Selecting a Skill chip strips `/wo` cleanly and formats per-harness invocation text.
+    let typed = "/wo 查看当前工单";
+    let tr = detect_slash_trigger(typed, "/wo".len()).expect("detect /wo");
+    let remaining = strip_slash_trigger_for_chip(typed, Some(&tr));
+    assert_eq!(remaining, "查看当前工单");
+
+    let skill_chip = ConfirmedSlashCommand {
+        name: "workorder".into(),
+        kind: ConfirmedSlashKind::Skill {
+            source: SlashSkillSource::Workspace,
+        },
+    };
+    assert_eq!(skill_chip.display_command(), "/workorder");
+    assert_eq!(skill_chip.kind_badge(), "工作区 Skill");
+    assert_eq!(
+        skill_chip.compose_submit_text_for_harness(HarnessKind::Codex, &remaining),
+        "$workorder 查看当前工单"
+    );
+    assert_eq!(
+        skill_chip.compose_submit_text_for_harness(HarnessKind::Codex, ""),
+        "$workorder"
+    );
+    assert_eq!(
+        skill_chip.compose_submit_text_for_harness(HarnessKind::Pi, &remaining),
+        "/skill:workorder 查看当前工单"
+    );
+    assert_eq!(
+        skill_chip.compose_submit_text_for_harness(HarnessKind::Agy, &remaining),
+        "/workorder 查看当前工单"
+    );
+
+    // 2. Selecting a Harness built-in command chip composes `/<cmd>` and creates a new thread cleanly.
+    let codex_cmd_chip = ConfirmedSlashCommand {
+        name: "review".into(),
+        kind: ConfirmedSlashKind::HarnessCommand {
+            harness: HarnessKind::Codex,
+        },
+    };
+    assert_eq!(codex_cmd_chip.kind_badge(), "Codex 指令");
+    let submit_payload =
+        codex_cmd_chip.compose_submit_text_for_harness(HarnessKind::Codex, "HEAD~1");
+    assert_eq!(submit_payload, "/review HEAD~1");
+
+    let mut store = WorkbenchStore::empty_state();
+    store.set_new_thread_harness(HarnessKind::Codex);
+    let created_tid = store
+        .submit_message(&submit_payload)
+        .expect("new session submit with harness command");
+    let created = store
+        .threads
+        .iter()
+        .find(|t| t.id == created_tid)
+        .expect("created thread");
+    assert_eq!(created.harness, HarnessKind::Codex);
+    match created.transcript.first().unwrap() {
+        TranscriptItem::UserMessage { content, .. } => assert_eq!(content, "/review HEAD~1"),
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // 3. Verify UI wiring in compose.rs, events.rs, navigation.rs, and composer/slash.rs.
+    let compose_src = include_str!("compose.rs");
+    assert!(compose_src.contains("ensure_slash_sources_loaded"));
+    assert!(compose_src.contains("build_unified_slash_menu_projection"));
+    assert!(compose_src.contains("compose_submit_text_for_harness"));
+    let slash_ui_src = include_str!("../composer/slash.rs");
+    assert!(slash_ui_src.contains("render_skill_row"));
+    assert!(slash_ui_src.contains("render_harness_command_row"));
+    assert!(slash_ui_src.contains("已安装 Skills"));
+}
+
+
 
 

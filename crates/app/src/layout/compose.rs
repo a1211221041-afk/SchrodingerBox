@@ -9,12 +9,12 @@ use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftPayload, HarnessKind,
     ImageAttachment, MentionKeyAction, MentionMenuItem, SlashKeyAction, SlashMenuItem,
-    SlashPromptTemplate, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
-    TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text, decide_mention_key_action,
-    decide_slash_key_action, detect_mention_trigger, detect_slash_trigger,
-    format_file_mention_token, format_manual_thread_excerpt_block, ingest_image_bytes,
-    is_supported_image_file_extension, parse_slash_template_markdown, remove_mention_trigger,
-    replace_mention_trigger, scan_workspace_files,
+    SlashPromptTemplate, SlashSkillEntry, SubmitOrigin, ThinkingLevel, ThreadReference,
+    ThreadReferenceExcerpt, TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text,
+    decide_mention_key_action, decide_slash_key_action, detect_mention_trigger,
+    detect_slash_trigger, format_file_mention_token, format_manual_thread_excerpt_block,
+    ingest_image_bytes, is_supported_image_file_extension, parse_slash_template_markdown,
+    remove_mention_trigger, replace_mention_trigger, scan_installed_skills, scan_workspace_files,
 };
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
@@ -330,6 +330,11 @@ impl WorkbenchShell {
             && self.mention_menu_dismissed_text.as_deref() != Some(text.as_str())
         {
             self.ensure_mention_sources_loaded(cx);
+        }
+        if detect_slash_trigger(&text, cursor).is_some()
+            && self.slash_menu_dismissed_text.as_deref() != Some(text.as_str())
+        {
+            self.ensure_slash_sources_loaded(cx);
         }
         let active_key = self.store.active_composer_draft_key();
         if self.store.draft_for(active_key.as_deref()) == text {
@@ -780,9 +785,10 @@ impl WorkbenchShell {
         }
         let textarea_text = snapshot.value().to_string();
         let active_draft_key = self.store.active_composer_draft_key();
+        let active_harness = self.store.active_harness();
         let confirmed_slash = self.confirmed_slash_commands.get(&active_draft_key).cloned();
         let raw = match confirmed_slash {
-            Some(ref chip) => chip.compose_submit_text(&textarea_text),
+            Some(ref chip) => chip.compose_submit_text_for_harness(active_harness, &textarea_text),
             None => textarea_text.clone(),
         };
         let has_annotations = !self
@@ -1143,9 +1149,19 @@ impl WorkbenchShell {
             return SlashMenuOverlayState::default();
         }
 
-        let projection = self
-            .store
-            .build_slash_menu_projection(&query, self.slash_folded_expanded);
+        let skills: &[SlashSkillEntry] = if self.store.active_remote_thread.is_none() {
+            &self.slash_discovered_skills
+        } else {
+            &[]
+        };
+        let is_scanning_skills =
+            self.store.active_remote_thread.is_none() && self.slash_skills_scan_in_flight;
+        let projection = self.store.build_unified_slash_menu_projection(
+            &query,
+            skills,
+            is_scanning_skills,
+            self.slash_folded_expanded,
+        );
         let total = projection.selectable_items().len();
         if total == 0 {
             self.slash_menu_selected_index = 0;
@@ -1183,16 +1199,65 @@ impl WorkbenchShell {
             self.slash_menu_dismissed_text = None;
             self.slash_menu_manual_open = true;
             self.slash_menu_selected_index = 0;
-            // Read workspace cache from SQLite on demand (strictly zero `agy.EXE` spawn!).
-            if self.core_handle.is_some() && !self.store.active_workspace_id.trim().is_empty() {
-                self.dispatch_core_command(UiCommand::LoadWorkspaceAgyCommands {
-                    workspace_id: self.store.active_workspace_id.clone(),
-                });
-            }
+            // Re-scan installed skills off the UI thread & read SQLite workspace cache on demand
+            // (strictly zero `agy.EXE` spawn!).
+            self.slash_skills_scanned_key = None;
+            self.slash_agy_cache_loaded_ws = None;
+            self.ensure_slash_sources_loaded(cx);
             self.composer_textarea
                 .update(cx, |ta, cx| ta.focus(window, cx));
         }
         cx.notify();
+    }
+
+    /// Ensures installed workspace/user `SKILL.md` entries (scanned off the UI thread) and
+    /// cached workspace `agy` commands (zero `agy.EXE` spawn) are loaded for `/` completion (`WO-009`).
+    pub(super) fn ensure_slash_sources_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let workspace_root = self
+            .store
+            .active_thread_workspace()
+            .map(|w| w.path.trim().to_string())
+            .filter(|p| !p.is_empty());
+
+        if self.slash_skills_scanned_key.as_ref() != Some(&workspace_root) {
+            self.slash_skills_scanned_key = Some(workspace_root.clone());
+            self.slash_skills_scan_in_flight = true;
+            let root_for_scan = workspace_root.as_ref().map(PathBuf::from);
+            let expected_key = workspace_root;
+            self.slash_skills_scan_task = Some(cx.spawn(async move |weak, cx| {
+                let skills = cx
+                    .background_executor()
+                    .spawn(async move { scan_installed_skills(root_for_scan.as_deref()) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.slash_skills_scanned_key.as_ref() == Some(&expected_key) {
+                        this.slash_discovered_skills = skills;
+                        this.slash_skills_scan_in_flight = false;
+                        this.slash_skills_scan_task = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+
+        if self.core_handle.is_some() && self.store.active_harness() == HarnessKind::Agy {
+            let ws_id = self
+                .store
+                .active_thread_workspace()
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| self.store.active_workspace_id.clone());
+            if !ws_id.trim().is_empty()
+                && self.slash_agy_cache_loaded_ws.as_deref() != Some(ws_id.as_str())
+            {
+                self.slash_agy_cache_loaded_ws = Some(ws_id.clone());
+                self.dispatch_core_command(UiCommand::LoadWorkspaceAgyCommands {
+                    workspace_id: ws_id,
+                });
+            }
+        }
     }
 
     pub fn toggle_slash_folded_section(&mut self, cx: &mut Context<Self>) {
@@ -1916,6 +1981,27 @@ impl WorkbenchShell {
 
         let new_text = strip_slash_trigger_for_chip(&current_text, trigger.as_ref());
         let confirmed_chip = match item {
+            SlashMenuItem::Skill(skill) => ConfirmedSlashCommand {
+                name: skill.name,
+                kind: ConfirmedSlashKind::Skill {
+                    source: skill.source,
+                },
+            },
+            SlashMenuItem::HarnessCommand(cmd) => {
+                if self.store.active_thread_id.is_none()
+                    && self.store.active_remote_thread.is_none()
+                    && self.store.selected_new_thread_harness != cmd.harness
+                {
+                    self.store.set_new_thread_harness(cmd.harness);
+                    self.apply_new_session_default_model_policy(cmd.harness, cx);
+                }
+                ConfirmedSlashCommand {
+                    name: cmd.name,
+                    kind: ConfirmedSlashKind::HarnessCommand {
+                        harness: cmd.harness,
+                    },
+                }
+            }
             SlashMenuItem::AgyCommand { command, .. } => {
                 // Blank session selecting an agy native command aligns target harness to Agy
                 // without spawning `agy.EXE` until the user actually submits.

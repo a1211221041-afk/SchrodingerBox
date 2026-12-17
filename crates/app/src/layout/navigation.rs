@@ -533,6 +533,9 @@ impl WorkbenchShell {
             .close_drawer_if_narrow(f32::from(window.viewport_size().width));
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
+        if !self.is_one_shot_automation {
+            self.ensure_slash_sources_loaded(cx);
+        }
         self.composer_textarea
             .update(cx, |textarea, cx| textarea.focus(window, cx));
         cx.notify();
@@ -586,6 +589,9 @@ impl WorkbenchShell {
             .close_drawer_if_narrow(f32::from(window.viewport_size().width));
         self.layout.set_sidebar_nav(self.store.nav_tab);
         self.sync_composer_from_store_draft(window, cx);
+        if !self.is_one_shot_automation {
+            self.ensure_slash_sources_loaded(cx);
+        }
         self.composer_textarea
             .update(cx, |textarea, cx| textarea.focus(window, cx));
         cx.notify();
@@ -765,6 +771,9 @@ impl WorkbenchShell {
                 self.enter_new_session_harness(harness, false, cx);
             }
             self.sync_right_files_workspace_state(cx);
+            if !self.is_one_shot_automation {
+                self.ensure_slash_sources_loaded(cx);
+            }
             if self.core_handle.is_some()
                 && let Some(path) = workspace_path
             {
@@ -842,6 +851,9 @@ impl WorkbenchShell {
                 self.enter_new_session_harness(harness, false, cx);
             }
             self.sync_right_files_workspace_state(cx);
+            if !self.is_one_shot_automation {
+                self.ensure_slash_sources_loaded(cx);
+            }
             self.workspace_path_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.inline_workspace_path_open = false;

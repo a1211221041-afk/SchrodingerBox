@@ -12,10 +12,21 @@
 //!   is strictly rejected). Selecting a template populates composer text & config once, and
 //!   subsequent edits/deletes never mutate already-sent messages or created sessions.
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::mention::fuzzy_match_score;
 use super::{HarnessKind, ThinkingLevel};
+
+/// Maximum number of discovered skills retained from filesystem scans (`WO-009`).
+pub const DEFAULT_MAX_DISCOVERED_SKILLS: usize = 256;
+/// Maximum `SKILL.md` file size read during frontmatter scanning (512 KiB).
+const MAX_SKILL_MARKDOWN_BYTES: u64 = 512 * 1024;
+/// Maximum display length (in Unicode chars) kept for a parsed skill description.
+const MAX_SKILL_DESCRIPTION_CHARS: usize = 240;
 
 /// Canonical command names folded into the default-collapsed high-cost/conflicting section.
 pub const DEFAULT_FOLDED_AGY_COMMANDS: &[&str] = &[
@@ -96,7 +107,7 @@ impl AgySlashCommand {
 
 /// Deduplicates and normalizes a list of ACP slash commands while preserving first-seen order.
 pub fn normalize_agy_slash_commands(commands: Vec<AgySlashCommand>) -> Vec<AgySlashCommand> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(commands.len());
     for cmd in commands {
         let name = normalize_slash_command_name(&cmd.name);
@@ -116,6 +127,567 @@ pub fn normalize_agy_slash_commands(commands: Vec<AgySlashCommand>) -> Vec<AgySl
         }
     }
     out
+}
+
+/// Discovery provenance of an installed `SKILL.md` (`WO-009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SlashSkillSource {
+    /// Workspace-scoped skill (`.agents/skills`, `.codex/skills`, `.gemini/skills`, `.claude/skills`, `.pi/skills`).
+    Workspace,
+    /// User-level shared agents skill (`~/.agents/skills`).
+    UserAgents,
+    /// User-level Gemini / Antigravity skill (`~/.gemini/skills`).
+    UserGemini,
+    /// User-level Codex skill (`~/.codex/skills`).
+    UserCodex,
+    /// User-level Pi skill (`~/.pi/agent/skills` or `~/.pi/skills`).
+    UserPi,
+}
+
+impl SlashSkillSource {
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Workspace => "工作区 Skill",
+            Self::UserAgents => "全局 Skill",
+            Self::UserGemini => "Gemini Skill",
+            Self::UserCodex => "Codex Skill",
+            Self::UserPi => "Pi Skill",
+        }
+    }
+
+    pub const fn short_scope_label(self) -> &'static str {
+        match self {
+            Self::Workspace => "工作区",
+            Self::UserAgents => "用户",
+            Self::UserGemini => "Gemini",
+            Self::UserCodex => "Codex",
+            Self::UserPi => "Pi",
+        }
+    }
+}
+
+/// One installed `SKILL.md` discovered from workspace or user skill directories (`WO-009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashSkillEntry {
+    /// Canonical skill command name without leading `/` (e.g. `"workorder"`, `"systematic-debugging"`).
+    pub name: String,
+    /// Concise single-line description parsed from `SKILL.md` frontmatter.
+    #[serde(default)]
+    pub description: String,
+    /// Discovery provenance (workspace overrides user-level on duplicate names).
+    pub source: SlashSkillSource,
+    /// Optional path to the backing `SKILL.md` file on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_md_path: Option<String>,
+}
+
+impl SlashSkillEntry {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        source: SlashSkillSource,
+        skill_md_path: Option<String>,
+    ) -> Self {
+        Self {
+            name: normalize_slash_command_name(&name.into()),
+            description: compact_skill_description(&description.into()),
+            source,
+            skill_md_path: skill_md_path
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty()),
+        }
+    }
+
+    pub fn display_command(&self) -> String {
+        format!("/{}", self.name)
+    }
+}
+
+/// One protocol or built-in `/` command available for a specific harness (`WO-009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessSlashCommand {
+    pub harness: HarnessKind,
+    /// Canonical command name without leading `/` (e.g. `"plan"`, `"compact"`, `"review"`).
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
+}
+
+impl HarnessSlashCommand {
+    pub fn new(
+        harness: HarnessKind,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_hint: Option<String>,
+    ) -> Self {
+        Self {
+            harness,
+            name: normalize_slash_command_name(&name.into()),
+            description: description.into().trim().to_string(),
+            input_hint: input_hint
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn display_command(&self) -> String {
+        format!("/{}", self.name)
+    }
+}
+
+/// Returns the built-in / protocol slash commands supported by `harness` without spawning any child
+/// process (`WO-009`).
+pub fn builtin_slash_commands_for_harness(harness: HarnessKind) -> Vec<HarnessSlashCommand> {
+    match harness {
+        HarnessKind::Codex => vec![
+            HarnessSlashCommand::new(
+                HarnessKind::Codex,
+                "plan",
+                "进入规划模式，先拆解步骤再实施",
+                Some("[goal]".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Codex,
+                "review",
+                "审查当前改动或指定分支/提交",
+                Some("[target]".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Codex,
+                "compact",
+                "压缩当前会话上下文，保留核心摘要",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Codex,
+                "diff",
+                "查看当前工作区 Git 变更摘要",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Codex,
+                "status",
+                "查看当前会话模型、上下文与环境状态",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Codex,
+                "init",
+                "为当前工作区生成或初始化 AGENTS.md 指导文档",
+                None,
+            ),
+        ],
+        HarnessKind::Pi => vec![
+            HarnessSlashCommand::new(
+                HarnessKind::Pi,
+                "compact",
+                "手动压缩当前会话上下文",
+                Some("[instructions]".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Pi,
+                "tree",
+                "浏览或切换当前会话分支树",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Pi,
+                "fork",
+                "从当前上下文分叉新会话",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Pi,
+                "export",
+                "导出当前会话记录",
+                Some("[path]".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Pi,
+                "name",
+                "为当前会话设置名称",
+                Some("<title>".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Pi,
+                "reload",
+                "重新加载扩展、Skills 与提示词模板",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Pi,
+                "new",
+                "开始全新的 Pi 会话",
+                None,
+            ),
+        ],
+        HarnessKind::Agy => vec![
+            HarnessSlashCommand::new(
+                HarnessKind::Agy,
+                "plan",
+                "先制定分步计划，再按步骤执行",
+                Some("[goal]".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Agy,
+                "compact",
+                "压缩或总结当前对话上下文以释放窗口",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Agy,
+                "goal",
+                "长程目标模式，持续推进直至完整达成目标",
+                Some("[target]".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Agy,
+                "schedule",
+                "设置定时或周期性执行任务",
+                Some("[spec]".to_string()),
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Agy,
+                "learn",
+                "将当前经验或纠偏沉淀为持久化规则",
+                None,
+            ),
+            HarnessSlashCommand::new(
+                HarnessKind::Agy,
+                "grill-me",
+                "通过交互式追问逐项澄清需求与方案风险",
+                None,
+            ),
+        ],
+    }
+}
+
+/// Formats the prompt submission text for invoking an installed skill on `harness` (`WO-009`).
+///
+/// - `Codex`: `$<name>` (native Codex skill trigger)
+/// - `Pi`: `/skill:<name>` (native Pi RPC skill trigger)
+/// - `Agy`: `/<name>` (native ACP slash command / skill trigger)
+pub fn format_skill_invocation_text(
+    harness: HarnessKind,
+    skill_name: &str,
+    body_text: &str,
+) -> String {
+    let name = normalize_slash_command_name(skill_name);
+    let trigger = match harness {
+        HarnessKind::Codex => format!("${name}"),
+        HarnessKind::Pi => format!("/skill:{name}"),
+        HarnessKind::Agy => format!("/{name}"),
+    };
+    let trimmed = body_text.trim_start();
+    if trimmed.trim().is_empty() {
+        trigger
+    } else {
+        format!("{trigger} {trimmed}")
+    }
+}
+
+fn is_valid_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 96
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\' || c.is_control())
+}
+
+fn compact_skill_description(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let short: String = chars.by_ref().take(MAX_SKILL_DESCRIPTION_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parses a `SKILL.md` file's frontmatter (`name` and `description`) with support for single-line,
+/// quoted, and YAML block scalars (`>`, `>-`, `|`, `|-`, etc.), falling back cleanly to
+/// `fallback_name` when `name:` is omitted (`WO-009`).
+pub fn parse_skill_markdown(
+    fallback_name: &str,
+    raw_markdown: &str,
+    source: SlashSkillSource,
+    skill_md_path: Option<String>,
+) -> Option<SlashSkillEntry> {
+    let normalized = raw_markdown.replace("\r\n", "\n");
+    let trimmed = normalized.trim_start_matches('\u{feff}');
+
+    let mut parsed_name: Option<String> = None;
+    let mut parsed_description: Option<String> = None;
+
+    if let Some(after_open) = trimmed.strip_prefix("---\n") {
+        let mut closing_offset = None;
+        let mut offset = 0usize;
+        for line in after_open.split_inclusive('\n') {
+            if line.trim_end_matches('\n').trim() == "---" {
+                closing_offset = Some(offset);
+                break;
+            }
+            offset += line.len();
+        }
+        if let Some(header_end) = closing_offset {
+            let header_lines: Vec<&str> = after_open[..header_end].lines().collect();
+            let mut idx = 0usize;
+            while idx < header_lines.len() {
+                let raw_line = header_lines[idx];
+                let line_trimmed = raw_line.trim();
+                if line_trimmed.is_empty()
+                    || line_trimmed.starts_with('#')
+                    || raw_line.starts_with(' ')
+                    || raw_line.starts_with('\t')
+                {
+                    idx += 1;
+                    continue;
+                }
+                let Some((raw_key, raw_val)) = raw_line.split_once(':') else {
+                    idx += 1;
+                    continue;
+                };
+                let key = raw_key.trim().to_ascii_lowercase();
+                let val_trimmed = raw_val.trim();
+                match key.as_str() {
+                    "name" => {
+                        let candidate = normalize_slash_command_name(&unquote_yaml_scalar(val_trimmed));
+                        if !candidate.is_empty() {
+                            parsed_name = Some(candidate);
+                        }
+                        idx += 1;
+                    }
+                    "description" => {
+                        let is_block_scalar = matches!(
+                            val_trimmed,
+                            ">" | ">-" | ">+" | "|" | "|-" | "|+"
+                        );
+                        let mut parts: Vec<String> = Vec::new();
+                        if !is_block_scalar && !val_trimmed.is_empty() {
+                            parts.push(unquote_yaml_scalar(val_trimmed));
+                        }
+                        idx += 1;
+                        while idx < header_lines.len() {
+                            let cont = header_lines[idx];
+                            if cont.starts_with(' ') || cont.starts_with('\t') {
+                                let piece = cont.trim();
+                                if !piece.is_empty() {
+                                    parts.push(piece.to_string());
+                                }
+                                idx += 1;
+                            } else if cont.trim().is_empty() && is_block_scalar {
+                                idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let joined = compact_skill_description(&parts.join(" "));
+                        if !joined.is_empty() {
+                            parsed_description = Some(joined);
+                        }
+                    }
+                    _ => {
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let name = parsed_name.unwrap_or_else(|| normalize_slash_command_name(fallback_name));
+    if !is_valid_skill_name(&name) {
+        return None;
+    }
+
+    let description = parsed_description.unwrap_or_else(|| {
+        // Graceful fallback when frontmatter omits `description:`: take first meaningful heading/line.
+        let body = if let Some(after_open) = trimmed.strip_prefix("---\n") {
+            after_open
+                .split_once("\n---\n")
+                .map(|(_, rest)| rest)
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        body.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && *line != "---")
+            .map(|line| compact_skill_description(line.trim_start_matches('#').trim()))
+            .unwrap_or_default()
+    });
+
+    Some(SlashSkillEntry::new(name, description, source, skill_md_path))
+}
+
+/// Deduplicates and normalizes a list of discovered skills, preserving highest-priority provenance
+/// (`Workspace` before user-level directories) and sorting deterministically (`WO-009`).
+pub fn normalize_slash_skills(skills: Vec<SlashSkillEntry>) -> Vec<SlashSkillEntry> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(skills.len());
+    for skill in skills {
+        let name = normalize_slash_command_name(&skill.name);
+        if !is_valid_skill_name(&name) {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(SlashSkillEntry {
+                name,
+                description: compact_skill_description(&skill.description),
+                source: skill.source,
+                skill_md_path: skill
+                    .skill_md_path
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty()),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        let a_ws = a.source != SlashSkillSource::Workspace;
+        let b_ws = b.source != SlashSkillSource::Workspace;
+        a_ws.cmp(&b_ws)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out
+}
+
+/// Resolves the current OS user's home directory from standard environment variables (`USERPROFILE`
+/// on Windows, `HOME` on Unix/MSYS) without spawning any process (`WO-009`).
+pub fn resolve_user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Returns the prioritized list of workspace-level and user-level skill roots scanned for `SKILL.md`
+/// (`WO-009`). Earlier roots take precedence on duplicate skill names.
+pub fn default_skill_scan_roots(
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<(PathBuf, SlashSkillSource)> {
+    let mut roots = Vec::new();
+    if let Some(ws) = workspace_root
+        && !ws.as_os_str().is_empty()
+    {
+        for rel in [
+            ".agents/skills",
+            ".codex/skills",
+            ".gemini/skills",
+            ".claude/skills",
+            ".pi/skills",
+        ] {
+            roots.push((ws.join(rel), SlashSkillSource::Workspace));
+        }
+    }
+    if let Some(home) = home_dir
+        && !home.as_os_str().is_empty()
+    {
+        roots.push((home.join(".agents").join("skills"), SlashSkillSource::UserAgents));
+        roots.push((home.join(".gemini").join("skills"), SlashSkillSource::UserGemini));
+        roots.push((home.join(".codex").join("skills"), SlashSkillSource::UserCodex));
+        roots.push((
+            home.join(".pi").join("agent").join("skills"),
+            SlashSkillSource::UserPi,
+        ));
+        roots.push((home.join(".pi").join("skills"), SlashSkillSource::UserPi));
+    }
+    roots
+}
+
+fn find_skill_markdown_in_dir(dir: &Path) -> Option<PathBuf> {
+    let upper = dir.join("SKILL.md");
+    if upper.is_file() {
+        return Some(upper);
+    }
+    let lower = dir.join("skill.md");
+    if lower.is_file() {
+        return Some(lower);
+    }
+    None
+}
+
+/// Scans `roots` in priority order for `<root>/<skill-dir>/SKILL.md` files, parsing frontmatter and
+/// deduplicating by case-insensitive skill name (`WO-009`).
+///
+/// Missing or unreadable directories degrade safely without panicking or failing.
+pub fn scan_skills_in_roots(roots: &[(PathBuf, SlashSkillSource)]) -> Vec<SlashSkillEntry> {
+    let mut seen = BTreeSet::new();
+    let mut discovered = Vec::new();
+
+    for (root_dir, source) in roots {
+        if discovered.len() >= DEFAULT_MAX_DISCOVERED_SKILLS {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(root_dir) else {
+            continue;
+        };
+        let mut child_dirs: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let dir_name = entry.file_name().to_string_lossy().trim().to_string();
+                if dir_name.is_empty() || dir_name.starts_with('.') {
+                    return None;
+                }
+                Some((dir_name, path))
+            })
+            .collect();
+        child_dirs.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+
+        for (dir_name, skill_dir) in child_dirs {
+            if discovered.len() >= DEFAULT_MAX_DISCOVERED_SKILLS {
+                break;
+            }
+            let Some(skill_md) = find_skill_markdown_in_dir(&skill_dir) else {
+                continue;
+            };
+            if let Ok(meta) = std::fs::metadata(&skill_md)
+                && meta.len() > MAX_SKILL_MARKDOWN_BYTES
+            {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&skill_md) else {
+                continue;
+            };
+            let path_str = skill_md.to_string_lossy().into_owned();
+            if let Some(entry) = parse_skill_markdown(&dir_name, &raw, *source, Some(path_str)) {
+                let key = entry.name.to_ascii_lowercase();
+                if seen.insert(key) {
+                    discovered.push(entry);
+                }
+            }
+        }
+    }
+
+    normalize_slash_skills(discovered)
+}
+
+/// Scans standard workspace-level and user-level skill directories (`~/.agents/skills`,
+/// `~/.gemini/skills`, `~/.codex/skills`, `~/.pi/agent/skills`, and `<workspace>/.agents/skills`,
+/// `.codex/skills`, `.gemini/skills`, `.claude/skills`, `.pi/skills`) (`WO-009`).
+pub fn scan_installed_skills(workspace_root: Option<&Path>) -> Vec<SlashSkillEntry> {
+    let home = resolve_user_home_dir();
+    let roots = default_skill_scan_roots(workspace_root, home.as_deref());
+    scan_skills_in_roots(&roots)
 }
 
 /// Lightweight user-authored local `/` prompt template (`V3-10`).
@@ -409,6 +981,8 @@ pub fn replace_slash_trigger(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashMenuItem {
     LocalTemplate(SlashPromptTemplate),
+    Skill(SlashSkillEntry),
+    HarnessCommand(HarnessSlashCommand),
     AgyCommand {
         command: AgySlashCommand,
         folded: bool,
@@ -419,6 +993,8 @@ impl SlashMenuItem {
     pub fn command_name(&self) -> &str {
         match self {
             Self::LocalTemplate(tpl) => &tpl.name,
+            Self::Skill(skill) => &skill.name,
+            Self::HarnessCommand(cmd) => &cmd.name,
             Self::AgyCommand { command, .. } => &command.name,
         }
     }
@@ -432,12 +1008,17 @@ impl SlashMenuItem {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SlashMenuProjection {
     pub query: String,
+    pub active_harness: Option<HarnessKind>,
     pub agy_source: AgyCommandsSource,
     pub local_templates: Vec<SlashPromptTemplate>,
+    pub skills: Vec<SlashSkillEntry>,
+    pub harness_commands: Vec<HarnessSlashCommand>,
     pub agy_commands: Vec<AgySlashCommand>,
     pub folded_commands: Vec<AgySlashCommand>,
     /// True when folded commands are currently visible (either manually expanded or matched by search).
     pub folded_visible: bool,
+    /// True while background skill discovery is still scanning workspace/user directories.
+    pub is_scanning_skills: bool,
 }
 
 impl SlashMenuProjection {
@@ -455,10 +1036,42 @@ impl SlashMenuProjection {
         agy_source: AgyCommandsSource,
         folded_manually_expanded: bool,
     ) -> Self {
+        Self::build_unified(
+            query,
+            None,
+            templates,
+            &[],
+            &[],
+            agy_commands,
+            agy_source,
+            false,
+            folded_manually_expanded,
+        )
+    }
+
+    /// Builds the unified `/` menu projection aggregating local templates, installed skills,
+    /// active harness built-in/protocol commands, and `agy` live/cached ACP commands (`WO-009`).
+    ///
+    /// Deduplication invariant:
+    /// - Skills are deduplicated case-insensitively (`Workspace` overrides user-level).
+    /// - Harness built-in commands and non-folded `agy` commands whose names already appear in
+    ///   `skills` are deduplicated so the same skill is never shown twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_unified(
+        query: &str,
+        active_harness: Option<HarnessKind>,
+        templates: &[SlashPromptTemplate],
+        skills: &[SlashSkillEntry],
+        harness_commands: &[HarnessSlashCommand],
+        agy_commands: &[AgySlashCommand],
+        agy_source: AgyCommandsSource,
+        is_scanning_skills: bool,
+        folded_manually_expanded: bool,
+    ) -> Self {
         let q = normalize_slash_command_name(query).to_ascii_lowercase();
         let has_query = !q.is_empty();
 
-        let mut local_matches: Vec<(u8, &SlashPromptTemplate)> = templates
+        let mut local_matches: Vec<((u8, u32), &SlashPromptTemplate)> = templates
             .iter()
             .filter_map(|tpl| {
                 match_rank(&q, &tpl.name, &tpl.description).map(|rank| (rank, tpl))
@@ -470,9 +1083,53 @@ impl SlashMenuProjection {
         });
         let local_templates = local_matches.into_iter().map(|(_, t)| t.clone()).collect();
 
-        let mut regular_matches: Vec<(u8, &AgySlashCommand)> = Vec::new();
-        let mut folded_matches: Vec<(u8, &AgySlashCommand)> = Vec::new();
+        let mut skill_names_seen: BTreeSet<String> = BTreeSet::new();
+        let mut skill_matches: Vec<((u8, u32), bool, &SlashSkillEntry)> = Vec::new();
+        for skill in skills {
+            let key = skill.name.to_ascii_lowercase();
+            if key.is_empty() || !skill_names_seen.insert(key) {
+                continue;
+            }
+            if let Some(rank) = match_rank(&q, &skill.name, &skill.description) {
+                let non_workspace = skill.source != SlashSkillSource::Workspace;
+                skill_matches.push((rank, non_workspace, skill));
+            }
+        }
+        skill_matches.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.name.to_ascii_lowercase().cmp(&b.2.name.to_ascii_lowercase()))
+        });
+        let matched_skills: Vec<SlashSkillEntry> =
+            skill_matches.into_iter().map(|(_, _, s)| s.clone()).collect();
+
+        let mut harness_seen: BTreeSet<String> = BTreeSet::new();
+        let mut harness_matches: Vec<((u8, u32), &HarnessSlashCommand)> = Vec::new();
+        for cmd in harness_commands {
+            let key = cmd.name.to_ascii_lowercase();
+            if key.is_empty() || skill_names_seen.contains(&key) || !harness_seen.insert(key) {
+                continue;
+            }
+            if let Some(rank) = match_rank(&q, &cmd.name, &cmd.description) {
+                harness_matches.push((rank, cmd));
+            }
+        }
+        harness_matches.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.name.to_ascii_lowercase().cmp(&b.1.name.to_ascii_lowercase()))
+        });
+        let matched_harness_commands: Vec<HarnessSlashCommand> =
+            harness_matches.into_iter().map(|(_, c)| c.clone()).collect();
+
+        let mut regular_matches: Vec<((u8, u32), &AgySlashCommand)> = Vec::new();
+        let mut folded_matches: Vec<((u8, u32), &AgySlashCommand)> = Vec::new();
         for cmd in agy_commands {
+            let key = cmd.name.to_ascii_lowercase();
+            if !cmd.is_folded_by_default()
+                && (skill_names_seen.contains(&key) || harness_seen.contains(&key))
+            {
+                continue;
+            }
             let Some(rank) = match_rank(&q, &cmd.name, &cmd.description) else {
                 continue;
             };
@@ -499,11 +1156,15 @@ impl SlashMenuProjection {
 
         Self {
             query: q,
+            active_harness,
             agy_source,
             local_templates,
+            skills: matched_skills,
+            harness_commands: matched_harness_commands,
             agy_commands,
             folded_commands,
             folded_visible,
+            is_scanning_skills,
         }
     }
 
@@ -511,6 +1172,8 @@ impl SlashMenuProjection {
     pub fn selectable_items(&self) -> Vec<SlashMenuItem> {
         let mut items = Vec::with_capacity(
             self.local_templates.len()
+                + self.skills.len()
+                + self.harness_commands.len()
                 + self.agy_commands.len()
                 + if self.folded_visible {
                     self.folded_commands.len()
@@ -520,6 +1183,12 @@ impl SlashMenuProjection {
         );
         for tpl in &self.local_templates {
             items.push(SlashMenuItem::LocalTemplate(tpl.clone()));
+        }
+        for skill in &self.skills {
+            items.push(SlashMenuItem::Skill(skill.clone()));
+        }
+        for cmd in &self.harness_commands {
+            items.push(SlashMenuItem::HarnessCommand(cmd.clone()));
         }
         for cmd in &self.agy_commands {
             items.push(SlashMenuItem::AgyCommand {
@@ -540,27 +1209,33 @@ impl SlashMenuProjection {
 
     pub fn is_empty(&self) -> bool {
         self.local_templates.is_empty()
+            && self.skills.is_empty()
+            && self.harness_commands.is_empty()
             && self.agy_commands.is_empty()
             && self.folded_commands.is_empty()
     }
 }
 
-fn match_rank(query_lower: &str, name: &str, description: &str) -> Option<u8> {
+fn match_rank(query_lower: &str, name: &str, description: &str) -> Option<(u8, u32)> {
     if query_lower.is_empty() {
-        return Some(0);
+        return Some((0, 0));
     }
     let name_lower = name.to_ascii_lowercase();
     if name_lower == query_lower {
-        return Some(0);
+        return Some((0, 0));
     }
     if name_lower.starts_with(query_lower) {
-        return Some(1);
+        return Some((1, name_lower.len().min(u32::MAX as usize) as u32));
     }
-    if name_lower.contains(query_lower) {
-        return Some(2);
+    if let Some(pos) = name_lower.find(query_lower) {
+        return Some((2, pos.min(u32::MAX as usize) as u32));
     }
-    if description.to_ascii_lowercase().contains(query_lower) {
-        return Some(3);
+    if let Some(fuzzy_score) = fuzzy_match_score(query_lower, &name_lower) {
+        return Some((3, fuzzy_score));
+    }
+    let desc_lower = description.to_ascii_lowercase();
+    if let Some(pos) = desc_lower.find(query_lower) {
+        return Some((4, pos.min(u32::MAX as usize) as u32));
     }
     None
 }
@@ -777,6 +1452,201 @@ mod tests {
         assert_eq!(
             decide_slash_key_action(true, false, true, "escape", false, false),
             SlashKeyAction::Dismiss
+        );
+    }
+
+    #[test]
+    fn wo_009_skill_markdown_frontmatter_parsing_handles_multiline_quotes_and_fallbacks() {
+        // 1. YAML folded block scalar (`description: >`) with CRLF + BOM.
+        let folded_md = "\u{feff}---\r\nname: workorder\r\ndescription: >\r\n  焚决工单系统：以 .workorders 管理工单，\r\n  支持派工与验收。\r\n---\r\n\r\n# 正文";
+        let parsed = parse_skill_markdown(
+            "dir-fallback",
+            folded_md,
+            SlashSkillSource::UserAgents,
+            Some("C:\\Users\\demo\\.agents\\skills\\workorder\\SKILL.md".into()),
+        )
+        .expect("parse folded YAML skill");
+        assert_eq!(parsed.name, "workorder");
+        assert_eq!(
+            parsed.description,
+            "焚决工单系统：以 .workorders 管理工单， 支持派工与验收。"
+        );
+        assert_eq!(parsed.source, SlashSkillSource::UserAgents);
+        assert_eq!(parsed.display_command(), "/workorder");
+
+        // 2. Quoted single-line name & description with extra unknown fields ignored gracefully.
+        let quoted_md = "---\nname: \"cocos-offline-prefab\"\ndescription: 'Query Cocos Creator 3.8.2 assets'\nlicense: MIT\n---\n";
+        let parsed2 = parse_skill_markdown("ignored", quoted_md, SlashSkillSource::UserGemini, None)
+            .expect("parse quoted skill");
+        assert_eq!(parsed2.name, "cocos-offline-prefab");
+        assert_eq!(parsed2.description, "Query Cocos Creator 3.8.2 assets");
+
+        // 3. Missing frontmatter falls back cleanly to directory name + first body line.
+        let plain_md = "# Systematic Debugging\nReproduce before fixing.";
+        let parsed3 =
+            parse_skill_markdown("systematic-debugging", plain_md, SlashSkillSource::Workspace, None)
+                .expect("parse fallback skill");
+        assert_eq!(parsed3.name, "systematic-debugging");
+        assert_eq!(parsed3.description, "Systematic Debugging");
+    }
+
+    #[test]
+    fn wo_009_skill_directory_scan_deduplicates_workspace_over_user_and_degrades_safely() {
+        let unique = format!(
+            "gpui-wb-wo009-skills-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = std::env::temp_dir().join(unique);
+        let ws = root.join("workspace");
+        let home = root.join("home");
+
+        // Missing directories degrade safely to empty vec.
+        let missing_roots = default_skill_scan_roots(Some(&ws), Some(&home));
+        assert!(scan_skills_in_roots(&missing_roots).is_empty());
+
+        // Create workspace-level and user-level skills with intentional overlap (`workorder`).
+        let ws_wo = ws.join(".agents").join("skills").join("workorder");
+        let ws_local = ws.join(".codex").join("skills").join("repo-audit");
+        let user_wo = home.join(".agents").join("skills").join("workorder");
+        let user_gemini = home.join(".gemini").join("skills").join("cocos-offline-prefab");
+        let hidden_dir = home.join(".codex").join("skills").join(".system");
+        for dir in [&ws_wo, &ws_local, &user_wo, &user_gemini, &hidden_dir] {
+            std::fs::create_dir_all(dir).expect("create skill dir");
+        }
+        std::fs::write(
+            ws_wo.join("SKILL.md"),
+            "---\nname: workorder\ndescription: Workspace override workorder\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_local.join("SKILL.md"),
+            "---\nname: repo-audit\ndescription: Audit repository invariants\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_wo.join("SKILL.md"),
+            "---\nname: workorder\ndescription: Global workorder\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_gemini.join("SKILL.md"),
+            "---\nname: cocos-offline-prefab\ndescription: Cocos offline prefab helper\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hidden_dir.join("SKILL.md"),
+            "---\nname: hidden-sys\ndescription: Should be skipped\n---\n",
+        )
+        .unwrap();
+
+        let scanned = scan_skills_in_roots(&default_skill_scan_roots(Some(&ws), Some(&home)));
+        let names: Vec<&str> = scanned.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["repo-audit", "workorder", "cocos-offline-prefab"]);
+        let wo = scanned.iter().find(|s| s.name == "workorder").unwrap();
+        assert_eq!(wo.source, SlashSkillSource::Workspace);
+        assert_eq!(wo.description, "Workspace override workorder");
+        let cocos = scanned
+            .iter()
+            .find(|s| s.name == "cocos-offline-prefab")
+            .unwrap();
+        assert_eq!(cocos.source, SlashSkillSource::UserGemini);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo_009_unified_projection_fuzzy_filter_dedup_and_harness_skill_invocation() {
+        let skills = vec![
+            SlashSkillEntry::new(
+                "test-driven-development",
+                "先建立失败测试再实现功能",
+                SlashSkillSource::UserAgents,
+                None,
+            ),
+            SlashSkillEntry::new(
+                "grill-me",
+                "逐项澄清需求与高风险假设",
+                SlashSkillSource::UserAgents,
+                None,
+            ),
+            SlashSkillEntry::new(
+                "workorder",
+                "工单系统派工与验收",
+                SlashSkillSource::Workspace,
+                None,
+            ),
+        ];
+        let agy_builtin = builtin_slash_commands_for_harness(HarnessKind::Agy);
+        // `grill-me` appears in both skills and agy built-in commands -> deduplicated in favor of skills!
+        let browse = SlashMenuProjection::build_unified(
+            "",
+            Some(HarnessKind::Agy),
+            &[],
+            &skills,
+            &agy_builtin,
+            &[],
+            AgyCommandsSource::Empty,
+            false,
+            false,
+        );
+        assert_eq!(browse.skills.len(), 3);
+        assert!(
+            !browse
+                .harness_commands
+                .iter()
+                .any(|c| c.name == "grill-me"),
+            "duplicate grill-me must not appear twice across skills and harness commands"
+        );
+        assert!(browse.harness_commands.iter().any(|c| c.name == "plan"));
+
+        // Subsequence fuzzy filter: `tdd` matches `test-driven-development`!
+        let fuzzy = SlashMenuProjection::build_unified(
+            "tdd",
+            Some(HarnessKind::Codex),
+            &[],
+            &skills,
+            &builtin_slash_commands_for_harness(HarnessKind::Codex),
+            &[],
+            AgyCommandsSource::Empty,
+            false,
+            false,
+        );
+        assert_eq!(fuzzy.skills.len(), 1);
+        assert_eq!(fuzzy.skills[0].name, "test-driven-development");
+
+        // Description filter: Chinese keyword matches skill description.
+        let zh = SlashMenuProjection::build_unified(
+            "工单",
+            Some(HarnessKind::Pi),
+            &[],
+            &skills,
+            &builtin_slash_commands_for_harness(HarnessKind::Pi),
+            &[],
+            AgyCommandsSource::Empty,
+            false,
+            false,
+        );
+        assert_eq!(zh.skills.len(), 1);
+        assert_eq!(zh.skills[0].name, "workorder");
+
+        // Harness-specific skill invocation text formatting.
+        assert_eq!(
+            format_skill_invocation_text(HarnessKind::Codex, "workorder", ""),
+            "$workorder"
+        );
+        assert_eq!(
+            format_skill_invocation_text(HarnessKind::Codex, "/workorder", "查看看板"),
+            "$workorder 查看看板"
+        );
+        assert_eq!(
+            format_skill_invocation_text(HarnessKind::Pi, "workorder", "查看看板"),
+            "/skill:workorder 查看看板"
+        );
+        assert_eq!(
+            format_skill_invocation_text(HarnessKind::Agy, "workorder", "查看看板"),
+            "/workorder 查看看板"
         );
     }
 }
