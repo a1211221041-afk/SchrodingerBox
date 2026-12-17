@@ -4731,7 +4731,6 @@ fn render_transcript_item(
             images,
         } => render_user_message(
             theme,
-            thread_id,
             id,
             content,
             timestamp,
@@ -4742,7 +4741,6 @@ fn render_transcript_item(
             paired_peers,
             text_view_state,
             is_search_target,
-            remote_host_label.is_none(),
             copied_key,
             shell,
         )
@@ -4885,7 +4883,6 @@ fn render_empty_corner_crosshair(
 #[allow(clippy::too_many_arguments)]
 fn render_user_message(
     theme: &GpuiTheme,
-    thread_id: &str,
     item_id: &str,
     content: &str,
     timestamp: &str,
@@ -4896,7 +4893,6 @@ fn render_user_message(
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
     is_search_target: bool,
-    allow_fork: bool,
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -4988,16 +4984,8 @@ fn render_user_message(
                             feedback_key,
                             content.to_string(),
                             copied,
-                            shell.clone(),
-                        ))
-                        .when(allow_fork, |row| {
-                            row.child(render_message_fork_button(
-                                theme,
-                                thread_id,
-                                item_id,
-                                shell.clone(),
-                            ))
-                        }),
+                            shell,
+                        )),
                 ),
         )
 }
