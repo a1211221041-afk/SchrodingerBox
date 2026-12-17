@@ -713,6 +713,8 @@ pub const AGY_MODE_DEFAULT: &str = "default";
 pub const AGY_MODE_ACCEPT_EDITS: &str = "accept-edits";
 pub const AGY_MODE_AUTO: &str = "auto";
 pub const AGY_MODE_PLAN: &str = "plan";
+/// Local launch-flag execution mode corresponding to `agy acp --stdio --dangerously-skip-permissions` (`WO-002`).
+pub const AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS: &str = "dangerously-skip-permissions";
 
 /// One selectable `agy` ACP session execution mode (`V3-09`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -735,14 +737,59 @@ impl AgyModeOption {
         matches!(compact.as_str(), "auto" | "fullauto")
     }
 
-    /// Returns `true` when `mode_id` is non-empty and safe to use as an initial/unconfirmed mode.
+    /// Returns `true` when `mode_id` denotes the local `--dangerously-skip-permissions` execution mode (`WO-002`).
+    pub fn is_dangerously_skip_permissions_mode_id(mode_id: &str) -> bool {
+        let compact: String = mode_id
+            .trim()
+            .bytes()
+            .filter(|b| *b != b'-' && *b != b'_' && !b.is_ascii_whitespace())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        compact == "dangerouslyskippermissions"
+    }
+
+    /// Normalizes known `agy` mode ID aliases (such as `--dangerously-skip-permissions`) to their canonical ID.
+    pub fn normalize_mode_id(mode_id: &str) -> String {
+        let trimmed = mode_id.trim();
+        if Self::is_dangerously_skip_permissions_mode_id(trimmed) {
+            AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Returns `true` when `mode_id` is non-empty and allowed as an initial/unconfirmed new-session mode.
+    ///
+    /// Blocks `auto` before ACP confirmation (`V3-09`), while explicitly allowing
+    /// `--dangerously-skip-permissions` so users can opt into skip-permissions on new sessions (`WO-002`).
     pub fn is_safe_initial_mode_id(mode_id: &str) -> bool {
         let trimmed = mode_id.trim();
         !trimmed.is_empty() && !Self::is_auto_mode_id(trimmed)
     }
 
-    /// Canonical 4-mode `agy` catalog matching real `agy.EXE acp --stdio` `availableModes`
-    /// (used strictly as fallback before the first ACP `session/new` or `session/load`).
+    /// Local option representing `agy acp --stdio --dangerously-skip-permissions` (`WO-002`).
+    pub fn dangerously_skip_permissions_option() -> Self {
+        Self {
+            id: AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string(),
+            name: "跳过权限确认".to_string(),
+            description: Some(
+                "以 --dangerously-skip-permissions 启动，跳过所有权限确认直接执行".to_string(),
+            ),
+        }
+    }
+
+    /// Ensures the local `--dangerously-skip-permissions` option is always present alongside ACP `availableModes`.
+    pub fn ensure_dangerously_skip_permissions(mut modes: Vec<Self>) -> Vec<Self> {
+        if !modes
+            .iter()
+            .any(|m| Self::is_dangerously_skip_permissions_mode_id(&m.id))
+        {
+            modes.push(Self::dangerously_skip_permissions_option());
+        }
+        modes
+    }
+
+    /// Canonical `agy` execution mode catalog (4 ACP native modes + local `--dangerously-skip-permissions`).
     pub fn default_catalog() -> Vec<Self> {
         vec![
             Self {
@@ -765,6 +812,7 @@ impl AgyModeOption {
                 name: "Plan".to_string(),
                 description: Some("先制定计划再执行任务".to_string()),
             },
+            Self::dangerously_skip_permissions_option(),
         ]
     }
 
@@ -776,10 +824,18 @@ impl AgyModeOption {
             agy_mode_label(&self.id)
         }
     }
+
+    /// Monospace code tag displayed beside the mode title in the composer picker.
+    pub fn code_tag(&self) -> &str {
+        agy_mode_code_tag(&self.id)
+    }
 }
 
 /// Human-readable label for known `agy` ACP mode IDs.
 pub fn agy_mode_label(mode_id: &str) -> &str {
+    if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
+        return "跳过权限确认";
+    }
     match mode_id.trim().to_ascii_lowercase().as_str() {
         "default" => "Default",
         "accept-edits" | "accept_edits" | "acceptedits" => "Accept edits",
@@ -793,6 +849,15 @@ pub fn agy_mode_label(mode_id: &str) -> &str {
                 trimmed
             }
         }
+    }
+}
+
+/// Monospace code tag for known `agy` mode IDs (shows the real CLI flag for `--dangerously-skip-permissions`).
+pub fn agy_mode_code_tag(mode_id: &str) -> &str {
+    if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
+        "--dangerously-skip-permissions"
+    } else {
+        mode_id.trim()
     }
 }
 
@@ -5091,24 +5156,29 @@ impl WorkbenchStore {
     ///
     /// Never leaks `auto` (or any thread-specific mode) into `agy_new_thread_mode_pref`.
     pub fn apply_session_mode_updated(&mut self, thread_id: &str, mode_id: String) -> bool {
-        let trimmed = mode_id.trim();
-        if trimmed.is_empty() {
+        let normalized = AgyModeOption::normalize_mode_id(&mode_id);
+        if normalized.is_empty() {
             return false;
         }
-        if self.agy_session_modes.get(thread_id).map(String::as_str) == Some(trimmed) {
+        if self.agy_session_modes.get(thread_id).map(String::as_str) == Some(normalized.as_str()) {
             return false;
         }
         self.agy_session_modes
-            .insert(thread_id.to_string(), trimmed.to_string());
+            .insert(thread_id.to_string(), normalized);
         true
     }
 
-    /// Stores the live `agy` ACP `availableModes` catalog reported by `session/new` or `session/load` (`V3-09`).
+    /// Stores the live `agy` ACP `availableModes` catalog reported by `session/new` or `session/load` (`V3-09`),
+    /// always merging the local `--dangerously-skip-permissions` launch option (`WO-002`).
     pub fn apply_agy_modes_loaded(&mut self, modes: Vec<AgyModeOption>) -> bool {
-        if modes.is_empty() || self.agy_available_modes == modes {
+        if modes.is_empty() {
             return false;
         }
-        self.agy_available_modes = modes;
+        let merged = AgyModeOption::ensure_dangerously_skip_permissions(modes);
+        if self.agy_available_modes == merged {
+            return false;
+        }
+        self.agy_available_modes = merged;
         true
     }
 
@@ -5117,31 +5187,32 @@ impl WorkbenchStore {
         self.agy_session_modes.get(thread_id).map(String::as_str)
     }
 
-    /// Returns the live ACP `availableModes` list (or the canonical 4-mode `agy` catalog before first launch).
+    /// Returns the live ACP `availableModes` list merged with `--dangerously-skip-permissions`
+    /// (or the canonical `agy` catalog before first launch).
     pub fn agy_available_modes(&self) -> Vec<AgyModeOption> {
         if self.agy_available_modes.is_empty() {
             AgyModeOption::default_catalog()
         } else {
-            self.agy_available_modes.clone()
+            AgyModeOption::ensure_dangerously_skip_permissions(self.agy_available_modes.clone())
         }
     }
 
-    /// Sets the preferred safe (strictly non-`auto`) initial mode for an unconfirmed new `agy` thread draft.
+    /// Sets the preferred non-`auto` initial mode for an unconfirmed new `agy` thread draft.
     ///
     /// Security invariant (`V3-09`): rejects `auto` outright so an unconfirmed new session can never
-    /// auto-escalate without explicit ACP confirmation.
+    /// auto-escalate without explicit ACP confirmation, while permitting `--dangerously-skip-permissions` (`WO-002`).
     pub fn set_agy_new_thread_mode_pref(&mut self, mode_id: &str) -> Result<(), &'static str> {
-        let trimmed = mode_id.trim();
-        if trimmed.is_empty() {
+        let normalized = AgyModeOption::normalize_mode_id(mode_id);
+        if normalized.is_empty() {
             return Err("agy 模式 ID 不能为空");
         }
-        if AgyModeOption::is_auto_mode_id(trimmed) {
+        if AgyModeOption::is_auto_mode_id(&normalized) {
             return Err("新会话未确认前不可预设 Auto 模式，请先进入会话再手动切换并由 ACP 确认");
         }
-        if trimmed.eq_ignore_ascii_case(AGY_MODE_DEFAULT) {
+        if normalized.eq_ignore_ascii_case(AGY_MODE_DEFAULT) {
             self.agy_new_thread_mode_pref = None;
         } else {
-            self.agy_new_thread_mode_pref = Some(trimmed.to_string());
+            self.agy_new_thread_mode_pref = Some(normalized);
         }
         Ok(())
     }

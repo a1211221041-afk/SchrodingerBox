@@ -21,7 +21,7 @@ use gpui_base::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
-use workbench_core::model::HarnessKind;
+use workbench_core::model::{AgyModeOption, HarnessKind};
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory,
     TypographyScale, UI_FONT_STACK,
@@ -763,14 +763,24 @@ impl GpuiTheme {
         self.category_color(category).opacity(alpha)
     }
 
-    /// Semantic `(background, border, foreground)` capsule colors for `agy` ACP execution modes (`V3-09`).
-    /// Keeps routine modes neutral grayscale (`V4-06`), reserving amber warning only for `auto`.
+    /// Semantic `(background, border, foreground)` capsule colors for `agy` ACP execution modes (`V3-09`, `WO-002`).
+    /// Keeps routine modes neutral grayscale (`V4-06`), reserving amber warning for `auto` and
+    /// red error-signal warning for `--dangerously-skip-permissions`.
     pub fn agy_mode_badge_colors(&self, mode_id: &str, open: bool) -> (Hsla, Hsla, Hsla) {
         let normalized = mode_id.trim().to_ascii_lowercase();
         let (soft_alpha, border_alpha) = match self.mode {
             ThemeMode::Light => (0.14, 0.45),
             ThemeMode::Dark => (0.18, 0.50),
         };
+        if AgyModeOption::is_dangerously_skip_permissions_mode_id(&normalized) {
+            return (
+                self.signal_error
+                    .opacity(if open { soft_alpha + 0.06 } else { soft_alpha }),
+                self.signal_error
+                    .opacity(if open { 0.72 } else { border_alpha }),
+                self.signal_error_ink,
+            );
+        }
         match normalized.as_str() {
             "auto" => (
                 self.signal_pending

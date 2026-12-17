@@ -827,6 +827,8 @@ pub fn render_composer_card(
                                                             .font_weight(
                                                                 if AgyModeOption::is_auto_mode_id(
                                                                     &mode_state.current_mode_id,
+                                                                ) || AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                                                                    &mode_state.current_mode_id,
                                                                 ) || agy_mode_open
                                                                 {
                                                                     gpui::FontWeight::SEMIBOLD
@@ -2251,12 +2253,20 @@ fn render_agy_mode_popover(
     let modes = if state.available_modes.is_empty() {
         AgyModeOption::default_catalog()
     } else {
-        state.available_modes.clone()
+        AgyModeOption::ensure_dangerously_skip_permissions(state.available_modes.clone())
     };
+    let current_is_skip_perms =
+        AgyModeOption::is_dangerously_skip_permissions_mode_id(&state.current_mode_id);
     let status_badge = if state.pending_mode_id.is_some() {
         "等待 ACP 确认…"
     } else if state.is_confirmed {
-        "ACP 已确认"
+        if current_is_skip_perms {
+            "跳过权限已启用"
+        } else {
+            "ACP 已确认"
+        }
+    } else if current_is_skip_perms {
+        "新会话预设 · 跳过权限"
     } else {
         "未确认 · 安全默认"
     };
@@ -2268,7 +2278,7 @@ fn render_agy_mode_popover(
         .left(px(left_px))
         .mb(px(6.0 - 4.0 * (1.0 - pulse)))
         .opacity(0.88 + 0.12 * pulse)
-        .w(px(286.))
+        .w(px(340.))
         .p(px(6.))
         .rounded(theme.r_shell)
         .bg(theme.floating)
@@ -2297,7 +2307,9 @@ fn render_agy_mode_popover(
                 .child(
                     div()
                         .text_size(px(10.))
-                        .text_color(if state.is_confirmed {
+                        .text_color(if current_is_skip_perms {
+                            theme.signal_error_ink
+                        } else if state.is_confirmed {
                             theme.signal_success_ink
                         } else {
                             theme.text_faint
@@ -2306,11 +2318,15 @@ fn render_agy_mode_popover(
                 ),
         )
         .children(modes.into_iter().map(|opt| {
-            let is_selected = opt.id.eq_ignore_ascii_case(&state.current_mode_id);
+            let is_selected = opt.id.eq_ignore_ascii_case(&state.current_mode_id)
+                || (AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id)
+                    && current_is_skip_perms);
             let is_auto = AgyModeOption::is_auto_mode_id(&opt.id);
+            let is_skip_perms = AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id);
             let disabled = is_auto && !state.allow_auto;
             let mode_id = opt.id.clone();
             let label = opt.display_label().to_string();
+            let code_tag = opt.code_tag().to_string();
             let desc = if disabled {
                 "新会话未确认前禁止自动升权，请先发送进入会话再切换".to_string()
             } else {
@@ -2361,6 +2377,8 @@ fn render_agy_mode_popover(
                                         })
                                         .text_color(if is_selected {
                                             sel_fg
+                                        } else if is_skip_perms {
+                                            theme.signal_error_ink
                                         } else if is_auto && !disabled {
                                             theme.signal_pending_ink
                                         } else {
@@ -2372,15 +2390,23 @@ fn render_agy_mode_popover(
                                     div()
                                         .font(theme.fonts.mono_font.clone())
                                         .text_size(px(10.))
-                                        .text_color(theme.text_faint)
-                                        .child(opt.id.clone()),
+                                        .text_color(if is_skip_perms {
+                                            theme.signal_error_ink.opacity(0.85)
+                                        } else {
+                                            theme.text_faint
+                                        })
+                                        .child(code_tag),
                                 ),
                         )
                         .when(!desc.is_empty(), |col| {
                             col.child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(theme.text_faint)
+                                    .text_color(if is_skip_perms {
+                                        theme.signal_error_ink.opacity(0.8)
+                                    } else {
+                                        theme.text_faint
+                                    })
                                     .truncate()
                                     .child(desc),
                             )
@@ -2610,7 +2636,8 @@ mod tests {
         let pi_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
         assert!(!pi_state.visible);
 
-        // 3. Local Agy unconfirmed new thread: visible, safe default, auto disallowed.
+        // 3. Local Agy unconfirmed new thread: visible, safe default, auto disallowed,
+        //    but `--dangerously-skip-permissions` MUST be visible and selectable (`WO-002`).
         store.start_new_thread_with_harness(None, HarnessKind::Agy);
         let agy_draft_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
         assert!(agy_draft_state.visible);
@@ -2618,7 +2645,49 @@ mod tests {
         assert_eq!(agy_draft_state.current_label(), "Default");
         assert!(!agy_draft_state.is_confirmed);
         assert!(!agy_draft_state.allow_auto);
-        assert_eq!(agy_draft_state.available_modes.len(), 4);
+        assert_eq!(agy_draft_state.available_modes.len(), 5);
+        let skip_opt = agy_draft_state
+            .available_modes
+            .iter()
+            .find(|m| AgyModeOption::is_dangerously_skip_permissions_mode_id(&m.id))
+            .expect("default catalog must include dangerously-skip-permissions");
+        assert_eq!(skip_opt.code_tag(), "--dangerously-skip-permissions");
+        assert!(!AgyModeOption::is_auto_mode_id(&skip_opt.id));
+
+        // Selecting `--dangerously-skip-permissions` on an unconfirmed new draft succeeds and
+        // updates capsule label & danger badge colors.
+        store
+            .set_agy_new_thread_mode_pref("dangerously-skip-permissions")
+            .expect("new agy draft must allow selecting dangerously-skip-permissions");
+        let skip_draft_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        assert_eq!(
+            skip_draft_state.current_mode_id,
+            "dangerously-skip-permissions"
+        );
+        assert_eq!(skip_draft_state.current_label(), "跳过权限确认");
+        let fonts = crate::theme::FontConfig {
+            ui_font: gpui::Font {
+                family: SharedString::from("Segoe UI"),
+                features: gpui::FontFeatures::default(),
+                fallbacks: Some(gpui::FontFallbacks::default()),
+                weight: gpui::FontWeight::NORMAL,
+                style: gpui::FontStyle::Normal,
+            },
+            mono_font: gpui::Font {
+                family: SharedString::from("Consolas"),
+                features: gpui::FontFeatures::default(),
+                fallbacks: Some(gpui::FontFallbacks::default()),
+                weight: gpui::FontWeight::NORMAL,
+                style: gpui::FontStyle::Normal,
+            },
+        };
+        let theme = crate::theme::GpuiTheme::new(workbench_core::theme::ThemeMode::Dark, fonts);
+        let (skip_bg, _, skip_fg) =
+            theme.agy_mode_badge_colors(&skip_draft_state.current_mode_id, false);
+        let (default_bg, _, default_fg) = theme.agy_mode_badge_colors("default", false);
+        assert_ne!(skip_bg, default_bg);
+        assert_ne!(skip_fg, default_fg);
+        assert_eq!(skip_fg, theme.signal_error_ink);
 
         // 4. Remote Agy thread: MUST hide/disable local agy mode switch to prevent remote escalation.
         let remote_agy = RemoteThreadSummary {

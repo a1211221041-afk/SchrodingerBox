@@ -1372,7 +1372,7 @@ fn v3_09_shell_store_agy_mode_sync_blocks_auto_pref_and_preserves_per_thread_iso
     assert!(!AgyModeOption::is_safe_initial_mode_id("auto"));
     assert!(AgyModeOption::is_safe_initial_mode_id("accept-edits"));
 
-    // Updating available modes from ACP replaces fallback catalog.
+    // Updating available modes from ACP merges the local `--dangerously-skip-permissions` option (`WO-002`).
     let acp_modes = vec![
         AgyModeOption {
             id: "default".into(),
@@ -1396,7 +1396,51 @@ fn v3_09_shell_store_agy_mode_sync_blocks_auto_pref_and_preserves_per_thread_iso
         },
     ];
     assert!(store.apply_agy_modes_loaded(acp_modes.clone()));
-    assert_eq!(store.agy_available_modes(), acp_modes);
+    let expected_merged = AgyModeOption::ensure_dangerously_skip_permissions(acp_modes);
+    assert_eq!(store.agy_available_modes(), expected_merged);
+}
+
+#[test]
+fn wo002_new_session_allows_dangerously_skip_permissions_while_blocking_auto() {
+    use workbench_core::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AgyModeOption};
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let ws_id = store.active_workspace_id.clone();
+
+    store.start_new_thread_with_harness(Some(&ws_id), HarnessKind::Agy);
+    let initial_view = store.active_agy_mode_view().expect("new agy draft view");
+    assert!(!initial_view.allow_auto);
+    assert!(
+        initial_view
+            .available_modes
+            .iter()
+            .any(|m| m.id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+    );
+
+    // `auto` remains blocked before ACP confirmation, while `--dangerously-skip-permissions` is directly selectable.
+    assert!(store.set_agy_new_thread_mode_pref("auto").is_err());
+    assert!(
+        store
+            .set_agy_new_thread_mode_pref("--dangerously-skip-permissions")
+            .is_ok()
+    );
+
+    let selected_view = store.active_agy_mode_view().expect("selected draft view");
+    assert_eq!(selected_view.mode_id, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS);
+    assert!(!selected_view.allow_auto);
+    assert!(AgyModeOption::is_safe_initial_mode_id(
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+    ));
+    assert!(!AgyModeOption::is_auto_mode_id(
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+    ));
+
+    // Consuming draft preference yields the canonical ID once and resets the draft pref.
+    assert_eq!(
+        store.take_safe_agy_new_thread_mode_pref().as_deref(),
+        Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+    );
+    assert_eq!(store.take_safe_agy_new_thread_mode_pref(), None);
 }
 
 #[test]

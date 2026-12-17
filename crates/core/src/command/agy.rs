@@ -3,8 +3,8 @@
 use super::*;
 use crate::harness::agy::{AgyModeEntry, extract_agy_plan_from_tool_call, is_agy_plan_tool_call};
 use crate::model::{
-    AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyPlanSnapshot, InteractionResolution,
-    WorktreePolicy,
+    AgyBackgroundSubagentItem, AgyBackgroundTaskItem, AgyModeOption, AgyPlanSnapshot,
+    InteractionResolution, WorktreePolicy,
 };
 
 impl CoreWorker {
@@ -473,11 +473,13 @@ impl CoreWorker {
         if let Some(ref modes) = open_res.modes {
             if !modes.available_modes.is_empty() {
                 self.emit(CoreEvent::AgyModesLoaded {
-                    modes: modes
-                        .available_modes
-                        .iter()
-                        .map(AgyModeEntry::to_mode_option)
-                        .collect(),
+                    modes: AgyModeOption::ensure_dangerously_skip_permissions(
+                        modes
+                            .available_modes
+                            .iter()
+                            .map(AgyModeEntry::to_mode_option)
+                            .collect(),
+                    ),
                 });
             }
             if let Some(ref mode_id) = modes.current_mode_id
