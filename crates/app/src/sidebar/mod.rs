@@ -215,6 +215,21 @@ pub struct ThreadContextMenuState {
     pub y: f32,
 }
 
+/// Active centered modal state for renaming a local thread (`WO-007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameThreadModalState {
+    pub thread_id: String,
+    pub original_title: String,
+}
+
+/// Active secondary confirmation dialog state for archiving a local thread and its descendants (`WO-007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveThreadConfirmState {
+    pub thread_id: String,
+    pub title: String,
+    pub descendant_count: usize,
+}
+
 /// Active right-click context menu state anchored to a sidebar workspace row (`V4-17`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceContextMenuState {
@@ -3578,12 +3593,18 @@ pub fn render_thread_context_menu(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     const MENU_W: f32 = 216.0;
-    const MENU_H: f32 = 112.0;
+    let is_local = !menu.reference.is_remote();
+    let menu_h: f32 = if is_local { 184.0 } else { 112.0 };
     let clamped_x = menu.x.clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
-    let clamped_y = menu.y.clamp(8.0, (viewport_height - MENU_H - 8.0).max(8.0));
+    let clamped_y = menu.y.clamp(8.0, (viewport_height - menu_h - 8.0).max(8.0));
     let attach_ref = menu.reference.clone();
     let fork_tid = menu.reference.thread_id.clone();
     let fork_remote_host = menu.reference.is_remote().then(|| menu.reference.host_id.clone()).flatten();
+    let rename_tid = menu.reference.thread_id.clone();
+    let rename_title = menu.reference.title.clone();
+    let archive_tid = menu.reference.thread_id.clone();
+    let archive_title = menu.reference.title.clone();
+    let danger_sig = theme.signal(SignalPriority::Error);
 
     div()
         .id("thread-context-menu-backdrop")
@@ -3752,6 +3773,507 @@ pub fn render_thread_context_menu(
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child("从此会话分叉"),
+                        ),
+                )
+                .when(is_local, |card| {
+                    card.child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(theme.line))
+                        .child(
+                            div()
+                                .id("btn-ctx-rename-thread")
+                                .h(px(30.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_rename_thread_modal(
+                                        rename_tid.clone(),
+                                        rename_title.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Pencil.path())
+                                        .size(px(13.))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child("重命名"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-ctx-archive-thread")
+                                .h(px(30.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(danger_sig.bg))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_archive_thread_confirm(
+                                        archive_tid.clone(),
+                                        archive_title.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Inbox.path())
+                                        .size(px(13.))
+                                        .text_color(danger_sig.ink),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(danger_sig.ink)
+                                        .child("归档…"),
+                                ),
+                        )
+                }),
+        )
+}
+
+/// Renders the centered modal dialog for manually renaming a local thread (`WO-007`).
+pub fn render_rename_thread_modal(
+    theme: &GpuiTheme,
+    modal: &RenameThreadModalState,
+    rename_input: &Entity<InputState>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let can_save = !rename_input.read(cx).value().trim().is_empty();
+
+    div()
+        .id("rename-thread-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(gpui::Hsla::black().opacity(0.42))
+        .flex()
+        .items_center()
+        .justify_center()
+        .capture_action(cx.listener(|this, _: &gpui_component::input::Escape, _, cx| {
+            if !this.is_any_input_composing(cx) {
+                this.dismiss_rename_thread_modal(cx);
+                cx.stop_propagation();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_rename_thread_modal(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("rename-thread-modal-card")
+                .w(px(400.))
+                .max_w(px(420.))
+                .p(px(16.))
+                .rounded(theme.r_shell)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_floating.clone())
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Pencil.path())
+                                        .size(px(15.))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("重命名会话"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-rename-modal-close")
+                                .w(px(24.))
+                                .h(px(24.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_rename_thread_modal(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(13.))
+                                        .text_color(theme.text_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .truncate()
+                        .child(format!("原标题：{}", modal.original_title)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(34.))
+                        .px(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .flex()
+                        .items_center()
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .child(Input::new(rename_input).appearance(false).bordered(false)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_faint)
+                        .child("按 Enter 确认保存，Esc 取消；手动命名后不会被自动标题覆盖。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("btn-rename-modal-cancel")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_rename_thread_modal(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("取消"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-rename-modal-confirm")
+                                .h(px(30.))
+                                .px(px(14.))
+                                .rounded(theme.r_control)
+                                .bg(if can_save { theme.ink } else { theme.inset })
+                                .when(can_save, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .active(|s| s.bg(theme.press_ink_bg()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_rename_thread(cx);
+                                        }))
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Check.path())
+                                        .size(px(12.5))
+                                        .text_color(if can_save {
+                                            theme.ink_fg
+                                        } else {
+                                            theme.text_ghost
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if can_save {
+                                            theme.ink_fg
+                                        } else {
+                                            theme.text_ghost
+                                        })
+                                        .child("保存"),
+                                ),
+                        ),
+                ),
+        )
+}
+
+/// Renders the centered secondary confirmation dialog before cascadingly archiving a thread (`WO-007`).
+pub fn render_archive_thread_confirm_modal(
+    theme: &GpuiTheme,
+    confirm: &ArchiveThreadConfirmState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let danger_sig = theme.signal(SignalPriority::Error);
+    let warn_sig = theme.signal(SignalPriority::Pending);
+    let confirm_label = if confirm.descendant_count > 0 {
+        format!("确认归档（含 {} 个子会话）", confirm.descendant_count)
+    } else {
+        "确认归档".to_string()
+    };
+
+    div()
+        .id("archive-thread-confirm-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(gpui::Hsla::black().opacity(0.45))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_archive_thread_confirm(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("archive-thread-confirm-card")
+                .w(px(420.))
+                .max_w(px(440.))
+                .p(px(16.))
+                .rounded(theme.r_shell)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_floating.clone())
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Inbox.path())
+                                        .size(px(15.))
+                                        .text_color(danger_sig.ink),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("归档会话"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-archive-modal-close")
+                                .w(px(24.))
+                                .h(px(24.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_archive_thread_confirm(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(13.))
+                                        .text_color(theme.text_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("待归档会话"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(confirm.title.clone()),
+                        ),
+                )
+                .when(confirm.descendant_count > 0, |card| {
+                    card.child(
+                        div()
+                            .p(px(10.))
+                            .rounded(theme.r_control)
+                            .bg(warn_sig.bg)
+                            .border_1()
+                            .border_color(warn_sig.border)
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(
+                                svg()
+                                    .path(IconName::CircleAlert.path())
+                                    .size(px(14.))
+                                    .mt(px(1.))
+                                    .flex_shrink_0()
+                                    .text_color(warn_sig.ink),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(warn_sig.ink)
+                                    .child(format!(
+                                        "将同时归档其下的 {} 个子会话（包含所有嵌套子/孙会话）。",
+                                        confirm.descendant_count
+                                    )),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("归档后该会话将从主侧栏活跃列表中隐藏，历史记录仍完整保留，可随时在「设置 → 已归档」中查看或恢复。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("btn-archive-modal-cancel")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_archive_thread_confirm(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("取消"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-archive-modal-confirm")
+                                .h(px(30.))
+                                .px(px(14.))
+                                .rounded(theme.r_control)
+                                .bg(danger_sig.bg)
+                                .border_1()
+                                .border_color(danger_sig.border)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_archive_thread(window, cx);
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Inbox.path())
+                                        .size(px(12.5))
+                                        .text_color(danger_sig.ink),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(danger_sig.ink)
+                                        .child(confirm_label),
+                                ),
                         ),
                 ),
         )

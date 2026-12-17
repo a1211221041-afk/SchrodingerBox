@@ -5,8 +5,8 @@ use gpui_kit_assets::IconName;
 use workbench_core::command::CoreEvent;
 use workbench_core::lifecycle::ProcessReclaimReport;
 use workbench_core::model::{
-    HarnessKind, MemoryReadings, ModelOption, PeerConnectionStatus, PeerTransportKind,
-    SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
+    ArchivedThreadRecord, HarnessKind, MemoryReadings, ModelOption, PeerConnectionStatus,
+    PeerTransportKind, SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
@@ -41,13 +41,17 @@ impl SettingsGroup {
                 SettingsSection::Engines,
                 SettingsSection::Background,
             ],
-            Self::Management => &[SettingsSection::Workspaces, SettingsSection::Peers],
+            Self::Management => &[
+                SettingsSection::Workspaces,
+                SettingsSection::Archived,
+                SettingsSection::Peers,
+            ],
             Self::Diagnostics => &[SettingsSection::Monitor],
         }
     }
 }
 
-/// All 6 sections across 3 groups inside the independent Settings window (`V4-22`).
+/// All 7 sections across 3 groups inside the independent Settings window (`V4-22` / `WO-007`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum SettingsSection {
     #[default]
@@ -55,16 +59,18 @@ pub enum SettingsSection {
     Engines,
     Background,
     Workspaces,
+    Archived,
     Peers,
     Monitor,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Engines,
         Self::Background,
         Self::Workspaces,
+        Self::Archived,
         Self::Peers,
         Self::Monitor,
     ];
@@ -75,6 +81,7 @@ impl SettingsSection {
             Self::Engines => "engines",
             Self::Background => "background",
             Self::Workspaces => "workspaces",
+            Self::Archived => "archived",
             Self::Peers => "peers",
             Self::Monitor => "monitor",
         }
@@ -86,6 +93,7 @@ impl SettingsSection {
             Self::Engines => "settings-nav-engines",
             Self::Background => "settings-nav-background",
             Self::Workspaces => "settings-nav-workspaces",
+            Self::Archived => "settings-nav-archived",
             Self::Peers => "settings-nav-peers",
             Self::Monitor => "settings-nav-monitor",
         }
@@ -98,6 +106,7 @@ impl SettingsSection {
             "engines" => Some(Self::Engines),
             "background" => Some(Self::Background),
             "workspaces" => Some(Self::Workspaces),
+            "archived" => Some(Self::Archived),
             "peers" => Some(Self::Peers),
             "monitor" => Some(Self::Monitor),
             _ => None,
@@ -107,7 +116,7 @@ impl SettingsSection {
     pub const fn group(self) -> SettingsGroup {
         match self {
             Self::Appearance | Self::Engines | Self::Background => SettingsGroup::Preferences,
-            Self::Workspaces | Self::Peers => SettingsGroup::Management,
+            Self::Workspaces | Self::Archived | Self::Peers => SettingsGroup::Management,
             Self::Monitor => SettingsGroup::Diagnostics,
         }
     }
@@ -118,6 +127,7 @@ impl SettingsSection {
             Self::Engines => "引擎与模板",
             Self::Background => "后台与托盘",
             Self::Workspaces => "工作区",
+            Self::Archived => "已归档",
             Self::Peers => "多主机与中继",
             Self::Monitor => "运行监控",
         }
@@ -129,6 +139,7 @@ impl SettingsSection {
             Self::Engines => "Codex / Pi / agy 引擎状态与 `/` 提示词模板",
             Self::Background => "关闭主窗策略、后台驻留与系统托盘行为",
             Self::Workspaces => "本地项目目录与 Git Worktree 隔离策略",
+            Self::Archived => "查看与恢复已归档的本地会话及其嵌套子会话",
             Self::Peers => "本机身份、配对主机、共享工作区与云端 Relay",
             Self::Monitor => "进程内存遥测、Job Object 子进程与空闲回收状态",
         }
@@ -144,6 +155,7 @@ impl SettingsSection {
             Self::Engines => IconName::Cpu,
             Self::Background => IconName::Layers,
             Self::Workspaces => IconName::Folder,
+            Self::Archived => IconName::Inbox,
             Self::Peers => IconName::Server,
             Self::Monitor => IconName::Activity,
         }
@@ -159,8 +171,9 @@ pub const fn settings_nav_indicator_y(section: SettingsSection) -> f32 {
         SettingsSection::Engines => 60.0,
         SettingsSection::Background => 96.0,
         SettingsSection::Workspaces => 166.0,
-        SettingsSection::Peers => 202.0,
-        SettingsSection::Monitor => 272.0,
+        SettingsSection::Archived => 202.0,
+        SettingsSection::Peers => 238.0,
+        SettingsSection::Monitor => 308.0,
     }
 }
 
@@ -391,6 +404,7 @@ pub struct SettingsSnapshot {
     pub available_models: Vec<ModelOption>,
     pub memory_readings: MemoryReadings,
     pub process_reclaim: BTreeMap<HarnessKind, ProcessReclaimReport>,
+    pub archived_threads: Vec<ArchivedThreadRecord>,
 }
 
 impl SettingsSnapshot {
@@ -414,6 +428,7 @@ impl SettingsSnapshot {
             available_models: ModelOption::default_catalog(),
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: BTreeMap::new(),
+            archived_threads: Vec::new(),
         }
     }
 
@@ -459,6 +474,7 @@ impl SettingsSnapshot {
             available_models: store.available_models.clone(),
             memory_readings: store.memory_readings.clone(),
             process_reclaim,
+            archived_threads: store.archived_threads.clone(),
         }
     }
 
@@ -654,6 +670,12 @@ impl SettingsSnapshot {
                 self.process_reclaim.insert(report.harness, report);
                 out.changed = true;
             }
+            SettingsEvent::ArchivedThreadsUpdated(archived) => {
+                if self.archived_threads != archived {
+                    self.archived_threads = archived;
+                    out.changed = true;
+                }
+            }
             SettingsEvent::OperationError { operation, message } => {
                 out.failed_relay_submit = operation == "SetPeerRelayUrl";
                 out.feedback = Some((true, format!("{operation}: {message}")));
@@ -728,6 +750,7 @@ pub enum SettingsEvent {
     },
     MemoryTelemetryUpdated(MemoryReadings),
     ProcessReclaimUpdated(ProcessReclaimReport),
+    ArchivedThreadsUpdated(Vec<ArchivedThreadRecord>),
     OperationError {
         operation: String,
         message: String,
@@ -760,7 +783,10 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::SharedWorkspacesLoaded(_)
         | CoreEvent::PeerServerStarted { .. }
         | CoreEvent::PeerRelayConfigUpdated { .. }
-        | CoreEvent::PeerRelayStatusUpdated { .. } => true,
+        | CoreEvent::PeerRelayStatusUpdated { .. }
+        | CoreEvent::ThreadArchived { .. }
+        | CoreEvent::ThreadUnarchived { .. }
+        | CoreEvent::ArchivedThreadsLoaded(_) => true,
         CoreEvent::Error { operation, .. } => {
             matches!(
                 operation.as_str(),
@@ -776,6 +802,10 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "UpsertSlashTemplate"
                     | "DeleteSlashTemplate"
                     | "ReclaimIdleProcess"
+                    | "RenameThread"
+                    | "ArchiveThread"
+                    | "UnarchiveThread"
+                    | "ListArchivedThreads"
             ) || extract_remote_error_host_id(operation).is_some()
         }
         _ => false,
@@ -875,6 +905,17 @@ pub fn filter_core_event_for_settings(
             connected: *connected,
             message: message.clone(),
         }),
+        CoreEvent::ThreadArchived {
+            archived_threads, ..
+        }
+        | CoreEvent::ThreadUnarchived {
+            archived_threads, ..
+        }
+        | CoreEvent::ArchivedThreadsLoaded(archived_threads) => {
+            Some(SettingsEvent::ArchivedThreadsUpdated(
+                archived_threads.clone(),
+            ))
+        }
         CoreEvent::Error { operation, message } => {
             if let Some(host_id) = extract_remote_error_host_id(operation) {
                 Some(SettingsEvent::PeerHostStatusUpdated {
@@ -1033,7 +1074,7 @@ mod tests {
 
     #[test]
     fn settings_section_routing_groups_labels_and_titles() {
-        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(SettingsSection::ALL.len(), 7);
         assert_eq!(SettingsGroup::ALL.len(), 3);
 
         assert_eq!(
@@ -1046,7 +1087,11 @@ mod tests {
         );
         assert_eq!(
             SettingsGroup::Management.sections(),
-            &[SettingsSection::Workspaces, SettingsSection::Peers]
+            &[
+                SettingsSection::Workspaces,
+                SettingsSection::Archived,
+                SettingsSection::Peers,
+            ]
         );
         assert_eq!(
             SettingsGroup::Diagnostics.sections(),
@@ -1057,6 +1102,7 @@ mod tests {
         assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 许愿机");
         assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 许愿机");
         assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 许愿机");
+        assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 许愿机");
         assert_eq!(SettingsSection::Peers.window_title(), "多主机与中继 — 许愿机");
         assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 许愿机");
 
@@ -1629,5 +1675,35 @@ mod tests {
             initial_codex_count,
             "updating Agy models must preserve Codex models"
         );
+    }
+
+    #[test]
+    fn wo007_settings_forwards_archived_thread_events_and_nav_layout() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let root_id = store.threads[0].id.clone();
+        let (archived_ids, _) = store.archive_thread_local(&root_id, 1_766_500_000_000);
+        assert!(!archived_ids.is_empty());
+
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        assert_eq!(snap.archived_threads.len(), store.archived_threads.len());
+
+        let archived_ev = CoreEvent::ArchivedThreadsLoaded(store.archived_threads.clone());
+        assert!(should_forward_core_event(&archived_ev));
+        let mapped = filter_core_event_for_settings(&archived_ev, &store, ThemeMode::Dark)
+            .expect("ArchivedThreadsLoaded must forward to Settings");
+        let _ = snap.apply_event(mapped);
+        assert_eq!(snap.archived_threads.len(), store.archived_threads.len());
+
+        let unarchived_ev = CoreEvent::ThreadUnarchived {
+            root_thread_id: root_id,
+            restored_threads: Vec::new(),
+            archived_threads: Vec::new(),
+        };
+        assert!(should_forward_core_event(&unarchived_ev));
+        let mapped_unarch = filter_core_event_for_settings(&unarchived_ev, &store, ThemeMode::Dark)
+            .expect("ThreadUnarchived must forward to Settings");
+        let res = snap.apply_event(mapped_unarch);
+        assert!(res.changed);
+        assert!(snap.archived_threads.is_empty());
     }
 }

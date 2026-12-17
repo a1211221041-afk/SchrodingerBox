@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 12;
+pub const CURRENT_SCHEMA_VERSION: i64 = 13;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -294,6 +294,13 @@ CREATE INDEX IF NOT EXISTS idx_transcript_items_native_msg
     ON transcript_items (thread_id, native_message_id);
 "#;
 
+const MIGRATION_013_SQL: &str = r#"
+ALTER TABLE threads ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN archived_at_ms INTEGER;
+CREATE INDEX IF NOT EXISTS idx_threads_archived_updated
+    ON threads (archived_at_ms, updated_at_ms DESC);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -471,6 +478,21 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 12;
+    }
+
+    if current < 13 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_013_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                13_i64,
+                "013_thread_title_lock_and_archive",
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        current = 13;
     }
 
     Ok(current)

@@ -545,6 +545,8 @@ impl SettingsWindow {
         };
         if initial_section == SettingsSection::Peers {
             me.refresh_peers_section_data(cx);
+        } else if initial_section == SettingsSection::Archived {
+            me.refresh_archived_threads(cx);
         }
         me
     }
@@ -706,6 +708,8 @@ impl SettingsWindow {
         self.sync_pairing_countdown_task(cx);
         if section == SettingsSection::Peers {
             self.refresh_peers_section_data(cx);
+        } else if section == SettingsSection::Archived {
+            self.refresh_archived_threads(cx);
         }
         cx.notify();
     }
@@ -830,6 +834,48 @@ impl SettingsWindow {
             cx,
         );
         self.probe_tailnet_status(cx);
+    }
+
+    pub fn refresh_archived_threads(&mut self, cx: &mut Context<Self>) {
+        let _ = crate::dispatch_settings_command(UiCommand::ListArchivedThreads, cx);
+    }
+
+    pub fn unarchive_thread(
+        &mut self,
+        thread_id: String,
+        title: String,
+        include_descendants: bool,
+        descendant_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::dispatch_settings_command(
+            UiCommand::UnarchiveThread {
+                thread_id: thread_id.clone(),
+                include_descendants,
+            },
+            cx,
+        ) {
+            let tid_for_local = thread_id.clone();
+            cx.defer(move |cx| {
+                crate::layout::unarchive_thread_in_main_window(
+                    tid_for_local,
+                    include_descendants,
+                    cx,
+                );
+            });
+        }
+        let msg = if include_descendants && descendant_count > 0 {
+            format!("已恢复「{title}」（含 {descendant_count} 个子会话）到主列表")
+        } else {
+            format!("已恢复「{title}」到主列表")
+        };
+        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+    }
+
+    pub fn view_archived_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        cx.defer(move |cx| {
+            crate::layout::open_archived_thread_in_main_window(thread_id, cx);
+        });
     }
 
     pub fn probe_tailnet_status(&mut self, cx: &mut Context<Self>) {

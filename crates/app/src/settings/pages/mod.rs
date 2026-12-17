@@ -1,4 +1,5 @@
 pub mod appearance;
+pub mod archived;
 pub mod background;
 pub mod engines;
 pub mod monitor;
@@ -33,6 +34,9 @@ pub fn render_active_page(
         }
         SettingsSection::Workspaces => {
             workspaces::render_page(theme, window_view, window, cx).into_any_element()
+        }
+        SettingsSection::Archived => {
+            archived::render_page(theme, window_view, window, cx).into_any_element()
         }
         SettingsSection::Peers => {
             peers::render_page(theme, window_view, window, cx).into_any_element()

@@ -2163,6 +2163,23 @@ impl AgyClient {
         self.notify("session/cancel", json!({ "sessionId": session_id }))
     }
 
+    /// Best-effort closes/archives an active ACP session (`session/close`, `WO-007`).
+    ///
+    /// Uses a short 2-second timeout so runtimes that do not implement `session/close` degrade
+    /// immediately without blocking local archiving.
+    pub fn session_close(&self, session_id: &str) -> Result<(), HarnessError> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(HarnessError::new("session/close 需要非空的 sessionId"));
+        }
+        let _ = self.request(
+            "session/close",
+            json!({ "sessionId": sid }),
+            Duration::from_secs(2),
+        )?;
+        Ok(())
+    }
+
     /// Switches the active ACP session mode (`session/set_mode`).
     ///
     /// When `mode_id` selects the local `--dangerously-skip-permissions` launch mode (`WO-002`)

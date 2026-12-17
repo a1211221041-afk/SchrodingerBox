@@ -20,14 +20,14 @@ use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
 use crate::model::{
-    AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, DraftAnnotation,
-    DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution, ModelOption,
-    PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PeerTransportKind,
-    PendingInteractionRef, PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem,
-    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
-    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary,
-    ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
-    WorkspaceProject, WorktreePolicy,
+    AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, ArchivedThreadRecord,
+    DraftAnnotation, DraftPayload, HarnessKind, InitialStoreSnapshot, InteractionResolution,
+    ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice, PayloadSliceRange,
+    PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate, QuestionPromptAnswer,
+    SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel,
+    ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
+    ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics,
+    UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -593,6 +593,22 @@ pub enum UiCommand {
         fork_from_item_id: Option<String>,
         remote_host_id: Option<String>,
     },
+    /// Manually renames a local thread and locks its title against automatic overwrites (`WO-007`).
+    RenameThread {
+        thread_id: String,
+        title: String,
+    },
+    /// Recursively archives a local thread together with all descendant sub-threads (`WO-007`).
+    ArchiveThread {
+        thread_id: String,
+    },
+    /// Restores an archived local thread (and optionally its archived descendants) to the sidebar (`WO-007`).
+    UnarchiveThread {
+        thread_id: String,
+        include_descendants: bool,
+    },
+    /// Loads all persisted archived local threads for the Settings "已归档" view (`WO-007`).
+    ListArchivedThreads,
     Shutdown,
 }
 
@@ -658,6 +674,10 @@ impl UiCommand {
             Self::ResolveRemoteInteraction { .. } => "ResolveRemoteInteraction",
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
             Self::ForkThread { .. } => "ForkThread",
+            Self::RenameThread { .. } => "RenameThread",
+            Self::ArchiveThread { .. } => "ArchiveThread",
+            Self::UnarchiveThread { .. } => "UnarchiveThread",
+            Self::ListArchivedThreads => "ListArchivedThreads",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -976,6 +996,21 @@ pub enum CoreEvent {
         excerpt_draft_text: Option<String>,
         worktree: Option<ThreadWorktreeInfo>,
     },
+    /// A local thread and all of its recursive descendant sub-threads were archived (`WO-007`).
+    ThreadArchived {
+        root_thread_id: String,
+        archived_thread_ids: Vec<String>,
+        archived_threads: Vec<ArchivedThreadRecord>,
+        native_archive_synced_count: usize,
+    },
+    /// One or more archived local threads were restored back to the active sidebar (`WO-007`).
+    ThreadUnarchived {
+        root_thread_id: String,
+        restored_threads: Vec<ThreadSummary>,
+        archived_threads: Vec<ArchivedThreadRecord>,
+    },
+    /// Snapshot of all archived local threads for the Settings "已归档" page (`WO-007`).
+    ArchivedThreadsLoaded(Vec<ArchivedThreadRecord>),
     Error {
         operation: String,
         message: String,
