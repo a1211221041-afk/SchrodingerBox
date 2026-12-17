@@ -1224,6 +1224,7 @@ impl WorkbenchShell {
 
         if self.slash_skills_scanned_key.as_ref() != Some(&workspace_root) {
             self.slash_skills_scanned_key = Some(workspace_root.clone());
+            self.slash_discovered_skills.clear();
             self.slash_skills_scan_in_flight = true;
             let root_for_scan = workspace_root.as_ref().map(PathBuf::from);
             let expected_key = workspace_root;

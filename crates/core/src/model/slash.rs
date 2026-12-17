@@ -154,16 +154,6 @@ impl SlashSkillSource {
             Self::UserPi => "Pi Skill",
         }
     }
-
-    pub const fn short_scope_label(self) -> &'static str {
-        match self {
-            Self::Workspace => "工作区",
-            Self::UserAgents => "用户",
-            Self::UserGemini => "Gemini",
-            Self::UserCodex => "Codex",
-            Self::UserPi => "Pi",
-        }
-    }
 }
 
 /// One installed `SKILL.md` discovered from workspace or user skill directories (`WO-009`).
@@ -237,130 +227,20 @@ impl HarnessSlashCommand {
     }
 }
 
-/// Returns the built-in / protocol slash commands supported by `harness` without spawning any child
-/// process (`WO-009`).
+/// Returns protocol-verified built-in slash commands guaranteed to execute over `harness`'s
+/// current transport without spawning any child process (`WO-009`).
+///
+/// Transport honesty invariant:
+/// - `Pi` RPC `prompt` only expands `/skill:<name>` (covered by the Skills section) and prompt
+///   templates; TUI commands such as `/compact`, `/tree`, `/fork`, `/reload`, `/new` are NOT
+///   executed by RPC `prompt` and are therefore omitted until wired to dedicated RPC methods.
+/// - `Codex` `turn/start` sends plain text inputs; TUI commands such as `/compact`, `/review`,
+///   `/diff`, `/status`, `/init`, `/plan` are NOT executed by `turn/start` and are omitted.
+/// - `Agy` exposes real commands via ACP `available_commands_update` (live session or SQLite
+///   workspace cache) rather than hardcoded guesses.
 pub fn builtin_slash_commands_for_harness(harness: HarnessKind) -> Vec<HarnessSlashCommand> {
     match harness {
-        HarnessKind::Codex => vec![
-            HarnessSlashCommand::new(
-                HarnessKind::Codex,
-                "plan",
-                "进入规划模式，先拆解步骤再实施",
-                Some("[goal]".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Codex,
-                "review",
-                "审查当前改动或指定分支/提交",
-                Some("[target]".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Codex,
-                "compact",
-                "压缩当前会话上下文，保留核心摘要",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Codex,
-                "diff",
-                "查看当前工作区 Git 变更摘要",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Codex,
-                "status",
-                "查看当前会话模型、上下文与环境状态",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Codex,
-                "init",
-                "为当前工作区生成或初始化 AGENTS.md 指导文档",
-                None,
-            ),
-        ],
-        HarnessKind::Pi => vec![
-            HarnessSlashCommand::new(
-                HarnessKind::Pi,
-                "compact",
-                "手动压缩当前会话上下文",
-                Some("[instructions]".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Pi,
-                "tree",
-                "浏览或切换当前会话分支树",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Pi,
-                "fork",
-                "从当前上下文分叉新会话",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Pi,
-                "export",
-                "导出当前会话记录",
-                Some("[path]".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Pi,
-                "name",
-                "为当前会话设置名称",
-                Some("<title>".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Pi,
-                "reload",
-                "重新加载扩展、Skills 与提示词模板",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Pi,
-                "new",
-                "开始全新的 Pi 会话",
-                None,
-            ),
-        ],
-        HarnessKind::Agy => vec![
-            HarnessSlashCommand::new(
-                HarnessKind::Agy,
-                "plan",
-                "先制定分步计划，再按步骤执行",
-                Some("[goal]".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Agy,
-                "compact",
-                "压缩或总结当前对话上下文以释放窗口",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Agy,
-                "goal",
-                "长程目标模式，持续推进直至完整达成目标",
-                Some("[target]".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Agy,
-                "schedule",
-                "设置定时或周期性执行任务",
-                Some("[spec]".to_string()),
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Agy,
-                "learn",
-                "将当前经验或纠偏沉淀为持久化规则",
-                None,
-            ),
-            HarnessSlashCommand::new(
-                HarnessKind::Agy,
-                "grill-me",
-                "通过交互式追问逐项澄清需求与方案风险",
-                None,
-            ),
-        ],
+        HarnessKind::Codex | HarnessKind::Pi | HarnessKind::Agy => Vec::new(),
     }
 }
 
@@ -433,18 +313,20 @@ pub fn parse_skill_markdown(
 
     let mut parsed_name: Option<String> = None;
     let mut parsed_description: Option<String> = None;
+    let mut body_after_frontmatter: Option<&str> = None;
 
     if let Some(after_open) = trimmed.strip_prefix("---\n") {
-        let mut closing_offset = None;
+        let mut closing_span = None;
         let mut offset = 0usize;
         for line in after_open.split_inclusive('\n') {
             if line.trim_end_matches('\n').trim() == "---" {
-                closing_offset = Some(offset);
+                closing_span = Some((offset, offset + line.len()));
                 break;
             }
             offset += line.len();
         }
-        if let Some(header_end) = closing_offset {
+        if let Some((header_end, body_start)) = closing_span {
+            body_after_frontmatter = Some(&after_open[body_start..]);
             let header_lines: Vec<&str> = after_open[..header_end].lines().collect();
             let mut idx = 0usize;
             while idx < header_lines.len() {
@@ -515,15 +397,9 @@ pub fn parse_skill_markdown(
     }
 
     let description = parsed_description.unwrap_or_else(|| {
-        // Graceful fallback when frontmatter omits `description:`: take first meaningful heading/line.
-        let body = if let Some(after_open) = trimmed.strip_prefix("---\n") {
-            after_open
-                .split_once("\n---\n")
-                .map(|(_, rest)| rest)
-                .unwrap_or(trimmed)
-        } else {
-            trimmed
-        };
+        // Graceful fallback when frontmatter omits `description:`: take first meaningful heading/line
+        // strictly from the body following any closed frontmatter block.
+        let body = body_after_frontmatter.unwrap_or(trimmed);
         body.lines()
             .map(str::trim)
             .find(|line| !line.is_empty() && *line != "---")
@@ -1083,14 +959,16 @@ impl SlashMenuProjection {
         });
         let local_templates = local_matches.into_iter().map(|(_, t)| t.clone()).collect();
 
-        let mut skill_names_seen: BTreeSet<String> = BTreeSet::new();
+        let mut input_skills_seen: BTreeSet<String> = BTreeSet::new();
+        let mut matched_skill_names: BTreeSet<String> = BTreeSet::new();
         let mut skill_matches: Vec<((u8, u32), bool, &SlashSkillEntry)> = Vec::new();
         for skill in skills {
             let key = skill.name.to_ascii_lowercase();
-            if key.is_empty() || !skill_names_seen.insert(key) {
+            if key.is_empty() || !input_skills_seen.insert(key.clone()) {
                 continue;
             }
             if let Some(rank) = match_rank(&q, &skill.name, &skill.description) {
+                matched_skill_names.insert(key);
                 let non_workspace = skill.source != SlashSkillSource::Workspace;
                 skill_matches.push((rank, non_workspace, skill));
             }
@@ -1103,14 +981,19 @@ impl SlashMenuProjection {
         let matched_skills: Vec<SlashSkillEntry> =
             skill_matches.into_iter().map(|(_, _, s)| s.clone()).collect();
 
-        let mut harness_seen: BTreeSet<String> = BTreeSet::new();
+        let mut input_harness_seen: BTreeSet<String> = BTreeSet::new();
+        let mut matched_harness_names: BTreeSet<String> = BTreeSet::new();
         let mut harness_matches: Vec<((u8, u32), &HarnessSlashCommand)> = Vec::new();
         for cmd in harness_commands {
             let key = cmd.name.to_ascii_lowercase();
-            if key.is_empty() || skill_names_seen.contains(&key) || !harness_seen.insert(key) {
+            if key.is_empty()
+                || matched_skill_names.contains(&key)
+                || !input_harness_seen.insert(key.clone())
+            {
                 continue;
             }
             if let Some(rank) = match_rank(&q, &cmd.name, &cmd.description) {
+                matched_harness_names.insert(key);
                 harness_matches.push((rank, cmd));
             }
         }
@@ -1126,7 +1009,7 @@ impl SlashMenuProjection {
         for cmd in agy_commands {
             let key = cmd.name.to_ascii_lowercase();
             if !cmd.is_folded_by_default()
-                && (skill_names_seen.contains(&key) || harness_seen.contains(&key))
+                && (matched_skill_names.contains(&key) || matched_harness_names.contains(&key))
             {
                 continue;
             }
@@ -1488,6 +1371,15 @@ mod tests {
                 .expect("parse fallback skill");
         assert_eq!(parsed3.name, "systematic-debugging");
         assert_eq!(parsed3.description, "Systematic Debugging");
+
+        // 4. Frontmatter closed at EOF without trailing newline and without `description:` must NOT
+        //    leak frontmatter lines such as `name: ...` into `description`.
+        let eof_frontmatter = "---\nname: minimal-skill\n---";
+        let parsed4 =
+            parse_skill_markdown("fallback", eof_frontmatter, SlashSkillSource::Workspace, None)
+                .expect("parse eof frontmatter");
+        assert_eq!(parsed4.name, "minimal-skill");
+        assert_eq!(parsed4.description, "");
     }
 
     #[test]
@@ -1558,6 +1450,11 @@ mod tests {
 
     #[test]
     fn wo_009_unified_projection_fuzzy_filter_dedup_and_harness_skill_invocation() {
+        // Transport honesty: Codex / Pi / Agy do not expose hardcoded unverified TUI commands.
+        assert!(builtin_slash_commands_for_harness(HarnessKind::Codex).is_empty());
+        assert!(builtin_slash_commands_for_harness(HarnessKind::Pi).is_empty());
+        assert!(builtin_slash_commands_for_harness(HarnessKind::Agy).is_empty());
+
         let skills = vec![
             SlashSkillEntry::new(
                 "test-driven-development",
@@ -1567,7 +1464,7 @@ mod tests {
             ),
             SlashSkillEntry::new(
                 "grill-me",
-                "逐项澄清需求与高风险假设",
+                "Clarify requirements via interview",
                 SlashSkillSource::UserAgents,
                 None,
             ),
@@ -1578,28 +1475,44 @@ mod tests {
                 None,
             ),
         ];
-        let agy_builtin = builtin_slash_commands_for_harness(HarnessKind::Agy);
-        // `grill-me` appears in both skills and agy built-in commands -> deduplicated in favor of skills!
+        let agy_cached = vec![
+            AgySlashCommand::new("grill-me", "ACP 交互式追问模式", None),
+            AgySlashCommand::new("plan", "进入规划模式", Some("[goal]".into())),
+        ];
+        // On browse, `grill-me` appears in both skills and agy cache -> deduplicated in favor of skills.
         let browse = SlashMenuProjection::build_unified(
             "",
             Some(HarnessKind::Agy),
             &[],
             &skills,
-            &agy_builtin,
             &[],
-            AgyCommandsSource::Empty,
+            &agy_cached,
+            AgyCommandsSource::WorkspaceCache,
             false,
             false,
         );
         assert_eq!(browse.skills.len(), 3);
         assert!(
-            !browse
-                .harness_commands
-                .iter()
-                .any(|c| c.name == "grill-me"),
-            "duplicate grill-me must not appear twice across skills and harness commands"
+            !browse.agy_commands.iter().any(|c| c.name == "grill-me"),
+            "duplicate grill-me must not appear twice across skills and agy commands"
         );
-        assert!(browse.harness_commands.iter().any(|c| c.name == "plan"));
+        assert!(browse.agy_commands.iter().any(|c| c.name == "plan"));
+
+        // Description-only hit on an ACP command whose same-named skill did NOT match must NOT be masked!
+        let desc_only = SlashMenuProjection::build_unified(
+            "追问",
+            Some(HarnessKind::Agy),
+            &[],
+            &skills,
+            &[],
+            &agy_cached,
+            AgyCommandsSource::WorkspaceCache,
+            false,
+            false,
+        );
+        assert!(desc_only.skills.is_empty());
+        assert_eq!(desc_only.agy_commands.len(), 1);
+        assert_eq!(desc_only.agy_commands[0].name, "grill-me");
 
         // Subsequence fuzzy filter: `tdd` matches `test-driven-development`!
         let fuzzy = SlashMenuProjection::build_unified(
@@ -1607,7 +1520,7 @@ mod tests {
             Some(HarnessKind::Codex),
             &[],
             &skills,
-            &builtin_slash_commands_for_harness(HarnessKind::Codex),
+            &[],
             &[],
             AgyCommandsSource::Empty,
             false,
@@ -1622,7 +1535,7 @@ mod tests {
             Some(HarnessKind::Pi),
             &[],
             &skills,
-            &builtin_slash_commands_for_harness(HarnessKind::Pi),
+            &[],
             &[],
             AgyCommandsSource::Empty,
             false,

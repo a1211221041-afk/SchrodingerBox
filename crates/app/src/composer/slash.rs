@@ -623,7 +623,13 @@ pub fn render_slash_autocomplete_popover(
                 // Empty state hint
                 .when(proj.is_empty() && !proj.is_scanning_skills, |col| {
                     let msg = if query.is_empty() {
-                        "当前尚无可用指令、Skills 或本地模板；可点击右上角「管理模板」创建本地 / 模板。"
+                        if proj.active_harness == Some(HarnessKind::Agy)
+                            && proj.agy_source == AgyCommandsSource::Empty
+                        {
+                            "当前尚无已安装 Skills、本地模板或 agy 指令缓存（发送一次 agy 消息后自动同步）；可点击右上角「管理模板」创建本地 / 模板。"
+                        } else {
+                            "当前尚无已安装 Skills 或本地模板；可点击右上角「管理模板」创建本地 / 模板。"
+                        }
                     } else {
                         "未找到匹配的 Skill、指令或本地模板。"
                     };

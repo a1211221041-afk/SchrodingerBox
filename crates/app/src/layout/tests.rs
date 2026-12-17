@@ -3800,33 +3800,35 @@ fn wo_009_new_session_slash_aggregates_skills_harness_commands_and_templates() {
         })
         .unwrap();
 
-    // 3. New session with Codex selected: aggregates local templates + scanned skills + Codex commands.
+    // 3. New session with Codex selected: aggregates local templates + scanned skills;
+    //    no fake TUI-only built-in commands that `turn/start` cannot execute.
     store.set_new_thread_harness(HarnessKind::Codex);
     let tr = detect_slash_trigger("/", 1).expect("slash trigger at start of new session");
     let codex_proj = store.build_unified_slash_menu_projection(&tr.query, &skills, false, false);
     assert_eq!(codex_proj.active_harness, Some(HarnessKind::Codex));
     assert_eq!(codex_proj.local_templates.len(), 1);
     assert_eq!(codex_proj.skills.len(), 3);
-    assert!(codex_proj.harness_commands.iter().any(|c| c.name == "review"));
-    assert!(codex_proj.harness_commands.iter().any(|c| c.name == "plan"));
+    assert!(codex_proj.harness_commands.is_empty());
     assert!(codex_proj.agy_commands.is_empty());
 
-    // 4. Switching new-session harness to Pi switches built-in commands to Pi while retaining skills.
+    // 4. Switching new-session harness to Pi retains local templates + skills and emits no fake
+    //    TUI-only commands (Pi RPC `prompt` expands `/skill:<name>`, not TUI `/compact`/`/tree`).
     store.set_new_thread_harness(HarnessKind::Pi);
     let pi_proj = store.build_unified_slash_menu_projection("", &skills, false, false);
     assert_eq!(pi_proj.active_harness, Some(HarnessKind::Pi));
+    assert_eq!(pi_proj.local_templates.len(), 1);
     assert_eq!(pi_proj.skills.len(), 3);
-    assert!(pi_proj.harness_commands.iter().any(|c| c.name == "tree"));
-    assert!(pi_proj.harness_commands.iter().any(|c| c.name == "reload"));
-    assert!(!pi_proj.harness_commands.iter().any(|c| c.name == "review"));
+    assert!(pi_proj.harness_commands.is_empty());
+    assert!(pi_proj.agy_commands.is_empty());
 
-    // 5. New session with Agy selected (no workspace cache yet): uses Agy built-in fallback commands
-    //    without spawning agy.EXE; once workspace cache arrives, deduplicates overlapping skills.
+    // 5. New session with Agy selected (no workspace cache yet): does NOT fabricate guessed commands
+    //    or spawn agy.EXE; once real ACP workspace cache arrives, surfaces it and deduplicates skills.
     store.set_new_thread_harness(HarnessKind::Agy);
-    let agy_fallback = store.build_unified_slash_menu_projection("", &skills, false, false);
-    assert_eq!(agy_fallback.agy_source, AgyCommandsSource::Empty);
-    assert!(agy_fallback.harness_commands.iter().any(|c| c.name == "goal"));
-    assert_eq!(agy_fallback.skills.len(), 3);
+    let agy_uncached = store.build_unified_slash_menu_projection("", &skills, false, false);
+    assert_eq!(agy_uncached.agy_source, AgyCommandsSource::Empty);
+    assert!(agy_uncached.harness_commands.is_empty());
+    assert!(agy_uncached.agy_commands.is_empty());
+    assert_eq!(agy_uncached.skills.len(), 3);
 
     let ws_id = store.active_workspace_id.clone();
     store.apply_agy_commands_updated(
@@ -3862,7 +3864,7 @@ fn wo_009_new_session_slash_aggregates_skills_harness_commands_and_templates() {
 }
 
 #[test]
-fn wo_009_confirmed_skill_and_harness_command_chip_compose_and_submit_new_session() {
+fn wo_009_slash_confirmed_skill_chip_compose_and_submit_new_session() {
     use crate::composer::slash::{
         ConfirmedSlashCommand, ConfirmedSlashKind, strip_slash_trigger_for_chip,
     };
@@ -3882,40 +3884,23 @@ fn wo_009_confirmed_skill_and_harness_command_chip_compose_and_submit_new_sessio
     };
     assert_eq!(skill_chip.display_command(), "/workorder");
     assert_eq!(skill_chip.kind_badge(), "工作区 Skill");
-    assert_eq!(
-        skill_chip.compose_submit_text_for_harness(HarnessKind::Codex, &remaining),
-        "$workorder 查看当前工单"
-    );
+    let codex_payload = skill_chip.compose_submit_text_for_harness(HarnessKind::Codex, &remaining);
+    assert_eq!(codex_payload, "$workorder 查看当前工单");
     assert_eq!(
         skill_chip.compose_submit_text_for_harness(HarnessKind::Codex, ""),
         "$workorder"
     );
-    assert_eq!(
-        skill_chip.compose_submit_text_for_harness(HarnessKind::Pi, &remaining),
-        "/skill:workorder 查看当前工单"
-    );
-    assert_eq!(
-        skill_chip.compose_submit_text_for_harness(HarnessKind::Agy, &remaining),
-        "/workorder 查看当前工单"
-    );
+    let pi_payload = skill_chip.compose_submit_text_for_harness(HarnessKind::Pi, &remaining);
+    assert_eq!(pi_payload, "/skill:workorder 查看当前工单");
+    let agy_payload = skill_chip.compose_submit_text_for_harness(HarnessKind::Agy, &remaining);
+    assert_eq!(agy_payload, "/workorder 查看当前工单");
 
-    // 2. Selecting a Harness built-in command chip composes `/<cmd>` and creates a new thread cleanly.
-    let codex_cmd_chip = ConfirmedSlashCommand {
-        name: "review".into(),
-        kind: ConfirmedSlashKind::HarnessCommand {
-            harness: HarnessKind::Codex,
-        },
-    };
-    assert_eq!(codex_cmd_chip.kind_badge(), "Codex 指令");
-    let submit_payload =
-        codex_cmd_chip.compose_submit_text_for_harness(HarnessKind::Codex, "HEAD~1");
-    assert_eq!(submit_payload, "/review HEAD~1");
-
+    // 2. Submitting a confirmed Skill chip in a new Codex session preserves Codex and sends `$workorder`.
     let mut store = WorkbenchStore::empty_state();
     store.set_new_thread_harness(HarnessKind::Codex);
     let created_tid = store
-        .submit_message(&submit_payload)
-        .expect("new session submit with harness command");
+        .submit_message(&codex_payload)
+        .expect("new session submit with skill");
     let created = store
         .threads
         .iter()
@@ -3923,11 +3908,30 @@ fn wo_009_confirmed_skill_and_harness_command_chip_compose_and_submit_new_sessio
         .expect("created thread");
     assert_eq!(created.harness, HarnessKind::Codex);
     match created.transcript.first().unwrap() {
-        TranscriptItem::UserMessage { content, .. } => assert_eq!(content, "/review HEAD~1"),
+        TranscriptItem::UserMessage { content, .. } => assert_eq!(content, "$workorder 查看当前工单"),
         other => panic!("expected UserMessage, got {other:?}"),
     }
 
-    // 3. Verify UI wiring in compose.rs, events.rs, navigation.rs, and composer/slash.rs.
+    // 3. Submitting a confirmed Skill chip in a new Pi session preserves Pi and sends `/skill:workorder`.
+    let mut pi_store = WorkbenchStore::empty_state();
+    pi_store.set_new_thread_harness(HarnessKind::Pi);
+    let pi_tid = pi_store
+        .submit_message(&pi_payload)
+        .expect("new Pi session submit with skill");
+    let pi_created = pi_store
+        .threads
+        .iter()
+        .find(|t| t.id == pi_tid)
+        .expect("created Pi thread");
+    assert_eq!(pi_created.harness, HarnessKind::Pi);
+    match pi_created.transcript.first().unwrap() {
+        TranscriptItem::UserMessage { content, .. } => {
+            assert_eq!(content, "/skill:workorder 查看当前工单")
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // 4. Verify UI wiring in compose.rs, events.rs, navigation.rs, and composer/slash.rs.
     let compose_src = include_str!("compose.rs");
     assert!(compose_src.contains("ensure_slash_sources_loaded"));
     assert!(compose_src.contains("build_unified_slash_menu_projection"));
