@@ -496,6 +496,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.new_thread_menu_open = false;
         self.workspace_context_menu = None;
@@ -543,6 +544,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.new_thread_menu_open = false;
         self.workspace_context_menu = None;
@@ -594,6 +596,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cold_start_ignition.interrupt();
         self.store.set_active_search_jump(None);
         self.composer_menu = None;
         self.flush_pending_draft_save();
@@ -728,6 +731,7 @@ impl WorkbenchShell {
     }
 
     pub fn select_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        self.cold_start_ignition.interrupt();
         self.new_thread_menu_open = false;
         self.workspace_context_menu = None;
         let prev_ws_id = self.store.active_workspace_id.clone();
@@ -1021,6 +1025,8 @@ impl WorkbenchShell {
     }
 
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cold_start_ignition.interrupt();
+        self.palette_open_gen = self.palette_open_gen.saturating_add(1);
         self.composer_menu = None;
         self.header_more_menu_open = false;
         self.workspace_quick_menu = None;

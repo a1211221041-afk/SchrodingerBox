@@ -35,7 +35,9 @@ use gpui_component::tree::TreeEvent;
 #[cfg(test)]
 use peers::REMOTE_SYNC_IN_FLIGHT_TIMEOUT;
 use peers::{RemoteHostSyncTracker, extract_remote_error_host_id};
-use view::TabSlideAnim;
+use crate::theme::motion::{
+    BottomEdgeSweepState, ColdStartIgnitionClaimed, ColdStartIgnitionState, TurnStartSweepState,
+};
 use workbench_core::command::{
     CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, EventSeqGuard, UiCommand,
 };
@@ -336,7 +338,17 @@ pub struct WorkbenchShell {
     last_right_panel_visible: bool,
     last_viewport_width: f32,
     resizing_right: bool,
-    tab_anim: Option<TabSlideAnim>,
+    cold_start_ignition: ColdStartIgnitionState,
+    button_sweep: BottomEdgeSweepState,
+    turn_start_sweep: TurnStartSweepState,
+    composer_menu_gen: u64,
+    slash_menu_was_open: bool,
+    slash_menu_gen: u64,
+    mention_menu_was_open: bool,
+    mention_menu_gen: u64,
+    workspace_quick_menu_gen: u64,
+    header_more_menu_gen: u64,
+    palette_open_gen: u64,
     folder_picker_task: Option<Task<()>>,
     replay_stream_task: Option<Task<()>>,
     #[allow(dead_code)]
@@ -383,10 +395,10 @@ impl WorkbenchShell {
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
-            if let Some(tid) = initial_active_thread_id {
+            if let Some(ref tid) = initial_active_thread_id {
                 st.active_thread_id = Some(tid.clone());
                 let _ = handle.try_send(UiCommand::SelectThread {
-                    thread_id: tid,
+                    thread_id: tid.clone(),
                     tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
                 });
             }
@@ -865,6 +877,15 @@ impl WorkbenchShell {
         let last_right_panel_visible = layout.metrics(vw, vh).right_panel_visible;
         let initial_empty_draft_owner = (!store.active_workspace_id.is_empty())
             .then(|| store.active_workspace_id.clone());
+        let first_cold_start = !cx.has_global::<ColdStartIgnitionClaimed>();
+        if first_cold_start {
+            cx.set_global(ColdStartIgnitionClaimed);
+        }
+        let should_ignite = first_cold_start
+            && initial_active_thread_id.is_none()
+            && store.active_display_thread().is_none();
+        let cold_start_ignition =
+            ColdStartIgnitionState::new(should_ignite, cx.reduce_motion(), Instant::now());
         let mut shell = Self {
             theme_mode: config.theme,
             layout,
@@ -972,7 +993,17 @@ impl WorkbenchShell {
             last_right_panel_visible,
             last_viewport_width: vw,
             resizing_right: false,
-            tab_anim: None,
+            cold_start_ignition,
+            button_sweep: BottomEdgeSweepState::default(),
+            turn_start_sweep: TurnStartSweepState::default(),
+            composer_menu_gen: 0,
+            slash_menu_was_open: false,
+            slash_menu_gen: 0,
+            mention_menu_was_open: false,
+            mention_menu_gen: 0,
+            workspace_quick_menu_gen: 0,
+            header_more_menu_gen: 0,
+            palette_open_gen: 0,
             folder_picker_task: None,
             replay_stream_task: None,
             is_one_shot_automation,

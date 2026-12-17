@@ -33,7 +33,8 @@ pub use state::{
     DraftFieldGuard, DualWindowCloseTarget, SettingsEvent, SettingsGroup, SettingsOpenAction,
     SettingsSection, SettingsSnapshot, filter_core_event_for_settings,
     load_project_default_harnesses, persist_project_default_harnesses, plan_dual_window_close,
-    plan_settings_open, should_run_pairing_countdown, workspace_harness_prefs_path_for_db,
+    plan_settings_open, settings_nav_indicator_y, should_run_pairing_countdown,
+    workspace_harness_prefs_path_for_db,
 };
 
 use crate::theme::{
@@ -262,6 +263,8 @@ pub struct SettingsWindow {
     tailnet_probe_task: Option<Task<()>>,
     folder_picker_task: Option<Task<()>>,
     feedback: Option<(bool, String)>,
+    peer_lock_feedback: crate::theme::motion::PeerLockFeedbackState,
+    peer_lock_frame_snapshot: BTreeMap<String, f32>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -506,6 +509,8 @@ impl SettingsWindow {
             tailnet_probe_task: None,
             folder_picker_task: None,
             feedback: None,
+            peer_lock_feedback: crate::theme::motion::PeerLockFeedbackState::default(),
+            peer_lock_frame_snapshot: BTreeMap::new(),
             _subscriptions: subscriptions,
         };
         if initial_section == SettingsSection::Peers {
@@ -629,6 +634,10 @@ impl SettingsWindow {
         self.tailnet_probed_once
     }
 
+    pub fn peer_lock_progress(&self, key: &str) -> Option<f32> {
+        self.peer_lock_frame_snapshot.get(key).copied()
+    }
+
     pub fn select_section(
         &mut self,
         section: SettingsSection,
@@ -714,6 +723,13 @@ impl SettingsWindow {
             } else {
                 self.feedback = None;
                 self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+            }
+        }
+        if !outcome.lock_feedback_keys.is_empty() {
+            let now = std::time::Instant::now();
+            let reduce_motion = cx.reduce_motion();
+            for key in outcome.lock_feedback_keys {
+                self.peer_lock_feedback.trigger(key, now, reduce_motion);
             }
         }
         if outcome.changed || should_stamp_memory_time {
@@ -1938,7 +1954,45 @@ impl Render for SettingsWindow {
         let theme = cx.global::<GpuiTheme>().clone();
         let active_section = self.active_section;
 
-        let mut nav_col = div()
+        let now = std::time::Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        self.peer_lock_frame_snapshot.clear();
+        if self.peer_lock_feedback.prune_and_is_active(now, reduce_motion) {
+            if let Some(p) = self.peer_lock_feedback.sample(
+                crate::theme::motion::PeerLockFeedbackState::RELAY_KEY,
+                now,
+                reduce_motion,
+            ) {
+                self.peer_lock_frame_snapshot.insert(
+                    crate::theme::motion::PeerLockFeedbackState::RELAY_KEY.to_string(),
+                    p,
+                );
+            }
+            for peer in &self.snapshot.paired_peers {
+                if let Some(p) = self
+                    .peer_lock_feedback
+                    .sample(&peer.host_id, now, reduce_motion)
+                {
+                    self.peer_lock_frame_snapshot
+                        .insert(peer.host_id.clone(), p);
+                }
+            }
+            if self.peer_lock_feedback.prune_and_is_active(now, reduce_motion) {
+                window.request_animation_frame();
+            }
+        }
+
+        // V4-12: Critically-damped Spring (`response = 200ms`, `damping = 1.0`, zero overshoot)
+        // driving the 6-page left navigation indicator across all 3 groups.
+        let indicator_y = gpui_base::motion::spring(
+            ("settings-nav-ruler", "top_px"),
+            settings_nav_indicator_y(active_section),
+            crate::theme::motion::critically_damped_spring(0.1),
+            window,
+            cx,
+        );
+
+        let nav_col = div()
             .id("settings-nav-rail")
             .w(px(SETTINGS_NAV_WIDTH))
             .h_full()
@@ -1947,16 +2001,45 @@ impl Render for SettingsWindow {
             .border_r_1()
             .border_color(theme.line)
             .p(px(12.))
+            .overflow_y_scroll();
+
+        let mut nav_inner = div()
+            .relative()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(14.))
-            .overflow_y_scroll();
+            .child(
+                div()
+                    .id("settings-nav-sliding-ruler")
+                    .absolute()
+                    .top(px(indicator_y))
+                    .left_0()
+                    .right_0()
+                    .h(px(32.))
+                    .rounded(theme.r_control)
+                    .bg(theme.active)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(7.))
+                            .w(px(2.5))
+                            .h(px(18.))
+                            .rounded_r(px(2.))
+                            .bg(theme.brand),
+                    ),
+            );
 
         for group in SettingsGroup::ALL {
             let mut group_box = div().flex().flex_col().gap(px(4.)).child(
                 div()
+                    .h(px(20.))
                     .px(px(8.))
-                    .pb(px(2.))
+                    .flex()
+                    .items_center()
                     .text_size(px(11.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.text_faint)
@@ -1971,22 +2054,12 @@ impl Render for SettingsWindow {
                     crate::theme::with_neutral_focus(
                         div()
                             .id(section.nav_element_id())
+                            .relative()
                             .h(px(32.))
                             .px(px(8.))
                             .rounded(theme.r_control)
                             .cursor_pointer()
-                            .bg(if selected {
-                                theme.active
-                            } else {
-                                gpui::Hsla::transparent_black()
-                            })
-                            .border_1()
-                            .border_color(if selected {
-                                theme.line_strong
-                            } else {
-                                gpui::Hsla::transparent_black()
-                            })
-                            .hover(|s| s.bg(theme.hover))
+                            .when(!selected, |row| row.hover(|s| s.bg(theme.hover)))
                             .active(move |s| s.bg(press_bg))
                             .flex()
                             .flex_row()
@@ -2025,8 +2098,9 @@ impl Render for SettingsWindow {
                     ),
                 );
             }
-            nav_col = nav_col.child(group_box);
+            nav_inner = nav_inner.child(group_box);
         }
+        let nav_col = nav_col.child(nav_inner);
 
         let feedback = self.feedback.clone();
         let pending_unpair = self.pending_unpair_confirmation.clone();

@@ -331,7 +331,7 @@ pub struct ThreadSheetProps<'a> {
 pub fn render_thread_sheet(
     theme: &GpuiTheme,
     props: ThreadSheetProps<'_>,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let metrics = props.metrics;
@@ -884,8 +884,8 @@ fn render_disconnect_recovery_banner(
         .py(px(10.))
         .rounded(theme.r_shell)
         .bg(theme.raised)
-        .border_1()
-        .border_color(warn_sig.border)
+        .border_2()
+        .border_color(theme.signal_error)
         .flex()
         .flex_row()
         .items_center()
@@ -1506,12 +1506,27 @@ fn render_empty_state(
     workspace_menu_open: bool,
     status_left: String,
     status_right: String,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let viewport = window.viewport_size();
     let is_short = f32::from(viewport.height) < 560.0;
     let is_narrow = f32::from(viewport.width) < 760.0;
+    let motion_snap = cx
+        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+        .cloned()
+        .unwrap_or_default();
+    let emblem_expand = if motion_snap.ignition_active {
+        motion_snap.ignition_emblem_expand
+    } else {
+        1.0
+    };
+    let title_wipe = if motion_snap.ignition_active {
+        motion_snap.ignition_title_wipe
+    } else {
+        1.0
+    };
+    let emblem_arm_px = (12.0 * emblem_expand).round();
     let workspace_pill_label = if store.workspaces.is_empty() {
         "选择本地工作区…"
     } else {
@@ -1559,6 +1574,8 @@ fn render_empty_state(
                         .gap(px(8.))
                         .child(
                             div()
+                                .id("empty-ignition-emblem")
+                                .relative()
                                 .w(px(44.))
                                 .h(px(44.))
                                 .rounded(theme.r_shell)
@@ -1566,6 +1583,29 @@ fn render_empty_state(
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                // Architectural 1px hairline expand arms (0..130ms precision ignition)
+                                .when(motion_snap.ignition_active && emblem_arm_px > 0.0, |box_el| {
+                                    let arm_color = theme.brand.opacity(0.65);
+                                    box_el
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(-emblem_arm_px - 4.0))
+                                                .top(px(21.5))
+                                                .w(px(emblem_arm_px))
+                                                .h(px(1.))
+                                                .bg(arm_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .right(px(-emblem_arm_px - 4.0))
+                                                .top(px(21.5))
+                                                .w(px(emblem_arm_px))
+                                                .h(px(1.))
+                                                .bg(arm_color),
+                                        )
+                                })
                                 .child(
                                     div()
                                         .text_size(px(20.))
@@ -1576,10 +1616,30 @@ fn render_empty_state(
                         )
                         .child(
                             div()
-                                .text_size(px(22.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child("许愿机"),
+                                .id("empty-ignition-title-wipe")
+                                .relative()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(22.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("许愿机"),
+                                )
+                                // Crisp horizontal Block Wipe mask (80..230ms), removed once settled
+                                .when(motion_snap.ignition_active && title_wipe < 1.0, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .right_0()
+                                            .w(gpui::relative((1.0 - title_wipe).clamp(0.0, 1.0)))
+                                            .bg(theme.panel)
+                                            .border_l_2()
+                                            .border_color(theme.brand),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -1728,6 +1788,7 @@ fn render_empty_state(
 
 /// Renders the lightweight floating recent-workspaces switcher triggered by clicking the header
 /// workspace name or the empty-state `[当前工作区 ▾]` capsule (`V4-19`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_workspace_quick_menu(
     theme: &GpuiTheme,
     target: WorkspaceQuickMenuTarget,
@@ -1735,8 +1796,18 @@ pub fn render_workspace_quick_menu(
     metrics: &LayoutMetrics,
     viewport_width: f32,
     viewport_height: f32,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse_gen = cx
+        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+        .map_or(0, |s| s.workspace_quick_menu_gen);
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-ws-quick",
+        pulse_gen,
+        window,
+        cx,
+    );
     const MENU_W: f32 = 256.0;
     let row_count = store.workspaces.len().clamp(1, 7) + 1;
     let menu_h = 46.0 + row_count as f32 * 34.0;
@@ -1794,7 +1865,8 @@ pub fn render_workspace_quick_menu(
                 .id("workspace-quick-menu-card")
                 .absolute()
                 .left(px(clamped_x))
-                .top(px(clamped_y))
+                .top(px(clamped_y - 4.0 * (1.0 - pulse)))
+                .opacity(0.88 + 0.12 * pulse)
                 .w(px(MENU_W))
                 .p(px(5.))
                 .rounded(theme.r_shell)
@@ -1985,6 +2057,7 @@ pub fn render_workspace_quick_menu(
 }
 
 /// Renders the `[⋯]` session secondary-operations popover anchored beneath the thread header (`V4-19`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_header_more_menu(
     theme: &GpuiTheme,
     active_remote: Option<&ActiveRemoteThreadState>,
@@ -1992,8 +2065,18 @@ pub fn render_header_more_menu(
     metrics: &LayoutMetrics,
     viewport_width: f32,
     viewport_height: f32,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse_gen = cx
+        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+        .map_or(0, |s| s.header_more_menu_gen);
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-header-more",
+        pulse_gen,
+        window,
+        cx,
+    );
     const MENU_W: f32 = 224.0;
     const MENU_H: f32 = 196.0;
     let sidebar_offset = if metrics.sidebar_visible && !metrics.sidebar_is_drawer {
@@ -2033,7 +2116,8 @@ pub fn render_header_more_menu(
                 .id("header-more-menu-card")
                 .absolute()
                 .left(px(clamped_x))
-                .top(px(clamped_y))
+                .top(px(clamped_y - 4.0 * (1.0 - pulse)))
+                .opacity(0.88 + 0.12 * pulse)
                 .w(px(MENU_W))
                 .p(px(5.))
                 .rounded(theme.r_shell)
@@ -2511,6 +2595,14 @@ fn render_thread_transcript_body(
                     }
                     _ => (None, Vec::new(), Vec::new()),
                 };
+                let approve_sweep = match &item {
+                    TranscriptItem::Interaction { card, .. } => cx
+                        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+                        .and_then(|s| s.approve_card_sweep.as_ref())
+                        .filter(|(cid, _)| cid == &card.id)
+                        .map(|(_, p)| *p),
+                    _ => None,
+                };
 
                 render_virtual_transcript_row(
                     &theme,
@@ -2527,6 +2619,7 @@ fn render_thread_transcript_body(
                     &referenced_anchor_indices,
                     question_input,
                     question_textarea,
+                    approve_sweep,
                     is_first,
                     is_last,
                     list_shell.clone(),
@@ -2672,6 +2765,7 @@ fn render_virtual_transcript_row(
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
+    approve_sweep: Option<f32>,
     is_first: bool,
     is_last: bool,
     shell: WeakEntity<WorkbenchShell>,
@@ -2705,6 +2799,7 @@ fn render_virtual_transcript_row(
                     referenced_anchor_indices,
                     question_input,
                     question_textarea,
+                    approve_sweep,
                     shell,
                 )),
         )
@@ -2727,6 +2822,7 @@ fn render_transcript_item(
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
+    approve_sweep: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
     match item {
@@ -2790,6 +2886,7 @@ fn render_transcript_item(
                 remote_host_label,
                 question_input,
                 question_textarea,
+                approve_sweep,
                 shell,
             )
             .into_any_element()

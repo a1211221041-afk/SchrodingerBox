@@ -9,7 +9,7 @@
 
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
@@ -38,8 +38,18 @@ impl gpui::Global for MentionMenuOverlayState {}
 pub fn render_mention_autocomplete_popover(
     theme: &GpuiTheme,
     state: &MentionMenuOverlayState,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse_gen = cx
+        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+        .map_or(0, |s| s.mention_menu_gen);
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-mention",
+        pulse_gen,
+        window,
+        cx,
+    );
     let proj = &state.projection;
     let query = proj.query.as_str();
     let header_title = if query.is_empty() {
@@ -133,7 +143,8 @@ pub fn render_mention_autocomplete_popover(
         .bottom_full()
         .left(px(0.))
         .right(px(0.))
-        .mb(px(8.))
+        .mb(px(8.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
         .rounded(theme.r_shell)
         .bg(theme.floating)
         .border_1()

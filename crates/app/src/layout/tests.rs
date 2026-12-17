@@ -3433,4 +3433,103 @@ fn v4_07_main_window_esc_layering_and_ime_guard() {
     );
 }
 
+#[test]
+fn r_073_n1_single_point_shortcut_guard_blocks_modals_templates_and_overlays() {
+    use super::view::{
+        GlobalShellShortcut, GlobalShortcutDecision, ShellShortcutGuard,
+        decide_global_shell_shortcut,
+    };
+
+    let ctrl = gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let ctrl_shift = gpui::Modifiers {
+        control: true,
+        shift: true,
+        ..Default::default()
+    };
+    let clean = ShellShortcutGuard::default();
+
+    // Normal state triggers all global shortcuts cleanly.
+    assert_eq!(
+        decide_global_shell_shortcut("k", &ctrl, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::ToggleCommandPalette)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("n", &ctrl, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::NewThread)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("n", &ctrl_shift, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenNewThreadMenu)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("o", &ctrl, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenLocalWorkspace)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut(",", &ctrl, clean),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::OpenSettings)
+    );
+
+    // IME composition never intercepts any shortcut.
+    let composing = ShellShortcutGuard {
+        is_composing: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        decide_global_shell_shortcut("k", &ctrl, composing),
+        GlobalShortcutDecision::Ignore
+    );
+
+    // Slash template modal, peer manager modal, dangerous confirm, and annotation popover
+    // block Ctrl+K / Ctrl+N / Ctrl+Shift+N / Ctrl+O.
+    for guarded in [
+        ShellShortcutGuard {
+            slash_template_modal_open: true,
+            ..Default::default()
+        },
+        ShellShortcutGuard {
+            peer_manager_open: true,
+            ..Default::default()
+        },
+        ShellShortcutGuard {
+            dangerous_confirm_open: true,
+            ..Default::default()
+        },
+        ShellShortcutGuard {
+            annotation_popover_open: true,
+            ..Default::default()
+        },
+    ] {
+        for (key, mods) in [("k", &ctrl), ("n", &ctrl), ("n", &ctrl_shift), ("o", &ctrl)] {
+            assert_eq!(
+                decide_global_shell_shortcut(key, mods, guarded),
+                GlobalShortcutDecision::Blocked,
+                "shortcut {key} must be blocked for {guarded:?}"
+            );
+        }
+    }
+
+    // Command palette open allows Ctrl+K (toggle closed) & Ctrl+, (settings), blocks Ctrl+N / Ctrl+O.
+    let palette_open = ShellShortcutGuard {
+        palette_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        decide_global_shell_shortcut("k", &ctrl, palette_open),
+        GlobalShortcutDecision::Trigger(GlobalShellShortcut::ToggleCommandPalette)
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("n", &ctrl, palette_open),
+        GlobalShortcutDecision::Blocked
+    );
+    assert_eq!(
+        decide_global_shell_shortcut("o", &ctrl, palette_open),
+        GlobalShortcutDecision::Blocked
+    );
+}
+
+
 

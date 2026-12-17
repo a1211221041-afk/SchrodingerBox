@@ -140,8 +140,18 @@ pub struct SlashTemplateModalProps<'a> {
 pub fn render_slash_autocomplete_popover(
     theme: &GpuiTheme,
     state: &SlashMenuOverlayState,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse_gen = cx
+        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+        .map_or(0, |s| s.slash_menu_gen);
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-slash",
+        pulse_gen,
+        window,
+        cx,
+    );
     let proj = &state.projection;
     let query = proj.query.as_str();
     let header_title = if query.is_empty() {
@@ -231,7 +241,8 @@ pub fn render_slash_autocomplete_popover(
         .bottom_full()
         .left(px(0.))
         .right(px(0.))
-        .mb(px(8.))
+        .mb(px(8.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
         .rounded(theme.r_shell)
         .bg(theme.floating)
         .border_1()

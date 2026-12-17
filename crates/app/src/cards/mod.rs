@@ -683,6 +683,7 @@ pub fn render_interaction_card(
     remote_host_label: Option<&str>,
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
+    approve_sweep: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let resolved = card.is_resolved();
@@ -852,6 +853,7 @@ pub fn render_interaction_card(
                 card,
                 detail,
                 remote_host_label,
+                approve_sweep,
                 shell.clone(),
             )
             .into_any_element(),
@@ -874,12 +876,14 @@ fn render_approval_body(
     card: &InteractionCard,
     detail: &ApprovalDetail,
     remote_host_label: Option<&str>,
+    approve_sweep: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let resolved_summary = card.resolution_summary();
     let positive = card.resolution.as_ref().is_some_and(|r| r.is_positive());
     let press_ink_bg = theme.press_ink_bg();
     let press_danger_bg = theme.press_danger_bg();
+    let approve_metallic_shadow = theme.primary_button_metallic_shadow();
 
     let approve_shell = shell.clone();
     let approve_thread = thread_id.to_string();
@@ -979,18 +983,44 @@ fn render_approval_body(
                     .child(
                         div()
                             .id(SharedString::from(format!("btn-approve-{}", card.id)))
+                            .relative()
+                            .overflow_hidden()
+                            .w(px(crate::theme::motion::APPROVAL_PRIMARY_BTN_WIDTH))
                             .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
                             .h(px(30.))
-                            .px(px(14.))
+                            .px(px(12.))
                             .rounded(theme.r_control)
                             .bg(theme.ink)
+                            .shadow(approve_metallic_shadow)
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
+                            .justify_center()
                             .gap(px(5.))
-                            .hover(|s| s.opacity(0.9))
-                            .active(move |s| s.bg(press_ink_bg))
+                            .hover(|s| s.opacity(0.92))
+                            .active(move |s| {
+                                s.bg(press_ink_bg)
+                                    .pt(px(1.))
+                                    .shadow(Vec::new())
+                            })
+                            .when_some(approve_sweep, |btn, p| {
+                                let bar_w = 0.36_f32;
+                                let left = (-bar_w + (1.0 + bar_w) * p).clamp(0.0, 1.0);
+                                btn.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-approve-sweep-{}",
+                                            card.id
+                                        )))
+                                        .absolute()
+                                        .bottom_0()
+                                        .left(gpui::relative(left))
+                                        .w(gpui::relative(bar_w))
+                                        .h(px(1.5))
+                                        .bg(theme.signal_running),
+                                )
+                            })
                             .on_click(move |_, _window, cx| {
                                 cx.stop_propagation();
                                 let _ = approve_shell.update(cx, |this, cx| {
@@ -1063,7 +1093,12 @@ fn render_approval_body(
             )
         })
         .when_some(resolved_summary, |col, summary| {
-            col.child(render_resolution_audit_strip(theme, &summary, positive))
+            col.child(render_resolution_audit_strip(
+                theme,
+                &summary,
+                positive,
+                positive.then_some(approve_sweep).flatten(),
+            ))
         })
 }
 
@@ -1248,7 +1283,12 @@ fn render_question_body(
             )
         })
         .when_some(resolved_summary, |col, summary| {
-            col.child(render_resolution_audit_strip(theme, &summary, positive))
+            col.child(render_resolution_audit_strip(
+                theme,
+                &summary,
+                positive,
+                None,
+            ))
         })
 }
 
@@ -1574,6 +1614,7 @@ fn render_resolution_audit_strip(
     theme: &GpuiTheme,
     summary: &str,
     positive: bool,
+    approve_sweep: Option<f32>,
 ) -> impl IntoElement {
     let sig = theme.signal(if positive {
         SignalPriority::Success
@@ -1581,6 +1622,8 @@ fn render_resolution_audit_strip(
         SignalPriority::Idle
     });
     div()
+        .relative()
+        .overflow_hidden()
         .w_full()
         .px(px(10.))
         .py(px(7.))
@@ -1592,6 +1635,19 @@ fn render_resolution_audit_strip(
         .flex_row()
         .items_center()
         .gap(px(6.))
+        .when_some(approve_sweep, |strip, p| {
+            let bar_w = 0.28_f32;
+            let left = (-bar_w + (1.0 + bar_w) * p).clamp(0.0, 1.0);
+            strip.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(gpui::relative(left))
+                    .w(gpui::relative(bar_w))
+                    .h(px(1.5))
+                    .bg(theme.signal_success),
+            )
+        })
         .child(
             svg()
                 .path(if positive {

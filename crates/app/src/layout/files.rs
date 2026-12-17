@@ -45,7 +45,6 @@ impl WorkbenchShell {
         );
         if self.right_panel_tab != next_tab {
             self.right_panel_tab = next_tab;
-            self.tab_anim = None;
         }
     }
 
@@ -249,7 +248,6 @@ impl WorkbenchShell {
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
         self.right_panel_tab = RightPanelViewTab::Files;
         self.layout.set_right_panel_tab(RightPanelTab::Files);
-        self.tab_anim = None;
         if self.store.active_remote_thread.is_some() {
             self.right_files.reset_for_workspace_or_remote(None, cx);
             cx.notify();

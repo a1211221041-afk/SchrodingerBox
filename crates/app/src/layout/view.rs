@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, DragMoveEvent, Focusable as _, InteractiveElement,
@@ -25,7 +25,85 @@ use crate::thread::{
 use super::palette::render_command_palette_modal;
 use super::{WorkbenchShell, WorkspaceQuickMenuTarget};
 
-const TAB_SLIDE_DURATION: Duration = Duration::from_millis(180);
+/// Guard state controlling global main-window shortcuts (`R-073 N1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShellShortcutGuard {
+    pub is_composing: bool,
+    pub slash_template_modal_open: bool,
+    pub peer_manager_open: bool,
+    pub dangerous_confirm_open: bool,
+    pub palette_open: bool,
+    pub annotation_popover_open: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalShellShortcut {
+    OpenSettings,
+    ToggleCommandPalette,
+    NewThread,
+    OpenNewThreadMenu,
+    OpenLocalWorkspace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalShortcutDecision {
+    Trigger(GlobalShellShortcut),
+    Blocked,
+    Ignore,
+}
+
+/// Single authoritative global shortcut resolver used exclusively in capture phase (`R-073 N1`).
+pub fn decide_global_shell_shortcut(
+    key: &str,
+    mods: &gpui::Modifiers,
+    guard: ShellShortcutGuard,
+) -> GlobalShortcutDecision {
+    if guard.is_composing {
+        return GlobalShortcutDecision::Ignore;
+    }
+    let ctrl_only = (mods.control || mods.platform) && !mods.alt;
+    if !ctrl_only {
+        return GlobalShortcutDecision::Ignore;
+    }
+
+    let candidate = if !mods.shift && (key == "," || key.eq_ignore_ascii_case("comma")) {
+        Some(GlobalShellShortcut::OpenSettings)
+    } else if !mods.shift && key.eq_ignore_ascii_case("k") {
+        Some(GlobalShellShortcut::ToggleCommandPalette)
+    } else if !mods.shift && key.eq_ignore_ascii_case("n") {
+        Some(GlobalShellShortcut::NewThread)
+    } else if mods.shift && key.eq_ignore_ascii_case("n") {
+        Some(GlobalShellShortcut::OpenNewThreadMenu)
+    } else if !mods.shift && key.eq_ignore_ascii_case("o") {
+        Some(GlobalShellShortcut::OpenLocalWorkspace)
+    } else {
+        None
+    };
+
+    let Some(shortcut) = candidate else {
+        return GlobalShortcutDecision::Ignore;
+    };
+
+    let modal_or_overlay_blocked = guard.slash_template_modal_open
+        || guard.peer_manager_open
+        || guard.dangerous_confirm_open
+        || guard.annotation_popover_open;
+
+    if modal_or_overlay_blocked {
+        return GlobalShortcutDecision::Blocked;
+    }
+
+    if guard.palette_open
+        && !matches!(
+            shortcut,
+            GlobalShellShortcut::ToggleCommandPalette | GlobalShellShortcut::OpenSettings
+        )
+    {
+        return GlobalShortcutDecision::Blocked;
+    }
+
+    GlobalShortcutDecision::Trigger(shortcut)
+}
 
 /// Strict Apple HIG `Esc` priority layers in the main window (`V4-07`):
 /// 1. IME composing (`PassThroughIme`)
@@ -128,12 +206,6 @@ pub fn decide_main_window_esc_action(
     MainWindowEscAction::None
 }
 
-pub(super) struct TabSlideAnim {
-    from: f32,
-    to: f32,
-    started_at: Instant,
-}
-
 impl WorkbenchShell {
     pub(super) fn build_composer_agy_mode_state(&self) -> ComposerAgyModeState {
         let view = self.store.active_agy_mode_view();
@@ -211,6 +283,7 @@ impl WorkbenchShell {
         target: WorkspaceQuickMenuTarget,
         cx: &mut Context<Self>,
     ) {
+        self.cold_start_ignition.interrupt();
         self.header_more_menu_open = false;
         self.new_thread_menu_open = false;
         self.composer_menu = None;
@@ -219,6 +292,7 @@ impl WorkbenchShell {
         self.workspace_quick_menu = if self.workspace_quick_menu == Some(target) {
             None
         } else {
+            self.workspace_quick_menu_gen = self.workspace_quick_menu_gen.saturating_add(1);
             Some(target)
         };
         cx.notify();
@@ -231,12 +305,16 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_header_more_menu(&mut self, cx: &mut Context<Self>) {
+        self.cold_start_ignition.interrupt();
         self.workspace_quick_menu = None;
         self.new_thread_menu_open = false;
         self.composer_menu = None;
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
         self.header_more_menu_open = !self.header_more_menu_open;
+        if self.header_more_menu_open {
+            self.header_more_menu_gen = self.header_more_menu_gen.saturating_add(1);
+        }
         cx.notify();
     }
 
@@ -383,39 +461,15 @@ impl WorkbenchShell {
             }
             return;
         }
-        let current_pos = self.current_tab_slider_position();
         self.right_panel_tab = tab;
         if let Some(core_tab) = tab.to_core_tab() {
             self.layout.set_right_panel_tab(core_tab);
         }
-        self.tab_anim = if cx.reduce_motion() {
-            None
-        } else {
-            Some(TabSlideAnim {
-                from: current_pos,
-                to: tab.index() as f32,
-                started_at: Instant::now(),
-            })
-        };
         self.clear_active_unread_changes_if_viewing_in_window(window);
         if tab == RightPanelViewTab::Files {
             self.ensure_right_files_root_loaded(cx);
         }
         cx.notify();
-    }
-
-    fn current_tab_slider_position(&self) -> f32 {
-        match &self.tab_anim {
-            Some(anim) => {
-                let t = (anim.started_at.elapsed().as_secs_f32()
-                    / TAB_SLIDE_DURATION.as_secs_f32())
-                .clamp(0.0, 1.0);
-                // Smooth cubic ease-out matching Oryn's 180ms pill transition
-                let eased = 1.0 - (1.0 - t).powi(3);
-                anim.from + (anim.to - anim.from) * eased
-            }
-            None => self.right_panel_tab.index() as f32,
-        }
     }
 
     fn on_shell_key_down(
@@ -428,51 +482,6 @@ impl WorkbenchShell {
             return;
         }
         let mods = &event.keystroke.modifiers;
-
-        if mods.control
-            && !mods.alt
-            && !mods.shift
-            && (event.keystroke.key == "," || event.keystroke.key.eq_ignore_ascii_case("comma"))
-        {
-            cx.stop_propagation();
-            self.open_settings(None, cx);
-            return;
-        }
-
-        if mods.control && !mods.alt && !mods.shift && event.keystroke.key.eq_ignore_ascii_case("n")
-        {
-            cx.stop_propagation();
-            self.start_new_thread(None, window, cx);
-            return;
-        }
-
-        if mods.control && !mods.alt && mods.shift && event.keystroke.key.eq_ignore_ascii_case("n")
-        {
-            cx.stop_propagation();
-            let vw = f32::from(window.viewport_size().width);
-            self.layout.ensure_sidebar_visible(vw);
-            self.new_thread_menu_open = true;
-            self.workspace_quick_menu = None;
-            self.header_more_menu_open = false;
-            self.composer_menu = None;
-            self.thread_context_menu = None;
-            self.workspace_context_menu = None;
-            cx.notify();
-            return;
-        }
-
-        if mods.control && !mods.alt && !mods.shift && event.keystroke.key.eq_ignore_ascii_case("o")
-        {
-            cx.stop_propagation();
-            self.prompt_open_local_workspace(window, cx);
-            return;
-        }
-
-        if mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
-            cx.stop_propagation();
-            self.toggle_command_palette(window, cx);
-            return;
-        }
 
         // Ctrl+C copies active window-level TextView selection ONLY when no text input has focus.
         if mods.control
@@ -731,16 +740,32 @@ impl Render for WorkbenchShell {
             }
         }
 
-        // Advance sliding pill animation only while active (zero idle frames)
-        let slider_pos = self.current_tab_slider_position();
-        if let Some(anim) = &self.tab_anim {
-            if anim.started_at.elapsed() >= TAB_SLIDE_DURATION {
-                self.tab_anim = None;
-            } else {
-                let entity_id = cx.entity_id();
-                window.on_next_frame(move |_, cx| cx.notify(entity_id));
-            }
+        // Drive right-panel 3-tab slider via native `gpui_base::motion::spring`
+        // (`response = 200ms`, `damping = 1.0`, zero overshoot, zero idle frames when settled).
+        let slider_pos = if metrics.right_panel_visible {
+            gpui_base::motion::spring(
+                ("right-panel-tab-slider", "index"),
+                self.right_panel_tab.index() as f32,
+                crate::theme::motion::critically_damped_spring(0.001),
+                window,
+                cx,
+            )
+        } else {
+            self.right_panel_tab.index() as f32
+        };
+
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        if !is_empty_state {
+            self.cold_start_ignition.interrupt();
         }
+        let ignition_sample = self.cold_start_ignition.sample(now, reduce_motion);
+        let send_button_sweep = self.button_sweep.sample(
+            crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+            now,
+            reduce_motion,
+        );
+        let approve_card_sweep = self.button_sweep.sample_active_approval(now, reduce_motion);
 
         let theme = cx.global::<GpuiTheme>().clone();
         // Synchronize the local-`agy`-only execution mode snapshot for `render_composer_card` (`V3-09`).
@@ -757,9 +782,17 @@ impl Render for WorkbenchShell {
         // Sync per-render unified `/` and `@` autocomplete overlay states for `render_composer_card`.
         let mention_overlay_state = self.compute_mention_overlay_state(cx);
         self.mention_menu_scroll_to_selected = false;
+        if mention_overlay_state.open && !self.mention_menu_was_open {
+            self.mention_menu_gen = self.mention_menu_gen.saturating_add(1);
+        }
+        self.mention_menu_was_open = mention_overlay_state.open;
         cx.set_global(mention_overlay_state);
         let slash_overlay_state = self.compute_slash_overlay_state(cx);
         self.slash_menu_scroll_to_selected = false;
+        if slash_overlay_state.open && !self.slash_menu_was_open {
+            self.slash_menu_gen = self.slash_menu_gen.saturating_add(1);
+        }
+        self.slash_menu_was_open = slash_overlay_state.open;
         cx.set_global(slash_overlay_state);
         cx.set_global(crate::composer::slash::ConfirmedSlashCommandState {
             active: self.active_confirmed_slash_command().cloned(),
@@ -771,6 +804,60 @@ impl Render for WorkbenchShell {
         let draft_anns = self.store.draft_annotations_for(active_draft_key.as_deref());
         let has_draft_annotations = !draft_anns.is_empty();
         let active_display_thread = self.store.active_display_thread();
+        let active_remote_for_signal = self.store.active_remote_thread();
+        let is_agy_bg_listening_only = active_remote_for_signal.is_none()
+            && active_display_thread.is_some_and(|t| {
+                t.harness == workbench_core::model::HarnessKind::Agy
+                    && !t.has_pending_interactions()
+                    && t.state
+                        .running_summary()
+                        .is_some_and(|s| s.starts_with("后台监听中"))
+            });
+        let has_disconnect_banner = active_remote_for_signal.is_none()
+            && active_display_thread
+                .is_some_and(|t| self.store.disconnect_banner_for(&t.id).is_some());
+        let has_pending_attention = active_display_thread.is_some_and(|t| {
+            t.state == workbench_core::model::ThreadRunState::NeedsAttention
+                || t.has_pending_interactions()
+        });
+        let is_fg_running = active_display_thread.is_some_and(|t| {
+            t.state.is_running() && !is_agy_bg_listening_only
+        });
+        let foreground_signal = if has_disconnect_banner {
+            crate::theme::motion::ForegroundSignalState::Error
+        } else if has_pending_attention {
+            crate::theme::motion::ForegroundSignalState::PendingAttention
+        } else if is_fg_running {
+            crate::theme::motion::ForegroundSignalState::Running
+        } else {
+            crate::theme::motion::ForegroundSignalState::Idle
+        };
+        let turn_start_sweep = active_display_thread.and_then(|t| {
+            self.turn_start_sweep
+                .sample(&t.id, foreground_signal, now, reduce_motion)
+        });
+        cx.set_global(crate::theme::motion::ShellMotionSnapshot {
+            ignition_active: ignition_sample.active,
+            ignition_emblem_expand: ignition_sample.emblem_expand,
+            ignition_title_wipe: ignition_sample.title_wipe,
+            ignition_dock_trim: ignition_sample.dock_trim,
+            send_button_sweep,
+            approve_card_sweep,
+            turn_start_sweep,
+            foreground_signal,
+            composer_menu_gen: self.composer_menu_gen,
+            slash_menu_gen: self.slash_menu_gen,
+            mention_menu_gen: self.mention_menu_gen,
+            workspace_quick_menu_gen: self.workspace_quick_menu_gen,
+            header_more_menu_gen: self.header_more_menu_gen,
+            palette_open_gen: self.palette_open_gen,
+        });
+        if ignition_sample.active
+            || self.button_sweep.is_active_at(now, reduce_motion)
+            || self.turn_start_sweep.is_active_at(now, reduce_motion)
+        {
+            window.request_animation_frame();
+        }
         if let Some(preview) = self.right_files.preview.as_mut() {
             preview.sync_range_highlights(
                 active_display_thread,
@@ -969,6 +1056,14 @@ impl Render for WorkbenchShell {
             .capture_action(cx.listener(Self::on_shell_capture_backspace))
             .capture_key_down(cx.listener(Self::on_shell_capture_key_down))
             .on_key_down(cx.listener(Self::on_shell_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.cold_start_ignition.interrupt() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
             .on_drag_move::<DraggedThreadRef>(cx.listener(
                 |this, event: &DragMoveEvent<DraggedThreadRef>, _, _| {
@@ -1217,6 +1312,7 @@ impl Render for WorkbenchShell {
                     &metrics,
                     vw,
                     vh,
+                    window,
                     cx,
                 ))
             })
@@ -1229,6 +1325,7 @@ impl Render for WorkbenchShell {
                     &metrics,
                     vw,
                     vh,
+                    window,
                     cx,
                 ))
             })

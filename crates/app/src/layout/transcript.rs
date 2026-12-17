@@ -831,7 +831,6 @@ impl WorkbenchShell {
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
         if self.right_panel_tab != RightPanelTab::Changes {
             self.right_panel_tab = RightPanelTab::Changes;
-            self.tab_anim = None;
         }
         self.layout.set_right_panel_tab(RightPanelTab::Changes);
         for path in focus_diff_paths {
@@ -848,7 +847,6 @@ impl WorkbenchShell {
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
         if self.right_panel_tab != RightPanelTab::Session {
             self.right_panel_tab = RightPanelTab::Session;
-            self.tab_anim = None;
         }
         self.layout.set_right_panel_tab(RightPanelTab::Session);
         self.agy_background_card_expanded = true;
@@ -945,6 +943,14 @@ impl WorkbenchShell {
         note: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.cold_start_ignition.interrupt();
+        if approved {
+            self.button_sweep.trigger(
+                crate::theme::motion::BottomEdgeSweepState::approve_key(&interaction_id),
+                std::time::Instant::now(),
+                cx.reduce_motion(),
+            );
+        }
         if let Some(remote) = self.store.active_remote_thread()
             && remote.summary.thread_id == thread_id
         {

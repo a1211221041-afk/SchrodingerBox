@@ -150,6 +150,20 @@ impl SettingsSection {
     }
 }
 
+/// Exact Y offset (DIP) of each section item inside `settings-nav-rail`'s inner container (`V4-12`).
+///
+/// Layout constants: group header `20 DIP`, group internal gap `4 DIP`, item `32 DIP`, inter-group gap `14 DIP`.
+pub const fn settings_nav_indicator_y(section: SettingsSection) -> f32 {
+    match section {
+        SettingsSection::Appearance => 24.0,
+        SettingsSection::Engines => 60.0,
+        SettingsSection::Background => 96.0,
+        SettingsSection::Workspaces => 166.0,
+        SettingsSection::Peers => 202.0,
+        SettingsSection::Monitor => 272.0,
+    }
+}
+
 /// Outcome of applying an async confirmation or external update to [`DraftFieldGuard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftSyncOutcome {
@@ -510,6 +524,16 @@ impl SettingsSnapshot {
                 ));
                 out.changed = true;
             }
+            SettingsEvent::PeerPaired {
+                peer_host_id,
+                peers,
+            } => {
+                self.peer_statuses
+                    .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
+                self.paired_peers = peers;
+                out.lock_feedback_keys.push(peer_host_id);
+                out.changed = true;
+            }
             SettingsEvent::PairedPeersUpdated(peers) => {
                 self.peer_statuses
                     .retain(|id, _| peers.iter().any(|p| p.host_id == *id));
@@ -521,9 +545,16 @@ impl SettingsSnapshot {
                 status,
                 last_error,
             } => {
-                let entry = self.peer_statuses.entry(host_id).or_default();
+                let was_online = self
+                    .peer_statuses
+                    .get(&host_id)
+                    .is_some_and(|st| st.status == PeerConnectionStatus::Online);
+                let entry = self.peer_statuses.entry(host_id.clone()).or_default();
                 entry.status = status;
                 entry.last_error = last_error;
+                if status == PeerConnectionStatus::Online && !was_online {
+                    out.lock_feedback_keys.push(host_id);
+                }
                 out.changed = true;
             }
             SettingsEvent::PeerTransportUpdated { host_id, transport } => {
@@ -553,9 +584,14 @@ impl SettingsSnapshot {
                 connected,
                 message,
             } => {
+                let was_connected = self.peer_relay_connected;
                 self.peer_relay_url = relay_url;
                 self.peer_relay_connected = connected;
                 self.peer_relay_status_message = Some(message);
+                if connected && !was_connected {
+                    out.lock_feedback_keys
+                        .push(crate::theme::motion::PeerLockFeedbackState::RELAY_KEY.to_string());
+                }
                 out.changed = true;
             }
             SettingsEvent::SharedWorkspacesUpdated(workspaces) => {
@@ -608,6 +644,7 @@ pub struct SettingsEventApplyResult {
     pub issued_pairing_code: Option<IssuedPairingCode>,
     pub failed_relay_submit: bool,
     pub feedback: Option<(bool, String)>,
+    pub lock_feedback_keys: Vec<String>,
 }
 
 /// Targeted lightweight events forwarded from the main window's sole `CoreEvent` subscriber
@@ -627,6 +664,10 @@ pub enum SettingsEvent {
     ProjectDefaultHarnessesUpdated(BTreeMap<String, HarnessKind>),
     LocalHostIdentityLoaded(HostIdentitySummary),
     PairingCodeGenerated(IssuedPairingCode),
+    PeerPaired {
+        peer_host_id: String,
+        peers: Vec<PairedPeerRecord>,
+    },
     PairedPeersUpdated(Vec<PairedPeerRecord>),
     PeerHostStatusUpdated {
         host_id: String,
@@ -749,8 +790,11 @@ pub fn filter_core_event_for_settings(
         CoreEvent::PairingCodeGenerated(issued) => {
             Some(SettingsEvent::PairingCodeGenerated(issued.clone()))
         }
-        CoreEvent::PeerPaired { peers, .. }
-        | CoreEvent::PairedPeersLoaded(peers)
+        CoreEvent::PeerPaired { peer, peers } => Some(SettingsEvent::PeerPaired {
+            peer_host_id: peer.host_id.clone(),
+            peers: peers.clone(),
+        }),
+        CoreEvent::PairedPeersLoaded(peers)
         | CoreEvent::PairedPeerRevocationUpdated { peers, .. }
         | CoreEvent::PairedPeerRemoved { peers, .. } => {
             Some(SettingsEvent::PairedPeersUpdated(peers.clone()))
@@ -1439,5 +1483,75 @@ mod tests {
         assert!(res.changed);
         assert!(res.feedback.is_some());
         assert_eq!(snap.shared_workspaces.len(), 1);
+    }
+
+    #[test]
+    fn v4_12_and_v4_13_settings_nav_offsets_and_peer_lock_triggers() {
+        // 1. All 6 Settings nav items have strictly increasing non-overlapping Y positions (32 DIP each).
+        let ys: Vec<f32> = SettingsSection::ALL
+            .into_iter()
+            .map(settings_nav_indicator_y)
+            .collect();
+        for pair in ys.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= 36.0,
+                "nav items must not overlap: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // 2. PeerPaired, Online transition, and Relay connect emit lock feedback keys once per transition.
+        let store = WorkbenchStore::with_demo_data();
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        let peer = PairedPeerRecord {
+            host_id: "wb-lock-01".into(),
+            display_name: "Lock Test".into(),
+            cert_sha256: "c".repeat(64),
+            endpoints: vec!["100.64.0.9:9443".into()],
+            relay_url: None,
+            paired_at_ms: 100,
+            revoked: false,
+            updated_at_ms: 100,
+        };
+        let paired_ev = CoreEvent::PeerPaired {
+            peer: peer.clone(),
+            peers: vec![peer],
+        };
+        let mapped_paired = filter_core_event_for_settings(&paired_ev, &store, ThemeMode::Dark)
+            .expect("PeerPaired forwards");
+        let res_paired = snap.apply_event(mapped_paired);
+        assert_eq!(res_paired.lock_feedback_keys, vec!["wb-lock-01".to_string()]);
+
+        // Transitioning Offline -> Online triggers lock feedback once; repeated Online does not.
+        let res_online = snap.apply_event(SettingsEvent::PeerHostStatusUpdated {
+            host_id: "wb-lock-01".into(),
+            status: PeerConnectionStatus::Online,
+            last_error: None,
+        });
+        assert_eq!(res_online.lock_feedback_keys, vec!["wb-lock-01".to_string()]);
+        let res_online_repeat = snap.apply_event(SettingsEvent::PeerHostStatusUpdated {
+            host_id: "wb-lock-01".into(),
+            status: PeerConnectionStatus::Online,
+            last_error: None,
+        });
+        assert!(res_online_repeat.lock_feedback_keys.is_empty());
+
+        // Relay false -> true triggers relay lock key once.
+        let res_relay = snap.apply_event(SettingsEvent::PeerRelayStatusUpdated {
+            relay_url: Some("wss://relay.example.com".into()),
+            connected: true,
+            message: "connected".into(),
+        });
+        assert_eq!(
+            res_relay.lock_feedback_keys,
+            vec![crate::theme::motion::PeerLockFeedbackState::RELAY_KEY.to_string()]
+        );
+        let res_relay_repeat = snap.apply_event(SettingsEvent::PeerRelayStatusUpdated {
+            relay_url: Some("wss://relay.example.com".into()),
+            connected: true,
+            message: "connected".into(),
+        });
+        assert!(res_relay_repeat.lock_feedback_keys.is_empty());
     }
 }

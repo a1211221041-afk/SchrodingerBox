@@ -13,7 +13,7 @@ use workbench_core::theme::SignalPriority;
 use crate::settings::{SettingsSection, SettingsWindow};
 use crate::sidebar::peer_panel::{
     format_pairing_countdown, format_short_fingerprint, render_peer_status_dot,
-    render_peer_status_pill, render_transport_badge, small_copy_button,
+    render_transport_badge, small_copy_button,
 };
 use crate::theme::GpuiTheme;
 
@@ -71,9 +71,10 @@ pub fn render_page(
             relay_input,
             relay_dirty,
             relay_saving,
+            window_view.peer_lock_progress(crate::theme::motion::PeerLockFeedbackState::RELAY_KEY),
             cx,
         ))
-        .child(render_paired_peers_card(theme, snap, cx))
+        .child(render_paired_peers_card(theme, snap, window_view, cx))
         .child(render_shared_summary_card(theme, snap, cx))
 }
 
@@ -618,10 +619,20 @@ fn render_relay_card(
     relay_input: &gpui::Entity<gpui_component::input::InputState>,
     relay_dirty: bool,
     relay_saving: bool,
+    lock_progress: Option<f32>,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let has_configured = relay_url.is_some_and(|u| !u.trim().is_empty());
-    let (badge_bg, badge_border, badge_fg, badge_label) = if relay_connected {
+    let (badge_bg, badge_border, badge_fg, badge_label) = if let Some(p) = lock_progress {
+        let sig = theme.signal(SignalPriority::Success);
+        let boost = (1.0 - p) * 0.16;
+        (
+            theme.signal_success.opacity(0.16 + boost),
+            sig.dot,
+            sig.ink,
+            "Relay 已锁定",
+        )
+    } else if relay_connected {
         let sig = theme.signal(SignalPriority::Idle);
         (sig.bg, sig.border, sig.ink, "Relay 已连接")
     } else if has_configured {
@@ -653,21 +664,23 @@ fn render_relay_card(
                 )
                 .child(
                     div()
+                        .id("settings-relay-status-badge")
+                        .w(px(124.))
+                        .h(px(20.))
                         .px(px(6.))
-                        .h(px(18.))
                         .rounded(theme.r_chip)
                         .bg(badge_bg)
                         .border_1()
                         .border_color(badge_border)
                         .flex()
                         .items_center()
+                        .justify_center()
                         .flex_shrink_0()
                         .child(
                             div()
                                 .text_size(px(10.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(badge_fg)
-                                .max_w(px(200.))
                                 .truncate()
                                 .child(badge_label.to_string()),
                         ),
@@ -722,6 +735,7 @@ fn render_relay_card(
 fn render_paired_peers_card(
     theme: &GpuiTheme,
     snap: &crate::settings::SettingsSnapshot,
+    window_view: &SettingsWindow,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let mut peers_card = render_section_card(theme, "已配对远程主机").child(render_kv_row(
@@ -770,14 +784,11 @@ fn render_paired_peers_card(
         let display_unpair = peer.display_name.clone();
         let next_revoked = !peer.revoked;
 
-        let border_color = if matches!(
+        let has_error_state = matches!(
             status,
             PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked
-        ) {
-            theme.signal_error.opacity(0.45)
-        } else {
-            theme.line
-        };
+        ) || last_error.is_some();
+        let lock_progress = window_view.peer_lock_progress(&peer.host_id);
 
         peers_card = peers_card.child(
             div()
@@ -785,8 +796,12 @@ fn render_paired_peers_card(
                 .p(px(10.))
                 .rounded(theme.r_control)
                 .bg(theme.inset)
-                .border_1()
-                .border_color(border_color)
+                .when(has_error_state, |row| {
+                    row.border_2().border_color(theme.signal_error)
+                })
+                .when(!has_error_state, |row| {
+                    row.border_1().border_color(theme.line)
+                })
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -815,7 +830,12 @@ fn render_paired_peers_card(
                                         .child(peer.display_name.clone()),
                                 )
                                 .child(render_transport_badge(theme, transport))
-                                .child(render_peer_status_pill(theme, status)),
+                                .child(render_fixed_peer_status_badge(
+                                    theme,
+                                    idx,
+                                    status,
+                                    lock_progress,
+                                )),
                         )
                         .child(
                             div()
@@ -1028,4 +1048,65 @@ fn render_shared_summary_card(
     }
 
     card
+}
+
+/// Fixed-width (`72 DIP`) host status badge in Settings `Peers` with optional 200ms short lock
+/// confirmation feedback (`V4-13`), preventing any horizontal layout jitter.
+fn render_fixed_peer_status_badge(
+    theme: &GpuiTheme,
+    idx: usize,
+    status: PeerConnectionStatus,
+    lock_progress: Option<f32>,
+) -> impl IntoElement {
+    let (bg, border, fg, label, locked) = if let Some(p) = lock_progress {
+        let sig = theme.signal(SignalPriority::Success);
+        let boost = (1.0 - p) * 0.16;
+        (
+            theme.signal_success.opacity(0.16 + boost),
+            sig.dot,
+            sig.ink,
+            "已锁定",
+            true,
+        )
+    } else {
+        let priority = match status {
+            PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked => SignalPriority::Error,
+            PeerConnectionStatus::Reconnecting => SignalPriority::Pending,
+            PeerConnectionStatus::Online | PeerConnectionStatus::Idle => SignalPriority::Idle,
+        };
+        let sig = theme.signal(priority);
+        (sig.bg, sig.border, sig.ink, status.label(), false)
+    };
+
+    div()
+        .id(SharedString::from(format!("settings-peer-status-badge-{idx}")))
+        .w(px(72.))
+        .h(px(18.))
+        .px(px(5.))
+        .rounded(theme.r_chip)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .flex_shrink_0()
+        .when(locked, |el| {
+            el.child(
+                svg()
+                    .path(IconName::Check.path())
+                    .size(px(10.))
+                    .text_color(fg),
+            )
+        })
+        .child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate()
+                .child(label),
+        )
 }

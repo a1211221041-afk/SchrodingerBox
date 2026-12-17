@@ -1,5 +1,7 @@
 //! GPUI visual tokens derived from `workbench_core::theme` (`shadcn/ui` Zinc Dark & Light).
 
+pub mod motion;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -823,6 +825,49 @@ impl GpuiTheme {
     /// Immediate next-frame press background for danger/destructive buttons (`V4-08`).
     pub fn press_danger_bg(&self) -> Hsla {
         self.signal_error.opacity(0.24)
+    }
+
+    /// Top 1px metallic highlight bevel for primary Send / Approve core buttons (`V4-11`).
+    ///
+    /// Dark mode adds a crisp top 1px edge highlight + subtle depth; Light mode adds a subtle
+    /// top white specular highlight inside `#18181B` dark ink so pressing can cleanly retract it.
+    pub fn primary_button_metallic_shadow(&self) -> Vec<BoxShadow> {
+        let white = Hsla::from(rgb(0xffffff));
+        let black = Hsla::from(rgb(0x000000));
+        match self.mode {
+            ThemeMode::Dark => vec![
+                BoxShadow {
+                    color: white.opacity(0.45),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(0.),
+                    inset: true,
+                },
+                BoxShadow {
+                    color: black.opacity(0.32),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ],
+            ThemeMode::Light => vec![
+                BoxShadow {
+                    color: white.opacity(0.22),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(0.),
+                    inset: true,
+                },
+                BoxShadow {
+                    color: black.opacity(0.14),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ],
+        }
     }
 
     /// Persistent soft highlight tint for unsent draft annotations (`V3-11`).

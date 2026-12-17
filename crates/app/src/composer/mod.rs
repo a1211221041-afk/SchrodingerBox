@@ -276,7 +276,7 @@ pub fn format_composer_status_strip(
 pub fn render_composer_card(
     theme: &GpuiTheme,
     props: ComposerCardProps<'_>,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let is_focused = props.textarea.read(cx).focus_handle(cx).is_focused(window);
@@ -353,6 +353,11 @@ pub fn render_composer_card(
     let press_bg = theme.press_bg();
     let press_ink_bg = theme.press_ink_bg();
     let press_danger_bg = theme.press_danger_bg();
+    let motion_snap = cx
+        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+        .cloned()
+        .unwrap_or_default();
+    let send_metallic_shadow = theme.primary_button_metallic_shadow();
     let _ = (props.workspace_name, props.turn_metrics);
 
     div()
@@ -363,6 +368,7 @@ pub fn render_composer_card(
             wrap.child(mention::render_mention_autocomplete_popover(
                 theme,
                 &mention_overlay,
+                window,
                 cx,
             ))
         })
@@ -370,14 +376,27 @@ pub fn render_composer_card(
             wrap.child(slash::render_slash_autocomplete_popover(
                 theme,
                 &slash_overlay,
+                window,
                 cx,
             ))
         })
         .when(plus_open, |wrap| {
-            wrap.child(render_plus_popover(theme, props.is_remote, cx))
+            wrap.child(render_plus_popover(
+                theme,
+                props.is_remote,
+                motion_snap.composer_menu_gen,
+                window,
+                cx,
+            ))
         })
         .when(harness_open, |wrap| {
-            wrap.child(render_harness_popover(theme, props.active_harness, cx))
+            wrap.child(render_harness_popover(
+                theme,
+                props.active_harness,
+                motion_snap.composer_menu_gen,
+                window,
+                cx,
+            ))
         })
         .when(model_open, |wrap| {
             wrap.child(render_model_popover(
@@ -386,6 +405,8 @@ pub fn render_composer_card(
                 props.active_harness,
                 props.available_models,
                 props.selected_model.map(|m| m.id.as_str()),
+                motion_snap.composer_menu_gen,
+                window,
                 cx,
             ))
         })
@@ -395,6 +416,8 @@ pub fn render_composer_card(
                 thinking_popover_left,
                 props.thinking_level,
                 props.available_thinking_levels,
+                motion_snap.composer_menu_gen,
+                window,
                 cx,
             ))
         })
@@ -404,6 +427,8 @@ pub fn render_composer_card(
                     theme,
                     agy_mode_popover_left,
                     mode_state,
+                    motion_snap.composer_menu_gen,
+                    window,
                     cx,
                 ))
             } else {
@@ -436,6 +461,43 @@ pub fn render_composer_card(
                 .flex()
                 .flex_col()
                 .overflow_hidden()
+                .relative()
+                // V4-10: Empty-state precision ignition top-edge 1px Trim Path sweep (170..350ms)
+                .when(
+                    is_empty_placement
+                        && motion_snap.ignition_active
+                        && motion_snap.ignition_dock_trim > 0.0,
+                    |card| {
+                        card.child(
+                            div()
+                                .id("composer-ignition-trim-line")
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(gpui::relative(motion_snap.ignition_dock_trim.clamp(0.0, 1.0)))
+                                .h(px(1.))
+                                .bg(theme.brand.opacity(0.75)),
+                        )
+                    },
+                )
+                // V4-13: New-turn start 180ms single electric-cyan 1px top-edge sweep (BottomDock only)
+                .when_some(
+                    (!is_empty_placement)
+                        .then_some(motion_snap.turn_start_sweep)
+                        .flatten(),
+                    |card, progress| {
+                        card.child(
+                            div()
+                                .id("composer-turn-start-cyan-sweep")
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(gpui::relative(progress.clamp(0.0, 1.0)))
+                                .h(px(1.))
+                                .bg(theme.signal_running),
+                        )
+                    },
+                )
                 // Multiline input + action bar
                 .child(
                     div()
@@ -841,9 +903,14 @@ pub fn render_composer_card(
                                             )
                                         })
                                         .when(!show_stop, |row| {
+                                            let sweep = motion_snap.send_button_sweep;
+                                            let sweep_active = sweep.is_some();
+                                            let show_bevel = send_enabled || sweep_active;
                                             row.child(
                                                 div()
                                                     .id(send_btn_id)
+                                                    .relative()
+                                                    .overflow_hidden()
                                                     .w(px(COMPOSER_PRIMARY_BTN_WIDTH))
                                                     .h(px(32.))
                                                     .rounded(theme.r_control)
@@ -854,6 +921,9 @@ pub fn render_composer_card(
                                                     } else {
                                                         theme.line
                                                     })
+                                                    .when(show_bevel, |btn| {
+                                                        btn.shadow(send_metallic_shadow.clone())
+                                                    })
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
@@ -862,8 +932,12 @@ pub fn render_composer_card(
                                                     .flex_shrink_0()
                                                     .when(send_enabled, |btn| {
                                                         btn.cursor_pointer()
-                                                            .hover(|s| s.opacity(0.9))
-                                                            .active(move |s| s.bg(press_ink_bg))
+                                                            .hover(|s| s.opacity(0.92))
+                                                            .active(move |s| {
+                                                                s.bg(press_ink_bg)
+                                                                    .pt(px(1.))
+                                                                    .shadow(Vec::new())
+                                                            })
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.submit_composer(
@@ -871,6 +945,21 @@ pub fn render_composer_card(
                                                                     );
                                                                 },
                                                             ))
+                                                    })
+                                                    .when_some(sweep, |btn, p| {
+                                                        let bar_w = 0.36_f32;
+                                                        let left = (-bar_w + (1.0 + bar_w) * p)
+                                                            .clamp(0.0, 1.0);
+                                                        btn.child(
+                                                            div()
+                                                                .id("composer-send-bottom-sweep")
+                                                                .absolute()
+                                                                .bottom_0()
+                                                                .left(gpui::relative(left))
+                                                                .w(gpui::relative(bar_w))
+                                                                .h(px(1.5))
+                                                                .bg(theme.signal_running),
+                                                        )
                                                     })
                                                     .when(props.is_submitting, |btn| {
                                                         btn.child(
@@ -923,11 +1012,50 @@ pub fn render_composer_card(
                         .gap(px(8.))
                         .child(
                             div()
-                                .font_features(theme.tabular_nums())
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .truncate()
-                                .child(props.status_left),
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(
+                                    !is_empty_placement
+                                        && motion_snap.foreground_signal
+                                            != crate::theme::motion::ForegroundSignalState::Idle,
+                                    |row| {
+                                        let dot_color = match motion_snap.foreground_signal {
+                                            crate::theme::motion::ForegroundSignalState::Running => {
+                                                theme.signal_running
+                                            }
+                                            crate::theme::motion::ForegroundSignalState::PendingAttention => {
+                                                theme.signal_pending
+                                            }
+                                            crate::theme::motion::ForegroundSignalState::Error => {
+                                                theme.signal_error
+                                            }
+                                            crate::theme::motion::ForegroundSignalState::Idle => {
+                                                theme.signal_idle
+                                            }
+                                        };
+                                        row.child(
+                                            div()
+                                                .id("composer-foreground-signal-dot")
+                                                .w(px(6.5))
+                                                .h(px(6.5))
+                                                .rounded_full()
+                                                .bg(dot_color)
+                                                .flex_shrink_0(),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                        .child(props.status_left),
+                                ),
                         )
                         .child(
                             div()
@@ -1540,14 +1668,23 @@ pub fn format_reference_chip_title(title: &str) -> String {
 fn render_plus_popover(
     theme: &GpuiTheme,
     is_remote: bool,
+    pulse_gen: u64,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-composer-plus",
+        pulse_gen,
+        window,
+        cx,
+    );
     div()
         .id("composer-plus-popover")
         .absolute()
         .bottom_full()
         .left(px(12.))
-        .mb(px(6.))
+        .mb(px(6.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
         .w(px(244.))
         .p(px(6.))
         .rounded(theme.r_shell)
@@ -1741,8 +1878,16 @@ fn render_plus_popover(
 fn render_harness_popover(
     theme: &GpuiTheme,
     active_harness: HarnessKind,
+    pulse_gen: u64,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-composer-harness",
+        pulse_gen,
+        window,
+        cx,
+    );
     let items = [
         (HarnessKind::Codex, "Codex App Server"),
         (HarnessKind::Pi, "Pi RPC"),
@@ -1753,7 +1898,8 @@ fn render_harness_popover(
         .absolute()
         .bottom_full()
         .left(px(44.))
-        .mb(px(6.))
+        .mb(px(6.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
         .w(px(224.))
         .p(px(6.))
         .rounded(theme.r_shell)
@@ -1847,21 +1993,31 @@ fn render_harness_popover(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_model_popover(
     theme: &GpuiTheme,
     left_px: f32,
     active_harness: HarnessKind,
     models: &[ModelOption],
     selected_id: Option<&str>,
+    pulse_gen: u64,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-composer-model",
+        pulse_gen,
+        window,
+        cx,
+    );
     let harness_label = active_harness.label();
     div()
         .id("composer-model-popover")
         .absolute()
         .bottom_full()
         .left(px(left_px))
-        .mb(px(6.))
+        .mb(px(6.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
         .w(px(280.))
         .p(px(6.))
         .rounded(theme.r_shell)
@@ -1982,8 +2138,16 @@ fn render_thinking_popover(
     left_px: f32,
     active_level: ThinkingLevel,
     available_levels: &[ThinkingLevel],
+    pulse_gen: u64,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-composer-thinking",
+        pulse_gen,
+        window,
+        cx,
+    );
     let levels = if available_levels.is_empty() {
         ThinkingLevel::ALL
     } else {
@@ -1994,7 +2158,8 @@ fn render_thinking_popover(
         .absolute()
         .bottom_full()
         .left(px(left_px))
-        .mb(px(6.))
+        .mb(px(6.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
         .w(px(196.))
         .p(px(6.))
         .rounded(theme.r_shell)
@@ -2073,8 +2238,16 @@ fn render_agy_mode_popover(
     theme: &GpuiTheme,
     left_px: f32,
     state: &ComposerAgyModeState,
+    pulse_gen: u64,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-composer-agy-mode",
+        pulse_gen,
+        window,
+        cx,
+    );
     let modes = if state.available_modes.is_empty() {
         AgyModeOption::default_catalog()
     } else {
@@ -2093,7 +2266,8 @@ fn render_agy_mode_popover(
         .absolute()
         .bottom_full()
         .left(px(left_px))
-        .mb(px(6.))
+        .mb(px(6.0 - 4.0 * (1.0 - pulse)))
+        .opacity(0.88 + 0.12 * pulse)
         .w(px(286.))
         .p(px(6.))
         .rounded(theme.r_shell)

@@ -416,9 +416,18 @@ pub fn render_command_palette_modal(
     palette: &mut CommandPaletteState,
     palette_input: &Entity<InputState>,
     store: &WorkbenchStore,
-    _window: &Window,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
+    let pulse_gen = cx
+        .try_global::<crate::theme::motion::ShellMotionSnapshot>()
+        .map_or(0, |s| s.palette_open_gen);
+    let pulse = crate::theme::motion::sample_popover_pulse(
+        "popover-pulse-palette",
+        pulse_gen,
+        window,
+        cx,
+    );
     let command_mode = is_palette_command_mode(&palette.query);
     let commands = if command_mode {
         filter_palette_commands(&palette.query)
@@ -504,6 +513,8 @@ pub fn render_command_palette_modal(
         .child(
             div()
                 .id("command-palette-card")
+                .mt(px(4.0 * (1.0 - pulse)))
+                .opacity(0.88 + 0.12 * pulse)
                 .w(px(580.))
                 .max_w_full()
                 .max_h(px(460.))

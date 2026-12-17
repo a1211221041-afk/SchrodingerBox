@@ -131,6 +131,7 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {
+                self.cold_start_ignition.interrupt();
                 self.store.apply_thread_tail_page(thread, tail_page, None);
                 self.mention_pinned_loaded_key = None;
                 self.reset_transcript_for_thread_switch(None, window, cx);
@@ -151,6 +152,7 @@ impl WorkbenchShell {
                 if self.store.active_thread_id.as_deref() != Some(thread.id.as_str()) {
                     return false;
                 }
+                self.cold_start_ignition.interrupt();
                 self.store.apply_thread_tail_page(thread, tail_page, draft);
                 self.mention_pinned_loaded_key = None;
                 let focused_id = self.store.focused_interaction_id.clone();
@@ -284,6 +286,18 @@ impl WorkbenchShell {
 
                 let is_new_local_agy =
                     created_new_thread && origin.is_user() && thread.harness == HarnessKind::Agy;
+                if let Some(ref temp_id) = optimistic_temp_id {
+                    self.turn_start_sweep.rekey(temp_id, &target_thread_id);
+                } else if origin.is_user() {
+                    self.turn_start_sweep.trigger(
+                        &target_thread_id,
+                        std::time::Instant::now(),
+                        cx.reduce_motion(),
+                    );
+                }
+                if origin.is_user() {
+                    self.cold_start_ignition.interrupt();
+                }
                 let outcome = if let Some(ref temp_id) = optimistic_temp_id {
                     self.store
                         .commit_optimistic_new_thread(temp_id, thread, user_item, &origin)
@@ -421,7 +435,6 @@ impl WorkbenchShell {
                         .apply_smart_default_right_panel_tab(true, false, true);
                     if self.right_panel_tab != next {
                         self.right_panel_tab = next;
-                        self.tab_anim = None;
                     }
                 }
                 true
@@ -748,6 +761,7 @@ impl WorkbenchShell {
                 snapshot,
                 subscription_id,
             } => {
+                self.cold_start_ignition.interrupt();
                 let opened_tid = thread.thread_id.clone();
                 let focus_id = self
                     .pending_remote_focus_interaction
@@ -870,6 +884,7 @@ impl WorkbenchShell {
                 excerpt_draft_text,
                 worktree,
             } => {
+                self.cold_start_ignition.interrupt();
                 self.store
                     .apply_thread_forked(thread, fork_info, excerpt_draft_text, worktree);
                 self.last_core_error = None;

@@ -26,6 +26,9 @@ use crate::composer::slash::{
 };
 
 use super::WorkbenchShell;
+use super::view::{
+    GlobalShellShortcut, GlobalShortcutDecision, ShellShortcutGuard, decide_global_shell_shortcut,
+};
 
 pub(super) const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -315,6 +318,7 @@ impl WorkbenchShell {
     }
 
     pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        let interrupted_ignition = self.cold_start_ignition.interrupt();
         if self.slash_menu_dismissed_text.as_deref() != Some(text.as_str()) {
             self.slash_menu_dismissed_text = None;
         }
@@ -329,6 +333,9 @@ impl WorkbenchShell {
         }
         let active_key = self.store.active_composer_draft_key();
         if self.store.draft_for(active_key.as_deref()) == text {
+            if interrupted_ignition {
+                cx.notify();
+            }
             return;
         }
         let payload = self.store.set_draft_text(active_key.as_deref(), text);
@@ -617,6 +624,7 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_composer_menu(&mut self, menu: ComposerPopupMenu, cx: &mut Context<Self>) {
+        self.cold_start_ignition.interrupt();
         self.slash_menu_manual_open = false;
         self.mention_menu_manual_open = false;
         self.workspace_quick_menu = None;
@@ -624,6 +632,7 @@ impl WorkbenchShell {
         self.composer_menu = if self.composer_menu == Some(menu) {
             None
         } else {
+            self.composer_menu_gen = self.composer_menu_gen.saturating_add(1);
             Some(menu)
         };
         cx.notify();
@@ -775,6 +784,7 @@ impl WorkbenchShell {
         if raw.trim().is_empty() && !has_annotations && !has_images {
             return;
         }
+        self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
@@ -833,6 +843,11 @@ impl WorkbenchShell {
                     }
                 };
                 if self.try_dispatch_core_command(cmd).is_ok() {
+                    self.button_sweep.trigger(
+                        crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                        Instant::now(),
+                        cx.reduce_motion(),
+                    );
                     self.arm_submit_guard_timeout(guard_id, window, cx);
                 } else {
                     self.submit_guard.cancel_active();
@@ -928,6 +943,14 @@ impl WorkbenchShell {
                     }
                 };
                 if self.try_dispatch_core_command(new_thread_cmd).is_ok() {
+                    let now = Instant::now();
+                    let reduced = cx.reduce_motion();
+                    self.button_sweep.trigger(
+                        crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                        now,
+                        reduced,
+                    );
+                    self.turn_start_sweep.trigger(&temp_thread_id, now, reduced);
                     self.arm_submit_guard_timeout(guard_id, window, cx);
                 } else if let Some(PendingSubmitGuard {
                     kind:
@@ -1004,6 +1027,11 @@ impl WorkbenchShell {
                 }
             };
             if self.try_dispatch_core_command(cmd).is_ok() {
+                self.button_sweep.trigger(
+                    crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                    Instant::now(),
+                    cx.reduce_motion(),
+                );
                 self.arm_submit_guard_timeout(guard_id, window, cx);
             } else {
                 self.submit_guard.cancel_active();
@@ -1014,6 +1042,16 @@ impl WorkbenchShell {
 
         let prev_thread_id = self.store.active_thread_id.clone();
         if self.store.submit_message(&raw).is_some() {
+            let now = Instant::now();
+            let reduced = cx.reduce_motion();
+            self.button_sweep.trigger(
+                crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                now,
+                reduced,
+            );
+            if let Some(tid) = self.store.active_thread_id.as_deref() {
+                self.turn_start_sweep.trigger(tid, now, reduced);
+            }
             self.confirmed_slash_commands.remove(&active_draft_key);
             let created_or_switched = prev_thread_id != self.store.active_thread_id;
             if created_or_switched {
@@ -1619,76 +1657,63 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.cold_start_ignition.interrupt() {
+            cx.notify();
+        }
         // Strict Chinese IME guard: NEVER intercept keys while any input is composing!
         if self.is_any_input_composing(cx) {
             return;
         }
         let mods = &event.keystroke.modifiers;
-        let ctrl_only = (mods.control || mods.platform) && !mods.alt;
 
-        // Global main-window shortcuts (`Ctrl+K`, `Ctrl+,`, `Ctrl+N`, `Ctrl+Shift+N`, `Ctrl+O`)
-        // handled in capture phase so they fire cleanly from any focused child control (`V4-07`).
-        if ctrl_only
-            && !mods.shift
-            && (event.keystroke.key == "," || event.keystroke.key.eq_ignore_ascii_case("comma"))
-        {
-            if self.palette.open {
-                self.close_command_palette(false, window, cx);
+        // R-073 N1: Single-point global shortcut dispatch in capture phase so template/modal/
+        // overlay guards cannot be bypassed via bubble phase (`on_shell_key_down`).
+        let guard = ShellShortcutGuard {
+            is_composing: false,
+            slash_template_modal_open: self.slash_template_modal_open,
+            peer_manager_open: self.peer_manager_open,
+            dangerous_confirm_open: self.pending_slash_template_delete_confirm.is_some(),
+            palette_open: self.palette.open,
+            annotation_popover_open: self.annotation_popover.is_some(),
+        };
+        match decide_global_shell_shortcut(&event.keystroke.key, mods, guard) {
+            GlobalShortcutDecision::Trigger(action) => {
+                cx.stop_propagation();
+                match action {
+                    GlobalShellShortcut::OpenSettings => {
+                        if self.palette.open {
+                            self.close_command_palette(false, window, cx);
+                        }
+                        self.open_settings(None, cx);
+                    }
+                    GlobalShellShortcut::ToggleCommandPalette => {
+                        self.toggle_command_palette(window, cx);
+                    }
+                    GlobalShellShortcut::NewThread => {
+                        self.start_new_thread(None, window, cx);
+                    }
+                    GlobalShellShortcut::OpenNewThreadMenu => {
+                        let vw = f32::from(window.viewport_size().width);
+                        self.layout.ensure_sidebar_visible(vw);
+                        self.new_thread_menu_open = true;
+                        self.workspace_quick_menu = None;
+                        self.header_more_menu_open = false;
+                        self.composer_menu = None;
+                        self.thread_context_menu = None;
+                        self.workspace_context_menu = None;
+                        cx.notify();
+                    }
+                    GlobalShellShortcut::OpenLocalWorkspace => {
+                        self.prompt_open_local_workspace(window, cx);
+                    }
+                }
+                return;
             }
-            cx.stop_propagation();
-            self.open_settings(None, cx);
-            return;
-        }
-        if ctrl_only
-            && !mods.shift
-            && event.keystroke.key.eq_ignore_ascii_case("k")
-            && !self.slash_template_modal_open
-            && !self.peer_manager_open
-        {
-            cx.stop_propagation();
-            self.toggle_command_palette(window, cx);
-            return;
-        }
-        if ctrl_only
-            && !mods.shift
-            && event.keystroke.key.eq_ignore_ascii_case("n")
-            && !self.slash_template_modal_open
-            && !self.peer_manager_open
-            && !self.palette.open
-        {
-            cx.stop_propagation();
-            self.start_new_thread(None, window, cx);
-            return;
-        }
-        if ctrl_only
-            && mods.shift
-            && event.keystroke.key.eq_ignore_ascii_case("n")
-            && !self.slash_template_modal_open
-            && !self.peer_manager_open
-            && !self.palette.open
-        {
-            cx.stop_propagation();
-            let vw = f32::from(window.viewport_size().width);
-            self.layout.ensure_sidebar_visible(vw);
-            self.new_thread_menu_open = true;
-            self.workspace_quick_menu = None;
-            self.header_more_menu_open = false;
-            self.composer_menu = None;
-            self.thread_context_menu = None;
-            self.workspace_context_menu = None;
-            cx.notify();
-            return;
-        }
-        if ctrl_only
-            && !mods.shift
-            && event.keystroke.key.eq_ignore_ascii_case("o")
-            && !self.slash_template_modal_open
-            && !self.peer_manager_open
-            && !self.palette.open
-        {
-            cx.stop_propagation();
-            self.prompt_open_local_workspace(window, cx);
-            return;
+            GlobalShortcutDecision::Blocked => {
+                cx.stop_propagation();
+                return;
+            }
+            GlobalShortcutDecision::Ignore => {}
         }
 
         if self.palette.open {
