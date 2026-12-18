@@ -14,10 +14,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FollowMode, Image, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window,
-    div, img, list, prelude::FluentBuilder as _, px, svg,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, FollowMode, Image,
+    InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState, MouseButton, ObjectFit,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Task, WeakEntity, Window, div, img, list, prelude::FluentBuilder as _, px,
+    svg,
 };
 use gpui_base::{GlobalState, TextSelectionScopeId};
 use gpui_component::input::{InputState, Textarea, TextareaState};
@@ -33,8 +34,7 @@ use workbench_core::model::{
     StreamApplyResult, StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
     ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem,
     WorkbenchStore, format_fork_origin_summary, is_watch_wake_user_message,
-    parse_workbench_anchor_url,
-    resolve_assistant_annotation_context,
+    parse_workbench_anchor_url, resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::theme::SignalPriority;
@@ -162,14 +162,17 @@ impl TranscriptDisplayProjection {
     }
 
     pub fn find_turn_process(&self, turn_key: &str) -> Option<(usize, Range<usize>)> {
-        self.rows.iter().enumerate().find_map(|(row_ix, row)| match row {
-            TranscriptDisplayRow::TurnProcess {
-                turn_key: key,
-                range,
-                ..
-            } if key == turn_key => Some((row_ix, range.clone())),
-            _ => None,
-        })
+        self.rows
+            .iter()
+            .enumerate()
+            .find_map(|(row_ix, row)| match row {
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: key,
+                    range,
+                    ..
+                } if key == turn_key => Some((row_ix, range.clone())),
+                _ => None,
+            })
     }
 
     pub fn display_row_for_turn_key(&self, turn_key: &str) -> Option<usize> {
@@ -223,7 +226,10 @@ fn find_turn_final_reply_with_process(
     }
     let mut effective_end = turn_end;
     while effective_end > body_start
-        && matches!(items[effective_end - 1], TranscriptItem::SystemNotice { .. })
+        && matches!(
+            items[effective_end - 1],
+            TranscriptItem::SystemNotice { .. }
+        )
     {
         effective_end -= 1;
     }
@@ -231,22 +237,28 @@ fn find_turn_final_reply_with_process(
         return None;
     }
     let final_reply_idx = effective_end - 1;
-    if !matches!(items[final_reply_idx], TranscriptItem::AssistantMessage { .. }) {
+    if !matches!(
+        items[final_reply_idx],
+        TranscriptItem::AssistantMessage { .. }
+    ) {
         return None;
     }
     if final_reply_idx <= body_start {
         return None;
     }
-    let has_pending_interaction = items[body_start..final_reply_idx].iter().any(|item| {
-        matches!(item, TranscriptItem::Interaction { card, .. } if card.is_pending())
-    });
+    let has_pending_interaction = items[body_start..final_reply_idx]
+        .iter()
+        .any(|item| matches!(item, TranscriptItem::Interaction { card, .. } if card.is_pending()));
     if has_pending_interaction {
         return None;
     }
     Some(final_reply_idx)
 }
 
-fn build_process_sub_items(items: &[TranscriptItem], range: Range<usize>) -> Vec<ProcessDisplayItem> {
+fn build_process_sub_items(
+    items: &[TranscriptItem],
+    range: Range<usize>,
+) -> Vec<ProcessDisplayItem> {
     let mut sub_items = Vec::with_capacity(range.len());
     let mut i = range.start;
     while i < range.end {
@@ -330,7 +342,9 @@ fn push_live_slice_rows(
 /// - Once a turn's final assistant reply appears (streaming or finished) and has preceding process
 ///   items, folds those process items into [`TranscriptDisplayRow::TurnProcess`] above the isolated
 ///   final reply row.
-pub fn build_transcript_display_projection(items: &[TranscriptItem]) -> TranscriptDisplayProjection {
+pub fn build_transcript_display_projection(
+    items: &[TranscriptItem],
+) -> TranscriptDisplayProjection {
     let mut rows = Vec::with_capacity(items.len());
     let mut row_keys = Vec::with_capacity(items.len());
     let mut item_to_row = vec![0usize; items.len()];
@@ -486,8 +500,8 @@ fn matches_process_sub_items(
                     return false;
                 }
                 if matches!(items[idx], TranscriptItem::ToolCall(_)) {
-                    let prev_is_tool = idx > range.start
-                        && matches!(items[idx - 1], TranscriptItem::ToolCall(_));
+                    let prev_is_tool =
+                        idx > range.start && matches!(items[idx - 1], TranscriptItem::ToolCall(_));
                     let next_is_tool = idx + 1 < range.end
                         && matches!(items[idx + 1], TranscriptItem::ToolCall(_));
                     if prev_is_tool || next_is_tool {
@@ -546,8 +560,8 @@ fn matches_live_slice_rows(
                     return false;
                 }
                 if matches!(items[idx], TranscriptItem::ToolCall(_)) {
-                    let prev_is_tool = idx > range.start
-                        && matches!(items[idx - 1], TranscriptItem::ToolCall(_));
+                    let prev_is_tool =
+                        idx > range.start && matches!(items[idx - 1], TranscriptItem::ToolCall(_));
                     let next_is_tool = idx + 1 < range.end
                         && matches!(items[idx + 1], TranscriptItem::ToolCall(_));
                     if prev_is_tool || next_is_tool {
@@ -664,12 +678,8 @@ fn projection_matches_transcript(
                 }
                 row_cursor += 1;
             }
-        } else if !matches_live_slice_rows(
-            projection,
-            items,
-            body_start..turn_end,
-            &mut row_cursor,
-        ) {
+        } else if !matches_live_slice_rows(projection, items, body_start..turn_end, &mut row_cursor)
+        {
             return false;
         }
 
@@ -983,6 +993,27 @@ impl ToolGroupViewState {
             .contains(&turn_process_state_key(thread_id, turn_key))
     }
 
+    fn remeasure_toggled_row(
+        &self,
+        list_state: &ListState,
+        scroll_anchor: &mut ScrollAnchorState,
+        thread: &ThreadSummary,
+        ix: usize,
+        now_expanded: bool,
+    ) {
+        // A pointer/keyboard toggle in a laid-out viewport must preserve
+        // the exact top row and its intra-row offset. Only an initial,
+        // unmeasured list needs a programmatic reveal.
+        let measured = list_state.viewport_bounds().size.height > px(0.);
+        if measured && let Some((id, offset)) = self.top_anchor_snapshot(list_state, thread) {
+            scroll_anchor.on_user_scroll(false, Some(&id), offset);
+        }
+        list_state.remeasure_items(ix..ix + 1);
+        if now_expanded && !measured {
+            list_state.scroll_to_reveal_item(ix);
+        }
+    }
+
     fn toggle_turn_process(
         &self,
         list_state: &ListState,
@@ -1026,17 +1057,12 @@ impl ToolGroupViewState {
                 // Sync `ScrollAnchorState` so expanding (or collapsing above the tail) detaches
                 // from tail-following and incoming streaming deltas never yank the viewport back.
                 if (now_expanded || (scroll_anchor.is_at_bottom() && ix + 1 < row_count))
-                    && let Some(anchor_id) = thread
-                        .transcript
-                        .get(range.start)
-                        .map(TranscriptItem::id)
+                    && let Some(anchor_id) =
+                        thread.transcript.get(range.start).map(TranscriptItem::id)
                 {
                     scroll_anchor.on_user_scroll(false, Some(anchor_id), 0.0);
                 }
-                list_state.remeasure_items(ix..ix + 1);
-                if now_expanded {
-                    list_state.scroll_to_reveal_item(ix);
-                }
+                self.remeasure_toggled_row(list_state, scroll_anchor, thread, ix, now_expanded);
             }
         }
         now_expanded
@@ -1084,17 +1110,12 @@ impl ToolGroupViewState {
                 // does not get yanked back to tail by incoming streaming deltas (`P1-2` / `WO-006`).
                 list_state.pause_following_tail();
                 if (now_expanded || (scroll_anchor.is_at_bottom() && ix + 1 < row_count))
-                    && let Some(anchor_id) = thread
-                        .transcript
-                        .get(range.start)
-                        .map(TranscriptItem::id)
+                    && let Some(anchor_id) =
+                        thread.transcript.get(range.start).map(TranscriptItem::id)
                 {
                     scroll_anchor.on_user_scroll(false, Some(anchor_id), 0.0);
                 }
-                list_state.remeasure_items(ix..ix + 1);
-                if now_expanded {
-                    list_state.scroll_to_reveal_item(ix);
-                }
+                self.remeasure_toggled_row(list_state, scroll_anchor, thread, ix, now_expanded);
             }
         }
         now_expanded
@@ -1472,6 +1493,7 @@ pub struct TranscriptController {
     stream_flush_task: Option<Task<()>>,
     copied_feedback_key: Option<String>,
     copied_clear_task: Option<Task<()>>,
+    pub(crate) tool_pages: BTreeMap<String, (usize, gpui::UniformListScrollHandle)>,
     grouping: ToolGroupViewState,
 }
 
@@ -1510,6 +1532,7 @@ impl TranscriptController {
             stream_flush_task: None,
             copied_feedback_key: None,
             copied_clear_task: None,
+            tool_pages: BTreeMap::new(),
             grouping: ToolGroupViewState::new(initial_thread_id),
         }
     }
@@ -1602,8 +1625,11 @@ impl TranscriptController {
         thread: &ThreadSummary,
         transcript_index: usize,
     ) {
-        self.grouping
-            .remeasure_transcript_item_in_thread(&self.list_state, thread, transcript_index);
+        self.grouping.remeasure_transcript_item_in_thread(
+            &self.list_state,
+            thread,
+            transcript_index,
+        );
     }
 
     /// Resets virtual list bookkeeping and synchronously evicts all cached `Entity<TextViewState>`
@@ -1616,6 +1642,7 @@ impl TranscriptController {
         let next_tid = thread.map(|t| t.id.clone());
         self.active_thread_id = next_tid.clone();
         self.text_views.evict_for_thread_switch(next_tid);
+        self.tool_pages.clear();
         self.focused_annotation_id = None;
         self.scroll_anchor = ScrollAnchorState::AtBottom;
         self.grouping.reset_for_thread(
@@ -1771,7 +1798,9 @@ impl TranscriptController {
     pub fn mark_copied(&mut self, key: String, cx: &mut Context<WorkbenchShell>) {
         self.copied_feedback_key = Some(key);
         self.copied_clear_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor().timer(COPIED_FEEDBACK_DURATION).await;
+            cx.background_executor()
+                .timer(COPIED_FEEDBACK_DURATION)
+                .await;
             let _ = weak.update(cx, |this, cx| {
                 this.clear_copied_feedback(cx);
             });
@@ -1810,8 +1839,11 @@ pub struct ThreadSheetProps<'a> {
     pub core_error: Option<&'a str>,
     pub prompt_anchors: &'a [ThreadPromptAnchor],
     pub active_prompt_anchor_id: Option<&'a str>,
+    // Retained for the WO-036 shell constructor. Hover and scrolling are local to the rail.
+    #[allow(dead_code)]
     pub hovered_prompt_anchor_index: Option<usize>,
     pub pending_prompt_anchor_jump_item_id: Option<&'a str>,
+    #[allow(dead_code)]
     pub prompt_rail_scroll: &'a ScrollHandle,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -1916,41 +1948,42 @@ pub fn render_thread_sheet(
         .border_l_1()
         .border_color(theme.line)
         .overflow_hidden()
-        .when_none(&props.shell_context, |sheet| sheet
-        // Exact 48 DIP thread header: `项目名 / 会话名 [Harness] [⋯] [◨]`
-        .child(render_thread_header(
-            theme,
-            metrics,
-            props.chrome_mode,
-            workspace_name,
-            active_remote,
-            active_thread,
-            active_harness,
-            props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::Header),
-            props.header_more_menu_open,
-            props.focus_rings,
-            window,
-            cx,
-        ))
-        // V3-07: Lightweight single-line Worktree branch strip (full path lives in Right Inspector)
-        .when_some(active_worktree, |sheet, wt| {
-            sheet.child(render_thread_worktree_strip(theme, wt))
+        .when_none(&props.shell_context, |sheet| {
+            sheet
+                // Exact 48 DIP thread header: `项目名 / 会话名 [Harness] [⋯] [◨]`
+                .child(render_thread_header(
+                    theme,
+                    metrics,
+                    props.chrome_mode,
+                    workspace_name,
+                    active_remote,
+                    active_thread,
+                    active_harness,
+                    props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::Header),
+                    props.header_more_menu_open,
+                    props.focus_rings,
+                    window,
+                    cx,
+                ))
+                // V3-07: Lightweight single-line Worktree branch strip (full path lives in Right Inspector)
+                .when_some(active_worktree, |sheet, wt| {
+                    sheet.child(render_thread_worktree_strip(theme, wt))
+                })
+                // V3-19: Fork origin bar with clickable jump-back to source thread & mandatory disk disclaimer
+                .when_some(active_fork_info, |sheet, fork| {
+                    sheet.child(render_thread_fork_strip(theme, fork, cx))
+                })
+                // V3-12: Lightweight collapsible single-line agy plan bar (zero footprint when absent/non-agy)
+                .when_some(active_agy_plan, |sheet, (tid, plan)| {
+                    sheet.child(render_agy_plan_strip(
+                        theme,
+                        tid,
+                        plan,
+                        props.agy_plan_expanded,
+                        cx,
+                    ))
+                })
         })
-        // V3-19: Fork origin bar with clickable jump-back to source thread & mandatory disk disclaimer
-        .when_some(active_fork_info, |sheet, fork| {
-            sheet.child(render_thread_fork_strip(theme, fork, cx))
-        })
-        // V3-12: Lightweight collapsible single-line agy plan bar (zero footprint when absent/non-agy)
-        .when_some(active_agy_plan, |sheet, (tid, plan)| {
-            sheet.child(render_agy_plan_strip(
-                theme,
-                tid,
-                plan,
-                props.agy_plan_expanded,
-                cx,
-            ))
-        })
-        )
         .children(props.shell_context)
         // Either centered empty state (M0-05) or virtualized active thread transcript (M0-06/07)
         .when(active_thread.is_none(), |sheet| {
@@ -2011,19 +2044,20 @@ pub fn render_thread_sheet(
                     metrics.main_width,
                     props.prompt_anchors,
                     props.active_prompt_anchor_id,
-                    props.hovered_prompt_anchor_index,
+                    window,
                     props.pending_prompt_anchor_jump_item_id,
-                    props.prompt_rail_scroll,
                     props.shell.clone(),
                     cx,
                 ))
                 .child(
                     div()
-                        .px(px(if metrics.is_drawer_mode || metrics.main_width < 480.0 {
-                            10.
-                        } else {
-                            18.
-                        }))
+                        .px(px(
+                            if metrics.is_drawer_mode || metrics.main_width < 480.0 {
+                                10.
+                            } else {
+                                18.
+                            },
+                        ))
                         .pb(px(14.))
                         .pt(px(6.))
                         .flex_shrink_0()
@@ -2065,8 +2099,7 @@ pub fn render_thread_sheet(
                                             .draft_references_for(active_draft_key.as_deref()),
                                         annotations: store
                                             .draft_annotations_for(active_draft_key.as_deref()),
-                                        images: store
-                                            .draft_images_for(active_draft_key.as_deref()),
+                                        images: store.draft_images_for(active_draft_key.as_deref()),
                                         image_thumbnails: props.draft_image_thumbnails,
                                         paired_peers: &store.paired_peers,
                                         turn_metrics: &turn_metrics,
@@ -2166,17 +2199,13 @@ fn render_agy_plan_strip(
                                 .rounded_full()
                                 .bg(theme.line)
                                 .overflow_hidden()
-                                .child(
-                                    div()
-                                        .w(px(bar_fill_px))
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(if all_done {
-                                            theme.signal_success
-                                        } else {
-                                            theme.signal_running
-                                        }),
-                                ),
+                                .child(div().w(px(bar_fill_px)).h_full().rounded_full().bg(
+                                    if all_done {
+                                        theme.signal_success
+                                    } else {
+                                        theme.signal_running
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -2209,21 +2238,15 @@ fn render_agy_plan_strip(
                                 SignalPriority::Success,
                                 theme.text_muted,
                             ),
-                            AgyPlanStepStatus::InProgress => (
-                                IconName::CircleDot,
-                                SignalPriority::Running,
-                                theme.text,
-                            ),
-                            AgyPlanStepStatus::Pending => (
-                                IconName::Circle,
-                                SignalPriority::Idle,
-                                theme.text_muted,
-                            ),
-                            AgyPlanStepStatus::Skipped => (
-                                IconName::CircleX,
-                                SignalPriority::Idle,
-                                theme.text_faint,
-                            ),
+                            AgyPlanStepStatus::InProgress => {
+                                (IconName::CircleDot, SignalPriority::Running, theme.text)
+                            }
+                            AgyPlanStepStatus::Pending => {
+                                (IconName::Circle, SignalPriority::Idle, theme.text_muted)
+                            }
+                            AgyPlanStepStatus::Skipped => {
+                                (IconName::CircleX, SignalPriority::Idle, theme.text_faint)
+                            }
                             AgyPlanStepStatus::Failed => (
                                 IconName::CircleAlert,
                                 SignalPriority::Error,
@@ -2273,11 +2296,13 @@ fn render_agy_plan_strip(
                                     .child(
                                         div()
                                             .text_size(px(theme.typo.caption_size))
-                                            .font_weight(if entry.status == AgyPlanStepStatus::InProgress {
-                                                gpui::FontWeight::MEDIUM
-                                            } else {
-                                                gpui::FontWeight::NORMAL
-                                            })
+                                            .font_weight(
+                                                if entry.status == AgyPlanStepStatus::InProgress {
+                                                    gpui::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                },
+                                            )
                                             .text_color(text_color)
                                             .truncate()
                                             .child(entry.content.clone()),
@@ -2501,10 +2526,7 @@ fn render_disconnect_recovery_banner(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_thread_worktree_strip(
-    theme: &GpuiTheme,
-    wt: &ThreadWorktreeInfo,
-) -> impl IntoElement {
+fn render_thread_worktree_strip(theme: &GpuiTheme, wt: &ThreadWorktreeInfo) -> impl IntoElement {
     let branch_label = match wt.base_ref.as_deref() {
         Some(base) if !base.trim().is_empty() => format!("Worktree · {} (base: {base})", wt.branch),
         _ => format!("Worktree · {}", wt.branch),
@@ -2724,32 +2746,30 @@ fn render_thread_header(
         .flex_shrink_0()
         // Reopen sidebar button when left sidebar is collapsed
         .when(!metrics.sidebar_visible, |header| {
-            header.child(
-                crate::theme::with_neutral_focus(
-                    div()
-                        .id("btn-reopen-sidebar")
-                        .w(px(WINDOW_CONTROL_SIZE))
-                        .h(px(WINDOW_CONTROL_SIZE))
-                        .rounded(theme.r_control)
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme.hover))
-                        .active(move |s| s.bg(press_bg))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_sidebar(window, cx);
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::PanelLeftOpen.path())
-                                .size(px(15.))
-                                .text_color(theme.text_muted),
-                        ),
-                    &fh_reopen,
-                    theme,
-                ),
-            )
+            header.child(crate::theme::with_neutral_focus(
+                div()
+                    .id("btn-reopen-sidebar")
+                    .w(px(WINDOW_CONTROL_SIZE))
+                    .h(px(WINDOW_CONTROL_SIZE))
+                    .rounded(theme.r_control)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(move |s| s.bg(press_bg))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar(window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(IconName::PanelLeftOpen.path())
+                            .size(px(15.))
+                            .text_color(theme.text_muted),
+                    ),
+                &fh_reopen,
+                theme,
+            ))
         })
         // Clickable `项目名` / `会话名` [@主机名] [Harness] (with R-003 overflow_hidden protection)
         .child(
@@ -2780,31 +2800,31 @@ fn render_thread_header(
                         &fh_ws,
                         theme,
                     )
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(is_compact_header, |el| el.max_w(px(120.)))
-                        .when(!is_compact_header, |el| el.flex_shrink_0())
-                        .child(
-                            div()
-                                .when(is_compact_header, |el| el.min_w(px(0.)).truncate())
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if workspace_menu_open {
-                                    theme.text
-                                } else {
-                                    theme.text_muted
-                                })
-                                .child(workspace_name.to_string()),
-                        )
-                        .child(
-                            svg()
-                                .path(IconName::ChevronDown.path())
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_faint),
-                        ),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .when(is_compact_header, |el| el.max_w(px(120.)))
+                    .when(!is_compact_header, |el| el.flex_shrink_0())
+                    .child(
+                        div()
+                            .when(is_compact_header, |el| el.min_w(px(0.)).truncate())
+                            .text_size(px(theme.typo.ui_sm_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if workspace_menu_open {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(workspace_name.to_string()),
+                    )
+                    .child(
+                        svg()
+                            .path(IconName::ChevronDown.path())
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(theme.text_faint),
+                    ),
                 )
                 .child(
                     div()
@@ -2876,17 +2896,13 @@ fn render_thread_header(
                         .gap(px(4.))
                         .flex_shrink_0()
                         .when(has_pending || is_running, |badge| {
-                            badge.child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(if has_pending {
-                                        theme.signal_pending
-                                    } else {
-                                        theme.signal_running
-                                    }),
-                            )
+                            badge.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                if has_pending {
+                                    theme.signal_pending
+                                } else {
+                                    theme.signal_running
+                                },
+                            ))
                         })
                         .child(
                             div()
@@ -2899,84 +2915,80 @@ fn render_thread_header(
         )
         .child(drag_spacer(chrome_mode))
         // `[⋯]` session secondary actions menu trigger (fork, reference, copy ID, inspect, close remote)
-        .child(
-            crate::theme::with_neutral_focus(
-                div()
-                    .id("btn-thread-header-more")
-                    .w(px(WINDOW_CONTROL_SIZE))
-                    .h(px(WINDOW_CONTROL_SIZE))
-                    .rounded(theme.r_control)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .when(more_menu_open, |el| el.bg(theme.active))
-                    .when(!more_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
-                    .active(move |s| s.bg(press_bg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_header_more_menu(cx);
-                    }))
-                    .child(
-                        svg()
-                            .path(IconName::Ellipsis.path())
-                            .size(px(15.))
-                            .text_color(if more_menu_open {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            }),
-                    ),
-                &fh_more,
-                theme,
-            ),
-        )
+        .child(crate::theme::with_neutral_focus(
+            div()
+                .id("btn-thread-header-more")
+                .w(px(WINDOW_CONTROL_SIZE))
+                .h(px(WINDOW_CONTROL_SIZE))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .when(more_menu_open, |el| el.bg(theme.active))
+                .when(!more_menu_open, |el| el.hover(|s| s.bg(theme.hover)))
+                .active(move |s| s.bg(press_bg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_header_more_menu(cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Ellipsis.path())
+                        .size(px(15.))
+                        .text_color(if more_menu_open {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }),
+                ),
+            &fh_more,
+            theme,
+        ))
         // `[◨]` right session inspector toggle with unread-changes indicator dot
-        .child(
-            crate::theme::with_neutral_focus(
-                div()
-                    .id("btn-toggle-right-panel")
-                    .relative()
-                    .w(px(WINDOW_CONTROL_SIZE))
-                    .h(px(WINDOW_CONTROL_SIZE))
-                    .rounded(theme.r_control)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .hover(|s| s.bg(theme.hover))
-                    .active(move |s| s.bg(press_bg))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_right_panel(window, cx);
-                    }))
-                    .child(
-                        svg()
-                            .path(right_toggle_icon.path())
-                            .size(px(15.))
-                            .text_color(if metrics.right_panel_visible {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            }),
+        .child(crate::theme::with_neutral_focus(
+            div()
+                .id("btn-toggle-right-panel")
+                .relative()
+                .w(px(WINDOW_CONTROL_SIZE))
+                .h(px(WINDOW_CONTROL_SIZE))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .hover(|s| s.bg(theme.hover))
+                .active(move |s| s.bg(press_bg))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_right_panel(window, cx);
+                }))
+                .child(
+                    svg()
+                        .path(right_toggle_icon.path())
+                        .size(px(15.))
+                        .text_color(if metrics.right_panel_visible {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }),
+                )
+                .when(has_unread_changes, |btn| {
+                    btn.child(
+                        div()
+                            .id("thread-header-right-unread-dot")
+                            .absolute()
+                            .top(px(5.))
+                            .right(px(5.))
+                            .w(px(7.))
+                            .h(px(7.))
+                            .rounded_full()
+                            .bg(theme.signal_running),
                     )
-                    .when(has_unread_changes, |btn| {
-                        btn.child(
-                            div()
-                                .id("thread-header-right-unread-dot")
-                                .absolute()
-                                .top(px(5.))
-                                .right(px(5.))
-                                .w(px(7.))
-                                .h(px(7.))
-                                .rounded_full()
-                                .bg(theme.signal_running),
-                        )
-                    }),
-                &fh_right,
-                theme,
-            ),
-        )
+                }),
+            &fh_right,
+            theme,
+        ))
         // Windows caption controls relocate here when right panel is collapsed
         .when(
             metrics.controls_slot == WindowControlsSlot::ThreadHeader,
@@ -3082,28 +3094,31 @@ fn render_empty_state(
                                 .items_center()
                                 .justify_center()
                                 // Architectural 1px hairline expand arms (0..130ms precision ignition)
-                                .when(motion_snap.ignition_active && emblem_arm_px > 0.0, |box_el| {
-                                    let arm_color = theme.brand.opacity(0.65);
-                                    box_el
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(-emblem_arm_px - 4.0))
-                                                .top(px(21.5))
-                                                .w(px(emblem_arm_px))
-                                                .h(px(1.))
-                                                .bg(arm_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .right(px(-emblem_arm_px - 4.0))
-                                                .top(px(21.5))
-                                                .w(px(emblem_arm_px))
-                                                .h(px(1.))
-                                                .bg(arm_color),
-                                        )
-                                })
+                                .when(
+                                    motion_snap.ignition_active && emblem_arm_px > 0.0,
+                                    |box_el| {
+                                        let arm_color = theme.brand.opacity(0.65);
+                                        box_el
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(-emblem_arm_px - 4.0))
+                                                    .top(px(21.5))
+                                                    .w(px(emblem_arm_px))
+                                                    .h(px(1.))
+                                                    .bg(arm_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .right(px(-emblem_arm_px - 4.0))
+                                                    .top(px(21.5))
+                                                    .w(px(emblem_arm_px))
+                                                    .h(px(1.))
+                                                    .bg(arm_color),
+                                            )
+                                    },
+                                )
                                 .child(
                                     div()
                                         .text_size(px(20.))
@@ -3296,12 +3311,8 @@ pub fn render_workspace_quick_menu(
     let pulse_gen = cx
         .try_global::<crate::theme::motion::ShellMotionSnapshot>()
         .map_or(0, |s| s.workspace_quick_menu_gen);
-    let pulse = crate::theme::motion::sample_popover_pulse(
-        "popover-pulse-ws-quick",
-        pulse_gen,
-        window,
-        cx,
-    );
+    let pulse =
+        crate::theme::motion::sample_popover_pulse("popover-pulse-ws-quick", pulse_gen, window, cx);
     const MENU_W: f32 = 256.0;
     let row_count = store.workspaces.len().clamp(1, 7) + 1;
     let menu_h = 46.0 + row_count as f32 * 34.0;
@@ -3585,7 +3596,8 @@ pub fn render_header_more_menu(
         } else {
             0.0
         };
-    let clamped_x = (main_right - right_reserve - MENU_W).clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
+    let clamped_x =
+        (main_right - right_reserve - MENU_W).clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
     let clamped_y = (metrics.outer_gap + THREAD_HEADER_HEIGHT + 4.0)
         .clamp(8.0, (viewport_height - MENU_H - 8.0).max(8.0));
 
@@ -3904,13 +3916,29 @@ fn render_thread_transcript_body(
     main_width: f32,
     prompt_anchors: &[ThreadPromptAnchor],
     active_prompt_anchor_id: Option<&str>,
-    hovered_prompt_anchor_index: Option<usize>,
+    window: &mut Window,
     pending_prompt_anchor_jump_item_id: Option<&str>,
-    prompt_rail_scroll: &ScrollHandle,
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let list_shell = shell_weak.clone();
+    let viewer = window.use_keyed_state(
+        SharedString::from(format!("image-viewer-{}", thread.id)),
+        cx,
+        |_, cx| {
+            cx.new(|cx| {
+                cx.on_release(|view: &mut Lightbox, cx| {
+                    if let Some(image) = view.image.take() {
+                        image.remove_asset(cx);
+                    }
+                })
+                .detach();
+                Lightbox::default()
+            })
+        },
+    );
+    let viewer = viewer.read(cx).clone();
+    let image_view = viewer.clone();
     let running_elapsed_secs = thread
         .state
         .is_running()
@@ -3925,18 +3953,16 @@ fn render_thread_transcript_body(
         (viewport_height - 190.0).max(240.0)
     };
     let prompt_rail_overlay = prompt_rail::render_prompt_anchor_rail(
-        theme,
         prompt_rail::PromptAnchorRailProps {
             thread,
             anchors: prompt_anchors,
             active_anchor_id: active_prompt_anchor_id,
-            hovered_index: hovered_prompt_anchor_index,
             pending_jump_item_id: pending_prompt_anchor_jump_item_id,
             viewport_width,
             main_width,
             transcript_viewport_height,
-            rail_scroll: prompt_rail_scroll,
         },
+        window,
         cx,
     );
 
@@ -4008,6 +4034,13 @@ fn render_thread_transcript_body(
                 };
                 let theme = cx.global::<GpuiTheme>().clone();
 
+                fn snapshot(item: &TranscriptItem) -> Box<TranscriptItem> {
+                    Box::new(match item {
+                        TranscriptItem::ToolCall(r) => TranscriptItem::ToolCall(crate::cards::tool_header(r)),
+                        other => other.clone(),
+                    })
+                }
+
                 enum ProcessChildSnapshot {
                     ToolGroup {
                         group_key: String,
@@ -4067,6 +4100,7 @@ fn render_thread_transcript_body(
                 }
 
                 // Read lightweight snapshot data first so we never nest `read` + `update` on `shell_entity`.
+                let mut live_branches = Vec::new();
                 let row_snapshot = {
                     let shell_ref = shell_entity.read(cx);
                     let Some(active_thread) = shell_ref.store().active_display_thread() else {
@@ -4079,6 +4113,15 @@ fn render_thread_transcript_body(
                     };
                     let is_first = ix == 0;
                     let is_last = ix + 1 == total_rows;
+                    // Only inspect the current turn for the tail or a wake row.
+                    let current_wake = || active_thread.transcript.iter().rev().find_map(|item| {
+                        if let TranscriptItem::UserMessage { id, content, .. } = item {
+                            Some(is_watch_wake_user_message(content).then_some(id.as_str()))
+                        } else { None }
+                    }).flatten();
+                    if is_last && current_wake().is_none() {
+                        watch_notice::append_live_branches(shell_ref.store(), &active_thread.id, &mut live_branches);
+                    }
                     match display_row {
                         TranscriptDisplayRow::Single { transcript_index } => {
                             let Some(item) = active_thread.transcript.get(transcript_index) else {
@@ -4155,23 +4198,12 @@ fn render_thread_transcript_body(
                             let watch_notice = match item {
                                 TranscriptItem::UserMessage { id, content, .. } => {
                                     parse_watch_wake_notice(content).map(|notice| {
-                                        let entry_harnesses = notice
-                                            .entries
-                                            .iter()
-                                            .map(|entry| {
-                                                entry.target_thread_id.as_deref().and_then(|tid| {
-                                                    shell_ref
-                                                        .store()
-                                                        .threads
-                                                        .iter()
-                                                        .find(|t| t.id == tid)
-                                                        .map(|t| t.harness)
-                                                })
-                                            })
-                                            .collect();
+                                        let mut branches = watch_notice::project_branches(shell_ref.store(), &active_thread.id, &notice);
+                                        if current_wake() == Some(id.as_str()) {
+                                            watch_notice::append_live_branches(shell_ref.store(), &active_thread.id, &mut branches);
+                                        }
                                         WatchNoticeRenderState {
-                                            notice,
-                                            entry_harnesses,
+                                            branches,
                                             raw_expanded: shell_ref
                                                 .is_watch_notice_raw_expanded(id),
                                             entries_collapsed: shell_ref
@@ -4183,7 +4215,7 @@ fn render_thread_transcript_body(
                             };
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
-                                item: Box::new(item.clone()),
+                                item: snapshot(item),
                                 paired_peers: shell_ref.store().paired_peers.clone(),
                                 focused_interaction_id: shell_ref
                                     .store()
@@ -4209,7 +4241,7 @@ fn render_thread_transcript_body(
                             let records: Vec<ToolCallRecord> = slice
                                 .iter()
                                 .filter_map(|item| match item {
-                                    TranscriptItem::ToolCall(rec) => Some(rec.clone()),
+                                    TranscriptItem::ToolCall(rec) => Some(crate::cards::tool_header(rec)),
                                     _ => None,
                                 })
                                 .collect();
@@ -4283,7 +4315,7 @@ fn render_thread_transcript_body(
                                                 .iter()
                                                 .filter_map(|item| match item {
                                                     TranscriptItem::ToolCall(rec) => {
-                                                        Some(rec.clone())
+                                                        Some(crate::cards::tool_header(rec))
                                                     }
                                                     _ => None,
                                                 })
@@ -4336,7 +4368,7 @@ fn render_thread_transcript_body(
                                             let is_search_target =
                                                 active_search_id == Some(item.id());
                                             children.push(ProcessChildSnapshot::Single {
-                                                item: Box::new(item.clone()),
+                                                item: snapshot(item),
                                                 focused_interaction_id: focused_interaction_id
                                                     .clone(),
                                                 is_search_target,
@@ -4364,7 +4396,7 @@ fn render_thread_transcript_body(
                     }
                 };
 
-                match row_snapshot {
+                let row = match row_snapshot {
                     RowRenderSnapshot::TurnProcess {
                         thread_id,
                         turn_key,
@@ -4524,13 +4556,13 @@ fn render_thread_transcript_body(
                         let bottom_pad = if is_last { px(24.) } else { px(12.) };
                         div()
                             .w_full()
-                            .px(px(26.))
+                            .px(px(32.))
                             .pt(top_pad)
                             .pb(bottom_pad)
                             .flex()
                             .justify_center()
                             .child(
-                                div().w_full().max_w(theme.reading_width).child(
+                                reading_lane(&theme, 32.,
                                     render_turn_process_card(
                                         &theme,
                                         &thread_id,
@@ -4555,16 +4587,16 @@ fn render_thread_transcript_body(
                         is_last,
                     } => {
                         let top_pad = if is_first { px(18.) } else { px(0.) };
-                        let bottom_pad = if is_last { px(24.) } else { px(16.) };
+                        let bottom_pad = if is_last { px(24.) } else { px(12.) };
                         div()
                             .w_full()
-                            .px(px(26.))
+                            .px(px(32.))
                             .pt(top_pad)
                             .pb(bottom_pad)
                             .flex()
                             .justify_center()
                             .child(
-                                div().w_full().max_w(theme.reading_width).child(
+                                reading_lane(&theme, 32.,
                                     render_tool_call_group_card(
                                         &theme,
                                         &thread_id,
@@ -4667,6 +4699,7 @@ fn render_thread_transcript_body(
                             copied_key.as_deref(),
                             text_view_state,
                             &user_image_thumbs,
+                            &image_view,
                             &anchor_annotations,
                             &referenced_anchor_indices,
                             question_input,
@@ -4679,7 +4712,22 @@ fn render_thread_transcript_body(
                             list_shell.clone(),
                         )
                     }
+                };
+                if live_branches.is_empty() {
+                    return row;
                 }
+                let live = WatchNoticeRenderState {
+                    branches: live_branches,
+                    raw_expanded: false,
+                    entries_collapsed: false,
+                };
+                let deck = render_watch_wake_notice(
+                    &theme, "", "live-watch", "", "", &live, false, None, list_shell.clone(),
+                );
+                div().w_full().flex().flex_col().child(row)
+                    .child(div().w_full().px(px(32.)).pb(px(12.)).flex().justify_center()
+                        .child(reading_lane(&theme, 32., deck)))
+                    .into_any_element()
             })
             .flex_1()
             .min_h(px(0.))
@@ -4689,7 +4737,7 @@ fn render_thread_transcript_body(
         .when(running_elapsed_secs.is_some() || completed_label.is_some(), |col| {
             col.child(
                 div()
-                    .px(px(26.))
+                    .px(px(32.))
                     .pt(px(4.))
                     .pb(px(2.))
                     .flex_shrink_0()
@@ -4803,12 +4851,20 @@ fn render_thread_transcript_body(
                     ),
             )
         })
-        // Left-docked Prompt Anchor Rail + anti-overflow hover preview popover (`WO-028`)
-        .when_some(prompt_rail_overlay, |container, (rail_el, preview_el)| {
-            container
-                .child(rail_el)
-                .when_some(preview_el, |c, card| c.child(card))
-        })
+        .when_some(prompt_rail_overlay, |container, rail| container.child(rail))
+        .child(viewer)
+}
+
+// Keep the 720 DIP prose track fixed. Card borders, branch lines and tool
+// glyphs hang into the reserved 32 DIP left gutter, never into the rail.
+fn reading_lane(theme: &GpuiTheme, leading: f32, body: impl IntoElement) -> gpui::Div {
+    div()
+        .w_full()
+        .max_w(theme.reading_width)
+        .flex()
+        .flex_col()
+        .items_stretch()
+        .child(div().ml(px(-leading)).child(body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4824,6 +4880,7 @@ fn render_virtual_transcript_row(
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
     user_image_thumbs: &[Option<Arc<Image>>],
+    viewer: &Entity<Lightbox>,
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -4835,42 +4892,54 @@ fn render_virtual_transcript_row(
     is_last: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
-    let top_pad = if is_first { px(18.) } else { px(0.) };
-    let bottom_pad = if is_last { px(24.) } else { px(16.) };
+    let leading = match item {
+        TranscriptItem::ToolCall(_) => 32.,
+        TranscriptItem::UserMessage { .. } if watch_notice.is_some() => 32.,
+        TranscriptItem::UserMessage { .. } => 17.,
+        _ => 0.,
+    };
+    let top_pad = if is_first {
+        px(16.)
+    } else if matches!(item, TranscriptItem::UserMessage { .. }) && watch_notice.is_none() {
+        px(16.)
+    } else {
+        px(0.)
+    };
+    let bottom_pad = if is_last { px(24.) } else { px(12.) };
 
     div()
         .w_full()
-        .px(px(26.))
+        .px(px(32.))
         .pt(top_pad)
         .pb(bottom_pad)
         .flex()
         .justify_center()
-        .child(
-            div()
-                .w_full()
-                .max_w(theme.reading_width)
-                .child(render_transcript_item(
-                    theme,
-                    thread_id,
-                    item,
-                    paired_peers,
-                    focused_interaction_id,
-                    is_search_target,
-                    is_anchor_jump_target,
-                    remote_host_label,
-                    copied_key,
-                    text_view_state,
-                    user_image_thumbs,
-                    anchor_annotations,
-                    referenced_anchor_indices,
-                    question_input,
-                    question_textarea,
-                    user_edit_state,
-                    watch_notice,
-                    approve_sweep,
-                    shell,
-                )),
-        )
+        .child(reading_lane(
+            theme,
+            leading,
+            render_transcript_item(
+                theme,
+                thread_id,
+                item,
+                paired_peers,
+                focused_interaction_id,
+                is_search_target,
+                is_anchor_jump_target,
+                remote_host_label,
+                copied_key,
+                text_view_state,
+                user_image_thumbs,
+                viewer,
+                anchor_annotations,
+                referenced_anchor_indices,
+                question_input,
+                question_textarea,
+                user_edit_state,
+                watch_notice,
+                approve_sweep,
+                shell,
+            ),
+        ))
         .into_any_element()
 }
 
@@ -4887,6 +4956,7 @@ fn render_transcript_item(
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
     user_image_thumbs: &[Option<Arc<Image>>],
+    viewer: &Entity<Lightbox>,
     anchor_annotations: &[DraftAnnotation],
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
@@ -4929,6 +4999,7 @@ fn render_transcript_item(
                     annotations,
                     images,
                     user_image_thumbs,
+                    viewer,
                     paired_peers,
                     text_view_state,
                     is_search_target,
@@ -5033,16 +5104,9 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
 }
 
 /// Renders one ultra-faint 1px `+` precision crosshair mark strictly in a corner of the empty-state canvas (`V4-05`).
-fn render_empty_corner_crosshair(
-    theme: &GpuiTheme,
-    top: bool,
-    left: bool,
-) -> impl IntoElement {
+fn render_empty_corner_crosshair(theme: &GpuiTheme, top: bool, left: bool) -> impl IntoElement {
     let color = theme.line.opacity(0.85);
-    let mut anchor = div()
-        .absolute()
-        .w(px(9.))
-        .h(px(9.));
+    let mut anchor = div().absolute().w(px(9.)).h(px(9.));
     anchor = if top {
         anchor.top(px(14.))
     } else {
@@ -5117,6 +5181,7 @@ fn render_user_message(
     annotations: &[DraftAnnotation],
     images: &[workbench_core::model::ImageAttachment],
     image_thumbs: &[Option<Arc<Image>>],
+    viewer: &Entity<Lightbox>,
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
     is_search_target: bool,
@@ -5142,11 +5207,9 @@ fn render_user_message(
                 .w_full()
                 .flex()
                 .flex_row()
-                .justify_end()
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(620.))
                         .px(px(14.))
                         .py(px(12.))
                         .rounded(theme.r_shell)
@@ -5284,108 +5347,123 @@ fn render_user_message(
         UserMessageEditRenderState::Hidden => false,
     };
 
-    div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .justify_end()
-        .child(
-            div()
-                .max_w(px(580.))
-                .px(px(14.))
-                .py(px(10.))
-                .rounded(theme.r_shell)
-                .bg(if is_anchor_jump_target {
-                    theme.brand.opacity(0.11)
-                } else if is_search_target {
-                    theme.caution.opacity(0.09)
-                } else {
-                    theme.raised
-                })
-                .border_1()
-                .border_color(if is_anchor_jump_target {
-                    theme.brand.opacity(0.75)
-                } else if is_search_target {
-                    theme.search_match_border()
-                } else {
-                    theme.line
-                })
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .when(!references.is_empty(), |bubble| {
-                    bubble.child(render_readonly_reference_chips(
-                        theme,
-                        item_id,
-                        references,
-                        paired_peers,
-                    ))
-                })
-                .when(!annotations.is_empty(), |bubble| {
-                    bubble.child(render_readonly_user_annotations(
-                        theme,
-                        item_id,
-                        annotations,
-                        shell.clone(),
-                    ))
-                })
-                .when(!images.is_empty(), |bubble| {
-                    bubble.child(render_user_message_images(
-                        theme,
-                        item_id,
-                        images,
-                        image_thumbs,
-                    ))
-                })
-                .when_some(text_view_state, |bubble, tv_state| {
-                    bubble.child(
-                        div()
-                            .w_full()
-                            .text_size(px(theme.typo.ui_size))
-                            .line_height(px(theme.typo.ui_line_height))
-                            .text_color(theme.text)
-                            .child(
-                                TextView::new(&tv_state)
-                                    .selectable(true)
-                                    .scrollable(false)
-                                    .style(theme.markdown_text_view_style())
-                                    .inline_code_style(theme.inline_code_text_view_style()),
-                            ),
-                    )
-                })
-                .child(
+    div().w_full().flex().flex_row().child(
+        div()
+            .group("message")
+            .relative()
+            .w_full()
+            .px(px(16.))
+            .py(px(12.))
+            .rounded(px(12.))
+            .shadow(theme.sh_xs.clone())
+            .bg(if is_anchor_jump_target || is_search_target {
+                theme.hover
+            } else {
+                theme.raised
+            })
+            .border_1()
+            .border_color(if is_anchor_jump_target {
+                theme.brand.opacity(0.75)
+            } else if is_search_target {
+                theme.search_match_border()
+            } else {
+                theme.line_subtle
+            })
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(!references.is_empty(), |bubble| {
+                bubble.child(render_readonly_reference_chips(
+                    theme,
+                    item_id,
+                    references,
+                    paired_peers,
+                ))
+            })
+            .when(!annotations.is_empty(), |bubble| {
+                bubble.child(render_readonly_user_annotations(
+                    theme,
+                    item_id,
+                    annotations,
+                    shell.clone(),
+                ))
+            })
+            .when(!images.is_empty(), |bubble| {
+                bubble.child(render_user_message_images(
+                    theme,
+                    item_id,
+                    images,
+                    image_thumbs,
+                    viewer,
+                    shell.clone(),
+                ))
+            })
+            .when_some(text_view_state, |bubble, tv_state| {
+                bubble.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.))
+                        .w_full()
+                        .text_size(px(theme.typo.prose_size))
+                        .line_height(px(theme.typo.prose_size * 1.6))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
                         .child(
-                            div()
-                                .font_features(theme.tabular_nums())
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .child(timestamp.to_string()),
-                        )
-                        .when(show_edit_btn, |row| {
-                            row.child(render_user_message_edit_button(
-                                theme,
-                                thread_id,
-                                item_id,
-                                content.to_string(),
-                                shell.clone(),
-                            ))
-                        })
-                        .child(render_message_copy_button(
+                            TextView::new(&tv_state)
+                                .selectable(true)
+                                .scrollable(false)
+                                .style(theme.markdown_text_view_style())
+                                .inline_code_style(theme.inline_code_text_view_style()),
+                        ),
+                )
+            })
+            .child(
+                message_actions(theme, item_id)
+                    .top(px(6.))
+                    .right(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_features(theme.tabular_nums())
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_faint)
+                            .child(timestamp.to_string()),
+                    )
+                    .when(show_edit_btn, |row| {
+                        row.child(render_user_message_edit_button(
                             theme,
+                            thread_id,
                             item_id,
-                            feedback_key,
                             content.to_string(),
-                            copied,
-                            shell,
-                        )),
-                ),
-        )
+                            shell.clone(),
+                        ))
+                    })
+                    .child(render_message_copy_button(
+                        theme,
+                        item_id,
+                        feedback_key,
+                        content.to_string(),
+                        copied,
+                        shell,
+                    )),
+            ),
+    )
+}
+
+fn message_actions(theme: &GpuiTheme, id: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("message-actions-{id}")))
+        .absolute()
+        .rounded(px(6.))
+        .bg(theme.raised)
+        .px(px(4.))
+        .focusable()
+        .tab_stop(false)
+        .opacity(0.)
+        .group_hover("message", |s| s.opacity(1.))
+        .in_focus(|s| s.opacity(1.))
 }
 
 fn render_user_message_edit_button(
@@ -5399,6 +5477,9 @@ fn render_user_message_edit_button(
     let mid = item_id.to_string();
     div()
         .id(SharedString::from(format!("btn-edit-msg-{item_id}")))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.bg(theme.active))
         .h(px(26.))
         .px(px(7.))
         .rounded(theme.r_sm)
@@ -5435,11 +5516,248 @@ fn render_user_message_edit_button(
         )
 }
 
+#[derive(Default)]
+struct Lightbox {
+    focus: Option<FocusHandle>,
+    restore: Option<FocusHandle>,
+    attachment: Option<workbench_core::model::ImageAttachment>,
+    image: Option<Arc<Image>>,
+    load: Option<Task<()>>,
+    zoom: usize,
+    pan: gpui::Point<gpui::Pixels>,
+    drag: Option<gpui::Point<gpui::Pixels>>,
+}
+
+impl Lightbox {
+    fn open(
+        &mut self,
+        attachment: workbench_core::model::ImageAttachment,
+        path: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore = window.focused(cx);
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle());
+        window.focus(focus, cx);
+        self.attachment = Some(attachment.clone());
+        self.zoom = 0;
+        self.pan = Default::default();
+        let read = cx.background_spawn(async move {
+            let path = path?;
+            let size = path.metadata().ok()?.len();
+            if size != attachment.byte_len
+                || size > workbench_core::model::MAX_IMAGE_ATTACHMENT_BYTES as u64
+            {
+                return None;
+            }
+            let bytes = std::fs::read(path).ok()?;
+            if workbench_core::model::sha256_hex(&bytes) != attachment.sha256 {
+                return None;
+            }
+            let format = match attachment.mime_type.as_str() {
+                "image/png" => gpui::ImageFormat::Png,
+                "image/jpeg" => gpui::ImageFormat::Jpeg,
+                "image/webp" => gpui::ImageFormat::Webp,
+                "image/gif" => gpui::ImageFormat::Gif,
+                _ => return None,
+            };
+            Some(Arc::new(Image::from_bytes(format, bytes)))
+        });
+        self.load = Some(cx.spawn(async move |weak, cx| {
+            let image = read.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.image = image;
+                view.load = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachment = None;
+        self.load = None;
+        self.drag = None;
+        if let Some(image) = self.image.take() {
+            image.remove_asset(cx);
+        }
+        if let Some(focus) = self.restore.take() {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_zoom(&mut self, zoom: usize, cx: &mut Context<Self>) {
+        if self.zoom != zoom || self.pan != Default::default() {
+            self.zoom = zoom;
+            self.pan = Default::default();
+            cx.notify();
+        }
+    }
+}
+
+impl gpui::Render for Lightbox {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (Some(att), Some(focus)) = (&self.attachment, &self.focus) else {
+            return div().absolute().into_any_element();
+        };
+        let theme = cx.global::<GpuiTheme>().clone();
+        let viewport = window.viewport_size();
+        let w = f32::from(viewport.width);
+        let h = f32::from(viewport.height);
+        let native = 1. / window.scale_factor();
+        let fit = ((w - 48.).max(1.) / att.width.max(1) as f32)
+            .min((h - 112.).max(1.) / att.height.max(1) as f32);
+        let scale = [fit, native, 1.5 * native, 2. * native][self.zoom];
+        let iw = att.width as f32 * scale;
+        let ih = att.height as f32 * scale;
+        let overlay = div()
+            .id("transcript-lightbox")
+            .track_focus(focus)
+            .occlude()
+            .relative()
+            .w(viewport.width)
+            .h(viewport.height)
+            .overflow_hidden()
+            .bg(gpui::rgba(0x08090ce6))
+            .on_key_down(cx.listener(|view, ev: &gpui::KeyDownEvent, window, cx| {
+                cx.stop_propagation();
+                match ev.keystroke.key.as_str() {
+                    "escape" => view.close(window, cx),
+                    "0" => view.set_zoom(0, cx),
+                    "+" | "=" => view.set_zoom((view.zoom + 1).min(3), cx),
+                    "-" => view.set_zoom(view.zoom.saturating_sub(1), cx),
+                    _ => {}
+                }
+            }))
+            .on_scroll_wheel(cx.listener(|view, ev: &gpui::ScrollWheelEvent, _, cx| {
+                cx.stop_propagation();
+                let dy = ev.delta.pixel_delta(px(20.)).y;
+                if dy > px(0.) {
+                    view.set_zoom((view.zoom + 1).min(3), cx);
+                }
+                if dy < px(0.) {
+                    view.set_zoom(view.zoom.saturating_sub(1), cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, e: &gpui::MouseDownEvent, _, cx| {
+                    view.drag = Some(e.position - view.pan);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.drag = None),
+            )
+            .on_mouse_move(cx.listener(move |view, e: &gpui::MouseMoveEvent, _, cx| {
+                if e.pressed_button != Some(MouseButton::Left) {
+                    view.drag = None;
+                    return;
+                }
+                if let Some(from) = view.drag {
+                    let mut pan = e.position - from;
+                    let dx = px(((iw - w) / 2. + 24.).max(0.));
+                    let dy = px(((ih - h) / 2. + 56.).max(0.));
+                    pan.x = pan.x.clamp(-dx, dx);
+                    pan.y = pan.y.clamp(-dy, dy);
+                    if pan != view.pan {
+                        view.pan = pan;
+                        cx.notify();
+                    }
+                }
+            }))
+            .when_some(self.image.clone(), |el, image| {
+                el.child(
+                    img(image)
+                        .absolute()
+                        .left(px((w - iw) / 2.) + self.pan.x)
+                        .top(px((h - ih) / 2. + 20.) + self.pan.y)
+                        .w(px(iw))
+                        .h(px(ih))
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .when(self.image.is_none(), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(h / 2.))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_color(gpui::rgb(0xffffff))
+                        .child(if self.load.is_some() {
+                            "正在读取原图…"
+                        } else {
+                            "原图缺失或校验失败"
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(16.))
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .bg(theme.raised)
+                            .rounded(px(12.))
+                            .p(px(5.))
+                            .shadow(theme.sh_floating.clone())
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text)
+                            .children(
+                                ["适配", "100%", "150%", "200%", "关闭 · Esc"]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, label)| {
+                                        div()
+                                            .id(("lightbox-control", i))
+                                            .cursor_pointer()
+                                            .rounded(px(6.))
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .when(i == self.zoom, |el| el.bg(theme.active))
+                                            .hover(|s| s.bg(theme.hover))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if i == 4 {
+                                                    view.close(window, cx)
+                                                } else {
+                                                    view.set_zoom(i, cx)
+                                                }
+                                            }))
+                                            .child(label)
+                                    }),
+                            ),
+                    ),
+            );
+        gpui::deferred(
+            gpui::anchored()
+                .position(gpui::point(px(0.), px(0.)))
+                .child(overlay),
+        )
+        .with_priority(5)
+        .into_any_element()
+    }
+}
+
 fn render_user_message_images(
     theme: &GpuiTheme,
     item_id: &str,
     images: &[workbench_core::model::ImageAttachment],
     image_thumbs: &[Option<Arc<Image>>],
+    viewer: &Entity<Lightbox>,
+    shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("user-msg-images-{item_id}")))
@@ -5452,9 +5770,24 @@ fn render_user_message_images(
             let thumb = image_thumbs.get(idx).and_then(|o| o.clone());
             let caption = format!("{}×{} · {}", att.width, att.height, att.format_size());
             let name = att.display_name();
+            let viewer = viewer.clone();
+            let attachment = att.clone();
+            let shell = shell.clone();
 
             div()
                 .id(SharedString::from(format!("user-msg-img-{item_id}-{idx}")))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.border_color(theme.brand))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let Some(shell) = shell.upgrade() else { return };
+                    let path = shell.read(cx).original_image_path(&attachment.rel_path);
+                    viewer.update(cx, |view, cx| {
+                        view.open(attachment.clone(), path, window, cx)
+                    });
+                })
                 .rounded(theme.r_control)
                 .bg(theme.inset)
                 .border_1()
@@ -5707,10 +6040,11 @@ fn render_assistant_message(
     let code_item_id = item_id.to_string();
 
     div()
+        .group("message")
+        .relative()
         .w_full()
         .when(is_search_target, |el| {
-            el.px(px(10.))
-                .py(px(8.))
+            el.py(px(8.))
                 .rounded(theme.r_md)
                 .bg(theme.caution.opacity(0.08))
                 .border_1()
@@ -5737,13 +6071,10 @@ fn render_assistant_message(
                             .code_block_actions(move |block, _window, cx| {
                                 let theme = cx.global::<GpuiTheme>();
                                 let code_text = block.code().to_string();
-                                let fb_key = format!(
-                                    "code:{code_item_id}:{}",
-                                    code_text.len()
-                                );
-                                let is_copied = code_shell
-                                    .upgrade()
-                                    .is_some_and(|sh| sh.read(cx).copied_feedback_key() == Some(fb_key.as_str()));
+                                let fb_key = format!("code:{code_item_id}:{}", code_text.len());
+                                let is_copied = code_shell.upgrade().is_some_and(|sh| {
+                                    sh.read(cx).copied_feedback_key() == Some(fb_key.as_str())
+                                });
                                 let click_shell = code_shell.clone();
                                 div()
                                     .id("btn-tv-copy-code")
@@ -5804,7 +6135,11 @@ fn render_assistant_message(
                                             } else {
                                                 theme.text_muted
                                             })
-                                            .child(if is_copied { "已复制" } else { "复制代码" }),
+                                            .child(if is_copied {
+                                                "已复制"
+                                            } else {
+                                                "复制代码"
+                                            }),
                                     )
                             })
                             .on_link_click(move |url, _event, _window, cx| {
@@ -5826,8 +6161,9 @@ fn render_assistant_message(
         })
         // Subtle action strip under the message: timestamp + streaming indicator + copy + anchor jump pills
         .child(
-            div()
-                .pt(px(2.))
+            message_actions(theme, item_id)
+                .right(px(0.))
+                .bottom(px(-12.))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -5879,7 +6215,9 @@ fn render_assistant_message(
                     ))
                 })
                 .when(
-                    !is_streaming && !referenced_anchor_indices.is_empty() && !anchor_annotations.is_empty(),
+                    !is_streaming
+                        && !referenced_anchor_indices.is_empty()
+                        && !anchor_annotations.is_empty(),
                     |row| {
                         row.child(render_anchor_jump_pills(
                             theme,
@@ -6013,7 +6351,9 @@ fn render_process_assistant_note(
             )
         })
         .when(
-            !is_streaming && !referenced_anchor_indices.is_empty() && !anchor_annotations.is_empty(),
+            !is_streaming
+                && !referenced_anchor_indices.is_empty()
+                && !anchor_annotations.is_empty(),
             |col| {
                 col.child(render_anchor_jump_pills(
                     theme,
@@ -6036,6 +6376,9 @@ fn render_message_copy_button(
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("btn-copy-msg-{item_id}")))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.bg(theme.active))
         .h(px(26.))
         .px(px(7.))
         .rounded(theme.r_sm)
@@ -6089,6 +6432,9 @@ fn render_message_fork_button(
     let mid = item_id.to_string();
     div()
         .id(SharedString::from(format!("btn-fork-from-msg-{item_id}")))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.bg(theme.active))
         .h(px(26.))
         .px(px(7.))
         .rounded(theme.r_xs)
@@ -6266,6 +6612,28 @@ mod tests {
     }
 
     #[test]
+    fn wo037_remeasuring_a_tool_retains_intra_row_offset() {
+        let thread = make_thread(
+            "parent",
+            vec![
+                TranscriptItem::user("user", "运行", "12:00"),
+                make_tool("cmd", ToolCategory::Exec, "run"),
+            ],
+        );
+        let state = ToolGroupViewState::new(Some(thread.id.clone()));
+        let list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        state.sync_with_thread(&list, &thread);
+        list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(11.),
+        });
+        let before = state.top_anchor_snapshot(&list, &thread);
+        assert_eq!(before, Some(("user".into(), 11.)));
+        state.remeasure_transcript_item_in_thread(&list, &thread, 1);
+        assert_eq!(state.top_anchor_snapshot(&list, &thread), before);
+    }
+
+    #[test]
     fn empty_transcript_projection_and_sync_are_safe() {
         let proj = build_transcript_display_projection(&[]);
         assert!(proj.rows.is_empty());
@@ -6348,7 +6716,11 @@ mod tests {
         thread
             .transcript
             .push(make_tool("t2", ToolCategory::Exec, "run_command"));
-        state.apply_tail_stream_update(&list_state, &anchor, StreamApplyResult::AppendedNew { index: 2 });
+        state.apply_tail_stream_update(
+            &list_state,
+            &anchor,
+            StreamApplyResult::AppendedNew { index: 2 },
+        );
         assert!(state.cache.borrow().dirty);
         state.sync_with_thread(&list_state, &thread);
         assert!(!state.cache.borrow().dirty);
@@ -6368,19 +6740,17 @@ mod tests {
         );
 
         // User expands group "t1", then a third tool streams in -> group_key & expanded state stay stable.
-        assert!(state.toggle_tool_group(
-            &list_state,
-            &mut anchor,
-            "thr-1",
-            "t1",
-            Some(&thread)
-        ));
+        assert!(state.toggle_tool_group(&list_state, &mut anchor, "thr-1", "t1", Some(&thread)));
         assert!(state.is_tool_group_expanded("thr-1", "t1"));
 
         thread
             .transcript
             .push(make_tool("t3", ToolCategory::Edit, "write_file"));
-        state.apply_tail_stream_update(&list_state, &anchor, StreamApplyResult::AppendedNew { index: 3 });
+        state.apply_tail_stream_update(
+            &list_state,
+            &anchor,
+            StreamApplyResult::AppendedNew { index: 3 },
+        );
         state.sync_with_thread(&list_state, &thread);
         assert_eq!(list_state.item_count(), 2);
         assert!(state.is_tool_group_expanded("thr-1", "t1"));
@@ -6413,7 +6783,11 @@ mod tests {
         thread
             .transcript
             .push(TranscriptItem::assistant("a1", "已完成", "10:02", false));
-        state.apply_tail_stream_update(&list_state, &anchor, StreamApplyResult::AppendedNew { index: 4 });
+        state.apply_tail_stream_update(
+            &list_state,
+            &anchor,
+            StreamApplyResult::AppendedNew { index: 4 },
+        );
         state.sync_with_thread(&list_state, &thread);
         assert_eq!(list_state.item_count(), 3);
 
@@ -6466,13 +6840,7 @@ mod tests {
         assert!(anchor.is_at_bottom());
 
         // Expanding the tail group must stop tail-following, detach anchor, and reveal header (`P1-2` / `WO-006`).
-        assert!(state.toggle_tool_group(
-            &list_state,
-            &mut anchor,
-            "thr-tail",
-            "t1",
-            Some(&thread)
-        ));
+        assert!(state.toggle_tool_group(&list_state, &mut anchor, "thr-tail", "t1", Some(&thread)));
         assert!(state.is_tool_group_expanded("thr-tail", "t1"));
         assert!(!list_state.is_following_tail());
         assert!(!anchor.is_at_bottom());
@@ -6612,13 +6980,7 @@ mod tests {
         assert_eq!(list_state.item_count(), 2);
 
         // Expand initial nested group ("t2").
-        assert!(state.toggle_tool_group(
-            &list_state,
-            &mut anchor,
-            "thr-hist",
-            "t2",
-            Some(&thread)
-        ));
+        assert!(state.toggle_tool_group(&list_state, &mut anchor, "thr-hist", "t2", Some(&thread)));
         assert!(state.is_tool_group_expanded("thr-hist", "t2"));
 
         // First prepend: [u0, t1] merges with [t2, t3] -> TurnProcess("turn:u0") with ToolGroup("t1", 1..4).
@@ -6628,7 +6990,13 @@ mod tests {
         ];
         page1.append(&mut thread.transcript);
         thread.transcript = page1;
-        state.apply_history_prepend(&list_state, &mut anchor, &thread, 2, Some(("a1".into(), 0.0)));
+        state.apply_history_prepend(
+            &list_state,
+            &mut anchor,
+            &thread,
+            2,
+            Some(("a1".into(), 0.0)),
+        );
         assert_eq!(list_state.item_count(), 3);
         assert!(state.is_tool_group_expanded("thr-hist", "t1"));
         assert!(!state.is_tool_group_expanded("thr-hist", "t2"));
@@ -6647,7 +7015,13 @@ mod tests {
         thread
             .transcript
             .insert(1, make_tool("t0", ToolCategory::Read, "read_file"));
-        state.apply_history_prepend(&list_state, &mut anchor, &thread, 1, Some(("a1".into(), 0.0)));
+        state.apply_history_prepend(
+            &list_state,
+            &mut anchor,
+            &thread,
+            1,
+            Some(("a1".into(), 0.0)),
+        );
         assert_eq!(list_state.item_count(), 3);
         assert!(!state.is_tool_group_expanded("thr-hist", "t0"));
         assert!(!state.is_tool_group_expanded("thr-hist", "t1"));
@@ -6665,7 +7039,10 @@ mod tests {
                 TranscriptItem::assistant("a1", "远端回复", "10:01", false),
             ],
         );
-        let local = make_thread("local-thr", vec![TranscriptItem::user("lu1", "本地消息", "09:00")]);
+        let local = make_thread(
+            "local-thr",
+            vec![TranscriptItem::user("lu1", "本地消息", "09:00")],
+        );
 
         let state = ToolGroupViewState::new(None);
         let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
@@ -6780,7 +7157,10 @@ mod tests {
                 },
             ]
         );
-        assert!(projection_matches_transcript(&proj_live, &thread.transcript));
+        assert!(projection_matches_transcript(
+            &proj_live,
+            &thread.transcript
+        ));
 
         let state = ToolGroupViewState::new(Some("thr-live".into()));
         let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
@@ -6832,7 +7212,10 @@ mod tests {
             ]
         );
         assert_eq!(proj_folded.item_to_row, vec![0, 1, 1, 1, 1, 1, 2]);
-        assert!(projection_matches_transcript(&proj_folded, &thread.transcript));
+        assert!(projection_matches_transcript(
+            &proj_folded,
+            &thread.transcript
+        ));
         assert_eq!(list_state.item_count(), 3);
         // Collapsed by default once final reply starts streaming.
         assert!(!state.is_turn_process_expanded("thr-live", "turn:u1"));
@@ -7016,13 +7399,8 @@ mod tests {
         assert!(!state.is_tool_group_expanded("thr-search", "t1"));
 
         // Jumping to intermediate note (raw index 3) expands TurnProcess("turn:u1") only.
-        let landed_note = state.scroll_to_transcript_item_in_thread(
-            &list_state,
-            &mut anchor,
-            &thread,
-            3,
-            true,
-        );
+        let landed_note =
+            state.scroll_to_transcript_item_in_thread(&list_state, &mut anchor, &thread, 3, true);
         assert_eq!(landed_note, Some(1));
         assert!(state.is_turn_process_expanded("thr-search", "turn:u1"));
         assert!(!state.is_tool_group_expanded("thr-search", "t1"));
@@ -7036,13 +7414,8 @@ mod tests {
             "turn:u1",
             Some(&thread)
         ));
-        let landed_tool = state.scroll_to_transcript_item_in_thread(
-            &list_state,
-            &mut anchor,
-            &thread,
-            2,
-            true,
-        );
+        let landed_tool =
+            state.scroll_to_transcript_item_in_thread(&list_state, &mut anchor, &thread, 2, true);
         assert_eq!(landed_tool, Some(1));
         assert!(state.is_turn_process_expanded("thr-search", "turn:u1"));
         assert!(state.is_tool_group_expanded("thr-search", "t1"));
@@ -7081,7 +7454,13 @@ mod tests {
         ];
         page.append(&mut thread.transcript);
         thread.transcript = page;
-        state.apply_history_prepend(&list_state, &mut anchor, &thread, 2, Some(("a1".into(), 0.0)));
+        state.apply_history_prepend(
+            &list_state,
+            &mut anchor,
+            &thread,
+            2,
+            Some(("a1".into(), 0.0)),
+        );
         assert_eq!(list_state.item_count(), 3);
         assert!(state.is_turn_process_expanded("thr-leading", "turn:u0"));
         assert!(!state.is_turn_process_expanded("thr-leading", "turn:t2"));
@@ -7100,7 +7479,13 @@ mod tests {
         ];
         earlier.append(&mut thread.transcript);
         thread.transcript = earlier;
-        state.apply_history_prepend(&list_state, &mut anchor, &thread, 2, Some(("a1".into(), 0.0)));
+        state.apply_history_prepend(
+            &list_state,
+            &mut anchor,
+            &thread,
+            2,
+            Some(("a1".into(), 0.0)),
+        );
         assert!(!state.is_turn_process_expanded("thr-leading", "turn:u0"));
         assert!(!state.is_turn_process_expanded("thr-leading", "turn:t2"));
     }
