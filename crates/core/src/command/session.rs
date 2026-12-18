@@ -332,13 +332,13 @@ impl CoreWorker {
         else {
             return resp;
         };
-        let watch_timeout_opt = parse_delegate_watch_option(arguments).ok().flatten();
+        let watch_opt = parse_delegate_watch_option(arguments).ok().flatten();
         if body
             .get("deduplicated")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
         {
-            if let Some(timeout_ms) = watch_timeout_opt
+            if let Some(timeout_ms) = watch_opt
                 && let Some(delegation_val) = body.get("delegation")
                 && let Some(child_tid) = delegation_val
                     .get("child_thread_id")
@@ -357,7 +357,7 @@ impl CoreWorker {
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string),
                     notify_thread_id: caller.thread_id.clone(),
-                    timeout_ms: Some(timeout_ms),
+                    timeout_ms,
                 };
                 match self.register_watch_and_maybe_drain(&req, now) {
                     Ok(outcome) => {
@@ -629,13 +629,13 @@ impl CoreWorker {
         // M5-02: Register durable watch BEFORE dispatching child prompt so instant completions
         // never race ahead of watch arming; watch failure never invalidates the delegation.
         let mut attached_watch_json: Option<serde_json::Value> = None;
-        if let Some(timeout_ms) = watch_timeout_opt {
+        if let Some(timeout_ms) = watch_opt {
             let watch_req = RegisterWatchRequest {
                 delegation_request_id: Some(delegation_id.clone()),
                 target_thread_id: child_thread.id.clone(),
                 target_host_id: None,
                 notify_thread_id: caller.thread_id.clone(),
-                timeout_ms: Some(timeout_ms),
+                timeout_ms,
             };
             match register_watch(&mut self.db, &watch_req, None, now) {
                 Ok(outcome) => {

@@ -28,8 +28,15 @@ use crate::lifecycle::BackgroundTasksState;
 use crate::model::{HarnessKind, sanitize_reference_short_label};
 use crate::store::WorkbenchDb;
 
-/// Default Watch observation TTL (`29` minutes in milliseconds).
+/// Default Watch observation TTL (`29` minutes in milliseconds), retained for remote watch
+/// subscriber heartbeats and legacy callers. Local `delegation_watches` registered without an
+/// explicit timeout are lifecycle-bound ([`LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS`]).
 pub const DEFAULT_WATCH_TIMEOUT_MS: i64 = 29 * 60 * 1_000;
+/// Sentinel `expires_at_ms` for lifecycle-bound watches registered without an explicit
+/// `--watch-timeout-ms`: the watch stays armed as long as the target child thread is active,
+/// and settles only when the child reaches a terminal state, is cancelled, or fails crash
+/// reconciliation (`WO-032`).
+pub const LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS: i64 = i64::MAX;
 /// Minimum configurable Watch TTL (`100` ms, enabling deterministic short-timeout tests).
 pub const MIN_WATCH_TIMEOUT_MS: i64 = 100;
 /// Maximum configurable Watch TTL (`24` hours).
@@ -438,17 +445,20 @@ fn sanitize_brief_reason(raw: &str) -> String {
     }
 }
 
-/// Validates and clamps a requested watch timeout in milliseconds.
-pub fn normalize_watch_timeout_ms(raw: Option<i64>) -> Result<i64, WatchError> {
+/// Validates and clamps an optional explicit watch timeout in milliseconds.
+///
+/// Returns `Ok(None)` when `raw` is `None` (indicating a lifecycle-bound watch with no
+/// wall-clock expiry, `WO-032`), or `Ok(Some(clamped_ms))` when an explicit timeout is given.
+pub fn normalize_watch_timeout_ms(raw: Option<i64>) -> Result<Option<i64>, WatchError> {
     let Some(ms) = raw else {
-        return Ok(DEFAULT_WATCH_TIMEOUT_MS);
+        return Ok(None);
     };
     if ms < MIN_WATCH_TIMEOUT_MS {
         return Err(WatchError::InvalidInput(format!(
             "watch timeout_ms must be >= {MIN_WATCH_TIMEOUT_MS} (got {ms})"
         )));
     }
-    Ok(ms.min(MAX_WATCH_TIMEOUT_MS))
+    Ok(Some(ms.min(MAX_WATCH_TIMEOUT_MS)))
 }
 
 /// Atomically registers a durable watch in `delegation_watches`.
@@ -482,8 +492,10 @@ pub fn register_watch(
         ));
     }
 
-    let timeout_ms = normalize_watch_timeout_ms(req.timeout_ms)?;
-    let expires_at_ms = now_ms.saturating_add(timeout_ms);
+    let expires_at_ms = match normalize_watch_timeout_ms(req.timeout_ms)? {
+        Some(timeout_ms) => now_ms.saturating_add(timeout_ms),
+        None => LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS,
+    };
     let delegation_request_id = normalize_optional(req.delegation_request_id.as_deref());
     let target_host_id = normalize_optional(req.target_host_id.as_deref());
 
@@ -1151,7 +1163,9 @@ pub fn cancel_undelivered_watches_for_target(
     Ok(cancelled)
 }
 
-/// Settles all `Armed` watches whose `expires_at_ms <= now_ms` as `TimedOut` (`M5-03`).
+/// Settles all `Armed` watches with an explicit deadline
+/// (`expires_at_ms < LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS`) whose `expires_at_ms <= now_ms` as
+/// `TimedOut` (`M5-03`, `WO-032`).
 pub fn expire_timed_out_watches(
     db: &mut WorkbenchDb,
     now_ms: i64,
@@ -1162,10 +1176,15 @@ pub fn expire_timed_out_watches(
     let ids = {
         let mut stmt = tx.prepare(
             "SELECT id FROM delegation_watches
-             WHERE state = 'armed' AND expires_at_ms <= ?1
+             WHERE state = 'armed'
+               AND expires_at_ms < ?2
+               AND expires_at_ms <= ?1
              ORDER BY expires_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![now_ms], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(
+            params![now_ms, LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS],
+            |row| row.get::<_, String>(0),
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1360,8 +1379,10 @@ pub fn reconcile_watches_on_startup(
             continue;
         }
 
-        // 2b. Expired deadline -> TimedOut.
-        if now_ms >= watch.expires_at_ms {
+        // 2b. Expired explicit deadline -> TimedOut (lifecycle-bound watches never expire by wall clock).
+        if watch.expires_at_ms < LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
+            && now_ms >= watch.expires_at_ms
+        {
             let reason = "核心运行时恢复时 Watch 已超过绝对截止时间，已结清为 TimedOut";
             tx.execute(
                 "UPDATE delegation_watches
@@ -2268,5 +2289,314 @@ mod tests {
         );
         let persisted = get_watch(&db, &watch.id).unwrap().unwrap();
         assert_eq!(persisted.state, WatchState::Undeliverable);
+    }
+
+    #[test]
+    fn wo032_default_watch_is_lifecycle_bound_and_never_expires_while_child_runs() {
+        let mut db = WorkbenchDb::open_in_memory().expect("open memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\wo032-lifecycle-watch", t0)
+            .unwrap();
+        let parent = db
+            .create_thread(&ws.id, "父会话", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let child_long = db
+            .create_thread(
+                &ws.id,
+                "长耗时子会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+        let child_explicit = db
+            .create_thread(
+                &ws.id,
+                "显式超时子会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+
+        // `parse_delegate_watch_option` distinguishes lifecycle-bound (`watch: true` -> Some(None))
+        // from explicit timeout (`watch_timeout_ms: 5000` -> Some(Some(5000))) and disabled (None).
+        assert_eq!(
+            crate::delegation::parse_delegate_watch_option(&serde_json::json!({ "watch": true })),
+            Ok(Some(None))
+        );
+        assert_eq!(
+            crate::delegation::parse_delegate_watch_option(&serde_json::json!({
+                "watch": true,
+                "watch_timeout_ms": 5_000
+            })),
+            Ok(Some(Some(5_000)))
+        );
+        assert_eq!(
+            crate::delegation::parse_delegate_watch_option(&serde_json::json!({ "watch": false })),
+            Ok(None)
+        );
+        assert!(
+            crate::delegation::parse_delegate_watch_option(&serde_json::json!({
+                "watch": false,
+                "watch_timeout_ms": 5_000
+            }))
+            .is_err()
+        );
+        assert_eq!(normalize_watch_timeout_ms(None), Ok(None));
+        assert_eq!(normalize_watch_timeout_ms(Some(5_000)), Ok(Some(5_000)));
+        assert!(normalize_watch_timeout_ms(Some(MIN_WATCH_TIMEOUT_MS - 1)).is_err());
+
+        // Keep `child_long` running while armed.
+        db.update_thread_state_and_metrics(
+            &child_long.id,
+            &ThreadRunState::Running {
+                action_summary: "running long task".into(),
+            },
+            &TurnMetrics::empty(),
+            t0,
+        )
+        .unwrap();
+
+        // 1. Default watch (`timeout_ms: None`) is lifecycle-bound (`expires_at_ms == i64::MAX`).
+        let w_lifecycle = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_long.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            t0,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        assert_eq!(w_lifecycle.state, WatchState::Armed);
+        assert_eq!(
+            w_lifecycle.expires_at_ms,
+            LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS
+        );
+
+        // 2. Explicit timeout watch (`timeout_ms: Some(5_000)`) retains wall-clock deadline.
+        let w_explicit = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_explicit.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: Some(5_000),
+            },
+            None,
+            t0,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        assert_eq!(w_explicit.state, WatchState::Armed);
+        assert_eq!(w_explicit.expires_at_ms, t0 + 5_000);
+
+        // At `t0 + 5_001`: ONLY the explicit-timeout watch expires to `TimedOut`;
+        // the lifecycle-bound watch MUST remain `Armed`.
+        let expired_5s = expire_timed_out_watches(&mut db, t0 + 5_001).unwrap();
+        assert_eq!(expired_5s.len(), 1);
+        assert_eq!(expired_5s[0].id, w_explicit.id);
+        assert_eq!(expired_5s[0].state, WatchState::TimedOut);
+        assert_eq!(
+            expired_5s[0].terminal_outcome,
+            Some(WatchTerminalOutcome::TimedOut)
+        );
+        assert_eq!(
+            get_watch(&db, &w_lifecycle.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+
+        // Advance time by 24 hours (well past the legacy 29-minute timeout):
+        // lifecycle-bound watch MUST still remain `Armed` while child runs.
+        let t_24h = t0 + 24 * 60 * 60 * 1_000;
+        let expired_24h = expire_timed_out_watches(&mut db, t_24h).unwrap();
+        assert!(expired_24h.is_empty());
+        assert_eq!(
+            get_watch(&db, &w_lifecycle.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+        // Even at the `i64::MAX` sentinel boundary, lifecycle-bound watches never expire.
+        assert!(expire_timed_out_watches(&mut db, i64::MAX).unwrap().is_empty());
+        assert_eq!(
+            get_watch(&db, &w_lifecycle.id).unwrap().unwrap().state,
+            WatchState::Armed
+        );
+
+        // 3. Child finally reaches terminal `Completed` after 24 hours -> watch settles immediately
+        // into `PendingDelivery(Succeeded)` and wakes the parent cleanly.
+        let seq = db
+            .append_transcript_item(
+                &child_long.id,
+                &TranscriptItem::assistant("long-final", "done after 24h", "刚刚", false),
+                t_24h + 10,
+            )
+            .unwrap();
+        db.update_thread_state_and_metrics(
+            &child_long.id,
+            &ThreadRunState::Completed,
+            &TurnMetrics::empty(),
+            t_24h + 15,
+        )
+        .unwrap();
+
+        let settled = settle_armed_watches_for_target(
+            &mut db,
+            &child_long.id,
+            WatchTerminalOutcome::Succeeded,
+            Some(seq),
+            None,
+            t_24h + 20,
+        )
+        .unwrap();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].id, w_lifecycle.id);
+        assert_eq!(settled[0].state, WatchState::PendingDelivery);
+        assert_eq!(
+            settled[0].terminal_outcome,
+            Some(WatchTerminalOutcome::Succeeded)
+        );
+        assert_eq!(settled[0].result_cursor_seq, Some(seq));
+
+        let claimed = claim_pending_watches_for_parent(&mut db, &parent.id, t_24h + 30).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, w_lifecycle.id);
+        assert_eq!(claimed[0].state, WatchState::Delivering);
+
+        let delivered = mark_watches_delivered(
+            &mut db,
+            std::slice::from_ref(&claimed[0].id),
+            HarnessKind::Codex,
+            &NativeAcceptanceEvidence::Codex {
+                native_thread_id: "codex-parent-wo032".into(),
+                turn_id: "turn-wake-wo032".into(),
+                connection_generation: Some(1),
+            },
+            t_24h + 40,
+        )
+        .unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].state, WatchState::Delivered);
+        assert_eq!(
+            delivered[0].terminal_outcome,
+            Some(WatchTerminalOutcome::Succeeded)
+        );
+    }
+
+    #[test]
+    fn wo032_lifecycle_bound_watch_reconciles_cleanly_across_restart_without_false_timeout() {
+        let mut db = WorkbenchDb::open_in_memory().expect("open memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\wo032-reconcile", t0)
+            .unwrap();
+        let parent = db
+            .create_thread(&ws.id, "父会话", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let child_completed = db
+            .create_thread(
+                &ws.id,
+                "崩溃前已完成子会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+        let child_crashed = db
+            .create_thread(
+                &ws.id,
+                "崩溃中断子会话",
+                HarnessKind::Pi,
+                None,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+
+        let seq = db
+            .append_transcript_item(
+                &child_completed.id,
+                &TranscriptItem::assistant("a-wo032", "completed before crash", "刚刚", false),
+                t0 + 10,
+            )
+            .unwrap();
+        db.update_thread_state_and_metrics(
+            &child_completed.id,
+            &ThreadRunState::Completed,
+            &TurnMetrics::empty(),
+            t0 + 15,
+        )
+        .unwrap();
+        db.update_thread_state_and_metrics(
+            &child_crashed.id,
+            &ThreadRunState::Running {
+                action_summary: "running at crash".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 15,
+        )
+        .unwrap();
+
+        let w_done = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_completed.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            t0 + 20,
+        )
+        .unwrap()
+        .record()
+        .clone();
+        let w_crashed = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child_crashed.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            t0 + 21,
+        )
+        .unwrap()
+        .record()
+        .clone();
+
+        // Reboot 24 hours later: neither lifecycle-bound watch is falsely marked TimedOut;
+        // completed child promotes to PendingDelivery and crashed running child settles as Interrupted.
+        let report =
+            reconcile_watches_on_startup(&mut db, t0 + 24 * 60 * 60 * 1_000).unwrap();
+        assert!(report.armed_timed_out.is_empty());
+        assert_eq!(report.armed_promoted_pending.len(), 1);
+        assert_eq!(report.armed_promoted_pending[0].id, w_done.id);
+        assert_eq!(report.armed_promoted_pending[0].result_cursor_seq, Some(seq));
+        assert_eq!(report.armed_interrupted_cancelled.len(), 1);
+        assert_eq!(report.armed_interrupted_cancelled[0].id, w_crashed.id);
+        assert_eq!(
+            report.armed_interrupted_cancelled[0].terminal_outcome,
+            Some(WatchTerminalOutcome::Interrupted)
+        );
+        assert_eq!(report.pending_notify_thread_ids, vec![parent.id]);
     }
 }

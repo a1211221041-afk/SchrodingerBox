@@ -218,7 +218,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     "watch_timeout_ms": {
                         "type": "integer",
                         "minimum": 100,
-                        "description": "Optional Watch timeout in milliseconds (defaults to 29 minutes; implies watch=true unless watch=false)."
+                        "description": "Optional absolute Watch timeout in milliseconds (omit to bind the Watch to the child thread lifecycle with no wall-clock timeout; implies watch=true unless watch=false)."
                     },
                     "worktree": {
                         "type": "string",
@@ -346,7 +346,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 100,
-                        "description": "Optional watch timeout in milliseconds (defaults to 29 minutes)."
+                        "description": "Optional absolute watch timeout in milliseconds (omit to bind the Watch to the target thread lifecycle with no wall-clock timeout)."
                     },
                     "delegation_request_id": {
                         "type": "string",

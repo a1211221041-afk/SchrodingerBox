@@ -810,6 +810,8 @@ impl CoreWorker {
 
                         let watch_id = if req.watch {
                             let timeout_ms = normalize_watch_timeout_ms(req.watch_timeout_ms)
+                                .ok()
+                                .flatten()
                                 .unwrap_or(crate::watch::DEFAULT_WATCH_TIMEOUT_MS);
                             let wid = self.next_notice_id("rwatch");
                             let sub = RemoteWatchSubscriber {
@@ -1175,6 +1177,8 @@ impl CoreWorker {
                     )
                 } else {
                     let timeout_ms = normalize_watch_timeout_ms(req.timeout_ms)
+                        .ok()
+                        .flatten()
                         .unwrap_or(crate::watch::DEFAULT_WATCH_TIMEOUT_MS);
                     let sub = RemoteWatchSubscriber {
                         caller_host_id: caller_host_id.to_string(),
