@@ -833,6 +833,9 @@ impl WorkbenchShell {
         };
         self.select_right_tab(target, window, cx);
         self.pending_panel = tab == SignalTab::Pending;
+        if tab == SignalTab::Changes {
+            self.refresh_git(self.right_files.panel.row.clone(), cx);
+        }
     }
 
     fn render_topbar(
@@ -1414,19 +1417,7 @@ impl Render for WorkbenchShell {
             }
         }
 
-        // Drive right-panel 3-tab slider via native `gpui_base::motion::spring`
-        // (`response = 200ms`, `damping = 1.0`, zero overshoot, zero idle frames when settled).
-        let slider_pos = if metrics.right_panel_visible && !self.pending_panel {
-            gpui_base::motion::spring(
-                ("right-panel-tab-slider", "index"),
-                self.right_panel_tab.index() as f32,
-                crate::theme::motion::critically_damped_spring(0.001),
-                window,
-                cx,
-            )
-        } else {
-            self.right_panel_tab.index() as f32
-        };
+        self.sync_inspector(metrics.right_panel_visible, cx);
 
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
@@ -1789,31 +1780,24 @@ impl Render for WorkbenchShell {
             focus_rings,
         };
         let right_panel = metrics.right_panel_visible.then(|| {
-            let panel = if self.pending_panel {
-                crate::sidebar::render_pending_panel(&theme, store, self.needs_you_expanded, cx)
-            } else {
-                render_right_panel(
-                    &theme,
-                    RightPanelRenderProps {
-                        metrics: &metrics,
-                        chrome_mode: WindowChromeMode::Native,
-                        active_tab: right_panel_tab,
-                        slider_position: slider_pos,
-                        viewport_width: vw,
-                        viewport_height: vh,
-                        store,
-                        collapsed_diff_files,
-                        agy_background_expanded,
-                        files: right_files,
-                        copied_key: copied_feedback_key.as_deref(),
-                        focus_rings,
-                        shell: weak_shell.clone(),
-                    },
-                    window,
-                    cx,
-                )
-                .into_any_element()
-            };
+            let panel = render_right_panel(
+                &theme,
+                RightPanelRenderProps {
+                    metrics: &metrics,
+                    pending: self.pending_panel,
+                    active_tab: right_panel_tab,
+                    store,
+                    collapsed_diff_files,
+                    agy_background_expanded,
+                    files: right_files,
+                    copied_key: copied_feedback_key.as_deref(),
+                    focus_rings,
+                    shell: weak_shell.clone(),
+                },
+                window,
+                cx,
+            )
+            .into_any_element();
             div()
                 .w(px(metrics.right_panel_width))
                 .h_full()

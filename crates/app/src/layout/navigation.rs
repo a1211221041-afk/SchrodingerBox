@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use gpui::{Context, PathPromptOptions, Pixels, Point, Window};
+use gpui::{AppContext as _, Context, PathPromptOptions, Pixels, Point, Window};
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind,
@@ -16,6 +16,646 @@ use crate::sidebar::{
 };
 
 use super::WorkbenchShell;
+
+use crate::right_panel::files::{GitRow, git_snapshot};
+use crate::right_panel::{self, ReadingPosition, Request, RightPanelViewTab, Target};
+use crate::thread::annotations::DiffAnchor;
+use gpui_component::input::TextareaState;
+use workbench_core::model::{InteractionResolution, PendingInteractionKind};
+use workbench_core::peer::RemoteInteractionAction;
+
+impl WorkbenchShell {
+    pub(super) fn sync_inspector(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.watch_diff_annotations(cx);
+        if !visible {
+            self.right_files.panel.pages.clear();
+            self.right_files.panel.older.clear();
+            return;
+        }
+        let state = &mut self.right_files.panel;
+        let review = state
+            .selected
+            .as_ref()
+            .filter(|r| !r.key.remote)
+            .map(|r| &r.key.thread);
+        let child = state.child.as_ref();
+        state
+            .pages
+            .retain(|id, _| Some(id) == review || Some(id) == child);
+        state
+            .older
+            .retain(|id, _| Some(id) == review || Some(id) == child);
+        if self.pending_panel {
+            if self.right_files.panel.selected.is_none() {
+                self.right_files.panel.selected =
+                    right_panel::requests(&self.store).into_iter().next();
+            }
+            if let Some(r) = &self.right_files.panel.selected
+                && !r.key.remote
+                && r.kind == PendingInteractionKind::Approval
+                && !self.right_files.panel.receipts.contains_key(&r.key)
+                && self.right_files.panel.detail(&self.store, &r.key).is_none()
+                && r.key.pending(&self.store)
+            {
+                let id = r.key.thread.clone();
+                let older = self.right_files.panel.older.contains_key(&id);
+                self.load_inspector_page(&id, older, cx);
+            }
+        } else if self.right_panel_tab == RightPanelViewTab::Session {
+            let options = right_panel::children(&self.store);
+            let state = &mut self.right_files.panel;
+            if !options.iter().any(|t| Some(&t.id) == state.child.as_ref()) {
+                state.child = options.get(1).or(options.first()).map(|t| t.id.clone());
+            }
+            if let Some(id) = state.child.clone() {
+                state.scrolls.entry(id.clone()).or_default();
+                self.load_inspector_page(&id, false, cx);
+            }
+        } else if self.right_panel_tab == RightPanelViewTab::Changes
+            && self.git_dir() != self.right_files.panel.dir
+        {
+            self.refresh_git(None, cx);
+        }
+    }
+
+    /// Entry point for a Watch row or a search hit. A stale explicit target must not
+    /// silently fall back to the first pending approval.
+    pub(crate) fn focus_inspector_target(
+        &mut self,
+        host: Option<&str>,
+        workspace: Option<&str>,
+        thread: &str,
+        interaction: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(iid) = interaction {
+            let Some(r) = right_panel::requests(&self.store).into_iter().find(|r| {
+                r.key.remote == host.is_some()
+                    && host.is_none_or(|h| h == r.key.host)
+                    && workspace.is_none_or(|w| w == r.key.workspace)
+                    && r.key.thread == thread
+                    && r.key.interaction == iid
+                    && r.kind == PendingInteractionKind::Approval
+            }) else {
+                return false;
+            };
+            if self.right_files.panel.submitting.is_some() {
+                return false;
+            }
+            self.open_right_panel_session_tab(window, cx);
+            self.pending_panel = true;
+            self.review_request(r, cx);
+        } else {
+            if host.is_some()
+                || !right_panel::children(&self.store)
+                    .iter()
+                    .any(|t| t.id == thread && workspace.is_none_or(|w| w == t.workspace_id))
+            {
+                return false;
+            }
+            self.open_right_panel_session_tab(window, cx);
+            self.choose_child(thread.into(), cx);
+        }
+        true
+    }
+
+    pub(crate) fn review_request(&mut self, r: Request, cx: &mut Context<Self>) {
+        if self.right_files.panel.submitting.is_none() {
+            self.right_files.panel.selected = Some(r);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_reason(
+        &mut self,
+        key: &Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.right_files.panel;
+        if state.expanded_reason.as_ref() == Some(key) {
+            state.expanded_reason = None;
+        } else {
+            let input = state.reasons.entry(key.clone()).or_insert_with(|| {
+                cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .placeholder("拒绝理由（可选）")
+                        .auto_grow(3, 3)
+                        .submit_on_enter(false)
+                })
+            });
+            input.update(cx, |input, cx| input.focus(window, cx));
+            state.expanded_reason = Some(key.clone());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn decide(&mut self, key: &Target, approved: bool, cx: &mut Context<Self>) {
+        let state = &self.right_files.panel;
+        if !self.pending_panel
+            || !self.last_right_panel_visible
+            || state.selected.as_ref().map(|r| &r.key) != Some(key)
+            || state.submitting.is_some()
+            || state.receipts.contains_key(key)
+            || !key.pending(&self.store)
+            || (approved && state.detail(&self.store, key).is_none())
+        {
+            return;
+        }
+        let input = state.reasons.get(key).map(|i| i.read(cx));
+        if input.is_some_and(|i| i.is_composing()) {
+            return;
+        }
+        let note = input
+            .filter(|_| !approved)
+            .map(|i| i.value().trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.right_files.panel.submitting = Some(key.clone());
+        if self.core_handle.is_none() {
+            // Legacy resolve_approval chooses the active remote by thread ID. Never let an
+            // unrelated remote with a colliding ID absorb a local decision.
+            let remote_match = self.store.active_remote_thread().is_some_and(|r| {
+                r.summary.thread_id == key.thread
+                    && r.host_id == key.host
+                    && r.shared_workspace_id == key.workspace
+            });
+            if (key.remote && remote_match)
+                || (!key.remote
+                    && self
+                        .store
+                        .active_remote_thread()
+                        .is_none_or(|r| r.summary.thread_id != key.thread))
+            {
+                self.resolve_approval(
+                    key.thread.clone(),
+                    key.interaction.clone(),
+                    approved,
+                    note,
+                    cx,
+                );
+            }
+            self.right_files.panel.submitting = None;
+            if !key.pending(&self.store) {
+                self.right_files.panel.receipts.insert(
+                    key.clone(),
+                    if approved {
+                        "已批准，等待执行"
+                    } else {
+                        "已拒绝，等待回应"
+                    }
+                    .into(),
+                );
+            } else {
+                self.show_toast(crate::theme::ToastTone::Error, "审批未送达", cx);
+            }
+        } else {
+            let cmd = if key.remote {
+                UiCommand::ResolveRemoteInteraction {
+                    host_id: key.host.clone(),
+                    thread_id: key.thread.clone(),
+                    shared_workspace_id: Some(key.workspace.clone()),
+                    interaction_id: key.interaction.clone(),
+                    action: RemoteInteractionAction::Approval { approved, note },
+                }
+            } else {
+                UiCommand::ResolveApproval {
+                    thread_id: key.thread.clone(),
+                    interaction_id: key.interaction.clone(),
+                    approved,
+                    note,
+                }
+            };
+            if let Err(err) = self.try_dispatch_core_command(cmd) {
+                self.right_files.panel.submitting = None;
+                self.show_toast(crate::theme::ToastTone::Error, err, cx);
+            } else {
+                // The core deliberately emits no second resolution for an already-settled
+                // interaction. Never unlock the old button or infer success from silence.
+                let expected = key.clone();
+                self.right_files.panel.decision_timeout = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let state = &mut this.right_files.panel;
+                        if state.submitting.as_ref() == Some(&expected) {
+                            state.submitting = None;
+                            state
+                                .receipts
+                                .insert(expected, "未收到回执 · 请到来源会话核实".into());
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn decision_receipt(
+        &mut self,
+        remote: Option<&str>,
+        workspace: Option<&str>,
+        thread: &str,
+        interaction: &str,
+        resolution: Option<&InteractionResolution>,
+    ) {
+        let state = &mut self.right_files.panel;
+        let Some(key) = state.submitting.as_ref() else {
+            return;
+        };
+        if key.thread != thread
+            || key.interaction != interaction
+            || key.remote != remote.is_some()
+            || remote.is_some_and(|h| h != key.host)
+            || workspace.is_some_and(|w| w != key.workspace)
+        {
+            return;
+        }
+        let msg = match resolution {
+            Some(InteractionResolution::Approved { .. }) => "已批准，等待执行",
+            Some(InteractionResolution::Rejected { .. }) => "已拒绝，等待回应",
+            _ => "请求已失效 · 不可操作",
+        };
+        state.receipts.insert(key.clone(), msg.into());
+        state.reasons.remove(key);
+        state.decision_timeout = None;
+        state.submitting = None;
+    }
+
+    /// Fetch a read-only SQLite window without SelectThread, which evicts the parent's view.
+    pub(crate) fn load_inspector_page(&mut self, id: &str, older: bool, _cx: &mut Context<Self>) {
+        let state = &mut self.right_files.panel;
+        if self.core_handle.is_none()
+            || state.fetching.contains(id)
+            || (!older && state.pages.contains_key(id))
+        {
+            return;
+        }
+        let before_seq = if older {
+            let Some(seq) = state.older.get(id) else {
+                return;
+            };
+            *seq
+        } else {
+            i64::MAX
+        };
+        state.fetching.insert(id.into());
+        if self
+            .try_dispatch_core_command(UiCommand::LoadOlderTranscriptPage {
+                thread_id: id.into(),
+                before_seq,
+                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            })
+            .is_err()
+        {
+            self.right_files.panel.fetching.remove(id);
+            self.right_files.panel.pages.insert(id.into(), vec![]);
+            self.right_files.panel.older.remove(id);
+        }
+    }
+
+    pub(crate) fn choose_child(&mut self, id: String, cx: &mut Context<Self>) {
+        if right_panel::children(&self.store)
+            .iter()
+            .any(|t| t.id == id)
+        {
+            self.right_files.panel.child = Some(id);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn switch_comparison(
+        &mut self,
+        origin: &str,
+        target: &str,
+        swap: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_any_input_composing(cx)
+            || self.pending_panel
+            || self.right_panel_tab != RightPanelViewTab::Session
+            || !self.last_right_panel_visible
+            || self.right_files.panel.child.as_deref() != Some(target)
+            || !right_panel::children(&self.store)
+                .iter()
+                .any(|t| t.id == target)
+        {
+            return;
+        }
+        let Some(main) = self.store.active_thread().filter(|t| t.id == origin) else {
+            return;
+        };
+        let pos = ReadingPosition {
+            top: if self.transcript.scroll_anchor.is_at_bottom() {
+                None
+            } else {
+                self.transcript.top_anchor_snapshot(main)
+            },
+            selections: self.composer_textarea.read(cx).selections(),
+            tail_limit: main.transcript.len().max(DEFAULT_TRANSCRIPT_PAGE_SIZE),
+        };
+        self.right_files.panel.positions.insert(origin.into(), pos);
+        let text = self.composer_textarea.read(cx).value().to_string();
+        self.on_composer_draft_changed(text, cx);
+        self.select_thread(target.into(), None, window, cx);
+        if self.store.active_thread_id.as_deref() != Some(target) {
+            return;
+        }
+        if swap {
+            self.right_files.panel.child = Some(origin.into());
+            self.open_right_panel_session_tab(window, cx);
+        } else {
+            self.close_right_panel(window, cx);
+        }
+    }
+
+    pub(super) fn restore_reading_position(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(t) = self.store.active_thread().filter(|t| t.id == id) else {
+            return;
+        };
+        let Some(pos) = self.right_files.panel.positions.remove(id) else {
+            return;
+        };
+        if let Some((item, offset)) = pos.top
+            && let Some(ix) = t.transcript.iter().position(|s| s.id() == item)
+            && let Some(item_ix) = self
+                .transcript
+                .scroll_to_transcript_item_in_thread(t, ix, false)
+        {
+            self.transcript.list_state.scroll_to(gpui::ListOffset {
+                item_ix,
+                offset_in_item: gpui::px(offset),
+            });
+            self.transcript
+                .scroll_anchor
+                .on_user_scroll(false, Some(&item), offset);
+        }
+        self.composer_textarea
+            .update(cx, |input, cx| input.set_selections(pos.selections, cx));
+    }
+}
+
+impl WorkbenchShell {
+    fn git_dir(&self) -> Option<String> {
+        if self.store.active_remote_thread.is_some() {
+            return None;
+        }
+        self.store
+            .active_thread()
+            .and_then(|t| self.store.thread_worktree_for(&t.id))
+            .map(|wt| wt.path.clone())
+            .or_else(|| self.eligible_local_files_root())
+    }
+
+    pub(crate) fn refresh_git(&mut self, row: Option<GitRow>, cx: &mut Context<Self>) {
+        let dir = self.git_dir();
+        let state = &mut self.right_files.panel;
+        state.dir = dir.clone();
+        if state.row != row {
+            state.extra_lines = 0;
+        }
+        state.row = row.clone();
+        state.git_task = None;
+        state.snapshot = None;
+        let Some(dir) = dir else {
+            return;
+        };
+        state.git_task = Some(cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { git_snapshot(&dir, row.as_ref()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.right_files.panel.snapshot = Some(result);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn more_diff_lines(&mut self, cx: &mut Context<Self>) {
+        self.right_files.panel.extra_lines += 300;
+        cx.notify();
+    }
+
+    pub(crate) fn show_changes(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        self.right_files.panel.confirmed = confirmed;
+        cx.notify();
+    }
+
+    pub(crate) fn edit_diff(
+        &mut self,
+        line: DiffAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.active_remote_thread.is_some()
+            || self.store.is_viewing_archived_thread()
+            || self.store.active_thread_id.as_ref() != Some(&line.thread)
+        {
+            return;
+        }
+        let panel = &mut self.right_files.panel;
+        if let Some((previous, input)) = panel.editors.get(&line.thread) {
+            if previous == &line {
+                input.update(cx, |input, cx| input.focus(window, cx));
+                return;
+            }
+            if !input.read(cx).value().trim().is_empty() || input.read(cx).is_composing() {
+                self.show_toast(
+                    crate::theme::ToastTone::Error,
+                    "请先保存或取消正在编辑的批注",
+                    cx,
+                );
+                return;
+            }
+        }
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("写下针对这一行的批注…")
+                .auto_grow(3, 5)
+                .submit_on_enter(false)
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        panel.editors.insert(line.thread.clone(), (line, input));
+        cx.notify();
+    }
+
+    pub(crate) fn finish_diff(&mut self, save: bool, cx: &mut Context<Self>) {
+        let Some(thread) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let Some((line, input)) = self.right_files.panel.editors.get(&thread) else {
+            return;
+        };
+        if input.read(cx).is_composing() {
+            return;
+        }
+        if save {
+            if self.store.active_remote_thread.is_some()
+                || self.store.is_viewing_archived_thread()
+                || self.store.active_thread_id.as_ref() != Some(&line.thread)
+            {
+                return;
+            }
+            let note = input.read(cx).value().trim().to_string();
+            if note.is_empty() {
+                return;
+            }
+            let id = loop {
+                let id = format!("diff-{}", self.next_annotation_seq);
+                self.next_annotation_seq = self.next_annotation_seq.saturating_add(1);
+                if !self
+                    .store
+                    .draft_annotations_for(Some(&line.thread))
+                    .iter()
+                    .any(|a| a.id == id)
+                {
+                    break id;
+                }
+            };
+            let ann = line.annotation(id, note);
+            let payload = self.store.upsert_draft_annotation(Some(&line.thread), ann);
+            if self.core_handle.is_some() {
+                self.schedule_draft_save(payload, cx);
+            }
+        }
+        self.right_files.panel.editors.remove(&thread);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_diff(&mut self, thread: &str, id: &str, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_none()
+            && self.store.active_thread_id.as_deref() == Some(thread)
+        {
+            self.right_files.panel.current_lines.remove(id);
+            self.remove_draft_annotation(id.into(), cx);
+        }
+    }
+
+    pub(crate) fn rebind_diff(&mut self, id: &str, next: &DiffAnchor, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some()
+            || self.store.is_viewing_archived_thread()
+            || self.store.active_thread_id.as_ref() != Some(&next.thread)
+        {
+            return;
+        }
+        let Some(mut ann) = self
+            .store
+            .draft_annotations_for(Some(&next.thread))
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if !DiffAnchor::decode(&ann).is_some_and(|a| {
+            a.stale && a.thread == next.thread && a.root == next.root && a.path == next.path
+        }) || self
+            .right_files
+            .panel
+            .current_lines
+            .get(id)
+            .and_then(Option::as_ref)
+            != Some(next)
+        {
+            return;
+        }
+        next.rebind(&mut ann);
+        let payload = self.store.upsert_draft_annotation(Some(&next.thread), ann);
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.right_files.panel.current_lines.remove(id);
+        cx.notify();
+    }
+
+    /// Only watch drafts with line annotations. Git reads stay off the GPUI thread;
+    /// a delayed result may never overwrite an edited note or a replacement binding.
+    fn watch_diff_annotations(&mut self, cx: &mut Context<Self>) {
+        let active = self.store.active_thread_id.clone().filter(|_| {
+            self.store.active_remote_thread.is_none() && !self.store.is_viewing_archived_thread()
+        });
+        let state = &mut self.right_files.panel;
+        if state.watching != active {
+            state.checking = None;
+            state.current_lines.clear();
+            state.watching = active.clone();
+        }
+        let Some(thread) = active else {
+            return;
+        };
+        if state.checking.is_some() {
+            return;
+        }
+        let bindings: Vec<_> = self
+            .store
+            .draft_annotations_for(Some(&thread))
+            .iter()
+            .filter_map(|ann| Some((ann.id.clone(), DiffAnchor::decode(ann)?)))
+            .collect();
+        if bindings.is_empty() {
+            return;
+        }
+        state.checking = Some(cx.spawn(async move |weak, cx| {
+            let updates = cx
+                .background_executor()
+                .spawn(async move {
+                    bindings
+                        .into_iter()
+                        .map(|(id, line)| {
+                            let current = line.current();
+                            (id, line, current)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.store.active_thread_id.as_ref() != Some(&thread)
+                    || this.store.active_remote_thread.is_some()
+                    || this.store.is_viewing_archived_thread()
+                {
+                    return;
+                }
+                let mut changed = false;
+                for (id, mut line, current) in updates {
+                    let Some(mut ann) = this
+                        .store
+                        .draft_annotations_for(Some(&thread))
+                        .iter()
+                        .find(|a| a.id == id && DiffAnchor::decode(a).as_ref() == Some(&line))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    if !line.stale && (line.thread != thread || current.as_ref() != Some(&line)) {
+                        line.mark_stale(&mut ann);
+                        let payload = this.store.upsert_draft_annotation(Some(&thread), ann);
+                        if this.core_handle.is_some() {
+                            this.schedule_draft_save(payload, cx);
+                        }
+                        changed = true;
+                    }
+                    if line.stale && this.right_files.panel.current_lines.get(&id) != Some(&current)
+                    {
+                        this.right_files.panel.current_lines.insert(id, current);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = weak.update(cx, |this, cx| {
+                this.right_files.panel.checking = None;
+                this.watch_diff_annotations(cx);
+            });
+        }));
+    }
+}
 
 const SEARCH_QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
 
@@ -841,6 +1481,11 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(iid) = focus_interaction_id.as_deref()
+            && self.focus_inspector_target(None, None, &thread_id, Some(iid), window, cx)
+        {
+            return;
+        }
         self.cold_start_ignition.interrupt();
         self.store.set_active_search_jump(None);
         self.composer_menu = None;
@@ -871,9 +1516,15 @@ impl WorkbenchShell {
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+                        let tail_limit = self
+                            .right_files
+                            .panel
+                            .positions
+                            .get(&thread_id)
+                            .map_or(DEFAULT_TRANSCRIPT_PAGE_SIZE, |pos| pos.tail_limit);
                         self.dispatch_core_command(UiCommand::SelectThread {
-                            thread_id,
-                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                            thread_id: thread_id.clone(),
+                            tail_limit,
                         });
                     }
                 } else {
@@ -884,6 +1535,9 @@ impl WorkbenchShell {
                 }
             }
             self.sync_composer_from_store_draft(window, cx);
+            if self.core_handle.is_none() {
+                self.restore_reading_position(&thread_id, cx);
+            }
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());

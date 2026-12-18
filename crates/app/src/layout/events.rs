@@ -81,6 +81,19 @@ impl WorkbenchShell {
             },
         };
 
+        // A resident preview is a second, read-only projection. Invalidate at message
+        // boundaries, not per token. Never change the selected request on a background event.
+        let invalidate = match &event {
+            CoreEvent::ThreadStateUpdated { thread_id, .. } => Some(thread_id),
+            CoreEvent::InteractionRequested { updated_thread, .. } => Some(&updated_thread.id),
+            CoreEvent::ThreadTailPageLoaded { thread, .. }
+            | CoreEvent::ThreadSelected { thread, .. } => Some(&thread.id),
+            _ => None,
+        };
+        if let Some(id) = invalidate {
+            self.right_files.panel.pages.remove(id);
+            self.right_files.panel.older.remove(id);
+        }
         let changed = self.apply_core_event_inner(event, window, cx);
 
         match post_sync {
@@ -224,6 +237,7 @@ impl WorkbenchShell {
                     )));
                 }
                 self.sync_composer_from_store_draft(window, cx);
+                self.restore_reading_position(&selected_tid, cx);
                 self.request_thread_prompt_anchors(&selected_tid);
                 true
             }
@@ -288,6 +302,22 @@ impl WorkbenchShell {
                 handled
             }
             CoreEvent::OlderTranscriptPageLoaded(page) => {
+                let inspector = &mut self.right_files.panel;
+                if inspector.fetching.remove(&page.thread_id) {
+                    if page.has_more
+                        && let Some(seq) = page.earliest_seq
+                    {
+                        inspector.older.insert(page.thread_id.clone(), seq);
+                    } else {
+                        inspector.older.remove(&page.thread_id);
+                    }
+                    let mut items: Vec<_> = page.items.into_iter().map(|i| i.item).collect();
+                    if let Some(mut newer) = inspector.pages.remove(&page.thread_id) {
+                        items.append(&mut newer);
+                    }
+                    inspector.pages.insert(page.thread_id, items);
+                    return true;
+                }
                 if self.store.active_thread_id.as_deref() != Some(page.thread_id.as_str()) {
                     if self
                         .pending_prompt_anchor_jump
@@ -546,6 +576,13 @@ impl WorkbenchShell {
                 resolution,
             } => {
                 let tid = updated_thread.id.clone();
+                self.decision_receipt(
+                    None,
+                    Some(&updated_thread.workspace_id),
+                    &tid,
+                    &interaction_id,
+                    Some(&resolution),
+                );
                 self.remove_question_inputs_for_card(&interaction_id);
                 if let Some(row_idx) = self.store.apply_interaction_resolved(
                     updated_thread,
@@ -1104,8 +1141,18 @@ impl WorkbenchShell {
                 resolution,
                 state,
                 pending_interactions,
-                ..
+                resolved,
+                already_resolved,
             } => {
+                self.decision_receipt(
+                    Some(&host_id),
+                    None,
+                    &thread_id,
+                    &interaction_id,
+                    resolution
+                        .as_ref()
+                        .filter(|_| resolved && !already_resolved),
+                );
                 self.remove_question_inputs_for_card(&interaction_id);
                 if let Some(row_idx) = self.store.apply_remote_interaction_resolved(
                     &host_id,
@@ -1276,6 +1323,24 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::Error { operation, message } => {
+                let state = &mut self.right_files.panel;
+                if operation == "LoadOlderTranscriptPage" {
+                    for id in std::mem::take(&mut state.fetching) {
+                        state.older.remove(&id);
+                        state.pages.entry(id).or_default();
+                    }
+                }
+                if state.submitting.as_ref().is_some_and(|key| {
+                    if key.remote {
+                        operation
+                            == format!("ResolveRemoteInteraction({}/{})", key.host, key.thread)
+                    } else {
+                        operation == "ResolveApproval"
+                    }
+                }) {
+                    state.submitting = None;
+                    self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
+                }
                 if let Some(payload) = self.submit_guard.on_core_error(&operation) {
                     self.rollback_optimistic_new_thread_ui(payload, window, cx);
                 }

@@ -22,6 +22,123 @@ use workbench_core::model::{
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
+use crate::right_panel::files::{GitGroup, git_base, git_patch};
+
+/// Versioned target ID travels through the existing SQLite draft and queue codecs.
+/// The human-readable quote is also sent to the harness, which does not see target IDs.
+const DIFF_TARGET: &str = "workbench-diff-v1|";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffAnchor {
+    pub thread: String,
+    pub root: String,
+    pub path: String,
+    pub base: String,
+    pub group: GitGroup,
+    pub old: bool,
+    pub number: u32,
+    pub original: String,
+    pub stale: bool,
+}
+
+impl DiffAnchor {
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {} {} · {} · {}",
+            self.path,
+            if self.old { "旧" } else { "新" },
+            self.number,
+            self.group.label(),
+            self.base.chars().take(10).collect::<String>()
+        )
+    }
+
+    pub fn annotation(&self, id: String, note: String) -> DraftAnnotation {
+        let escape = |s: &str| s.replace('%', "%25").replace('|', "%7C");
+        let target = format!(
+            "{DIFF_TARGET}{}|{}|{}|{}|{}|{}|{}|{}",
+            escape(&self.thread),
+            escape(&self.root),
+            escape(&self.path),
+            escape(&self.base),
+            self.group.label(),
+            self.old,
+            self.number,
+            self.stale
+        );
+        let label = self.label();
+        let quote = format!("{label}\n{}", self.original);
+        DraftAnnotation::new(id, target, label.len() + 1..quote.len(), quote, note)
+    }
+
+    pub fn decode(a: &DraftAnnotation) -> Option<Self> {
+        let mut parts = a.target_item_id.strip_prefix(DIFF_TARGET)?.split('|');
+        let unescape = |s: &str| s.replace("%7C", "|").replace("%25", "%");
+        let thread = unescape(parts.next()?);
+        let root = unescape(parts.next()?);
+        let path = unescape(parts.next()?);
+        let base = unescape(parts.next()?);
+        let kind = parts.next()?;
+        let group = GitGroup::ALL.into_iter().find(|g| g.label() == kind)?;
+        let old = parts.next()?.parse().ok()?;
+        let number = parts.next()?.parse().ok()?;
+        let stale = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || number == 0 {
+            return None;
+        }
+        let original = a.quote.get(a.primary_range())?.to_owned();
+        Some(Self {
+            thread,
+            root,
+            path,
+            base,
+            group,
+            old,
+            number,
+            original,
+            stale,
+        })
+    }
+
+    /// Resolve against the same side and Git layer, never against an unrelated working copy.
+    pub fn current(&self) -> Option<Self> {
+        let base = git_base(&self.root).ok()?;
+        let patch = git_patch(&self.root, self.group, &self.path).ok()?;
+        let line = patch
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .find(|l| (if self.old { l.old_line } else { l.new_line }) == Some(self.number))?;
+        Some(Self {
+            base,
+            original: line.content.clone(),
+            stale: false,
+            ..self.clone()
+        })
+    }
+
+    pub fn mark_stale(&mut self, ann: &mut DraftAnnotation) {
+        self.stale = true;
+        ann.target_item_id = self.annotation(String::new(), String::new()).target_item_id;
+    }
+
+    /// Only an explicit rebind may replace the original snapshot and clear a latched stale flag.
+    pub fn rebind(&self, ann: &mut DraftAnnotation) {
+        let mut next = self.clone();
+        next.stale = false;
+        *ann = next.annotation(ann.id.clone(), ann.note.clone());
+    }
+}
+
+/// Submission boundary for drafts and queued messages. Recheck the disk even if the
+/// inspector is closed. Unreadable or malformed diff anchors fail closed.
+pub fn has_stale_annotations(annotations: &[DraftAnnotation]) -> bool {
+    annotations.iter().any(|ann| {
+        ann.target_item_id.starts_with(DIFF_TARGET)
+            && DiffAnchor::decode(ann).is_none_or(|a| a.stale || a.current().as_ref() != Some(&a))
+    })
+}
+
 /// One non-identity replacement `(raw_range -> display_range)` recorded while transforming a
 /// user message into line-break-preserving Markdown (`WO-013`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1777,6 +1894,91 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use workbench_core::model::{HarnessKind, ThreadRunState, TurnMetrics};
     use workbench_core::theme::ThemeMode;
+
+    #[test]
+    fn wo039_stale_diff_survives_edit_roundtrip_and_requires_explicit_rebind() {
+        let mut line = DiffAnchor {
+            thread: "parent".into(),
+            root: "D:/tree|2".into(),
+            path: "src/文件%7C.rs".into(),
+            base: "abc".into(),
+            group: GitGroup::Staged,
+            old: true,
+            number: 409,
+            original: "    old\n".into(),
+            stale: false,
+        };
+        let mut ann = line.annotation("a".into(), "check".into());
+        assert_eq!(DiffAnchor::decode(&ann), Some(line.clone()));
+        line.mark_stale(&mut ann);
+        ann.note = "edited".into();
+        assert!(has_stale_annotations(std::slice::from_ref(&ann)));
+        assert!(DiffAnchor::decode(&ann).unwrap().stale);
+        line.original = "new".into();
+        line.rebind(&mut ann);
+        let updated = DiffAnchor::decode(&ann).unwrap();
+        assert!(!updated.stale);
+        assert_eq!(updated.original, "new");
+        assert_eq!(ann.note, "edited");
+        assert!(!has_stale_annotations(&[DraftAnnotation::new(
+            "b",
+            "msg",
+            0..1,
+            "x",
+            "y"
+        )]));
+    }
+
+    #[test]
+    fn wo039_external_edit_then_rebind_or_remove() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!(
+            "wo039-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root = dir.to_str().unwrap();
+        let file = dir.join("text.txt");
+        fs::write(&file, "one\ntwo\n").unwrap();
+        let mut anchor = DiffAnchor {
+            thread: "parent".into(),
+            root: root.into(),
+            path: "text.txt".into(),
+            base: git_base(root).unwrap(),
+            group: GitGroup::Untracked,
+            old: false,
+            number: 2,
+            original: "two".into(),
+            stale: false,
+        };
+        let mut draft = vec![anchor.annotation("a".into(), "note".into())];
+        assert!(!has_stale_annotations(&draft));
+        fs::write(&file, "one\nchanged\n").unwrap();
+        assert!(has_stale_annotations(&draft));
+        anchor.mark_stale(&mut draft[0]);
+        draft[0].note = "edited".into();
+        fs::write(&file, "one\ntwo\n").unwrap();
+        assert!(has_stale_annotations(&draft));
+        anchor.current().unwrap().rebind(&mut draft[0]);
+        assert!(!has_stale_annotations(&draft));
+        fs::remove_file(&file).unwrap();
+        assert!(has_stale_annotations(&draft));
+        draft.clear();
+        assert!(!has_stale_annotations(&draft));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample_thread(id: &str, items: Vec<TranscriptItem>) -> ThreadSummary {
         ThreadSummary {
