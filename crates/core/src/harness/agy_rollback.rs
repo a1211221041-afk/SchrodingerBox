@@ -546,7 +546,7 @@ fn register_derived_summary_if_present(
             "killed" => *val = SqlValue::Integer(0),
             "last_modified_time" => *val = SqlValue::Text(now_iso.clone()),
             "raw_summary" => {
-                if let (Some(ref tid), Some(ref meta)) = (&trajectory_id, &metadata_blob) {
+                if let (Some(tid), Some(meta)) = (&trajectory_id, &metadata_blob) {
                     *val = SqlValue::Blob(minimal_raw_summary_blob(tid, meta));
                 }
             }
