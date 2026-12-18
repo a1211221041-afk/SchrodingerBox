@@ -188,12 +188,27 @@ impl CoreWorker {
                 };
             }
         };
+        let skip_permissions = source
+            .permission_mode
+            .as_deref()
+            .is_some_and(crate::model::AgyModeOption::is_skip_permissions_delegation_mode);
+        let (approval_policy, sandbox) = if skip_permissions {
+            (
+                Some("never".to_string()),
+                Some("danger-full-access".to_string()),
+            )
+        } else {
+            (
+                Some("on-request".to_string()),
+                Some("workspace-write".to_string()),
+            )
+        };
         let req = ThreadForkRequest {
             thread_id: source_native_sid,
             cwd: cwd.map(str::to_string),
             model: source.model_id.clone(),
-            approval_policy: Some("on-request".to_string()),
-            sandbox: Some("workspace-write".to_string()),
+            approval_policy,
+            sandbox,
             dynamic_tools: default_workbench_dynamic_tools(),
         };
         match client.thread_fork(&req) {
@@ -356,6 +371,10 @@ impl CoreWorker {
             local_thread_id: format!("fork-probe-{}", source.id),
             cwd: Some(PathBuf::from(&cwd_str)),
             env: Vec::new(),
+            require_skip_permissions: source
+                .permission_mode
+                .as_deref()
+                .is_some_and(crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id),
         };
         let mut client = match factory(&req) {
             Ok(c) => c,

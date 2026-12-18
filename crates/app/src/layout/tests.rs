@@ -744,6 +744,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
         parent_thread_id: Some("thr-parent".into()),
         delegation_request_id: Some("req-bg-1".into()),
         delegation_phase: Some(DelegationPhase::Accepted),
+        permission_mode: None,
     };
     store.apply_prompt_submitted(
         bg_child_meta,
@@ -790,6 +791,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
         parent_thread_id: None,
         delegation_request_id: None,
         delegation_phase: None,
+        permission_mode: None,
     };
     let real_user_item = SequencedTranscriptItem {
         item_seq: 1,
@@ -1943,6 +1945,7 @@ fn v3_19_fork_store_origin_bar_jump_back_and_sidebar_non_delegation_isolation() 
         parent_thread_id: None,
         delegation_request_id: None,
         delegation_phase: None,
+        permission_mode: None,
     };
     store.threads.push(source.clone());
     assert!(store.select_thread(&source.id, None));
@@ -3004,6 +3007,7 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         }
     }
 

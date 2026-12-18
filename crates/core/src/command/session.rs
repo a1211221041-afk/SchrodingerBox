@@ -537,6 +537,31 @@ impl CoreWorker {
             None
         };
 
+        let parent_permission_mode = self
+            .agy_current_modes
+            .get(&caller.thread_id)
+            .cloned()
+            .or_else(|| {
+                self.db
+                    .get_thread_permission_mode(&caller.thread_id)
+                    .ok()
+                    .flatten()
+            })
+            .map(|m| crate::model::AgyModeOption::normalize_mode_id(&m))
+            .filter(|m| !m.is_empty());
+        let inherited_permission_mode = parent_permission_mode.as_deref().and_then(|mode| {
+            if !crate::model::AgyModeOption::is_skip_permissions_delegation_mode(mode) {
+                return None;
+            }
+            match target_harness {
+                HarnessKind::Codex => {
+                    Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string())
+                }
+                HarnessKind::Agy => Some(mode.to_string()),
+                HarnessKind::Pi => None,
+            }
+        });
+
         let origin = SubmitOrigin::Delegation {
             request_id: delegation_id.clone(),
             parent_thread_id: caller.thread_id.clone(),
@@ -553,6 +578,13 @@ impl CoreWorker {
         ) else {
             return resp;
         };
+
+        if let Some(ref mode) = inherited_permission_mode {
+            let _ = self
+                .db
+                .update_thread_permission_mode(&child_thread.id, Some(mode), now);
+            child_thread.permission_mode = Some(mode.clone());
+        }
 
         if let Some(ref wt) = provisioned_worktree {
             let _ = self.db.set_thread_worktree(

@@ -65,6 +65,9 @@ pub struct AgySessionLaunchRequest {
     /// Per-session control-plane environment variables (`WORKBENCH_CONTROL_PIPE`,
     /// `WORKBENCH_SESSION_TOKEN`, `WORKBENCH_CLI_PATH`, `WORKBENCH_PARENT_PID`).
     pub env: Vec<(String, String)>,
+    /// Ensures the spawned `agy acp --stdio` process carries `--dangerously-skip-permissions`
+    /// when starting or cold-resuming a session persisted in `dangerously-skip-permissions` mode (`WO-026`).
+    pub require_skip_permissions: bool,
 }
 
 /// Factory used by [`CoreRuntime`] to spawn one isolated [`AgyClient`] per agy session (`M3-01`).
