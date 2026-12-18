@@ -28,6 +28,7 @@ use crate::composer::{
     ComposerPopupMenu, ComposerQueuedMessagesState, QueuedMessagePreview,
     build_composer_placeholder, format_queued_message_preview,
 };
+use crate::thread::annotations::{blocked_diff_target, has_stale_annotations};
 
 use super::WorkbenchShell;
 use super::view::{
@@ -174,27 +175,22 @@ pub(super) fn merge_queued_messages_for_steer(
 
 const STALE_NOTICE: &str = "批注已过期，请先对照原文并重绑或移除";
 
-// WO-039 stores the escaped owner first and the latched stale bit last in
-// workbench-diff-v1. This check is safe during render: no file reads or Git.
-fn blocked_diff_target(target: &str, key: Option<&str>) -> bool {
-    let Some(fields) = target.strip_prefix("workbench-diff-v1|") else {
-        return false;
-    };
-    let mut parts = fields.split('|');
-    let owner = parts
-        .next()
-        .unwrap_or_default()
-        .replace("%7C", "|")
-        .replace("%25", "%");
-    key != Some(owner.as_str()) || parts.nth(6) != Some("false") || parts.next().is_some()
-}
-
 fn stale_excerpt(ann: &DraftAnnotation, text: &str, exact: bool) -> bool {
     let Some(source) = text.get(ann.primary_range()) else {
         return true;
     };
     if source.is_empty() {
         return true;
+    }
+    // TextView select-all spans the generated fence, but quotes only its body.
+    // Partial selections already use offsets in the fenced source.
+    if exact
+        && source.len() == text.len()
+        && source.starts_with("```")
+        && let Some((_, rest)) = source.split_once('\n')
+        && let Some((body, _)) = rest.rsplit_once('\n')
+    {
+        return body.trim() != ann.quote.trim();
     }
     exact && source.trim() != ann.quote.trim()
 }
@@ -364,7 +360,7 @@ impl ThreadMessageQueueState {
                         if msg
                             .annotations
                             .iter()
-                            .any(|ann| blocked_diff_target(&ann.target_item_id, Some(thread_key)))
+                            .any(|ann| blocked_diff_target(ann, Some(thread_key)))
                         {
                             preview.summary.insert_str(0, "批注已过期 · ");
                         }
@@ -392,7 +388,8 @@ pub(super) fn enqueue_draft_into_queue(
     if draft_payload
         .annotations
         .iter()
-        .any(|ann| blocked_diff_target(&ann.target_item_id, Some(thread_key)))
+        .any(|ann| blocked_diff_target(ann, Some(thread_key)))
+        || has_stale_annotations(&draft_payload.annotations)
     {
         return None;
     }
@@ -1265,7 +1262,7 @@ impl WorkbenchShell {
     }
 
     fn annotation_is_stale(&self, key: Option<&str>, ann: &DraftAnnotation) -> bool {
-        if blocked_diff_target(&ann.target_item_id, key) {
+        if blocked_diff_target(ann, key) {
             return true;
         }
         let active = key == self.store.active_composer_draft_key().as_deref();
@@ -1315,6 +1312,7 @@ impl WorkbenchShell {
         if annotations
             .iter()
             .any(|ann| self.annotation_is_stale(Some(key), ann))
+            || has_stale_annotations(annotations)
         {
             self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
             return Err(STALE_NOTICE.into());
@@ -1397,15 +1395,14 @@ impl WorkbenchShell {
             Some(ref chip) => chip.compose_submit_text_for_harness(active_harness, &textarea_text),
             None => textarea_text.clone(),
         };
-        let has_annotations = !self
+        let annotations = self
             .store
-            .draft_annotations_for(active_draft_key.as_deref())
-            .is_empty();
+            .draft_annotations_for(active_draft_key.as_deref());
         let has_images = !self
             .store
             .draft_images_for(active_draft_key.as_deref())
             .is_empty();
-        if raw.trim().is_empty() && !has_annotations && !has_images {
+        if raw.trim().is_empty() && annotations.is_empty() && !has_images {
             return;
         }
         // B-2 read-only guard: block both core and demo submissions when previewing an archived thread.
@@ -1425,15 +1422,34 @@ impl WorkbenchShell {
             );
             return;
         }
-        let queue = force_queue || self.is_active_thread_running_for_queue();
-        if queue && self.active_queue_key().is_none() {
-            self.show_toast(
-                crate::theme::ToastTone::Info,
-                "请先发送首条消息，再将后续消息加入队列",
-                cx,
-            );
-            return;
-        }
+        // Recheck Git once per action, before clearing the draft or cancelling its save.
+        let queued = if force_queue || self.is_active_thread_running_for_queue() {
+            let Some(key) = self.active_queue_key() else {
+                self.show_toast(
+                    crate::theme::ToastTone::Info,
+                    "请先发送首条消息，再将后续消息加入队列",
+                    cx,
+                );
+                return;
+            };
+            let Some((_, cleared)) = enqueue_draft_into_queue(
+                &mut self.store,
+                &mut self.confirmed_slash_commands,
+                &mut self.queued_messages,
+                &key,
+                textarea_text.clone(),
+            ) else {
+                self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
+                return;
+            };
+            Some(cleared)
+        } else {
+            if has_stale_annotations(annotations) {
+                self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
+                return;
+            }
+            None
+        };
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.workspace_quick_menu = None;
@@ -1448,27 +1464,17 @@ impl WorkbenchShell {
         self.draft_save_task = None;
         self.pending_draft_flush = None;
 
-        if queue {
-            if let Some(key) = self.active_queue_key()
-                && let Some((_, cleared_payload)) = enqueue_draft_into_queue(
-                    &mut self.store,
-                    &mut self.confirmed_slash_commands,
-                    &mut self.queued_messages,
-                    &key,
-                    textarea_text,
-                )
-            {
-                if self.core_handle.is_some() {
-                    self.dispatch_core_command(UiCommand::SaveDraft {
-                        payload: cleared_payload,
-                    });
-                }
-                self.prune_unused_draft_thumbnails(cx);
-                self.composer_textarea
-                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
-                self.sync_composer_placeholder(window, cx);
-                cx.notify();
+        if let Some(cleared_payload) = queued {
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::SaveDraft {
+                    payload: cleared_payload,
+                });
             }
+            self.prune_unused_draft_thumbnails(cx);
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+            self.sync_composer_placeholder(window, cx);
+            cx.notify();
             return;
         }
         if let Some(remote) = self.store.active_remote_thread.clone() {
@@ -1921,8 +1927,7 @@ impl WorkbenchShell {
         }
     }
 
-    /// Immediately steers/sends a single queued message to the active thread and removes it from
-    /// the queue (`WO-014`). Restores it to the front of the queue if command dispatch fails.
+    /// Remove only after dispatch so a stale item keeps its FIFO position.
     pub fn steer_queued_message(
         &mut self,
         msg_id: u64,
@@ -1943,29 +1948,17 @@ impl WorkbenchShell {
         let Some(thread_key) = self.active_queue_key() else {
             return;
         };
-        if self
+        let Some(item) = self
             .queued_messages
             .queues
             .get(&thread_key)
             .and_then(|items| items.iter().find(|msg| msg.id == msg_id))
-            .is_some_and(|msg| {
-                msg.annotations
-                    .iter()
-                    .any(|ann| self.annotation_is_stale(Some(&thread_key), ann))
-            })
-        {
-            self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
-            return;
-        }
-        let Some(item) = self.queued_messages.remove_by_id(&thread_key, msg_id) else {
+        else {
             return;
         };
         let harness = self.store.active_harness();
-        let Some(resolved) = merge_queued_messages_for_steer(std::slice::from_ref(&item), harness)
+        let Some(resolved) = merge_queued_messages_for_steer(std::slice::from_ref(item), harness)
         else {
-            self.queued_messages.push_front(&thread_key, item);
-            self.sync_composer_placeholder(window, cx);
-            cx.notify();
             return;
         };
 
@@ -1982,8 +1975,8 @@ impl WorkbenchShell {
             self.dispatch_resolved_to_local_thread(&thread_key, resolved, cx)
         };
 
-        if dispatch_res.is_err() {
-            self.queued_messages.push_front(&thread_key, item);
+        if dispatch_res.is_ok() {
+            let _ = self.queued_messages.remove_by_id(&thread_key, msg_id);
         }
         self.sync_composer_placeholder(window, cx);
         cx.notify();
@@ -3712,6 +3705,77 @@ mod dock_tests {
     use super::*;
 
     #[test]
+    fn wo040_real_diff_can_queue_until_the_file_changes() {
+        use crate::right_panel::files::{GitGroup, git_base};
+        use crate::thread::annotations::DiffAnchor;
+        use std::{fs, process::Command};
+
+        let mut store = WorkbenchStore::with_demo_data();
+        let key = store.active_composer_draft_key().unwrap();
+        let dir = std::env::temp_dir().join(format!("wo040-diff-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root = dir.to_str().unwrap();
+        let file = dir.join("文件%7C.txt");
+        fs::write(&file, "one\ntwo\n").unwrap();
+        let anchor = DiffAnchor {
+            thread: key.clone(),
+            root: root.into(),
+            path: "文件%7C.txt".into(),
+            base: git_base(root).unwrap(),
+            group: GitGroup::Untracked,
+            old: false,
+            number: 2,
+            original: "two".into(),
+            stale: false,
+        };
+        let ann = anchor.annotation("diff-1".into(), "note".into());
+        store.upsert_draft_annotation(Some(&key), ann.clone());
+        let mut queue = ThreadMessageQueueState::default();
+        let mut chips = BTreeMap::new();
+        let (queued, _) =
+            enqueue_draft_into_queue(&mut store, &mut chips, &mut queue, &key, String::new())
+                .expect("fresh WO-039 annotation");
+        assert!(!queue.previews_for(&key)[0].summary.contains("已过期"));
+        let merged = merge_queued_messages_for_steer(&[queued], store.active_harness()).unwrap();
+        assert_eq!(merged.annotations, [ann.clone()]);
+        assert!(!has_stale_annotations(&merged.annotations));
+        fs::write(&file, "one\nchanged\n").unwrap();
+        assert!(has_stale_annotations(&merged.annotations));
+        let before = store.upsert_draft_annotation(Some(&key), ann);
+        let rejected =
+            enqueue_draft_into_queue(&mut store, &mut chips, &mut queue, &key, String::new());
+        fs::remove_dir_all(dir).unwrap();
+        assert!(rejected.is_none());
+        assert_eq!(store.draft_payload_for(Some(&key)), before);
+        assert_eq!(queue.len_for(&key), 1);
+    }
+
+    #[test]
+    fn wo040_fenced_preview_select_all_compares_only_rendered_code() {
+        use workbench_core::model::wrap_code_as_markdown_fence;
+        for language in ["rust", "text"] {
+            let quote = "第一行\n```\nlast";
+            let source = wrap_code_as_markdown_fence(language, "第一行\r\n```\r\nlast");
+            let ann = DraftAnnotation::new("a", "file-preview:x", 0..source.len(), quote, "note");
+            assert!(!stale_excerpt(&ann, &source, true));
+            assert!(stale_excerpt(&ann, &source.replace("last", "edit"), true));
+            let start = source.find("last").unwrap();
+            let part =
+                DraftAnnotation::new("b", "file-preview:x", start..start + 4, "last", "note");
+            assert!(!stale_excerpt(&part, &source, true));
+            assert!(stale_excerpt(&part, &source.replace("last", "edit"), true));
+        }
+    }
+
+    #[test]
     fn queue_rejects_text_from_a_different_thread_without_consuming_the_draft() {
         let mut store = WorkbenchStore::with_demo_data();
         let child = "other-thread";
@@ -3791,19 +3855,22 @@ mod dock_tests {
 
     #[test]
     fn diff_owner_and_stale_flag_guard_both_draft_and_queue() {
-        let target = "workbench-diff-v1|p%7C1|root|file|base|未暂存|false|409|false";
-        assert!(!blocked_diff_target(target, Some("p|1")));
-        assert!(blocked_diff_target(target, Some("child")));
-        assert!(blocked_diff_target(target, None));
-        assert!(blocked_diff_target(
-            &target.replace("409|false", "409|true"),
-            Some("p|1")
-        ));
-        assert!(blocked_diff_target(
-            "workbench-diff-v1|p%7C1|false",
-            Some("p|1")
-        ));
-        assert!(!blocked_diff_target("message-id", Some("child")));
+        let mut ann = DraftAnnotation::new(
+            "a",
+            "workbench-diff-v1|p%7C1|root|file|base|未暂存|false|409|false",
+            0..1,
+            "x",
+            "note",
+        );
+        assert!(!blocked_diff_target(&ann, Some("p|1")));
+        assert!(blocked_diff_target(&ann, Some("child")));
+        assert!(blocked_diff_target(&ann, None));
+        ann.target_item_id = ann.target_item_id.replace("409|false", "409|true");
+        assert!(blocked_diff_target(&ann, Some("p|1")));
+        ann.target_item_id = "workbench-diff-v1|p%7C1|false".into();
+        assert!(blocked_diff_target(&ann, Some("p|1")));
+        ann.target_item_id = "message-id".into();
+        assert!(!blocked_diff_target(&ann, Some("child")));
     }
 
     #[test]

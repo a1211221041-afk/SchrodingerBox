@@ -130,6 +130,12 @@ impl DiffAnchor {
     }
 }
 
+/// Cheap owner and snapshot check for the draft and queue trays. Never run Git during paint.
+pub(crate) fn blocked_diff_target(ann: &DraftAnnotation, key: Option<&str>) -> bool {
+    ann.target_item_id.starts_with(DIFF_TARGET)
+        && DiffAnchor::decode(ann).is_none_or(|a| a.stale || key != Some(a.thread.as_str()))
+}
+
 /// Submission boundary for drafts and queued messages. Recheck the disk even if the
 /// inspector is closed. Unreadable or malformed diff anchors fail closed.
 pub fn has_stale_annotations(annotations: &[DraftAnnotation]) -> bool {
