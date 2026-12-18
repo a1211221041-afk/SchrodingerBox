@@ -1187,6 +1187,18 @@ impl CoreWorker {
                 .load_transcript_before(&thread_id, before_seq, limit)
                 .map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
                 .map_err(|e| e.to_string()),
+            UiCommand::LoadTranscriptUntilSeq {
+                thread_id,
+                target_seq,
+                before_seq,
+            } => self
+                .db
+                .load_transcript_page_until_seq(&thread_id, target_seq, before_seq)
+                .map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
+                .map_err(|e| e.to_string()),
+            UiCommand::LoadThreadPromptAnchors { thread_id } => self
+                .emit_thread_prompt_anchors(&thread_id)
+                .map(|()| None),
             UiCommand::LoadPayloadChunk {
                 thread_id,
                 item_id,
@@ -1928,6 +1940,18 @@ impl CoreWorker {
                 message,
             }),
         }
+    }
+
+    fn emit_thread_prompt_anchors(&self, thread_id: &str) -> Result<(), String> {
+        let anchors = self
+            .db
+            .list_thread_user_prompt_anchors(thread_id)
+            .map_err(|e| e.to_string())?;
+        self.emit(CoreEvent::ThreadPromptAnchorsLoaded {
+            thread_id: thread_id.to_string(),
+            anchors,
+        });
+        Ok(())
     }
 
     fn handle_select_thread_command(

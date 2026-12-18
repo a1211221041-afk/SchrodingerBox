@@ -26,9 +26,9 @@ use crate::model::{
     InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
     PayloadSliceRange, PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate,
     QuestionPromptAnswer, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt,
-    ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo, TranscriptItem,
-    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
+    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo,
+    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -311,6 +311,17 @@ pub enum UiCommand {
         thread_id: String,
         before_seq: i64,
         limit: usize,
+    },
+    /// Loads all transcript items in `[target_seq, before_seq)` in one batch so clicking an
+    /// unloaded prompt anchor prepends the complete history cleanly (`WO-028`).
+    LoadTranscriptUntilSeq {
+        thread_id: String,
+        target_seq: i64,
+        before_seq: i64,
+    },
+    /// Loads the lightweight full list of real user-prompt anchors for `thread_id` (`WO-028`).
+    LoadThreadPromptAnchors {
+        thread_id: String,
     },
     LoadPayloadChunk {
         thread_id: String,
@@ -640,6 +651,8 @@ impl UiCommand {
             Self::SelectThreadAtSeq { .. } => "SelectThreadAtSeq",
             Self::SearchThreads { .. } => "SearchThreads",
             Self::LoadOlderTranscriptPage { .. } => "LoadOlderTranscriptPage",
+            Self::LoadTranscriptUntilSeq { .. } => "LoadTranscriptUntilSeq",
+            Self::LoadThreadPromptAnchors { .. } => "LoadThreadPromptAnchors",
             Self::LoadPayloadChunk { .. } => "LoadPayloadChunk",
             Self::SaveDraft { .. } => "SaveDraft",
             Self::UpdateThreadConfig { .. } => "UpdateThreadConfig",
@@ -722,6 +735,11 @@ pub enum CoreEvent {
     },
     SearchResults(ThreadSearchPage),
     OlderTranscriptPageLoaded(TranscriptPage),
+    /// Full lightweight list of real user-prompt navigation anchors for `thread_id` (`WO-028`).
+    ThreadPromptAnchorsLoaded {
+        thread_id: String,
+        anchors: Vec<ThreadPromptAnchor>,
+    },
     PayloadChunkLoaded(PayloadSlice),
     DraftSaved {
         draft_key: String,

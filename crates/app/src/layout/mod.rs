@@ -729,6 +729,11 @@ pub struct WorkbenchShell {
     search_debounce_task: Option<Task<()>>,
     sidebar_search_awaiting_result: bool,
     pending_history_anchor: Option<(String, Option<(String, f32)>)>,
+    prompt_rail_scroll: ScrollHandle,
+    hovered_prompt_anchor_index: Option<usize>,
+    pending_prompt_anchor_jump: Option<(String, String, i64)>,
+    anchor_jump_highlight: Option<(String, String)>,
+    anchor_jump_highlight_task: Option<Task<()>>,
     last_core_error: Option<String>,
     initial_state_loaded: bool,
     reclaim_reports_seen: u64,
@@ -1436,6 +1441,11 @@ impl WorkbenchShell {
             search_debounce_task: None,
             sidebar_search_awaiting_result: false,
             pending_history_anchor: None,
+            prompt_rail_scroll: ScrollHandle::new(),
+            hovered_prompt_anchor_index: None,
+            pending_prompt_anchor_jump: None,
+            anchor_jump_highlight: None,
+            anchor_jump_highlight_task: None,
             last_core_error: None,
             initial_state_loaded: false,
             reclaim_reports_seen: 0,
@@ -1601,6 +1611,14 @@ impl WorkbenchShell {
 
     pub fn store(&self) -> &WorkbenchStore {
         &self.store
+    }
+
+    /// Returns `true` when `(thread_id, item_id)` is the currently flashing Prompt Anchor Rail
+    /// jump target (`WO-028`).
+    pub fn is_anchor_jump_highlighted(&self, thread_id: &str, item_id: &str) -> bool {
+        self.anchor_jump_highlight
+            .as_ref()
+            .is_some_and(|(tid, iid)| tid == thread_id && iid == item_id)
     }
 
     pub fn copied_feedback_key(&self) -> Option<&str> {

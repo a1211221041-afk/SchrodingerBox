@@ -2184,3 +2184,139 @@ fn v3_16_core_runtime_fts5_search_and_select_thread_at_seq_jump() {
 
     handle.shutdown_sync();
 }
+
+#[test]
+fn wo028_core_runtime_loads_prompt_anchors_and_loads_until_seq() {
+    let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: r"D:\Projects\wo028-runtime".into(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id,
+            title: "WO-028 运行时协议验证".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let thread_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    for turn in 1..=12usize {
+        handle
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: thread_id.clone(),
+                item: Box::new(TranscriptItem::user(
+                    format!("rt-u-{turn}"),
+                    format!("真实问题 #{turn}"),
+                    format!("11:{turn:02}"),
+                )),
+            })
+            .unwrap();
+        let _ = wait_event(&handle, &mut guard);
+        handle
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: thread_id.clone(),
+                item: Box::new(TranscriptItem::assistant(
+                    format!("rt-a-{turn}"),
+                    format!("**回答 #{turn}**"),
+                    format!("11:{turn:02}"),
+                    false,
+                )),
+            })
+            .unwrap();
+        let _ = wait_event(&handle, &mut guard);
+        if turn == 5 {
+            handle
+                .try_send(UiCommand::AppendTranscriptItem {
+                    thread_id: thread_id.clone(),
+                    item: Box::new(TranscriptItem::user(
+                        "rt-wake-5",
+                        "[workbench thread watch] done",
+                        "11:05",
+                    )),
+                })
+                .unwrap();
+            let _ = wait_event(&handle, &mut guard);
+        }
+    }
+
+    // Select tail 6 items (~3 turns) and request full prompt anchors.
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: thread_id.clone(),
+            tail_limit: 6,
+        })
+        .unwrap();
+    let (thread, tail_page, draft) = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadSelected {
+            thread,
+            tail_page,
+            draft,
+        } => (thread, tail_page, draft),
+        other => panic!("expected ThreadSelected, got {other:?}"),
+    };
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.apply_thread_tail_page(thread, tail_page, draft);
+    let before_seq = store.active_thread().unwrap().earliest_loaded_seq.unwrap();
+
+    handle
+        .try_send(UiCommand::LoadThreadPromptAnchors {
+            thread_id: thread_id.clone(),
+        })
+        .unwrap();
+    let anchors = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadPromptAnchorsLoaded {
+            thread_id: tid,
+            anchors,
+        } => {
+            assert_eq!(tid, thread_id);
+            store.apply_thread_prompt_anchors(tid, anchors.clone());
+            anchors
+        }
+        other => panic!("expected ThreadPromptAnchorsLoaded, got {other:?}"),
+    };
+    assert_eq!(anchors.len(), 12);
+    assert_eq!(anchors[1].item_id, "rt-u-2");
+    assert_eq!(anchors[1].reply_preview.as_deref(), Some("回答 #2"));
+
+    // Jump to unloaded turn #2 via LoadTranscriptUntilSeq -> OlderTranscriptPageLoaded.
+    let target_seq = anchors[1].item_seq;
+    assert!(target_seq < before_seq);
+    handle
+        .try_send(UiCommand::LoadTranscriptUntilSeq {
+            thread_id: thread_id.clone(),
+            target_seq,
+            before_seq,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::OlderTranscriptPageLoaded(page) => {
+            assert_eq!(page.earliest_seq, Some(target_seq));
+            assert!(page.has_more);
+            let prepended = store.apply_older_transcript_page(page);
+            assert!(prepended > 0);
+        }
+        other => panic!("expected OlderTranscriptPageLoaded, got {other:?}"),
+    }
+
+    let active = store.active_thread().unwrap();
+    assert!(active.find_transcript_item_index("rt-u-2").is_some());
+    assert_eq!(active.earliest_loaded_seq, Some(target_seq));
+    assert!(active.has_older_history);
+
+    handle.shutdown_sync();
+}
