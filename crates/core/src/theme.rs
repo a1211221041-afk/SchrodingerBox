@@ -1,8 +1,4 @@
-//! Wishing Machine ("许愿机") `shadcn/ui` Zinc Dark & Light design token definitions (GPUI-free).
-//!
-//! Implements opaque four-layer no-blur Zinc surfaces, neutral low-contrast `accent`
-//! decoupled from semantic signal colors, 0.70 superellipse radius fallback,
-//! and typography scale & font fallback chain.
+//! Workbench v4 material, contrast and type tokens (GPUI-free).
 
 /// Default cold blue-gray neutral tint hue in OKLCH degrees (`--tint-h`).
 pub const TINT_HUE_DEG: u16 = 235;
@@ -16,9 +12,9 @@ pub const RADIUS_FALLBACK_SCALE: f32 = 0.70;
 /// Ordered strictly from highest urgency to lowest:
 /// 1. `Error`: failed / disconnected / revoked (alert red)
 /// 2. `Pending`: awaiting user approval / answer / warning (amber)
-/// 3. `Running`: actively executing / streaming (electric cyan)
+/// 3. `Running`: actively executing / streaming (indigo)
 /// 4. `Success`: explicitly succeeded / completed (emerald)
-/// 5. `Idle`: normal online / idle / inactive (neutral zinc gray)
+/// 5. `Idle`: normal online / idle / inactive (neutral neutral gray)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SignalPriority {
     Error = 1,
@@ -101,13 +97,18 @@ pub enum ToolCategory {
     Agent,
 }
 
-/// Complete sRGB color token palette (`0xRRGGBB`) for one polarity of the teal preset.
+/// Complete sRGB color token palette (`0xRRGGBB`) for one polarity of the workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorPalette {
-    /// L0 desktop canvas background (`--bg`).
+    /// Opaque fallback for the navigation shell (`--bg`).
     pub bg: u32,
     /// L1 paper sheet background (`--panel`).
     pub panel: u32,
+    pub shell_tint: u32,
+    pub floating: u32,
+    pub beacon: u32,
+    pub brand_hover: u32,
+    pub brand_press: u32,
     /// Raised card & dark floating overlay background (`--raised`).
     pub raised: u32,
     /// Recessed code/output/diff well (`--inset`).
@@ -130,7 +131,7 @@ pub struct ColorPalette {
     /// Decorative / disabled ink, never for body text (`--text-ghost`).
     pub text_ghost: u32,
 
-    /// Primary neutral ink button background (`--ink` / shadcn Zinc primary).
+    /// Primary neutral ink button background (`--ink` / neutral primary).
     pub ink: u32,
     /// Foreground text on `ink` button (`--ink-fg`).
     pub ink_fg: u32,
@@ -162,7 +163,7 @@ pub struct ColorPalette {
     /// Error ink tuned for >= 4.5:1 text contrast (`--bad-ink`).
     pub bad_ink: u32,
 
-    /// Signal: running / active execution (electric cyan).
+    /// Signal: running / active execution (indigo).
     pub signal_running: u32,
     /// Signal ink: running / active execution (>= 4.5:1 text contrast).
     pub signal_running_ink: u32,
@@ -178,7 +179,7 @@ pub struct ColorPalette {
     pub signal_success: u32,
     /// Signal ink: succeeded / completed (>= 4.5:1 text contrast).
     pub signal_success_ink: u32,
-    /// Signal: neutral online / idle (zinc gray).
+    /// Signal: neutral online / idle (neutral gray).
     pub signal_idle: u32,
     /// Signal ink: neutral online / idle (>= 4.5:1 text contrast).
     pub signal_idle_ink: u32,
@@ -196,50 +197,48 @@ pub struct ColorPalette {
 }
 
 impl ColorPalette {
-    /// `shadcn/ui` Zinc Light semantic palette (`bg #F4F4F5`, `panel #FFFFFF`, `line #E4E4E7`).
     pub const LIGHT: Self = Self {
-        bg: 0xf4f4f5,
-        panel: 0xffffff,
-        raised: 0xfafafa,
-        inset: 0xf4f4f5,
-        hover: 0xececee,
-        active: 0xe4e4e7,
-        line: 0xe4e4e7,
-        line_strong: 0xd4d4d8,
-
-        text: 0x09090b,
-        text_muted: 0x52525b,
-        text_faint: 0x63636d,
-        text_ghost: 0xa1a1aa,
-
-        ink: 0x18181b,
-        ink_fg: 0xfafafa,
-
-        accent: 0xf4f4f5,
-        accent_fg: 0x18181b,
-
-        brand: 0x0e7490,
+        bg: 0xf1efea,
+        panel: 0xfbfaf7,
+        shell_tint: 0xf6f4ef,
+        floating: 0xffffff,
+        beacon: 0xe9e1d5,
+        brand_hover: 0x4a60e0,
+        brand_press: 0x3446b8,
+        raised: 0xffffff,
+        inset: 0xf4f3ef,
+        hover: 0xf7f6f2,
+        active: 0xe9ecf8,
+        line: 0x181612,
+        line_strong: 0x181612,
+        text: 0x1d1e21,
+        text_muted: 0x4a4d55,
+        text_faint: 0x686c75,
+        text_ghost: 0x898b91,
+        ink: 0x24252a,
+        ink_fg: 0xffffff,
+        accent: 0xf4f3ef,
+        accent_fg: 0x1d1e21,
+        brand: 0x3f55d4,
         brand_fg: 0xffffff,
-        accent_soft: 0xf1f1f4,
-        accent_ink: 0x0e7490,
-
-        good: 0x10b981,
-        good_ink: 0x047857,
-        caution: 0xd97706,
-        caution_ink: 0x92400e,
-        bad: 0xdc2626,
-        bad_ink: 0xb91c1c,
-
-        signal_running: 0x0891b2,
-        signal_running_ink: 0x0e7490,
-        signal_pending: 0xd97706,
-        signal_pending_ink: 0x92400e,
-        signal_error: 0xdc2626,
-        signal_error_ink: 0xb91c1c,
-        signal_success: 0x10b981,
-        signal_success_ink: 0x047857,
-        signal_idle: 0x71717a,
-        signal_idle_ink: 0x52525b,
+        accent_soft: 0xe9ecf8,
+        accent_ink: 0x3f55d4,
+        good: 0x1b7347,
+        caution: 0x935600,
+        bad: 0xb42318,
+        good_ink: 0x1b7347,
+        bad_ink: 0xb42318,
+        caution_ink: 0x935600,
+        signal_running: 0x3f55d4,
+        signal_running_ink: 0x3f55d4,
+        signal_pending: 0x935600,
+        signal_pending_ink: 0x935600,
+        signal_error: 0xb42318,
+        signal_error_ink: 0xb42318,
+        signal_success: 0x1b7347,
+        signal_success_ink: 0x1b7347,
+        signal_idle: 0x4a4d55,
+        signal_idle_ink: 0x4a4d55,
 
         cat_read: 0x2563eb,
         cat_edit: 0xb45309,
@@ -248,50 +247,48 @@ impl ColorPalette {
         cat_agent: 0x0e7490,
     };
 
-    /// `shadcn/ui` Zinc Dark semantic palette (`bg #09090B`, `panel #111215`, `raised #16171B`, `line #232429`).
     pub const DARK: Self = Self {
-        bg: 0x09090b,
-        panel: 0x111215,
-        raised: 0x16171b,
-        inset: 0x0c0d10,
-        hover: 0x1c1d22,
-        active: 0x25272e,
-        line: 0x232429,
-        line_strong: 0x34363e,
-
-        text: 0xfafafa,
-        text_muted: 0xa1a1aa,
-        text_faint: 0x8f8f99,
-        text_ghost: 0x52525b,
-
-        ink: 0xfafafa,
-        ink_fg: 0x09090b,
-
-        accent: 0x27272a,
-        accent_fg: 0xfafafa,
-
-        brand: 0x22d3ee,
-        brand_fg: 0x09090b,
-        accent_soft: 0x202127,
-        accent_ink: 0x22d3ee,
-
-        good: 0x22c55e,
-        good_ink: 0x34d399,
-        caution: 0xf59e0b,
-        caution_ink: 0xfbbf24,
-        bad: 0xef4444,
-        bad_ink: 0xf87171,
-
-        signal_running: 0x22d3ee,
-        signal_running_ink: 0x22d3ee,
-        signal_pending: 0xf59e0b,
-        signal_pending_ink: 0xfbbf24,
-        signal_error: 0xef4444,
-        signal_error_ink: 0xf87171,
-        signal_success: 0x22c55e,
-        signal_success_ink: 0x34d399,
-        signal_idle: 0x71717a,
-        signal_idle_ink: 0xa1a1aa,
+        bg: 0x16171b,
+        panel: 0x131417,
+        shell_tint: 0x101114,
+        floating: 0x1e1f25,
+        beacon: 0x352d25,
+        brand_hover: 0x9baeff,
+        brand_press: 0x7a8ff5,
+        raised: 0x1b1c20,
+        inset: 0x0f1013,
+        hover: 0x212228,
+        active: 0x262832,
+        line: 0xffffff,
+        line_strong: 0xffffff,
+        text: 0xededea,
+        text_muted: 0xb4b6bc,
+        text_faint: 0x8b8e96,
+        text_ghost: 0x686b73,
+        ink: 0xe6e7ec,
+        ink_fg: 0x131417,
+        accent: 0x1b1c20,
+        accent_fg: 0xededea,
+        brand: 0x8ea2ff,
+        brand_fg: 0x0d1030,
+        accent_soft: 0x262832,
+        accent_ink: 0x8ea2ff,
+        good: 0x79d3a6,
+        caution: 0xf0b762,
+        bad: 0xff8f87,
+        good_ink: 0x79d3a6,
+        bad_ink: 0xff8f87,
+        caution_ink: 0xf0b762,
+        signal_running: 0x8ea2ff,
+        signal_running_ink: 0x8ea2ff,
+        signal_pending: 0xf0b762,
+        signal_pending_ink: 0xf0b762,
+        signal_error: 0xff8f87,
+        signal_error_ink: 0xff8f87,
+        signal_success: 0x79d3a6,
+        signal_success_ink: 0x79d3a6,
+        signal_idle: 0xb4b6bc,
+        signal_idle_ink: 0xb4b6bc,
 
         cat_read: 0x60a5fa,
         cat_edit: 0xfbbf24,
@@ -307,12 +304,9 @@ impl ColorPalette {
         }
     }
 
-    /// Opaque L2 floating overlay surface (no-blur fallback): `panel` in light, `raised` in dark.
-    pub const fn floating_surface(self, mode: ThemeMode) -> u32 {
-        match mode {
-            ThemeMode::Light => self.panel,
-            ThemeMode::Dark => self.raised,
-        }
+    /// Opaque floating surface when backdrop filters are off.
+    pub const fn floating_surface(self, _mode: ThemeMode) -> u32 {
+        self.floating
     }
 
     pub const fn category_color(self, category: ToolCategory) -> u32 {
@@ -349,12 +343,12 @@ impl ColorPalette {
     }
 }
 
-/// Architectural precision corner radius ladder (`12 / 10 / 6 / 4 DIP`, `V4-05`).
+/// Architectural precision corner radius ladder (`12 / 16 / 6 / 4 DIP`, `V4-05`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArchitecturalRadii {
     /// `12 DIP`: primary columns, cards, and floating popovers (`r_shell`).
     pub shell: f32,
-    /// `10 DIP`: composer dock and modal dialogs (`r_dock`).
+    /// `16 DIP`: composer dock and modal dialogs (`r_dock`).
     pub dock: f32,
     /// `6 DIP`: buttons, text inputs, menu items, and tree rows (`r_control`).
     pub control: f32,
@@ -365,7 +359,7 @@ pub struct ArchitecturalRadii {
 impl ArchitecturalRadii {
     pub const DEFAULT: Self = Self {
         shell: 12.0,
-        dock: 10.0,
+        dock: 16.0,
         control: 6.0,
         chip: 4.0,
     };
@@ -404,7 +398,11 @@ impl RadiusScale {
     };
 }
 
-/// Minimum enforced UI/prose/code font size in DIP (`WO-003`).
+/// Only opaque paper may use 12 DIP metadata. Keep prose and input at 15 DIP.
+pub const METADATA_DIP: f32 = 12.0;
+pub const MIN_CAPTION_DIP: f32 = 13.0;
+pub const MIN_CARD_TITLE_DIP: f32 = 14.0;
+pub const MIN_CODE_DIP: f32 = 13.0;
 pub const MIN_FONT_SIZE_DIP: f32 = 15.0;
 
 /// Typography size & line-height scale (DIP).
@@ -424,16 +422,16 @@ pub struct TypographyScale {
 
 impl TypographyScale {
     pub const DEFAULT: Self = Self {
-        caption_size: 15.0,
-        caption_line_height: 21.0,
-        ui_sm_size: 15.0,
-        ui_sm_line_height: 22.0,
-        ui_size: 15.5,
-        ui_line_height: 23.0,
-        prose_size: 16.0,
-        prose_line_height_ratio: 1.7,
-        code_size: 15.5,
-        code_line_height: 23.5,
+        caption_size: MIN_CAPTION_DIP,
+        caption_line_height: 20.0,
+        ui_sm_size: MIN_CARD_TITLE_DIP,
+        ui_sm_line_height: 20.0,
+        ui_size: MIN_FONT_SIZE_DIP,
+        ui_line_height: 22.0,
+        prose_size: MIN_FONT_SIZE_DIP,
+        prose_line_height_ratio: 26.0 / 15.0,
+        code_size: MIN_CODE_DIP,
+        code_line_height: 20.0,
     };
 
     pub const fn clamp_min_font_size(size: f32) -> f32 {
@@ -453,11 +451,11 @@ impl TypographyScale {
     }
 
     pub const fn clamped(self) -> Self {
-        let caption_size = Self::clamp_min_font_size(self.caption_size);
-        let ui_sm_size = Self::clamp_min_font_size(self.ui_sm_size);
+        let caption_size = self.caption_size.max(MIN_CAPTION_DIP);
+        let ui_sm_size = self.ui_sm_size.max(MIN_CARD_TITLE_DIP);
         let ui_size = Self::clamp_min_font_size(self.ui_size);
         let prose_size = Self::clamp_min_font_size(self.prose_size);
-        let code_size = Self::clamp_min_font_size(self.code_size);
+        let code_size = self.code_size.max(MIN_CODE_DIP);
         Self {
             caption_size,
             caption_line_height: Self::clamp_line_height(self.caption_line_height, caption_size),
@@ -477,9 +475,8 @@ impl TypographyScale {
     }
 }
 
-/// Preferred UI sans-serif font stack (Latin Mona Sans first, Windows CJK system fallback).
+/// Preferred UI sans-serif font stack (Segoe UI first, Windows CJK system fallback).
 pub const UI_FONT_STACK: &[&str] = &[
-    "Mona Sans",
     "Segoe UI Variable Text",
     "Segoe UI",
     "Microsoft YaHei UI",
@@ -488,10 +485,10 @@ pub const UI_FONT_STACK: &[&str] = &[
 
 /// Preferred monospace font stack for code, commands, and diff wells.
 pub const MONO_FONT_STACK: &[&str] = &[
-    "JetBrains Mono",
-    "JetBrainsMono NF",
     "Cascadia Mono",
     "Consolas",
+    "JetBrains Mono",
+    "JetBrainsMono NF",
 ];
 
 /// Computes WCAG 2.1 relative luminance for an sRGB `0xRRGGBB` hex color.
@@ -542,49 +539,28 @@ mod tests {
         assert_eq!(ThemeMode::from_cli_str("sepia"), None);
     }
 
-    fn rgb_spread(rgb: u32) -> u8 {
-        let r = ((rgb >> 16) & 0xff) as u8;
-        let g = ((rgb >> 8) & 0xff) as u8;
-        let b = (rgb & 0xff) as u8;
-        r.max(g).max(b) - r.min(g).min(b)
-    }
-
     #[test]
-    fn light_and_dark_palettes_match_zinc_tokens_and_decoupled_signals() {
-        let light = ColorPalette::for_mode(ThemeMode::Light);
-        assert_eq!(light.bg, 0xf4f4f5);
-        assert_eq!(light.panel, 0xffffff);
-        assert_eq!(light.line, 0xe4e4e7);
-        assert_eq!(light.floating_surface(ThemeMode::Light), light.panel);
-
-        let dark = ColorPalette::for_mode(ThemeMode::Dark);
-        assert_eq!(dark.bg, 0x09090b);
-        assert_eq!(dark.panel, 0x111215);
-        assert_eq!(dark.raised, 0x16171b);
-        assert_eq!(dark.line, 0x232429);
-        assert_eq!(dark.floating_surface(ThemeMode::Dark), dark.raised);
-
-        // `accent` and `accent_soft` MUST remain low-contrast neutral Zinc surfaces, never electric cyan.
-        for p in [light, dark] {
-            assert!(
-                rgb_spread(p.accent) <= 12,
-                "accent {:#08x} must stay neutral low-chroma",
-                p.accent
-            );
-            assert!(
-                rgb_spread(p.accent_soft) <= 12,
-                "accent_soft {:#08x} must stay neutral low-chroma",
-                p.accent_soft
-            );
-            assert_ne!(p.accent, p.signal_running);
-            assert_eq!(p.signal_pending, p.caution);
-            assert_eq!(p.signal_pending_ink, p.caution_ink);
+    fn wo_036_material_surfaces_and_dual_focus_meet_contrast_targets() {
+        for (p, surfaces, accents) in [
+            (
+                ColorPalette::DARK,
+                [0x16171b, 0x131417, 0x1b1c20, 0x1e1f25, 0x0f1013],
+                [0x8ea2ff, 0xf0b762],
+            ),
+            (
+                ColorPalette::LIGHT,
+                [0xf1efea, 0xfbfaf7, 0xffffff, 0xffffff, 0xf4f3ef],
+                [0x3f55d4, 0x935600],
+            ),
+        ] {
+            assert_eq!([p.bg, p.panel, p.raised, p.floating, p.inset], surfaces);
+            assert_eq!([p.brand, p.signal_pending], accents);
+            assert!(contrast_ratio(p.text_muted, p.active) >= 4.5);
+            assert!(contrast_ratio(p.signal_pending, p.beacon) >= 4.5);
+            assert!(contrast_ratio(p.text, p.beacon) >= 4.5);
+            assert!(contrast_ratio(p.text_faint, p.inset) >= 4.5);
             assert_eq!(p.signal_error, p.bad);
-            assert_eq!(p.signal_error_ink, p.bad_ink);
             assert_eq!(p.signal_success, p.good);
-            assert_eq!(p.signal_success_ink, p.good_ink);
-            assert!(rgb_spread(p.signal_idle) <= 12);
-            assert!(rgb_spread(p.signal_idle_ink) <= 12);
         }
     }
 
@@ -667,28 +643,28 @@ mod tests {
     #[test]
     fn typography_prose_line_height_matches_spec() {
         let typo = TypographyScale::DEFAULT;
-        assert!(typo.caption_size >= MIN_FONT_SIZE_DIP);
-        assert!(typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+        assert!(typo.caption_size >= MIN_CAPTION_DIP);
+        assert!(typo.ui_sm_size >= MIN_CARD_TITLE_DIP);
         assert!(typo.ui_size >= MIN_FONT_SIZE_DIP);
         assert!(typo.prose_size >= MIN_FONT_SIZE_DIP);
-        assert!(typo.code_size >= MIN_FONT_SIZE_DIP);
-        assert_eq!(typo.caption_size, 15.0);
-        assert_eq!(typo.ui_sm_size, 15.0);
-        assert_eq!(typo.ui_size, 15.5);
-        assert_eq!(typo.prose_size, 16.0);
-        assert_eq!(typo.code_size, 15.5);
-        assert!((typo.prose_line_height_dip() - 27.2).abs() < 0.01);
+        assert!(typo.code_size >= MIN_CODE_DIP);
+        assert_eq!(typo.caption_size, 13.0);
+        assert_eq!(typo.ui_sm_size, 14.0);
+        assert_eq!(typo.ui_size, 15.0);
+        assert_eq!(typo.prose_size, 15.0);
+        assert_eq!(typo.code_size, 13.0);
+        assert!((typo.prose_line_height_dip() - 26.0).abs() < 0.01);
         assert!(typo.caption_line_height > typo.caption_size);
         assert!(typo.ui_sm_line_height > typo.ui_sm_size);
         assert!(typo.ui_line_height > typo.ui_size);
         assert!(typo.code_line_height > typo.code_size);
-        assert_eq!(UI_FONT_STACK[0], "Mona Sans");
+        assert_eq!(UI_FONT_STACK[0], "Segoe UI Variable Text");
         assert!(UI_FONT_STACK.contains(&"Microsoft YaHei UI"));
         assert!(MONO_FONT_STACK.contains(&"Consolas"));
     }
 
     #[test]
-    fn wo_003_typography_scale_enforces_15px_floor_and_clamping() {
+    fn wo_003_typography_scale_enforces_role_floors_and_clamping() {
         assert_eq!(MIN_FONT_SIZE_DIP, 15.0);
         assert_eq!(TypographyScale::clamp_min_font_size(9.5), 15.0);
         assert_eq!(TypographyScale::clamp_min_font_size(14.9), 15.0);
@@ -708,18 +684,18 @@ mod tests {
             code_line_height: 22.5,
         };
         let clamped = undersized.clamped();
-        assert_eq!(clamped.caption_size, 15.0);
-        assert_eq!(clamped.ui_sm_size, 15.0);
+        assert_eq!(clamped.caption_size, MIN_CAPTION_DIP);
+        assert_eq!(clamped.ui_sm_size, MIN_CARD_TITLE_DIP);
         assert_eq!(clamped.ui_size, 15.0);
         assert_eq!(clamped.prose_size, 15.0);
-        assert_eq!(clamped.code_size, 15.0);
+        assert_eq!(clamped.code_size, MIN_CODE_DIP);
     }
 
     #[test]
-    fn architectural_radii_follow_12_10_6_4_ladder() {
+    fn architectural_radii_follow_12_16_6_4_ladder() {
         let r = ArchitecturalRadii::DEFAULT;
         assert_eq!(r.shell, 12.0);
-        assert_eq!(r.dock, 10.0);
+        assert_eq!(r.dock, 16.0);
         assert_eq!(r.control, 6.0);
         assert_eq!(r.chip, 4.0);
     }

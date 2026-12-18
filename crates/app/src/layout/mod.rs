@@ -702,6 +702,11 @@ pub(crate) enum WorkspaceQuickMenuTarget {
 
 pub struct WorkbenchShell {
     theme_mode: ThemeMode,
+    backdrop_mode: ThemeMode,
+    initial_panel_pending: bool,
+    pending_panel: bool,
+    tree_overlay: bool,
+    inline_rename: bool,
     layout: LayoutState,
     store: WorkbenchStore,
     transcript: TranscriptController,
@@ -865,6 +870,9 @@ impl WorkbenchShell {
         layout.right_panel_user_open = config
             .right_panel_override
             .or_else(|| automation.scenario.default_right_panel_override());
+        let initial_panel_pending = layout.right_panel_user_open.is_none();
+        layout.right_panel_user_open.get_or_insert(false);
+        layout.right_panel_desired_width = view::DRAWER_WIDTH;
         layout.right_panel_tab = config.initial_tab;
 
         let resolved_db_path = automation.resolved_db_path();
@@ -1060,13 +1068,20 @@ impl WorkbenchShell {
             cx.subscribe_in(
                 &rename_thread_input,
                 window,
-                |this, state, event: &InputEvent, _window, cx| match event {
+                |this, state, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. }
                         if !state.read(cx).is_composing()
                             && this.rename_thread_modal.is_some() =>
                     {
-                        this.confirm_rename_thread(cx);
+                        if this.inline_rename {
+                            this.finish_inline_rename(true, window, cx);
+                        } else {
+                            this.confirm_rename_thread(cx);
+                        }
+                    }
+                    InputEvent::Blur if this.inline_rename => {
+                        this.finish_inline_rename(!state.read(cx).is_composing(), window, cx);
                     }
                     _ => {}
                 },
@@ -1438,6 +1453,11 @@ impl WorkbenchShell {
             ColdStartIgnitionState::new(should_ignite, cx.reduce_motion(), Instant::now());
         let mut shell = Self {
             theme_mode: config.theme,
+            backdrop_mode: config.theme,
+            initial_panel_pending,
+            pending_panel: false,
+            tree_overlay: false,
+            inline_rename: false,
             layout,
             store,
             transcript,

@@ -5,17 +5,42 @@ pub mod tray;
 
 use gpui::{
     App, Bounds, InteractiveElement, IntoElement, ParentElement, Styled, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, prelude::FluentBuilder as _,
-    px, size, svg,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
+    prelude::FluentBuilder as _, px, size, svg,
 };
 use gpui_kit_assets::IconName;
-use workbench_core::layout::{RightPanelTab, WINDOW_CONTROL_SIZE, WindowChromeMode};
+use workbench_core::layout::{RightPanelTab, WindowChromeMode};
 use workbench_core::process::LifecycleMode;
 use workbench_core::theme::ThemeMode;
 
 use crate::theme::GpuiTheme;
 
 pub use tray::{TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController};
+
+pub(crate) const TOPBAR_HEIGHT: f32 = 44.;
+pub(crate) const CAPTION_WIDTH: f32 = 46.;
+
+/// Read once, so DWM and the shell tint always use the same fallback.
+pub(crate) fn mica_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(target_os = "windows")
+            && !std::env::var("WORKBENCH_MICA").is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+    });
+    *ENABLED
+}
+
+pub(crate) fn backdrop(mode: ThemeMode, enabled: bool) -> WindowBackgroundAppearance {
+    match (enabled, mode) {
+        (false, _) => WindowBackgroundAppearance::Opaque,
+        (true, ThemeMode::Dark) => WindowBackgroundAppearance::MicaAltBackdrop,
+        (true, ThemeMode::Light) => WindowBackgroundAppearance::MicaBackdrop,
+    }
+}
 
 /// Product display brand name.
 pub const APP_DISPLAY_NAME: &str = "许愿机";
@@ -171,6 +196,7 @@ pub fn build_window_options(config: &LaunchConfig, cx: &App) -> WindowOptions {
     let appears_transparent = config.chrome_mode == WindowChromeMode::Custom;
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_background: backdrop(config.theme, mica_enabled()),
         window_min_size: Some(size(px(640.), px(480.))),
         titlebar: Some(TitlebarOptions {
             title: Some(format_window_title("").into()),
@@ -235,7 +261,7 @@ pub fn drag_spacer(chrome_mode: WindowChromeMode) -> impl IntoElement {
         })
 }
 
-/// Renders the three 32 DIP rounded ghost Windows caption controls (Minimize, Maximize/Restore, Close).
+/// Renders the three 46 × 44 DIP Windows caption controls (Minimize, Maximize/Restore, Close).
 ///
 /// Uses `WindowControlArea::Min / Max / Close` so `gpui-pre-windows` returns `HTMINBUTTON`,
 /// `HTMAXBUTTON` (enabling native Windows 11 Snap Layouts flyout on hover), and `HTCLOSE`.
@@ -251,7 +277,6 @@ pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoEl
     let hover_fg = theme.text;
     let close_hover_bg = theme.close_hover_bg();
     let close_hover_fg = theme.bad;
-    let radius = theme.r_md;
 
     let max_icon = if is_maximized {
         IconName::WindowRestore
@@ -263,13 +288,12 @@ pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoEl
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.))
+        .w(px(3. * CAPTION_WIDTH))
         .flex_shrink_0()
         .child(caption_button(
             "win-btn-min",
             IconName::WindowMinimize,
             WindowControlArea::Min,
-            radius,
             icon_color,
             hover_bg,
             hover_fg,
@@ -278,7 +302,6 @@ pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoEl
             "win-btn-max",
             max_icon,
             WindowControlArea::Max,
-            radius,
             icon_color,
             hover_bg,
             hover_fg,
@@ -287,7 +310,6 @@ pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoEl
             "win-btn-close",
             IconName::WindowClose,
             WindowControlArea::Close,
-            radius,
             icon_color,
             close_hover_bg,
             close_hover_fg,
@@ -299,20 +321,18 @@ fn caption_button(
     id: &'static str,
     icon: IconName,
     area: WindowControlArea,
-    radius: gpui::Pixels,
     fg: gpui::Hsla,
     hover_bg: gpui::Hsla,
     hover_fg: gpui::Hsla,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(px(WINDOW_CONTROL_SIZE))
-        .h(px(WINDOW_CONTROL_SIZE))
+        .w(px(CAPTION_WIDTH))
+        .h(px(TOPBAR_HEIGHT))
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .rounded(radius)
         .text_color(fg)
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .window_control_area(area)
