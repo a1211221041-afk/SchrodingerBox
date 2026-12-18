@@ -26,7 +26,15 @@ pub fn render_page(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .child(
+        .when(!cfg!(windows), |page| {
+            page.child(render_section_card(theme, "主窗口关闭策略").child(
+                div()
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_muted)
+                    .child("当前平台没有系统托盘。关闭主窗口会保存草稿、停止受管进程并退出应用。"),
+            ))
+        })
+        .when(cfg!(windows), |page| page.child(
             render_section_card(theme, "主窗口关闭策略")
                 .child(
                     div()
@@ -97,7 +105,7 @@ pub fn render_page(
                     "「打开许愿机」 / 「切换后台模式」 / 「彻底退出」",
                     false,
                 )),
-        )
+        ))
         .child(
             render_section_card(theme, "进程退出控制")
                 .child(
@@ -123,7 +131,11 @@ pub fn render_page(
                                     div()
                                         .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.text_muted)
-                                        .child("刷盘草稿、撤销系统托盘图标、关闭双窗并终止全部受管子进程。"),
+                                        .child(if cfg!(windows) {
+                                            "刷盘草稿、撤销系统托盘图标、关闭双窗并终止全部受管子进程。"
+                                        } else {
+                                            "保存草稿、关闭双窗并终止全部受管子进程。"
+                                        }),
                                 ),
                         )
                         .child(

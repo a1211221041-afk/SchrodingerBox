@@ -35,7 +35,9 @@ pub trait Styled: Sized {
 
     /// Blur the painted backdrop before applying this element's fill (D3D11).
     fn backdrop_blur(mut self, radius: gpui::Pixels) -> Self {
-        self.style().backdrop_blur = Some(radius);
+        if cfg!(windows) {
+            self.style().backdrop_blur = Some(radius);
+        }
         self
     }
 

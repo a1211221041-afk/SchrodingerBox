@@ -41,7 +41,7 @@ fn select_backdrop(setting: &str, legacy_mica: &str) -> Backdrop {
 
 // Keep shell tint, initial creation and subsequent theme switches in sync.
 static BACKDROP: std::sync::LazyLock<Backdrop> = std::sync::LazyLock::new(|| {
-    if cfg!(target_os = "windows") {
+    if cfg!(any(windows, target_os = "linux")) {
         select_backdrop(
             &std::env::var("WORKBENCH_BACKDROP").unwrap_or_default(),
             &std::env::var("WORKBENCH_MICA").unwrap_or_default(),
@@ -56,9 +56,19 @@ pub(crate) fn mica_enabled() -> bool {
 }
 
 pub(crate) fn backdrop(mode: ThemeMode, enabled: bool) -> WindowBackgroundAppearance {
-    match (enabled, *BACKDROP, mode) {
+    appearance_for(*BACKDROP, mode, enabled)
+}
+
+#[cfg(test)]
+pub(crate) fn default_backdrop(mode: ThemeMode, enabled: bool) -> WindowBackgroundAppearance {
+    appearance_for(select_backdrop("", ""), mode, enabled)
+}
+
+fn appearance_for(setting: Backdrop, mode: ThemeMode, enabled: bool) -> WindowBackgroundAppearance {
+    match (enabled, setting, mode) {
         (false, _, _) | (_, Backdrop::Opaque, _) => WindowBackgroundAppearance::Opaque,
         (_, Backdrop::Acrylic, _) => WindowBackgroundAppearance::Blurred,
+        (_, Backdrop::Mica, _) if !cfg!(windows) => WindowBackgroundAppearance::Blurred,
         (_, Backdrop::Mica, ThemeMode::Dark) => WindowBackgroundAppearance::MicaAltBackdrop,
         (_, Backdrop::Mica, ThemeMode::Light) => WindowBackgroundAppearance::MicaBackdrop,
     }
@@ -71,6 +81,16 @@ fn backdrop_defaults_to_acrylic_and_explicit_selection_overrides_legacy_switch()
     assert_eq!(select_backdrop("mica", "0"), Backdrop::Mica);
     assert_eq!(select_backdrop(" Acrylic ", "off"), Backdrop::Acrylic);
     assert_eq!(select_backdrop("opaque", "1"), Backdrop::Opaque);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        use WindowBackgroundAppearance::*;
+        assert_eq!(appearance_for(Backdrop::Opaque, mode, true), Opaque);
+        let mica = match (cfg!(windows), mode) {
+            (true, ThemeMode::Dark) => MicaAltBackdrop,
+            (true, ThemeMode::Light) => MicaBackdrop,
+            (false, _) => Blurred,
+        };
+        assert_eq!(appearance_for(Backdrop::Mica, mode, true), mica);
+    }
 }
 
 /// Product display brand name.
@@ -113,7 +133,11 @@ impl Default for LaunchConfig {
             theme_explicit: false,
             width: 1440.0,
             height: 860.0,
-            chrome_mode: WindowChromeMode::Custom,
+            chrome_mode: if cfg!(target_os = "linux") {
+                WindowChromeMode::Native
+            } else {
+                WindowChromeMode::Custom
+            },
             initial_tab: RightPanelTab::Info,
             sidebar_collapsed: false,
             right_panel_override: None,

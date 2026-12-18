@@ -92,8 +92,13 @@ impl FontConfig {
     /// Picks the first installed font from each preferred stack and attaches the rest as fallbacks.
     pub fn detect(cx: &App) -> Self {
         let installed = cx.text_system().all_font_names();
-        let (ui_family, ui_fallbacks) = resolve_stack(UI_FONT_STACK, &installed, "Segoe UI");
-        let (mono_family, mono_fallbacks) = resolve_stack(MONO_FONT_STACK, &installed, "Consolas");
+        let (ui, mono) = if cfg!(target_os = "linux") {
+            ("DejaVu Sans", "DejaVu Sans Mono")
+        } else {
+            ("Segoe UI", "Consolas")
+        };
+        let (ui_family, ui_fallbacks) = resolve_stack(UI_FONT_STACK, &installed, ui);
+        let (mono_family, mono_fallbacks) = resolve_stack(MONO_FONT_STACK, &installed, mono);
         Self {
             ui_font: Font {
                 family: ui_family,
@@ -1800,7 +1805,7 @@ pub fn set_harness_binary_override(
         .filter(|s| !s.is_empty());
     if let Some(ref p) = cleaned {
         let candidate = Path::new(p);
-        if !candidate.is_file() {
+        if !workbench_core::process::discovery::executable_file(candidate) {
             return Err(format!(
                 "{} 自定义路径不存在或不是可执行文件：{p}",
                 harness.label()
@@ -2254,6 +2259,22 @@ where
 mod tests {
     use super::*;
     use workbench_core::theme::MIN_CAPTION_DIP;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_font_stacks_respect_preference_over_enumeration_order() {
+        let installed = [
+            "Ubuntu",
+            "Noto Sans CJK SC",
+            "Noto Sans Mono",
+            "JetBrains Mono",
+        ]
+        .map(String::from);
+        let (ui, _) = resolve_stack(UI_FONT_STACK, &installed, "DejaVu Sans");
+        let (mono, _) = resolve_stack(MONO_FONT_STACK, &installed, "DejaVu Sans Mono");
+        assert_eq!(ui.as_ref(), "Noto Sans CJK SC");
+        assert_eq!(mono.as_ref(), "JetBrains Mono");
+    }
 
     #[test]
     fn resolve_stack_picks_first_available_and_falls_back_cleanly() {

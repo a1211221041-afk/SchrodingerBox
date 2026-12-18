@@ -201,6 +201,8 @@ pub enum ParentWatchTarget {
 pub struct ProcessKernelHandle {
     #[cfg(windows)]
     raw: *mut std::ffi::c_void,
+    #[cfg(unix)]
+    pid: libc::pid_t,
 }
 
 #[cfg(windows)]
@@ -229,12 +231,11 @@ impl ProcessKernelHandle {
             )?;
             Ok(Self { raw })
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            let _ = pid;
-            Err(LifecycleError::new(
-                "ProcessKernelHandle is only supported on Windows",
-            ))
+            let pid = libc::pid_t::try_from(pid)
+                .map_err(|_| LifecycleError::new("PID exceeds pid_t range"))?;
+            Ok(Self { pid })
         }
     }
 
@@ -251,12 +252,9 @@ impl ProcessKernelHandle {
             )?;
             Ok(Self { raw })
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            let _ = pid;
-            Err(LifecycleError::new(
-                "ProcessKernelHandle is only supported on Windows",
-            ))
+            Self::open_for_wait(pid)
         }
     }
 
@@ -279,11 +277,12 @@ impl ProcessKernelHandle {
         {
             windows_impl::wait_for_single_object_infinite(self.raw)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            Err(LifecycleError::new(
-                "wait_exit is only supported on Windows",
-            ))
+            while self.is_alive() {
+                thread::sleep(Duration::from_millis(250));
+            }
+            Ok(())
         }
     }
 
@@ -293,12 +292,17 @@ impl ProcessKernelHandle {
         {
             windows_impl::wait_for_single_object_timeout(self.raw, timeout)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            let _ = timeout;
-            Err(LifecycleError::new(
-                "wait_exit_timeout is only supported on Windows",
-            ))
+            let start = Instant::now();
+            while self.is_alive() {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+            Ok(true)
         }
     }
 
@@ -308,9 +312,9 @@ impl ProcessKernelHandle {
         {
             windows_impl::is_handle_process_alive(self.raw)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            false
+            is_process_alive(self.pid as u32)
         }
     }
 
@@ -320,12 +324,16 @@ impl ProcessKernelHandle {
         {
             windows_impl::terminate_process(self.raw, exit_code)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
             let _ = exit_code;
-            Err(LifecycleError::new(
-                "terminate is only supported on Windows",
-            ))
+            // SAFETY: open_for_terminate rejects zero and out-of-range PIDs.
+            if unsafe { libc::kill(self.pid, libc::SIGKILL) } == -1 {
+                return Err(LifecycleError::new(
+                    std::io::Error::last_os_error().to_string(),
+                ));
+            }
+            Ok(())
         }
     }
 
@@ -357,10 +365,20 @@ pub fn is_process_alive(pid: u32) -> bool {
             Err(_) => false,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = pid;
-        false
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal zero probes a single positive PID without sending a signal.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((state, _)) = super::job::linux_process_state(pid as u32) {
+            return !matches!(state, 'Z' | 'X');
+        }
+        true
     }
 }
 
@@ -499,9 +517,15 @@ where
                     on_exit();
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
             {
-                let _ = (handle, disarmed_worker, on_exit);
+                while !disarmed_worker.load(Ordering::Acquire) {
+                    if !handle.is_alive() && !disarmed_worker.load(Ordering::Acquire) {
+                        on_exit();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         })
         .map_err(|err| LifecycleError::new(format!("failed to spawn watchdog thread: {err}")))?;
@@ -593,10 +617,13 @@ impl BidirectionalProcessLink {
                     on_companion_exit,
                 )?)
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
             {
-                let _ = on_companion_exit;
-                None
+                Some(spawn_cancellable_process_watchdog(
+                    ProcessKernelHandle::open_for_wait(tree.root_pid())?,
+                    "companion-exit-watchdog",
+                    on_companion_exit,
+                )?)
             }
         } else {
             None

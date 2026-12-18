@@ -536,8 +536,12 @@ fn render_workspace_detail_pane(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(5.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_workspace_in_explorer(ws_path_explorer.clone(), cx);
+                                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                    this.open_workspace_location(
+                                        &ws_path_explorer,
+                                        cfg!(unix) && event.modifiers().shift,
+                                        cx,
+                                    );
                                 }))
                                 .child(
                                     svg()

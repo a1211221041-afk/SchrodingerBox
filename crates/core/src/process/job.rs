@@ -1,6 +1,8 @@
-//! Windows Job Object managed process tree (`M1-03`).
+//! Windows Job Object / Unix process group managed process tree (`M1-03`).
 //!
-//! Ensures every spawned Harness root process and all of its descendants (child tools,
+//! On Unix the root starts a fresh group before exec. Linux tracks non-zombie group members
+//! via procfs. Children that deliberately start another session leave the group.
+//! On Windows every spawned Harness root process and all of its descendants (child tools,
 //! local MCP servers, etc.) are bound to a Win32 Job Object configured with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Provides live process-tree PID enumeration via
 //! `QueryInformationJobObject(JobObjectBasicProcessIdList)` and deterministic teardown
@@ -38,6 +40,8 @@ impl std::error::Error for JobError {}
 pub struct ProcessJob {
     #[cfg(windows)]
     inner: windows_impl::WinJobHandle,
+    #[cfg(unix)]
+    pgid: std::sync::OnceLock<libc::pid_t>,
 }
 
 impl fmt::Debug for ProcessJob {
@@ -55,11 +59,11 @@ impl ProcessJob {
                 inner: windows_impl::WinJobHandle::create_kill_on_close()?,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            Err(JobError::new(
-                "Windows Job Object is only supported on Windows targets",
-            ))
+            Ok(Self {
+                pgid: std::sync::OnceLock::new(),
+            })
         }
     }
 
@@ -70,12 +74,16 @@ impl ProcessJob {
             use std::os::windows::io::AsRawHandle as _;
             self.inner.assign_process(child.as_raw_handle())
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            let _ = child;
-            Err(JobError::new(
-                "Windows Job Object is only supported on Windows targets",
-            ))
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: only adopt a fresh group led by this child, never the host group.
+            if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
+                return Err(JobError::new("child is not a process group leader"));
+            }
+            self.pgid
+                .set(pid)
+                .map_err(|_| JobError::new("group already assigned"))
         }
     }
 
@@ -85,9 +93,31 @@ impl ProcessJob {
         {
             self.inner.query_process_ids()
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            Ok(Vec::new())
+            let Some(&pgid) = self.pgid.get() else {
+                return Ok(Vec::new());
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let entries = std::fs::read_dir("/proc")
+                    .map_err(|err| JobError::new(format!("read /proc: {err}")))?;
+                Ok(entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let pid = entry.file_name().to_str()?.parse().ok()?;
+                        let (state, group) = linux_process_state(pid)?;
+                        (group == pgid && !matches!(state, 'Z' | 'X')).then_some(pid)
+                    })
+                    .collect())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok(super::lifecycle::is_process_alive(pgid as u32)
+                    .then_some(pgid as u32)
+                    .into_iter()
+                    .collect())
+            }
         }
     }
 
@@ -97,9 +127,18 @@ impl ProcessJob {
         {
             self.inner.terminate(exit_code)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
             let _ = exit_code;
+            if let Some(&pgid) = self.pgid.get() {
+                // SAFETY: assign_child only accepts a dedicated group with pgid > 1.
+                if unsafe { libc::kill(-pgid, libc::SIGKILL) } == -1 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(JobError::new(format!("kill group {pgid}: {err}")));
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -129,7 +168,16 @@ impl ProcessJob {
     }
 }
 
-/// A spawned root process and all its future descendants bound to a single Windows Job Object.
+/// Linux stat fields 3 (state) and 5 (process group). The command can contain spaces and ')'.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_state(pid: u32) -> Option<(char, libc::pid_t)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let fields = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
+    let mut fields = std::str::from_utf8(fields).ok()?.split_ascii_whitespace();
+    Some((fields.next()?.chars().next()?, fields.nth(1)?.parse().ok()?))
+}
+
+/// A root process and its descendants in a Windows Job Object or dedicated Unix process group.
 pub struct ManagedProcessTree {
     job: Arc<ProcessJob>,
     child: Option<Child>,
@@ -148,6 +196,12 @@ impl ManagedProcessTree {
             use std::os::windows::process::CommandExt as _;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
         }
 
         let mut child = command
@@ -513,7 +567,30 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::process::memory::{ProcessTreeSampler, sample_process_memory};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_terminates_managed_group_without_signalling_the_host() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let mut tree = ManagedProcessTree::spawn(&mut cmd).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tree.alive_pids().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "missing grandchild");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pids = tree.alive_pids().unwrap();
+        assert!(pids.contains(&tree.root_pid()));
+        assert!(!pids.contains(&std::process::id()));
+        tree.terminate_and_wait(Duration::from_secs(3)).unwrap();
+        assert!(
+            pids.into_iter()
+                .all(|pid| !crate::process::is_process_alive(pid))
+        );
+        assert!(crate::process::is_process_alive(std::process::id()));
+    }
 
     #[cfg(all(windows, target_pointer_width = "64"))]
     #[test]

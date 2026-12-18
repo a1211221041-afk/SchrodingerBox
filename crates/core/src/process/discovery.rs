@@ -35,6 +35,8 @@ pub enum CodexBinarySource {
     PathLookup,
     WindowsApps,
     PluginAppServer,
+    #[cfg(unix)]
+    UserLocalBin,
 }
 
 impl CodexBinarySource {
@@ -45,6 +47,8 @@ impl CodexBinarySource {
             Self::PathLookup => "PATH",
             Self::WindowsApps => "WindowsApps",
             Self::PluginAppServer => "plugin-appserver",
+            #[cfg(unix)]
+            Self::UserLocalBin => "~/.local/bin",
         }
     }
 }
@@ -69,23 +73,20 @@ pub fn discover_codex_binary_detailed(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
-    let user_profile = std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let user_profile = std::env::home_dir();
 
-    let mut windows_apps_roots = Vec::new();
     #[cfg(windows)]
-    {
-        windows_apps_roots.extend(windows_registry::enumerate_openai_codex_package_roots());
-    }
-    let windows_apps_dir = Path::new(r"C:\Program Files\WindowsApps");
+    let windows_apps_roots = windows_registry::enumerate_openai_codex_package_roots();
+    #[cfg(not(windows))]
+    let windows_apps_roots = Vec::new();
+    let windows_apps_dir = cfg!(windows).then(|| Path::new(r"C:\Program Files\WindowsApps"));
 
     discover_with_inputs(
         override_path,
         env_override.as_deref(),
         path_var.as_deref(),
         &windows_apps_roots,
-        Some(windows_apps_dir),
+        windows_apps_dir,
         user_profile.as_deref(),
     )
 }
@@ -100,7 +101,7 @@ fn discover_with_inputs(
 ) -> Option<DiscoveredCodexBinary> {
     // 1a. Explicit override (`--codex-path` / config)
     if let Some(p) = override_path
-        && p.is_file()
+        && executable_file(p)
     {
         return Some(DiscoveredCodexBinary {
             path: p.to_path_buf(),
@@ -110,7 +111,7 @@ fn discover_with_inputs(
 
     // 1b. `WORKBENCH_CODEX_PATH`
     if let Some(p) = env_override
-        && p.is_file()
+        && executable_file(p)
     {
         return Some(DiscoveredCodexBinary {
             path: p.to_path_buf(),
@@ -136,12 +137,22 @@ fn discover_with_inputs(
 
     // 4. `%USERPROFILE%\.codex\plugins\.plugin-appserver\codex.exe`
     if let Some(home) = user_profile {
+        #[cfg(unix)]
+        {
+            let path = home.join(".local/bin/codex");
+            if executable_file(&path) {
+                return Some(DiscoveredCodexBinary {
+                    path,
+                    source: CodexBinarySource::UserLocalBin,
+                });
+            }
+        }
         let plugin_candidate = home
             .join(".codex")
             .join("plugins")
             .join(".plugin-appserver")
             .join(codex_exe_name());
-        if plugin_candidate.is_file() {
+        if executable_file(&plugin_candidate) {
             return Some(DiscoveredCodexBinary {
                 path: plugin_candidate,
                 source: CodexBinarySource::PluginAppServer,
@@ -169,7 +180,13 @@ impl PiBinarySource {
             Self::EnvOverride => "WORKBENCH_PI_PATH",
             Self::PathLookup => "PATH",
             Self::AppDataNpm => "%APPDATA%\\npm",
-            Self::UserLocalBin => "%USERPROFILE%\\.local\\bin",
+            Self::UserLocalBin => {
+                if cfg!(windows) {
+                    r"%USERPROFILE%\.local\bin"
+                } else {
+                    "~/.local/bin"
+                }
+            }
         }
     }
 }
@@ -193,11 +210,9 @@ pub fn discover_pi_binary_detailed(override_path: Option<&Path>) -> Option<Disco
         .map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
     let appdata = std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
+        .filter(|v| cfg!(windows) && !v.is_empty())
         .map(PathBuf::from);
-    let user_profile = std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let user_profile = std::env::home_dir();
 
     discover_pi_with_inputs(
         override_path,
@@ -217,7 +232,7 @@ fn discover_pi_with_inputs(
 ) -> Option<DiscoveredPiBinary> {
     // 1. Explicit override (`--pi-path` / config)
     if let Some(p) = override_path
-        && p.is_file()
+        && executable_file(p)
     {
         return Some(DiscoveredPiBinary {
             path: p.to_path_buf(),
@@ -227,7 +242,7 @@ fn discover_pi_with_inputs(
 
     // 2. `WORKBENCH_PI_PATH`
     if let Some(p) = env_override
-        && p.is_file()
+        && executable_file(p)
     {
         return Some(DiscoveredPiBinary {
             path: p.to_path_buf(),
@@ -248,7 +263,7 @@ fn discover_pi_with_inputs(
         let npm_dir = appdata_dir.join("npm");
         for name in pi_npm_candidates() {
             let candidate = npm_dir.join(name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(DiscoveredPiBinary {
                     path: candidate,
                     source: PiBinarySource::AppDataNpm,
@@ -262,7 +277,7 @@ fn discover_pi_with_inputs(
         let local_bin = home.join(".local").join("bin");
         for name in pi_path_candidates() {
             let candidate = local_bin.join(name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(DiscoveredPiBinary {
                     path: candidate,
                     source: PiBinarySource::UserLocalBin,
@@ -307,7 +322,13 @@ impl AgyBinarySource {
             Self::EnvOverride => "WORKBENCH_AGY_PATH",
             Self::PathLookup => "PATH",
             Self::LocalAppData => "%LOCALAPPDATA%\\agy\\bin",
-            Self::UserLocalBin => "%USERPROFILE%\\.local\\bin",
+            Self::UserLocalBin => {
+                if cfg!(windows) {
+                    r"%USERPROFILE%\.local\bin"
+                } else {
+                    "~/.local/bin"
+                }
+            }
         }
     }
 }
@@ -331,11 +352,9 @@ pub fn discover_agy_binary_detailed(override_path: Option<&Path>) -> Option<Disc
         .map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
     let local_appdata = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
+        .filter(|v| cfg!(windows) && !v.is_empty())
         .map(PathBuf::from);
-    let user_profile = std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let user_profile = std::env::home_dir();
 
     discover_agy_with_inputs(
         override_path,
@@ -355,7 +374,7 @@ fn discover_agy_with_inputs(
 ) -> Option<DiscoveredAgyBinary> {
     // 1. Explicit override (`--agy-path` / config)
     if let Some(p) = override_path
-        && p.is_file()
+        && executable_file(p)
     {
         return Some(DiscoveredAgyBinary {
             path: p.to_path_buf(),
@@ -365,7 +384,7 @@ fn discover_agy_with_inputs(
 
     // 2. `WORKBENCH_AGY_PATH`
     if let Some(p) = env_override
-        && p.is_file()
+        && executable_file(p)
     {
         return Some(DiscoveredAgyBinary {
             path: p.to_path_buf(),
@@ -386,7 +405,7 @@ fn discover_agy_with_inputs(
         let bin_dir = local_dir.join("agy").join("bin");
         for name in agy_local_appdata_candidates() {
             let candidate = bin_dir.join(name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(DiscoveredAgyBinary {
                     path: candidate,
                     source: AgyBinarySource::LocalAppData,
@@ -400,7 +419,7 @@ fn discover_agy_with_inputs(
         let local_bin = home.join(".local").join("bin");
         for name in agy_path_candidates() {
             let candidate = local_bin.join(name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(DiscoveredAgyBinary {
                     path: candidate,
                     source: AgyBinarySource::UserLocalBin,
@@ -439,7 +458,7 @@ fn find_any_in_path(
         }
         for name in candidates {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -452,18 +471,21 @@ fn codex_exe_name() -> &'static str {
 }
 
 fn find_in_path(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let raw = path_var?;
-    let exe_name = codex_exe_name();
-    for dir in std::env::split_paths(raw) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(exe_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    find_any_in_path(path_var, &[codex_exe_name()])
+}
+
+/// Path candidates on Unix need an execute bit, including npm script shims.
+pub fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
-    None
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 fn find_latest_windows_apps_codex(
@@ -745,6 +767,11 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]

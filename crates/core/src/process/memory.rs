@@ -1,4 +1,4 @@
-//! Zero-subprocess Windows native Private Working Set & process-tree sampler (M0-12 & M1-03).
+//! Zero-subprocess Linux procfs and Windows native Private Working Set & process-tree sampler (M0-12 & M1-03).
 //!
 //! Reads genuine `PrivateWorkingSetSize` directly via Win32 `kernel32!K32GetProcessMemoryInfo`
 //! with `PROCESS_MEMORY_COUNTERS_EX2` (verified against Windows SDK `10.0.26100.0/um/Psapi.h`),
@@ -216,23 +216,27 @@ impl fmt::Display for MemorySampleError {
 
 impl std::error::Error for MemorySampleError {}
 
-/// Samples the current process's genuine Private Working Set using native Windows APIs
+/// Samples resident memory from Windows process counters or Linux procfs
 /// with zero external subprocess overhead.
 pub fn sample_current_process_memory() -> Result<ProcessMemorySample, MemorySampleError> {
     #[cfg(windows)]
     {
         windows_impl::sample_current_process_memory_win32()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_memory(std::process::id())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err(MemorySampleError {
-            message: "private working set sampling is only implemented for Windows".to_string(),
+            message: "private working set sampling is only implemented for Windows and Linux"
+                .to_string(),
         })
     }
 }
 
-/// Samples genuine Private Working Set for an arbitrary OS PID using
-/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `K32GetProcessMemoryInfo(EX2)`.
+/// Samples resident memory for another process using the same platform counters.
 pub fn sample_process_memory(pid: u32) -> Result<ProcessMemorySample, MemorySampleError> {
     if pid == std::process::id() {
         return sample_current_process_memory();
@@ -241,13 +245,50 @@ pub fn sample_process_memory(pid: u32) -> Result<ProcessMemorySample, MemorySamp
     {
         windows_impl::sample_external_process_memory_win32(pid)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_memory(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = pid;
         Err(MemorySampleError {
-            message: "external process memory sampling is only implemented for Windows".to_string(),
+            message: "external process memory sampling is only implemented for Windows and Linux"
+                .to_string(),
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_memory(pid: u32) -> Result<ProcessMemorySample, MemorySampleError> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(|err| {
+        MemorySampleError {
+            message: format!("read process {pid}: {err}"),
+        }
+    })?;
+    let bytes = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(key)?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            * 1024
+    };
+    // Anonymous resident pages approximate the private working set without walking smaps.
+    let rss = bytes("VmRSS:");
+    Ok(ProcessMemorySample {
+        pid,
+        private_working_set_bytes: bytes("RssAnon:").min(rss),
+        working_set_bytes: rss,
+        peak_working_set_bytes: bytes("VmHWM:").max(rss),
+        private_commit_bytes: bytes("VmData:") + bytes("VmStk:"),
+        sampled_via: "/proc/pid/status (RssAnon)".into(),
+    })
 }
 
 #[cfg(windows)]
@@ -484,11 +525,11 @@ mod tests {
         assert_eq!(windows_impl::ex2_struct_size(), 96);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn current_process_private_working_set_sampling_returns_nonzero_real_bytes() {
         let sample = sample_current_process_memory()
-            .expect("Windows native memory sampler must succeed for current process");
+            .expect("native memory sampler must succeed for current process");
         assert_eq!(sample.pid, std::process::id());
         assert!(
             sample.private_working_set_bytes > 0,
@@ -510,7 +551,7 @@ mod tests {
         assert!(json.contains(&sample.sampled_via));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn process_tree_sampler_safely_skips_inaccessible_or_dead_pids_without_panicking() {
         let mut sampler = ProcessTreeSampler::new();

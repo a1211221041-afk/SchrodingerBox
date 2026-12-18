@@ -397,12 +397,12 @@ impl CoreHandle {
         &self.control
     }
 
-    /// Returns the active local Windows Named Pipe path when the control pipe server is running (`M4-04`).
+    /// Returns the active local Named Pipe or Unix socket path when the control pipe server is running (`M4-04`).
     pub fn control_pipe_name(&self) -> Option<&str> {
         self.control_pipe_name.as_deref()
     }
 
-    /// Returns `true` while the local Named Pipe control server is still accepting requests (`M5-04`).
+    /// Returns `true` while the local control server is still accepting requests (`M5-04`).
     pub fn is_control_pipe_running(&self) -> bool {
         self.pipe_server
             .lock()
@@ -738,7 +738,9 @@ impl CoreRuntime {
         let peer_shared = Arc::new(PeerRuntimeShared::new());
         let worker_peer_shared = Arc::clone(&peer_shared);
         let pipe_server = if config.enable_control_pipe {
-            NamedPipeControlServer::start(control.clone(), credentials.clone()).ok()
+            NamedPipeControlServer::start(control.clone(), credentials.clone())
+                .inspect_err(|err| eprintln!("Local control unavailable: {err}"))
+                .ok()
         } else {
             None
         };
