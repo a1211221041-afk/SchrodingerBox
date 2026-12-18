@@ -4809,6 +4809,78 @@ fn wo_027_removes_ime_composing_hint_while_preserving_ime_guards() {
     assert!(compose_src.contains("is_composing()"));
 }
 
+#[test]
+fn wo034_resolve_known_model_id_for_harness_supports_pi_provider_prefix_compat() {
+    use crate::theme::{NewSessionModelPolicy, UiPreferences};
+    use workbench_core::model::ModelOption;
+
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.set_new_thread_harness(HarnessKind::Pi);
+    store.apply_models_loaded(
+        HarnessKind::Pi,
+        vec![
+            ModelOption {
+                id: "google-ai-ultra/gemini-3.5-flash-lite".into(),
+                label: "Gemini 3.5 Flash Lite".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: Some(1_000_000),
+                supports_image: Some(true),
+            },
+            ModelOption {
+                id: "group/deepseek-flash".into(),
+                label: "DeepSeek Flash".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: Some(128_000),
+                supports_image: Some(false),
+            },
+        ],
+    );
+
+    assert_eq!(
+        resolve_known_model_id_for_harness(&store, HarnessKind::Pi, "magpie/group/deepseek-flash"),
+        Some("group/deepseek-flash".to_string())
+    );
+    assert_eq!(
+        resolve_known_model_id_for_harness(&store, HarnessKind::Codex, "openai/gpt-5.3-codex"),
+        None
+    );
+
+    let mut prefs = UiPreferences::default();
+    prefs.new_session_model_policy = NewSessionModelPolicy::Manual;
+    prefs.set_manual_default_model(HarnessKind::Pi, Some("magpie/group/deepseek-flash".into()));
+    assert!(apply_new_session_default_model_to_store(
+        &mut store,
+        HarnessKind::Pi,
+        &prefs
+    ));
+    assert_eq!(store.selected_model_id, "group/deepseek-flash");
+
+    // Reverse form in catalog: catalog has provider prefix while preference has bare id.
+    store.apply_models_loaded(
+        HarnessKind::Pi,
+        vec![
+            ModelOption {
+                id: "google-ai-ultra/gemini-3.5-flash-lite".into(),
+                label: "Gemini 3.5 Flash Lite".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: Some(1_000_000),
+                supports_image: Some(true),
+            },
+            ModelOption {
+                id: "magpie/group/deepseek-flash".into(),
+                label: "DeepSeek Flash".into(),
+                harness: HarnessKind::Pi,
+                context_window_tokens: Some(128_000),
+                supports_image: Some(false),
+            },
+        ],
+    );
+    assert_eq!(
+        resolve_known_model_id_for_harness(&store, HarnessKind::Pi, "group/deepseek-flash"),
+        Some("magpie/group/deepseek-flash".to_string())
+    );
+}
+
 
 
 
