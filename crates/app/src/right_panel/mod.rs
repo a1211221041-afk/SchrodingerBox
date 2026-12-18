@@ -619,6 +619,15 @@ fn scroll(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
         .gap(px(12.))
 }
 
+// Slot 2 belongs to the overlay shell or the docked decision bar, never both.
+fn drawer_glass<T: Styled>(el: T, theme: &GpuiTheme) -> T {
+    let tint = match theme.mode {
+        ThemeMode::Dark => gpui::Hsla::from(gpui::rgb(0x18191e)).opacity(0.84),
+        ThemeMode::Light => gpui::Hsla::from(gpui::rgb(0xfcfbf8)).opacity(0.86),
+    };
+    el.backdrop_blur(px(16.)).bg(tint)
+}
+
 pub fn render_right_panel(
     theme: &GpuiTheme,
     props: RightPanelRenderProps<'_>,
@@ -628,6 +637,12 @@ pub fn render_right_panel(
     let store = props.store;
     let remote = store.active_remote_thread();
     let mut panel = div()
+        .when(props.metrics.right_panel_is_drawer, |drawer| {
+            // Keep the host's occlusion and shadow, but let the filter see the transcript.
+            drawer.on_children_prepainted(|_, window, _| {
+                window.expose_backdrop_through("responsive-right-drawer-host");
+            })
+        })
         .id("workbench-right-panel")
         .size_full()
         .flex()
@@ -639,7 +654,7 @@ pub fn render_right_panel(
         .line_height(px(20.))
         // Docking exposes the L1 shell already painted by the window. Only the overlay needs a backing.
         .when(props.metrics.right_panel_is_drawer, |el| {
-            el.bg(theme.floating)
+            drawer_glass(el, theme)
         });
     if props.pending {
         if props.files.panel.selected.is_none() {
@@ -831,19 +846,14 @@ fn pending(
                 .child("仅处理当前请求，下一项需重新选中。"),
         );
         let show = state.expanded_reason.as_ref() == Some(key);
-        let footer = match theme.mode {
-            ThemeMode::Dark => gpui::Hsla::from(gpui::rgb(0x18191e)).opacity(0.84),
-            ThemeMode::Light => gpui::Hsla::from(gpui::rgb(0xfcfbf8)).opacity(0.86),
-        };
         let mut bar = div()
             .flex_shrink_0()
             .px(px(12.))
             .border_t_1()
             .border_color(theme.glass_edge)
-            .bg(if p.metrics.right_panel_is_drawer {
-                theme.panel
-            } else {
-                footer
+            .bg(theme.panel)
+            .when(!p.metrics.right_panel_is_drawer, |el| {
+                drawer_glass(el, theme)
             });
         if show && let Some(input) = state.reasons.get(key) {
             bar = bar.child(

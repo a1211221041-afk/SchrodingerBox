@@ -890,7 +890,15 @@ pub fn render_command_palette_modal(
                 .max_w_full()
                 .max_h(px(max_height))
                 .rounded(px(14.))
-                .bg(theme.floating)
+                .backdrop_blur(px(22.))
+                .bg(match theme.mode {
+                    workbench_core::theme::ThemeMode::Dark => {
+                        gpui::Hsla::from(gpui::rgb(0x1c1d23)).opacity(0.82)
+                    }
+                    workbench_core::theme::ThemeMode::Light => {
+                        gpui::Hsla::from(gpui::rgb(0xffffff)).opacity(0.86)
+                    }
+                })
                 .border_1()
                 .border_color(theme.line_strong)
                 .shadow(theme.sh_overlay.clone())
@@ -947,7 +955,7 @@ pub fn render_command_palette_modal(
                                 .child(
                                     Input::new(palette_input)
                                         .text_color(theme.text)
-                                        .bg(theme.floating)
+                                        .bg(gpui::transparent_black())
                                         .appearance(false)
                                         .bordered(false)
                                         .text_size(px(theme.typo.ui_size)),
