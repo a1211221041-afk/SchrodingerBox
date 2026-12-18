@@ -5630,7 +5630,7 @@ impl gpui::Render for Lightbox {
                     _ => {}
                 }
             }))
-            .on_scroll_wheel(cx.listener(|view, ev: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|view, ev: &gpui::ScrollEvent, _, cx| {
                 cx.stop_propagation();
                 let dy = ev.delta.pixel_delta(px(20.)).y;
                 if dy > px(0.) {

@@ -35,64 +35,6 @@ use super::{WorkbenchShell, question_input_key};
 const INITIAL_PAYLOAD_CHUNK_BYTES: usize = crate::cards::OUTPUT_PAGE_BYTES;
 const ANCHOR_JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(160);
 
-// WO-036 exposes only the two inspector modes. When WO-039 is linked,
-// Rust resolves the call to WorkbenchShell's inherent method instead. Keep
-// this fallback local so the two independent worktrees can be tested alone.
-#[allow(dead_code)]
-trait BaselineInspector: Sized + 'static {
-    fn focus_inspector_target(
-        &mut self,
-        host: Option<&str>,
-        workspace: Option<&str>,
-        thread: &str,
-        interaction: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool;
-}
-
-impl BaselineInspector for WorkbenchShell {
-    fn focus_inspector_target(
-        &mut self,
-        host: Option<&str>,
-        workspace: Option<&str>,
-        thread: &str,
-        interaction: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let valid = if let Some(host) = host {
-            interaction.is_some_and(|id| {
-                self.store
-                    .remote_host_states
-                    .get(host)
-                    .is_some_and(|state| {
-                        state.pending_interactions.iter().any(|p| {
-                            p.host_id == host
-                                && p.thread_id == thread
-                                && Some(p.shared_workspace_id.as_str()) == workspace
-                                && p.interaction_id == id
-                        })
-                    })
-            })
-        } else {
-            self.store.threads.iter().any(|t| {
-                t.id == thread
-                    && Some(t.workspace_id.as_str()) == workspace
-                    && interaction
-                        .is_none_or(|id| t.pending_interactions.iter().any(|p| p.id == id))
-            })
-        };
-        if !valid {
-            return false;
-        }
-        self.open_right_panel_session_tab(window, cx);
-        self.pending_panel = interaction.is_some();
-        self.needs_you_expanded |= self.pending_panel;
-        true
-    }
-}
-
 impl WorkbenchShell {
     pub(super) fn ensure_question_inputs_for_active_thread(
         &mut self,
@@ -1929,4 +1871,82 @@ impl WorkbenchShell {
         }
         cx.notify();
     }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn wo040_watch_click_focuses_exact_approval_and_child_without_leaving_parent() {
+    use crate::thread::watch_notice::WatchTarget;
+    use workbench_core::model::{PendingInteractionKind, PendingInteractionRef};
+
+    // The Windows headless platform cannot create a Window. Use an invisible
+    // window so the click handler runs against the real shell and inspector.
+    let (tx, rx) = std::sync::mpsc::channel();
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |window, cx| {
+            let shell = cx.new(|cx| {
+                WorkbenchShell::new(
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            shell.update(cx, |shell, cx| {
+                let mut child = shell.store.active_thread().unwrap().clone();
+                let parent_id = child.id.clone();
+                child.parent_thread_id = Some(parent_id.clone());
+                child.pending_interactions = ["req-1", "req-2"]
+                    .map(|id| PendingInteractionRef {
+                        id: id.into(),
+                        kind: PendingInteractionKind::Approval,
+                        summary: "approve".into(),
+                    })
+                    .into();
+                child.id = "child-a".into();
+                shell.store.threads.push(child.clone());
+                child.id = "child-b".into();
+                let mut target = WatchTarget {
+                    host: None,
+                    workspace: Some(child.workspace_id.clone()),
+                    thread: child.id.clone(),
+                    interaction: Some("req-2".into()),
+                };
+                shell.store.threads.push(child);
+                shell.open_watch_target(&target, true, window, cx);
+                assert!(shell.pending_panel);
+                let key = &shell.right_files.panel.selected.as_ref().unwrap().key;
+                assert_eq!(key.thread, "child-b");
+                assert_eq!(key.interaction, "req-2");
+
+                shell.open_watch_target(&target, false, window, cx);
+                assert!(!shell.pending_panel);
+                assert_eq!(shell.right_files.panel.child.as_deref(), Some("child-b"));
+                target.interaction = Some("expired".into());
+                shell.open_watch_target(&target, true, window, cx);
+                assert!(
+                    !shell.pending_panel,
+                    "stale requests must not fall back to the first approval"
+                );
+                assert_eq!(shell.store.active_thread_id.as_ref(), Some(&parent_id));
+            });
+            cx.new(|_| gpui::Empty)
+        });
+        cx.spawn(async move |cx| {
+            let result = opened.await;
+            tx.send(result.is_ok()).unwrap();
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert_eq!(rx.try_recv(), Ok(true));
 }
