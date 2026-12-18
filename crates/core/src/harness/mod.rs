@@ -2,6 +2,7 @@
 
 pub mod agy;
 pub mod agy_background;
+pub mod agy_rollback;
 pub mod codex;
 pub mod pi;
 

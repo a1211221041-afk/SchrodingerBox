@@ -54,6 +54,9 @@ use crate::harness::agy_background::{
     extract_killed_subagents, format_agy_background_summary, wake_reply_item_id,
     wake_thought_item_id,
 };
+use crate::harness::agy_rollback::{
+    agy_conversations_dir, clone_and_truncate_agy_native_db, remove_derived_agy_db,
+};
 use crate::harness::codex::{
     CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
     CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexModelInfo, CodexRpcHandle,
@@ -80,12 +83,13 @@ use crate::lifecycle::{
 };
 use crate::model::{
     AgyBackgroundStatus, DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES,
-    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, ForkMode, HarnessKind,
-    REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo, build_fork_excerpt_context_prefix,
-    ImageAttachment, MAX_MANUAL_EXCERPT_BYTES, ModelOption, PeerTransportKind,
-    SequencedTranscriptItem, SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt,
-    ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
-    TurnMetrics, UnifiedDiffFile, merge_confirmed_diff_files, validate_image_attachments_batch,
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, ForkMode,
+    HarnessKind, REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo,
+    build_fork_excerpt_context_prefix, ImageAttachment, MAX_MANUAL_EXCERPT_BYTES, ModelOption,
+    PeerTransportKind, SequencedTranscriptItem, SubmitOrigin, ThinkingLevel, ThreadReference,
+    ThreadReferenceExcerpt, ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload,
+    ToolStatus, TranscriptItem, TurnMetrics, UnifiedDiffFile, merge_confirmed_diff_files,
+    validate_image_attachments_batch,
 };
 use crate::theme::ToolCategory;
 use crate::peer::{
@@ -722,6 +726,7 @@ impl CoreRuntime {
         let peer_relay_url = config.peer_relay_url.clone();
         let peer_relay_tls = config.peer_relay_tls.clone();
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
+        let agy_native_home = config.agy_native_home.clone();
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
@@ -763,6 +768,7 @@ impl CoreRuntime {
                     agy_factory,
                     pi_idle_reclaim_timeout,
                     agy_idle_reclaim_timeout,
+                    agy_native_home,
                     agy_native_reader,
                     agy_wake_poll_interval,
                     agy_wake_expect_timeout,
@@ -1244,6 +1250,7 @@ struct CoreWorker {
     codex_catalog: Vec<CodexModelInfo>,
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
+    agy_native_home: Option<PathBuf>,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
     agy_idle_reclaim_timeout: Option<Duration>,
     agy_wake_poll_interval: Duration,
@@ -1254,6 +1261,7 @@ struct CoreWorker {
     agy_available_models: HashMap<String, Vec<AgyAvailableModel>>,
     agy_prompt_image_support: HashMap<String, Option<bool>>,
     agy_current_modes: HashMap<String, String>,
+    agy_pending_mode_restore: HashMap<String, String>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
     agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,
     pending_agy_interactions: HashMap<String, PendingAgyInteraction>,

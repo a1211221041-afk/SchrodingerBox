@@ -26,6 +26,13 @@ use super::composer::ThreadReference;
 pub const DEFAULT_STREAM_FLUSH_INTERVAL_MS: u64 = 32;
 /// Default buffered byte threshold that triggers an immediate stream delta commit.
 pub const DEFAULT_STREAM_MAX_BUFFERED_BYTES: usize = 256;
+/// Prefix identifying system-generated `[workbench thread watch]` wake user messages (`WO-029`).
+pub const WORKBENCH_WATCH_WAKE_PREFIX: &str = "[workbench thread watch]";
+
+/// Returns `true` when `content` is a system-generated `[workbench thread watch]` wake message.
+pub fn is_watch_wake_user_message(content: &str) -> bool {
+    content.trim_start().starts_with(WORKBENCH_WATCH_WAKE_PREFIX)
+}
 
 /// Inline styling classification for a rendered span inside prose blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

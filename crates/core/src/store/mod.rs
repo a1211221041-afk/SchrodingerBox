@@ -119,6 +119,17 @@ pub struct ThreadLineage {
     pub delegation_request_id: Option<String>,
 }
 
+/// Resolved target user message metadata for `agy` edit-rollback-rerun (`WO-029`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyRollbackTargetInfo {
+    /// Persisted `item_seq` of the target `UserMessage` (inclusive truncation boundary).
+    pub target_item_seq: i64,
+    /// Number of non-empty sent `UserMessage` items strictly before `target_item_seq`.
+    pub keep_user_turns_before: usize,
+    /// Whether the target `UserMessage` itself is a `[workbench thread watch]` wake prompt.
+    pub target_is_watch_wake: bool,
+}
+
 /// Versioned draft row persisted in `drafts` since SQLite Schema v4 (`M4-02`/`M4-06`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftRecord {
@@ -2039,6 +2050,179 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Resolves a target `UserMessage` in `thread_id` by `item_id` for `agy` rollback/rerun (`WO-029`).
+    ///
+    /// Returns `Ok(None)` when `item_id` does not exist in `thread_id` or is not a `UserMessage`.
+    /// Counts all non-empty sent `UserMessage` items strictly preceding `target_item_seq` so
+    /// `keep_user_turns_before` aligns 1:1 with `agy` native `steps WHERE step_type = 14`.
+    pub fn resolve_agy_rollback_target(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<Option<AgyRollbackTargetInfo>, StoreError> {
+        let target_row: Option<(i64, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT item_seq, item_kind, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_id = ?2",
+                params![thread_id, item_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((target_item_seq, item_kind, payload_json)) = target_row else {
+            return Ok(None);
+        };
+        if item_kind != "user" {
+            return Ok(None);
+        }
+        let target_item: TranscriptItem = serde_json::from_str(&payload_json)?;
+        let TranscriptItem::UserMessage { content, .. } = target_item else {
+            return Ok(None);
+        };
+        let target_is_watch_wake = crate::model::is_watch_wake_user_message(&content);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_kind = 'user' AND item_seq < ?2
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, target_item_seq], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut keep_user_turns_before = 0usize;
+        for row in rows {
+            let json = row?;
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            if let TranscriptItem::UserMessage {
+                content,
+                annotations,
+                images,
+                ..
+            } = item
+                && (!content.trim().is_empty() || !annotations.is_empty() || !images.is_empty())
+            {
+                keep_user_turns_before += 1;
+            }
+        }
+
+        Ok(Some(AgyRollbackTargetInfo {
+            target_item_seq,
+            keep_user_turns_before,
+            target_is_watch_wake,
+        }))
+    }
+
+    /// Atomically truncates `transcript_items` for `thread_id` starting from `from_item_seq`
+    /// (inclusive), cleans up associated `payload_blobs` and dangling `pending_interactions`,
+    /// and updates `threads.updated_at_ms` (`WO-029`).
+    ///
+    /// Returns the number of deleted `transcript_items` rows.
+    pub fn truncate_thread_transcript_from_seq(
+        &self,
+        thread_id: &str,
+        from_item_seq: i64,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+
+        let thread_row: Option<(String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT status_kind, status_summary, pending_interactions_json
+                 FROM threads
+                 WHERE id = ?1",
+                params![thread_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status_kind, status_summary, pending_json)) = thread_row else {
+            return Err(StoreError::NotFound(format!(
+                "thread '{thread_id}' not found"
+            )));
+        };
+
+        tx.execute(
+            "DELETE FROM payload_blobs
+             WHERE thread_id = ?1
+               AND item_id IN (
+                   SELECT item_id FROM transcript_items
+                   WHERE thread_id = ?1 AND item_seq >= ?2
+               )",
+            params![thread_id, from_item_seq],
+        )?;
+
+        let deleted = tx.execute(
+            "DELETE FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq >= ?2",
+            params![thread_id, from_item_seq],
+        )?;
+
+        let surviving_interaction_ids: BTreeSet<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_kind = 'interaction'",
+            )?;
+            let rows = stmt.query_map(params![thread_id], |row| row.get::<_, String>(0))?;
+            let mut ids = BTreeSet::new();
+            for row in rows {
+                let json = row?;
+                if let Ok(item) = serde_json::from_str::<TranscriptItem>(&json)
+                    && let Some(iid) = item.interaction_id()
+                {
+                    ids.insert(iid.to_string());
+                }
+            }
+            ids
+        };
+
+        let mut pending: Vec<PendingInteractionRef> =
+            serde_json::from_str(&pending_json).unwrap_or_default();
+        pending.retain(|p| surviving_interaction_ids.contains(&p.id));
+        let next_pending_json = serde_json::to_string(&pending)?;
+        let next_pending_count = pending.len() as i64;
+        let (next_status_kind, next_status_summary) =
+            if next_pending_count == 0 && status_kind == "needs_attention" {
+                ("idle".to_string(), None)
+            } else {
+                (status_kind, status_summary)
+            };
+
+        tx.execute(
+            "UPDATE threads
+             SET status_kind = ?1,
+                 status_summary = ?2,
+                 pending_interactions_json = ?3,
+                 pending_count = ?4,
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                next_status_kind,
+                next_status_summary,
+                next_pending_json,
+                next_pending_count,
+                now,
+                thread_id,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Reads up to `max_messages` most recent user / finalized assistant messages at or before
@@ -8915,5 +9099,75 @@ mod tests {
             .unwrap();
         assert!(!after_clear.contains_key(&HarnessKind::Codex));
         assert!(after_clear.contains_key(&HarnessKind::Agy));
+    }
+
+    #[test]
+    fn wo029_sqlite_truncate_thread_transcript_from_seq() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_760_000_000_000_i64;
+        let ws = db.open_or_create_project(r"C:\Projects\wo029-trunc", t0).unwrap();
+        let thread = db
+            .create_thread(&ws.id, "agy 截断测试", HarnessKind::Agy, None, None, Some("agy-s1"), t0 + 1)
+            .unwrap();
+
+        let seq1 = db
+            .append_transcript_item(
+                &thread.id,
+                &TranscriptItem::user("u-1", "第一问", "10:00"),
+                t0 + 2,
+            )
+            .unwrap();
+        let seq2 = db
+            .append_transcript_item(
+                &thread.id,
+                &TranscriptItem::assistant("a-1", "第一答", "10:01", false),
+                t0 + 3,
+            )
+            .unwrap();
+        let seq3 = db
+            .append_transcript_item(
+                &thread.id,
+                &TranscriptItem::user("u-2", "第二问（待编辑回退）", "10:02"),
+                t0 + 4,
+            )
+            .unwrap();
+        let _seq4 = db
+            .append_transcript_item(
+                &thread.id,
+                &TranscriptItem::assistant("a-2", "第二答（应被清除）", "10:03", false),
+                t0 + 5,
+            )
+            .unwrap();
+        let _seq5 = db
+            .append_transcript_item(
+                &thread.id,
+                &TranscriptItem::user("u-3", "第三问（应被清除）", "10:04"),
+                t0 + 6,
+            )
+            .unwrap();
+
+        let target = db
+            .resolve_agy_rollback_target(&thread.id, "u-2")
+            .unwrap()
+            .expect("target u-2 must resolve");
+        assert_eq!(target.target_item_seq, seq3);
+        assert_eq!(target.keep_user_turns_before, 1);
+        assert!(!target.target_is_watch_wake);
+
+        let deleted = db
+            .truncate_thread_transcript_from_seq(&thread.id, seq3, t0 + 100)
+            .unwrap();
+        assert_eq!(deleted, 3);
+
+        let page = db.load_transcript_tail(&thread.id, 20).unwrap();
+        assert_eq!(page.total_items, 2);
+        let remaining_ids: Vec<&str> = page.items.iter().map(|s| s.item.id()).collect();
+        assert_eq!(remaining_ids, vec!["u-1", "a-1"]);
+        assert_eq!(page.items[0].item_seq, seq1);
+        assert_eq!(page.items[1].item_seq, seq2);
+
+        let refreshed = db.get_thread_metadata(&thread.id, t0 + 100).unwrap().unwrap();
+        assert_eq!(refreshed.updated_at_ms, t0 + 100);
+        assert!(refreshed.pending_interactions.is_empty());
     }
 }

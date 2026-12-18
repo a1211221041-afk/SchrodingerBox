@@ -7,10 +7,11 @@ use gpui_component::text::TextViewState;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, InteractionPayload, InteractionResolution,
-    PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush, ThreadRunState, ToolPayload,
-    ToolStatus, TranscriptItem, WorkbenchStore, find_highlight_spans,
-    parse_file_preview_annotation_target, resolve_assistant_annotation_context, split_search_terms,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, HarnessKind, InteractionPayload,
+    InteractionResolution, PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush,
+    ThreadRunState, ToolPayload, ToolStatus, TranscriptItem, WorkbenchStore, find_highlight_spans,
+    is_watch_wake_user_message, parse_file_preview_annotation_target,
+    resolve_assistant_annotation_context, split_search_terms,
 };
 use workbench_core::peer::RemoteInteractionAction;
 use workbench_core::theme::ToolCategory;
@@ -306,6 +307,8 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.annotation_popover = None;
+        self.editing_user_message = None;
+        self.editing_user_message_submitting = false;
         TextSelection::clear(window, cx);
         self.evict_inactive_thumbnail_caches(cx);
         self.transcript
@@ -1420,5 +1423,130 @@ impl WorkbenchShell {
             }
             cx.notify();
         }
+    }
+
+    fn remeasure_active_transcript_item_by_id(&mut self, thread_id: &str, item_id: &str) {
+        if self.store.active_thread_id.as_deref() != Some(thread_id) {
+            return;
+        }
+        if let Some(idx) = self
+            .store
+            .active_display_thread()
+            .and_then(|t| t.find_transcript_item_index(item_id))
+        {
+            self.transcript.remeasure_item(idx);
+        }
+    }
+
+    /// Enters inline edit mode on a user message bubble inside a local idle `agy` thread (`WO-029`).
+    pub fn begin_edit_user_message(
+        &mut self,
+        thread_id: String,
+        item_id: String,
+        original_content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.active_remote_thread.is_some()
+            || self.store.is_viewing_archived_thread()
+            || self.store.is_thread_archived(&thread_id)
+            || is_watch_wake_user_message(&original_content)
+        {
+            return;
+        }
+        let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id) else {
+            return;
+        };
+        if thread.harness != HarnessKind::Agy {
+            return;
+        }
+        let is_idle = matches!(
+            thread.state,
+            ThreadRunState::Idle | ThreadRunState::Completed
+        ) && !thread.has_pending_interactions();
+        if !is_idle {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "会话正在运行中，请先停止当前回合再编辑重跑",
+                cx,
+            );
+            return;
+        }
+
+        let prev_editing = self.editing_user_message.take();
+        self.editing_user_message = Some((thread_id.clone(), item_id.clone()));
+        self.editing_user_message_submitting = false;
+        self.user_message_edit_textarea.update(cx, |textarea, cx| {
+            textarea.set_value(original_content, window, cx);
+            textarea.focus(window, cx);
+        });
+        if let Some((prev_tid, prev_mid)) = prev_editing {
+            self.remeasure_active_transcript_item_by_id(&prev_tid, &prev_mid);
+        }
+        self.remeasure_active_transcript_item_by_id(&thread_id, &item_id);
+        cx.notify();
+    }
+
+    /// Cancels inline user message editing and restores normal bubble display (`WO-029`).
+    pub fn cancel_edit_user_message(&mut self, cx: &mut Context<Self>) {
+        let prev = self.editing_user_message.take();
+        self.editing_user_message_submitting = false;
+        if let Some((tid, mid)) = prev {
+            self.remeasure_active_transcript_item_by_id(&tid, &mid);
+            cx.notify();
+        }
+    }
+
+    /// Submits the currently edited user message for native `agy` rollback & rerun (`WO-029`).
+    pub fn submit_edit_and_rerun_user_message(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_user_message_submitting {
+            return;
+        }
+        let Some((thread_id, item_id)) = self.editing_user_message.clone() else {
+            return;
+        };
+        let new_content = self
+            .user_message_edit_textarea
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if new_content.is_empty() {
+            return;
+        }
+        let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id) else {
+            self.cancel_edit_user_message(cx);
+            return;
+        };
+        let is_idle = matches!(
+            thread.state,
+            ThreadRunState::Idle | ThreadRunState::Completed
+        ) && !thread.has_pending_interactions();
+        if !is_idle {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "会话正在运行中，请先停止当前回合再编辑重跑",
+                cx,
+            );
+            return;
+        }
+
+        self.editing_user_message_submitting = true;
+        self.show_toast(crate::theme::ToastTone::Info, "正在回退并重跑…", cx);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::EditAndRerunAgyMessage {
+                thread_id,
+                item_id,
+                new_content,
+            });
+        } else {
+            // Local demo/replay fallback when no CoreRuntime is attached.
+            self.cancel_edit_user_message(cx);
+        }
+        cx.notify();
     }
 }

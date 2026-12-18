@@ -447,6 +447,11 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .user_message_edit_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .question_inputs
                 .values()
                 .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
@@ -509,6 +514,11 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.editing_user_message.is_some() {
+                self.cancel_edit_user_message(cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.archive_thread_confirm.take().is_some() {
                 cx.stop_propagation();
                 cx.notify();
