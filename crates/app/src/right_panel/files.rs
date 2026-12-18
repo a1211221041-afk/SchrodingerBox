@@ -30,6 +30,224 @@ use crate::theme::GpuiTheme;
 use crate::thread::annotations::AnnotatableSelection;
 use workbench_core::theme::SignalPriority;
 
+use workbench_core::model::UnifiedDiffFile;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum GitGroup {
+    Conflict,
+    Unstaged,
+    Staged,
+    Untracked,
+}
+
+impl GitGroup {
+    pub const ALL: [Self; 4] = [
+        Self::Conflict,
+        Self::Unstaged,
+        Self::Staged,
+        Self::Untracked,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Conflict => "冲突",
+            Self::Unstaged => "未暂存",
+            Self::Staged => "已暂存",
+            Self::Untracked => "未跟踪",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GitRow {
+    pub group: GitGroup,
+    pub path: String,
+    pub status: char,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct GitSnapshot {
+    pub root: String,
+    pub base: String,
+    pub rows: Vec<GitRow>,
+    pub patch: Option<Result<UnifiedDiffFile, String>>,
+}
+
+fn git(root: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd
+        .current_dir(root)
+        .args(["--no-optional-locks", "--literal-pathspecs"])
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    String::from_utf8(out.stdout).map_err(|_| "无法以 UTF-8 读取 Git 输出".into())
+}
+
+fn relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && std::path::Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+// -z leaves spaces, quotes and Unicode literal. --no-renames gives one path per record.
+fn parse_status(raw: &str) -> Result<Vec<GitRow>, String> {
+    use GitGroup::*;
+    let mut rows = Vec::new();
+    for rec in raw.split_terminator('\0') {
+        let (xy, path) = rec.split_at_checked(3).ok_or("Git 状态记录不完整")?;
+        if !relative_path(path) || !xy.ends_with(' ') {
+            return Err("Git 路径无效".into());
+        }
+        let mut push = |group, status| {
+            rows.push(GitRow {
+                group,
+                status,
+                path: path.into(),
+            })
+        };
+        match &xy[..2] {
+            "??" => push(Untracked, '?'),
+            "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => push(Conflict, 'U'),
+            _ => {
+                let x = xy.as_bytes()[0] as char;
+                let y = xy.as_bytes()[1] as char;
+                if y != ' ' {
+                    push(Unstaged, y);
+                }
+                if x != ' ' {
+                    push(Staged, x);
+                }
+            }
+        }
+    }
+    rows.sort_by_key(|r| r.group);
+    Ok(rows)
+}
+
+pub(crate) fn git_base(root: &str) -> Result<String, String> {
+    // An unborn branch has an empty baseline, but a missing repository is an error.
+    git(root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().into())
+        .or_else(|_| git(root, &["symbolic-ref", "HEAD"]).map(|s| format!("空树 · {}", s.trim())))
+}
+
+pub(crate) fn git_patch(
+    root: &str,
+    group: GitGroup,
+    path: &str,
+) -> Result<UnifiedDiffFile, String> {
+    if !relative_path(path) {
+        return Err("无效的相对路径".into());
+    }
+    let raw = if group == GitGroup::Untracked {
+        if git(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                path,
+            ],
+        )?
+        .trim_end_matches('\0')
+            != path
+        {
+            return Err("文件已移出未跟踪分组".into());
+        }
+        let full = std::path::Path::new(root).join(path);
+        let meta = full.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file()
+            || meta.len() > 2 * 1024 * 1024
+            || !full.canonicalize().map_err(|e| e.to_string())?.starts_with(
+                std::path::Path::new(root)
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?,
+            )
+        {
+            return Err("仅预览工作树内不超过 2 MiB 的普通文本文件".into());
+        }
+        let text = std::fs::read_to_string(full).map_err(|e| e.to_string())?;
+        if text.contains('\0') {
+            return Err("二进制文件无法按行预览".into());
+        }
+        let mut raw = format!("@@ -0,0 +1,{} @@\n", text.lines().count());
+        for line in text.lines() {
+            raw.push('+');
+            raw.push_str(line);
+            raw.push('\n');
+        }
+        raw
+    } else {
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--unified=3",
+        ];
+        match group {
+            GitGroup::Staged => args.push("--cached"),
+            GitGroup::Conflict => args.push("--ours"),
+            _ => {}
+        }
+        args.extend(["--", path]);
+        let output = git(root, &args)?;
+        let start = output
+            .match_indices("@@ ")
+            .find(|(i, _)| *i == 0 || output.as_bytes()[i - 1] == b'\n')
+            .map(|(i, _)| i)
+            .ok_or("没有可显示的文本差异，请刷新状态")?;
+        output[start..].to_string()
+    };
+    Ok(UnifiedDiffFile::from_unified_diff(path, &raw, false))
+}
+
+pub(crate) fn git_snapshot(dir: &str, selected: Option<&GitRow>) -> Result<GitSnapshot, String> {
+    let root = git(dir, &["rev-parse", "--show-toplevel"])?
+        .trim_end_matches(['\n', '\r'])
+        .to_owned();
+    let base = git_base(&root)?;
+    let rows = parse_status(&git(
+        &root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
+    )?)?;
+    let patch = selected.map(|row| {
+        if rows
+            .iter()
+            .any(|r| r.group == row.group && r.path == row.path)
+        {
+            git_patch(&root, row.group, &row.path)
+        } else {
+            Err("文件状态已改变，请返回列表".into())
+        }
+    });
+    Ok(GitSnapshot {
+        root,
+        base,
+        rows,
+        patch,
+    })
+}
+
 const LAZY_PLACEHOLDER_PREFIX: &str = "__wb_lazy__:";
 const EMPTY_PLACEHOLDER_PREFIX: &str = "__wb_empty__:";
 
@@ -215,6 +433,7 @@ impl CachedFilePreview {
 /// - Releases cached `Entity<TextViewState>` immediately on thread switch, workspace switch,
 ///   or remote thread activation.
 pub struct RightPanelFilesState {
+    pub(crate) panel: super::PanelState,
     pub tree_state: Entity<TreeState>,
     pub workspace_root: Option<String>,
     pub loaded_dirs: BTreeMap<String, WorkspaceDirListing>,
@@ -236,6 +455,7 @@ impl RightPanelFilesState {
         let tree_state = cx.new(|cx| TreeState::new(cx));
         Self {
             tree_state,
+            panel: Default::default(),
             workspace_root: None,
             loaded_dirs: BTreeMap::new(),
             expanded_dirs: BTreeSet::new(),
@@ -1280,6 +1500,16 @@ mod tests {
     use super::*;
     use crate::right_panel::RightPanelViewTab;
     use workbench_core::layout::{LayoutState, WindowChromeMode};
+
+    #[test]
+    fn wo039_git_groups_keep_both_columns_and_literal_paths() {
+        let rows = parse_status("MM src/a b.rs\0UU 冲突\0?? -x\0 D old\0A  new\0").unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].group, GitGroup::Conflict);
+        assert_eq!(rows.iter().filter(|r| r.path == "src/a b.rs").count(), 2);
+        assert_eq!(rows.last().unwrap().group, GitGroup::Untracked);
+        assert!(parse_status("?? ../outside\0").is_err());
+    }
 
     #[test]
     fn v3_17_remote_session_hard_disables_file_tree_and_three_tabs_preserve_zero_width_jitter() {

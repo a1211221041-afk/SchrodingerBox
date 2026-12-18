@@ -1,57 +1,253 @@
-//! Right paper sheet (`default 420 DIP`, `min 360 DIP`, sliding-pill "改动 / 文件 / 会话" tabs, V4-20 & V4-21).
-//!
-//! - Three-tier narrow header adaptation (`>=410` icon+text / `330..409` compact text / `<330`
-//!   second row) so tabs never collide with Windows caption controls (`─ □ ×`, P0 Red Line 10).
-//! - "改动" tab: confirmed turn file diffs (`tnum` totals + collapsible per-file unified Diffs)
-//!   sourced strictly from `store.active_display_thread()`.
-//! - "文件" tab: single-column `文件树 → 预览 → 返回` read-only workspace explorer (hard-blocked for
-//!   remote sessions, zero local fallback).
-//! - "会话" tab: strictly authentic current-session context (engine, mode, host, project, branch,
-//!   copyable session ID, parent/child hierarchy, background tasks with click-to-jump) plus a
-//!   `查看系统监控 ↗` link opening `SettingsSection::Monitor` via `cx.defer` (P0 Red Line 8).
+//! On-demand v4 inspector. The window titlebar owns mode switching.
 
 pub mod files;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    svg,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px, svg,
 };
+use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
-use workbench_core::layout::{
-    LayoutMetrics, RightPanelHeaderMode, RightPanelTab, THREAD_HEADER_HEIGHT, WINDOW_CONTROL_SIZE,
-    WindowChromeMode, WindowControlsSlot, right_panel_header_mode,
-};
+use workbench_core::layout::{LayoutMetrics, RightPanelTab};
 use workbench_core::model::{
-    AgyBackgroundStatus, DelegationBadge, HarnessKind, ThreadRunState, ThreadSummary,
-    ToolStatus, TranscriptItem, WorkbenchStore, infer_peer_transport_kind,
+    AgyBackgroundStatus, ApprovalDetail, DelegationBadge, DiffLineKind, HarnessKind,
+    InteractionPayload, PendingInteractionKind, ThreadRunState, ThreadSummary, ToolStatus,
+    TranscriptItem, WorkbenchStore, infer_peer_transport_kind,
 };
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
 use crate::layout::WorkbenchShell;
-use crate::right_panel::files::{FilesTabRenderProps, RightPanelFilesState, render_files_tab};
+use crate::right_panel::files::{
+    FilesTabRenderProps, GitGroup, GitRow, GitSnapshot, RightPanelFilesState, render_files_tab,
+};
 use crate::settings::SettingsSection;
 use crate::theme::GpuiTheme;
-use crate::window::{drag_spacer, render_window_controls};
+use crate::thread::annotations::DiffAnchor;
 
-const TAB_ICON_TEXT_WIDTH: f32 = 72.0;
-const TAB_COMPACT_TEXT_WIDTH: f32 = 54.0;
-const TAB_TRACK_PAD: f32 = 3.0;
-const TAB_ITEM_GAP: f32 = 2.0;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Target {
+    pub host: String,
+    pub workspace: String,
+    pub thread: String,
+    pub interaction: String,
+    pub remote: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Request {
+    pub key: Target,
+    pub name: String,
+    pub title: String,
+    pub subtitle: String,
+    pub summary: String,
+    pub kind: PendingInteractionKind,
+}
+
+fn local_host(store: &WorkbenchStore) -> String {
+    store
+        .local_host_identity
+        .as_ref()
+        .map_or_else(|| "local".into(), |id| id.host_id.clone())
+}
+
+impl Target {
+    pub fn pending(&self, store: &WorkbenchStore) -> bool {
+        if self.host.is_empty()
+            || self.workspace.is_empty()
+            || self.thread.is_empty()
+            || self.interaction.is_empty()
+        {
+            return false;
+        }
+        requests(store)
+            .iter()
+            .any(|r| r.key == *self && r.kind == PendingInteractionKind::Approval)
+    }
+}
+
+fn numbered_title(store: &WorkbenchStore, t: &ThreadSummary) -> String {
+    if let Some(parent) = &t.parent_thread_id {
+        let index = store
+            .threads
+            .iter()
+            .filter(|s| s.parent_thread_id.as_ref() == Some(parent))
+            .position(|s| s.id == t.id)
+            .unwrap_or(0);
+        format!("子会话 #{}", index + 1)
+    } else {
+        t.title.clone()
+    }
+}
+
+pub(crate) fn requests(store: &WorkbenchStore) -> Vec<Request> {
+    let mut result = Vec::new();
+    let host_id = local_host(store);
+    for t in &store.threads {
+        for p in &t.pending_interactions {
+            let name = numbered_title(store, t);
+            let workspace = store
+                .workspaces
+                .iter()
+                .find(|w| w.id == t.workspace_id)
+                .map_or(t.workspace_id.as_str(), |w| w.name.as_str());
+            result.push(Request {
+                key: Target {
+                    host: host_id.clone(),
+                    workspace: t.workspace_id.clone(),
+                    thread: t.id.clone(),
+                    interaction: p.id.clone(),
+                    remote: false,
+                },
+                title: if t.is_child_thread() {
+                    format!("{name} · {}", t.title)
+                } else {
+                    t.title.clone()
+                },
+                name,
+                subtitle: format!("本机 · {workspace} · {} · {}", t.harness.label(), p.id),
+                summary: p.summary.clone(),
+                kind: p.kind,
+            });
+        }
+    }
+    for (host, state) in &store.remote_host_states {
+        if store
+            .paired_peers
+            .iter()
+            .any(|p| p.host_id == *host && p.revoked)
+        {
+            continue;
+        }
+        for p in &state.pending_interactions {
+            if p.host_id != *host {
+                continue;
+            }
+            result.push(Request {
+                key: Target {
+                    host: host.clone(),
+                    workspace: p.shared_workspace_id.clone(),
+                    thread: p.thread_id.clone(),
+                    interaction: p.interaction_id.clone(),
+                    remote: true,
+                },
+                title: p.thread_title.clone(),
+                name: p.thread_title.clone(),
+                subtitle: format!(
+                    "{} · {} · {} · {}",
+                    store.peer_display_name(host),
+                    p.shared_workspace_id,
+                    p.harness.label(),
+                    p.interaction_id
+                ),
+                summary: p.summary.clone(),
+                kind: p.kind,
+            });
+        }
+    }
+    result.sort_by_key(|r| r.kind != PendingInteractionKind::Approval);
+    result
+}
+
+pub(crate) fn children(store: &WorkbenchStore) -> Vec<&ThreadSummary> {
+    let Some(main) = store
+        .active_display_thread()
+        .filter(|_| store.active_remote_thread.is_none() && !store.is_viewing_archived_thread())
+    else {
+        return vec![];
+    };
+    store
+        .threads
+        .iter()
+        .filter(|t| {
+            t.parent_thread_id.as_deref() == Some(&main.id)
+                || main.parent_thread_id.as_deref() == Some(&t.id)
+        })
+        .collect()
+}
+
+pub(crate) struct ReadingPosition {
+    pub top: Option<(String, f32)>,
+    pub selections: Vec<(std::ops::Range<usize>, bool)>,
+    pub tail_limit: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct PanelState {
+    pub selected: Option<Request>,
+    pub receipts: BTreeMap<Target, String>,
+    pub decision_timeout: Option<Task<()>>,
+    pub submitting: Option<Target>,
+    pub reasons: BTreeMap<Target, Entity<TextareaState>>,
+    pub expanded_reason: Option<Target>,
+    pub child: Option<String>,
+    pub positions: BTreeMap<String, ReadingPosition>,
+    pub pages: BTreeMap<String, Vec<TranscriptItem>>,
+    pub fetching: BTreeSet<String>,
+    pub older: BTreeMap<String, i64>,
+    pub scrolls: BTreeMap<String, ScrollHandle>,
+    pub confirmed: bool,
+    pub dir: Option<String>,
+    pub row: Option<GitRow>,
+    pub extra_lines: usize,
+    pub snapshot: Option<Result<GitSnapshot, String>>,
+    pub git_task: Option<Task<()>>,
+    pub editors: BTreeMap<String, (DiffAnchor, Entity<TextareaState>)>,
+    pub watching: Option<String>,
+    pub checking: Option<Task<()>>,
+    pub current_lines: BTreeMap<String, Option<DiffAnchor>>,
+}
+
+impl PanelState {
+    pub fn transcript<'a>(&'a self, t: &'a ThreadSummary) -> &'a [TranscriptItem] {
+        self.pages
+            .get(&t.id)
+            .map_or(t.transcript.as_slice(), Vec::as_slice)
+    }
+
+    pub fn detail<'a>(
+        &'a self,
+        store: &'a WorkbenchStore,
+        key: &Target,
+    ) -> Option<&'a ApprovalDetail> {
+        let items = if key.remote {
+            let view = store.active_remote_thread().filter(|r| {
+                r.host_id == key.host
+                    && r.shared_workspace_id == key.workspace
+                    && r.summary.thread_id == key.thread
+            })?;
+            &view.thread.transcript[..]
+        } else {
+            let t = store
+                .threads
+                .iter()
+                .find(|t| t.id == key.thread && t.workspace_id == key.workspace)?;
+            self.transcript(t)
+        };
+        items.iter().rev().find_map(|item| match item {
+            TranscriptItem::Interaction { card, .. }
+                if card.id == key.interaction && card.is_pending() =>
+            {
+                match &card.payload {
+                    InteractionPayload::Approval(detail) => Some(detail),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+}
 
 /// Backward-compatible type alias unified directly with `workbench_core::layout::RightPanelTab`.
 pub type RightPanelViewTab = RightPanelTab;
 
 pub struct RightPanelRenderProps<'a> {
     pub metrics: &'a LayoutMetrics,
-    pub chrome_mode: WindowChromeMode,
+    pub pending: bool,
     pub active_tab: RightPanelViewTab,
-    pub slider_position: f32,
-    pub viewport_width: f32,
-    pub viewport_height: f32,
     pub store: &'a WorkbenchStore,
     pub collapsed_diff_files: &'a BTreeSet<String>,
     pub agy_background_expanded: bool,
@@ -329,395 +525,594 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
     }
 }
 
+fn action(
+    theme: &GpuiTheme,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let id: SharedString = id.into();
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(8.))
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .rounded(theme.r_md)
+        .text_size(px(theme.typo.ui_sm_size))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
+        .child(div().min_w(px(0.)).truncate().child(label))
+}
+
+fn header(
+    theme: &GpuiTheme,
+    title: String,
+    subtitle: String,
+    cx: &mut Context<WorkbenchShell>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(16.))
+        .h(px(68.))
+        .flex_shrink_0()
+        .bg(theme.panel)
+        .border_b_1()
+        .border_color(theme.line)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(15.))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(theme.text_muted)
+                        .text_size(px(theme.typo.caption_size))
+                        .child(subtitle),
+                ),
+        )
+        .child(
+            action(theme, "btn-close-right-panel", "✕")
+                .on_click(cx.listener(|this, _, window, cx| this.close_right_panel(window, cx))),
+        )
+}
+
+fn card(theme: &GpuiTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(10.))
+        .p(px(14.))
+        .rounded(px(12.))
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
+}
+
+fn scroll(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let id: SharedString = id.into();
+    div()
+        .id(id)
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .px(px(16.))
+        .py(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+}
+
 pub fn render_right_panel(
     theme: &GpuiTheme,
     props: RightPanelRenderProps<'_>,
-    window: &Window,
+    _window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let _ = (props.viewport_width, props.viewport_height);
-    let metrics = props.metrics;
-    let active_tab = props.active_tab;
-    let header_mode = right_panel_header_mode(metrics.right_panel_width);
-
-    // Strictly use active_display_thread() so remote threads never leak local changes/metadata.
-    let active_remote = props.store.active_remote_thread();
-    let active_thread = props.store.active_display_thread();
-    let confirmed_file_count = active_thread.map_or(0, |t| t.confirmed_file_changes().len());
-    let has_unread_changes = active_thread.is_some_and(|t| t.has_unread_changes);
-
-    let stacked_tab_width = ((metrics.right_panel_width - 20.0 - TAB_TRACK_PAD * 2.0 - TAB_ITEM_GAP * 2.0)
-        / 3.0)
-        .max(64.0);
-
-    div()
+    let store = props.store;
+    let remote = store.active_remote_thread();
+    let mut panel = div()
         .id("workbench-right-panel")
-        .w(px(metrics.right_panel_width))
-        .h_full()
-        .flex_shrink_0()
+        .size_full()
         .flex()
         .flex_col()
-        .rounded(theme.r_shell)
-        .bg(theme.panel)
-        .border_1()
-        .border_color(theme.line)
         .overflow_hidden()
-        // Top 48 DIP header bar + optional second row at < 330 DIP (never collides with window controls)
-        .child(
-            div()
-                .h(px(THREAD_HEADER_HEIGHT))
-                .px(px(10.))
-                .when(header_mode != RightPanelHeaderMode::StackedSecondRow, |bar| {
-                    bar.border_b_1().border_color(theme.line)
-                })
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .flex_shrink_0()
-                .when(header_mode != RightPanelHeaderMode::StackedSecondRow, |bar| {
-                    let tab_width = match header_mode {
-                        RightPanelHeaderMode::IconAndText => TAB_ICON_TEXT_WIDTH,
-                        RightPanelHeaderMode::CompactText => TAB_COMPACT_TEXT_WIDTH,
-                        RightPanelHeaderMode::StackedSecondRow => TAB_COMPACT_TEXT_WIDTH,
-                    };
-                    let show_icons = header_mode == RightPanelHeaderMode::IconAndText;
-                    bar.child(render_tab_strip(
-                        theme,
-                        active_tab,
-                        props.slider_position,
-                        tab_width,
-                        show_icons,
-                        confirmed_file_count,
-                        has_unread_changes,
-                        props.focus_rings,
-                        cx,
-                    ))
-                })
-                .when(header_mode == RightPanelHeaderMode::StackedSecondRow, |bar| {
-                    bar.child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(theme.typo.ui_sm_size))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .flex_shrink_0()
-                            .child("检查器"),
-                    )
-                })
-                .child(drag_spacer(props.chrome_mode))
-                // Drawer close X (ultra-narrow drawer mode) or native titlebar panel close X
-                .when(metrics.show_right_panel_close_x, |header| {
-                    let fh_close = props.focus_rings.handle("btn-close-right-panel", cx);
-                    let press_bg = theme.press_bg();
-                    header.child(
-                        crate::theme::with_neutral_focus(
-                            div()
-                                .id("btn-close-right-panel")
-                                .w(px(WINDOW_CONTROL_SIZE))
-                                .h(px(WINDOW_CONTROL_SIZE))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme.hover))
-                                .active(move |s| s.bg(press_bg))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_right_panel(window, cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::X.path())
-                                        .size(px(14.))
-                                        .text_color(theme.text_muted),
-                                ),
-                            &fh_close,
-                            theme,
-                        ),
-                    )
-                })
-                // Windows caption controls occupy the right end when right panel is open in Custom chrome mode
-                .when(
-                    metrics.controls_slot == WindowControlsSlot::RightPanelHeader,
-                    |header| {
-                        header
-                            .when(metrics.show_right_panel_close_x, |h| {
-                                h.child(div().w(px(1.)).h(px(16.)).bg(theme.line).mx(px(2.)))
-                            })
-                            .child(render_window_controls(theme, window))
-                    },
-                ),
-        )
-        // Compact second row for narrow `< 330 DIP` panels (zero collision with `─ □ ×`)
-        .when(header_mode == RightPanelHeaderMode::StackedSecondRow, |panel| {
-            panel.child(
-                div()
-                    .id("right-panel-stacked-tab-row")
-                    .w_full()
-                    .px(px(10.))
-                    .pb(px(8.))
-                    .border_b_1()
-                    .border_color(theme.line)
-                    .flex_shrink_0()
-                    .child(render_tab_strip(
-                        theme,
-                        active_tab,
-                        props.slider_position,
-                        stacked_tab_width,
-                        false,
-                        confirmed_file_count,
-                        has_unread_changes,
-                        props.focus_rings,
-                        cx,
-                    )),
-            )
-        })
-        // Fixed-width tab content (switching tabs never alters panel width)
-        .child(if active_tab == RightPanelTab::Files {
-            let active_ws = if active_remote.is_none() {
-                props.store.active_thread_workspace()
-            } else {
-                None
-            };
-            div()
-                .id("right-panel-files-body")
-                .flex_1()
-                .min_h(px(0.))
-                .p(px(12.))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(render_files_tab(
+        .border_l_1()
+        .border_color(theme.line)
+        .text_size(px(theme.typo.ui_sm_size))
+        .line_height(px(20.))
+        // Docking exposes the L1 shell already painted by the window. Only the overlay needs a backing.
+        .when(props.metrics.right_panel_is_drawer, |el| {
+            el.bg(theme.floating)
+        });
+    if props.pending {
+        if props.files.panel.selected.is_none() {
+            return panel.child(crate::sidebar::render_pending_panel(theme, store, true, cx));
+        }
+        return panel.child(pending(theme, &props, cx));
+    }
+    match props.active_tab {
+        RightPanelTab::Files => {
+            let ws = store.active_thread_workspace().filter(|_| remote.is_none());
+            panel = panel
+                .child(header(
                     theme,
-                    FilesTabRenderProps {
-                        is_remote: active_remote.is_some(),
-                        remote_host_label: active_remote.map(|r| r.host_display_name.as_str()),
-                        workspace_name: active_ws.map(|w| w.name.as_str()),
-                        workspace_path: active_ws.map(|w| w.path.as_str()),
-                        files: props.files,
-                        shell: props.shell.clone(),
-                    },
+                    "文件".into(),
+                    ws.map_or_else(|| "只读".into(), |w| w.name.clone()),
                     cx,
                 ))
-                .into_any_element()
-        } else {
-            div()
-                .id("right-panel-scroll-body")
-                .flex_1()
-                .min_h(px(0.))
-                .p(px(16.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .when(active_tab == RightPanelTab::Changes, |body| {
-                    body.child(render_changes_tab(
-                        theme,
-                        active_thread,
-                        props.collapsed_diff_files,
-                        props.shell.clone(),
-                    ))
-                })
-                .when(active_tab == RightPanelTab::Session, |body| {
-                    body.child(render_session_tab(
-                        theme,
-                        props.store,
-                        active_thread,
-                        props.agy_background_expanded,
-                        props.copied_key,
-                        props.focus_rings,
-                        cx,
-                    ))
-                })
-                .into_any_element()
-        })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_tab_strip(
-    theme: &GpuiTheme,
-    active_tab: RightPanelViewTab,
-    slider_position: f32,
-    tab_width: f32,
-    show_icon: bool,
-    confirmed_file_count: usize,
-    has_unread_changes: bool,
-    focus_rings: &crate::theme::FocusRingRegistry,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let slider_left = TAB_TRACK_PAD + slider_position * (tab_width + TAB_ITEM_GAP);
-    let fh_changes = focus_rings.handle("tab-right-changes", cx);
-    let fh_files = focus_rings.handle("tab-right-files", cx);
-    let fh_session = focus_rings.handle("tab-right-session", cx);
-    div()
-        .relative()
-        .p(px(TAB_TRACK_PAD))
-        .rounded(theme.r_control)
-        .bg(theme.inset)
-        .border_1()
-        .border_color(theme.line)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(TAB_ITEM_GAP))
-        .flex_shrink_0()
-        // Sliding active pill plate underneath tab labels
-        .child(
-            div()
-                .absolute()
-                .top(px(TAB_TRACK_PAD))
-                .left(px(slider_left))
-                .w(px(tab_width))
-                .h(px(28.))
-                .rounded(theme.r_control)
-                .bg(match theme.mode {
-                    ThemeMode::Dark => theme.active,
-                    ThemeMode::Light => theme.panel,
-                })
-                .border_1()
-                .border_color(theme.line_strong),
-        )
-        .child(tab_button(
-            "tab-right-changes",
-            show_icon.then_some(IconName::GitCompare),
-            RightPanelTab::Changes,
-            active_tab == RightPanelTab::Changes,
-            tab_width,
-            (confirmed_file_count > 0).then_some(confirmed_file_count),
-            has_unread_changes,
-            &fh_changes,
-            theme,
-            cx,
-        ))
-        .child(tab_button(
-            "tab-right-files",
-            show_icon.then_some(IconName::Folder),
-            RightPanelTab::Files,
-            active_tab == RightPanelTab::Files,
-            tab_width,
-            None,
-            false,
-            &fh_files,
-            theme,
-            cx,
-        ))
-        .child(tab_button(
-            "tab-right-session",
-            show_icon.then_some(IconName::Info),
-            RightPanelTab::Session,
-            active_tab == RightPanelTab::Session,
-            tab_width,
-            None,
-            false,
-            &fh_session,
-            theme,
-            cx,
-        ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn tab_button(
-    id: &'static str,
-    icon: Option<IconName>,
-    tab: RightPanelViewTab,
-    selected: bool,
-    tab_width: f32,
-    badge_count: Option<usize>,
-    unread_dot: bool,
-    focus_handle: &gpui::FocusHandle,
-    theme: &GpuiTheme,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let fg = if selected {
-        theme.text
-    } else {
-        theme.text_muted
-    };
-    let icon_color = if selected {
-        theme.text
-    } else {
-        theme.text_faint
-    };
-    let badge_text = badge_count.map(|c| {
-        if c > 99 {
-            "99+".to_string()
-        } else {
-            c.to_string()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .p(px(12.))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(render_files_tab(
+                            theme,
+                            FilesTabRenderProps {
+                                is_remote: remote.is_some(),
+                                remote_host_label: remote.map(|r| r.host_display_name.as_str()),
+                                workspace_name: ws.map(|w| w.name.as_str()),
+                                workspace_path: ws.map(|w| w.path.as_str()),
+                                files: props.files,
+                                shell: props.shell.clone(),
+                            },
+                            cx,
+                        )),
+                );
         }
-    });
-    let press_bg = theme.press_bg();
+        RightPanelTab::Session => panel = panel.child(compare(theme, &props, cx)),
+        RightPanelTab::Changes => panel = panel.child(changes(theme, &props, cx)),
+    }
+    panel
+}
 
-    crate::theme::with_neutral_focus(
-        div()
-            .id(id)
-            .relative()
-            .w(px(tab_width))
-            .h(px(28.))
-            .rounded(theme.r_control)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.hover))
-            .active(move |s| s.bg(press_bg))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(3.))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_right_tab(tab, window, cx);
-            }))
-            .when_some(icon, |row, ic| {
-                row.child(svg().path(ic.path()).size(px(12.)).text_color(icon_color))
-            })
+fn pending(
+    theme: &GpuiTheme,
+    p: &RightPanelRenderProps<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let state = &p.files.panel;
+    let selected = state.selected.as_ref().unwrap();
+    let key = &selected.key;
+    let mut root = div().size_full().flex().flex_col().child(header(
+        theme,
+        selected.title.clone(),
+        selected.subtitle.clone(),
+        cx,
+    ));
+    let list = requests(p.store);
+    let mut body = scroll(format!("approval-evidence-{:?}", selected.key));
+    let detail = state.detail(p.store, key);
+    let busy = state.submitting.as_ref() == Some(key);
+    let receipt = state.receipts.get(key);
+    let live = list
+        .iter()
+        .any(|r| &r.key == key && r.kind == selected.kind);
+    if let Some(msg) = receipt {
+        body = body.child(card(theme).child(msg.clone()));
+    } else if busy || !live {
+        body = body.child(card(theme).child(if busy {
+            "正在提交 · 等待回执"
+        } else {
+            "请求已失效 · 不可操作"
+        }));
+    } else if selected.kind == PendingInteractionKind::Question {
+        let k = key.clone();
+        body = body.child(card(theme).child(selected.summary.clone()).child(
+            action(theme, "open-question", "前往会话回答").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    if k.remote {
+                        this.open_remote_thread_at_interaction(
+                            k.host.clone(),
+                            k.thread.clone(),
+                            Some(k.workspace.clone()),
+                            Some(k.interaction.clone()),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.select_thread(
+                            k.thread.clone(),
+                            Some(k.interaction.clone()),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )),
+        ));
+    } else {
+        let mut evidence = card(theme)
             .child(
                 div()
-                    .text_size(px(theme.typo.ui_sm_size))
-                    .font_weight(if selected {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .text_color(fg)
-                    .child(tab.label()),
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(detail.map_or("待审批", |d| d.target.label())),
             )
-            .when_some(badge_text, |row, text| {
-                row.child(
+            .child(selected.summary.clone());
+        if let Some(d) = detail {
+            if let Some(command) = d.command.clone() {
+                let copy = format!("approval-copy-{}", key.interaction);
+                evidence = evidence.child(
                     div()
-                        .px(px(5.))
-                        .h(px(24.))
-                        .rounded(theme.r_chip)
-                        .bg(theme.panel)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .items_center()
+                        .rounded(theme.r_md)
+                        .p(px(12.))
+                        .bg(theme.inset)
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_muted)
-                                .font_features(theme.tabular_nums())
-                                .child(text),
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .child(div().text_color(theme.text_muted).child("完整命令"))
+                                .child(
+                                    action(
+                                        theme,
+                                        "copy-command",
+                                        if p.copied_key == Some(copy.as_str()) {
+                                            "已复制"
+                                        } else {
+                                            "复制"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.copy_text_to_clipboard(
+                                                copy.clone(),
+                                                command.clone(),
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .whitespace_normal()
+                                .child(d.command.clone().unwrap_or_default()),
                         ),
+                );
+            }
+            if let Some(cwd) = &d.cwd {
+                evidence = evidence.child(format!("工作目录   {cwd}"));
+            }
+            if let Some(reason) = &d.reason {
+                evidence = evidence.child(reason.clone());
+            }
+            for (i, file) in d.diff_files.iter().enumerate() {
+                evidence = evidence.child(render_unified_diff_file(
+                    theme,
+                    format!("approval-diff-{i}").into(),
+                    file,
+                    false,
+                    None,
+                    true,
+                    true,
+                    None,
+                ));
+            }
+        } else {
+            evidence = evidence.child(div().text_color(theme.text_muted).child(if key.remote {
+                "远端仅同步了摘要，需在来源会话核对完整证据后批准。"
+            } else {
+                "尚未取得完整审批证据，批准已停用。"
+            }));
+        }
+        body = body.child(evidence).child(
+            div()
+                .flex_shrink_0()
+                .p(px(12.))
+                .rounded(theme.r_md)
+                .bg(theme.inset)
+                .text_color(theme.text_muted)
+                .child("四元组绑定校验")
+                .child(format!(
+                    "主机  {}\n工作区  {}\n线程  {}\n请求  {}",
+                    key.host, key.workspace, key.thread, key.interaction
+                ))
+                .child("仅处理当前请求，下一项需重新选中。"),
+        );
+        let show = state.expanded_reason.as_ref() == Some(key);
+        let footer = match theme.mode {
+            ThemeMode::Dark => gpui::Hsla::from(gpui::rgb(0x18191e)).opacity(0.84),
+            ThemeMode::Light => gpui::Hsla::from(gpui::rgb(0xfcfbf8)).opacity(0.86),
+        };
+        let mut bar = div()
+            .flex_shrink_0()
+            .px(px(12.))
+            .border_t_1()
+            .border_color(theme.glass_edge)
+            .bg(if p.metrics.right_panel_is_drawer {
+                theme.panel
+            } else {
+                footer
+            });
+        if show && let Some(input) = state.reasons.get(key) {
+            bar = bar.child(
+                div()
+                    .pt(px(10.))
+                    .child(Textarea::new(input).text_size(px(theme.typo.ui_size))),
+            );
+        }
+        let reject = key.clone();
+        let reason = key.clone();
+        let approve = key.clone();
+        let mut controls = div()
+            .h(px(64.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                action(theme, "reject", "拒绝")
+                    .text_color(theme.bad)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(&reject, false, cx))),
+            )
+            .child(
+                action(theme, "reason", if show { "收起理由" } else { "填写理由" })
+                    .flex_shrink_0()
+                    .text_color(theme.text_muted)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_reason(&reason, window, cx)
+                    })),
+            )
+            .child(div().flex_1());
+        let label = match detail.map(|d| d.target) {
+            Some(workbench_core::model::ApprovalTargetKind::Command) => "的命令",
+            Some(workbench_core::model::ApprovalTargetKind::FileChange) => "的改动",
+            _ => "的请求",
+        };
+        if detail.is_some() && state.submitting.is_none() && key.pending(p.store) {
+            controls = controls.child(
+                action(theme, "approve", format!("批准{}{label}", selected.name))
+                    .bg(theme.text)
+                    .text_color(theme.panel)
+                    .h(px(36.))
+                    .px(px(12.))
+                    .hover(|s| s.bg(theme.text_muted))
+                    .active(|s| s.bg(theme.text_muted))
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(&approve, true, cx))),
+            );
+        }
+        bar = bar.child(controls);
+        return root
+            .child(other_requests(theme, body, list, key, cx))
+            .child(bar)
+            .into_any_element();
+    }
+    root = root.child(other_requests(theme, body, list, key, cx));
+    root.into_any_element()
+}
+
+fn other_requests(
+    theme: &GpuiTheme,
+    mut body: gpui::Stateful<gpui::Div>,
+    list: Vec<Request>,
+    key: &Target,
+    cx: &mut Context<WorkbenchShell>,
+) -> gpui::Stateful<gpui::Div> {
+    for (i, req) in list.into_iter().filter(|r| &r.key != key).enumerate() {
+        body = body.child(
+            action(
+                theme,
+                format!("target-{i}"),
+                format!("选为当前 · {} · {}", req.title, req.summary),
+            )
+            .flex_shrink_0()
+            .bg(theme.raised)
+            .on_click(cx.listener(move |this, _, _, cx| this.review_request(req.clone(), cx))),
+        );
+    }
+    body
+}
+
+fn compare(
+    theme: &GpuiTheme,
+    p: &RightPanelRenderProps<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let state = &p.files.panel;
+    let candidates = children(p.store);
+    let mut root = div().size_full().flex().flex_col();
+    let Some(t) = candidates
+        .iter()
+        .copied()
+        .find(|t| Some(&t.id) == state.child.as_ref())
+    else {
+        return root
+            .child(header(
+                theme,
+                "会话详情".into(),
+                "暂无可对照的子会话".into(),
+                cx,
+            ))
+            .child(scroll("session-info").child(render_session_tab(
+                theme,
+                p.store,
+                p.store.active_display_thread(),
+                p.agy_background_expanded,
+                p.copied_key,
+                p.focus_rings,
+                cx,
+            )))
+            .into_any_element();
+    };
+    let main = p.store.active_display_thread().unwrap();
+    let primary = t.id.clone();
+    let swap = t.id.clone();
+    let origin = main.id.clone();
+    let swap_origin = origin.clone();
+    let title = if main.parent_thread_id.as_ref() == Some(&t.id) {
+        format!("父会话 · {}", t.title)
+    } else {
+        format!("{} · {}", numbered_title(p.store, t), t.title)
+    };
+    root = root
+        .child(header(
+            theme,
+            title,
+            format!("{} · 只读 · {}", t.harness.label(), t.state.label()),
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .px(px(12.))
+                .py(px(6.))
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(
+                    action(theme, "promote", "提升为主会话").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.switch_comparison(&origin, &primary, false, window, cx)
+                        },
+                    )),
                 )
-            })
-            // Electric cyan unread-changes dot in the top-right corner of the "改动" tab (`M1-06`).
-            .when(unread_dot, |row| {
-                row.child(
+                .child(
+                    action(theme, "swap", "与主会话互换 ⇄").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.switch_comparison(&swap_origin, &swap, true, window, cx)
+                        },
+                    )),
+                ),
+        );
+    if candidates.len() > 1 {
+        let mut chips = div()
+            .id("comparison-choices")
+            .flex()
+            .flex_shrink_0()
+            .px(px(12.))
+            .overflow_x_scroll();
+        for (i, child) in candidates.iter().enumerate() {
+            let id = child.id.clone();
+            chips = chips.child(
+                action(
+                    theme,
+                    format!("compare-{i}"),
+                    if child.id == main.parent_thread_id.as_deref().unwrap_or("") {
+                        "父会话".into()
+                    } else {
+                        numbered_title(p.store, child)
+                    },
+                )
+                .flex_shrink_0()
+                .when(child.id == t.id, |s| {
+                    s.bg(theme.raised)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_child(id.clone(), cx))),
+            );
+        }
+        root = root.child(chips);
+    }
+    let mut body = scroll(format!("compare-{}", t.id));
+    if let Some(handle) = state.scrolls.get(&t.id) {
+        body = body.track_scroll(handle);
+    }
+    let items = state.transcript(t);
+    if let Some(result) = items.iter().rev().find_map(|item| match item {
+        TranscriptItem::AssistantMessage {
+            content,
+            is_streaming: false,
+            ..
+        } => Some(content),
+        _ => None,
+    }) {
+        let text = result.clone();
+        body = body.child(
+            card(theme)
+                .border_l_2()
+                .border_color(theme.good)
+                .child(
                     div()
-                        .id("right-changes-unread-dot")
-                        .absolute()
-                        .top(px(3.))
-                        .right(px(4.))
-                        .w(px(7.))
-                        .h(px(7.))
-                        .rounded_full()
-                        .bg(theme.signal_running),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("最新结论")
+                        .child(action(theme, "copy-result", "复制").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.copy_text_to_clipboard("comparison".into(), text.clone(), cx)
+                            },
+                        ))),
                 )
-            }),
-        focus_handle,
-        theme,
-    )
+                .child(result.clone()),
+        );
+    }
+    body = body.child(
+        div()
+            .text_color(theme.text_muted)
+            .child("只读视图 · 指令请在主会话下达"),
+    );
+    if state.older.contains_key(&t.id) {
+        let id = t.id.clone();
+        body = body.child(
+            action(theme, "load-more-child", "查看更早的消息")
+                .flex_shrink_0()
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.load_inspector_page(&id, true, cx)),
+                ),
+        );
+    }
+    if items.is_empty() {
+        body = body.child(if state.fetching.contains(&t.id) {
+            "正在读取转录…"
+        } else {
+            "暂无可显示的消息"
+        });
+    }
+    for (i, item) in items.iter().enumerate() {
+        let (label, text) = match item {
+            TranscriptItem::AssistantMessage { content, .. } => ("回复", content),
+            TranscriptItem::UserMessage { content, .. } => ("提问", content),
+            TranscriptItem::SystemNotice { content, .. } => ("通知", content),
+            TranscriptItem::ToolCall(tool) => ("工具", &tool.summary),
+            TranscriptItem::Interaction { card, .. } => ("交互", &card.summary),
+        };
+        let copy = text.clone();
+        body = body.child(
+            div()
+                .flex_shrink_0()
+                .line_height(px(24.))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .text_color(theme.text_muted)
+                        .child(label)
+                        .child(action(theme, format!("copy-item-{i}"), "复制").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.copy_text_to_clipboard(
+                                    format!("comparison-{i}"),
+                                    copy.clone(),
+                                    cx,
+                                )
+                            }),
+                        )),
+                )
+                .child(text.clone()),
+        );
+    }
+    root.child(body).into_any_element()
 }
 
 fn render_session_tab(
@@ -1428,6 +1823,340 @@ fn render_session_background_section(
         .into_any_element()
 }
 
+fn changes(
+    theme: &GpuiTheme,
+    p: &RightPanelRenderProps<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let state = &p.files.panel;
+    let store = p.store;
+    let active = store.active_display_thread();
+    let remote = store.active_remote_thread.is_some();
+    let confirmed = state.confirmed || remote;
+    let count = active.map_or(0, |t| t.confirmed_diff_totals().0);
+    let git = state.snapshot.as_ref().and_then(|s| s.as_ref().ok());
+    let subtitle = if remote {
+        "远端会话 · 不读取本机工作树".into()
+    } else if let Some(g) = git {
+        format!(
+            "基准 {} · {}",
+            g.base.chars().take(10).collect::<String>(),
+            g.root
+        )
+    } else {
+        state
+            .dir
+            .clone()
+            .unwrap_or_else(|| "未选择本地工作区".into())
+    };
+    let mut root =
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header(theme, "改动".into(), subtitle, cx));
+    let mut tabs = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .px(px(12.))
+        .py(px(8.))
+        .gap(px(4.))
+        .child(
+            action(theme, "confirmed", format!("本回合已确认 {count}"))
+                .when(confirmed, |b| b.bg(theme.raised))
+                .on_click(cx.listener(|this, _, _, cx| this.show_changes(true, cx))),
+        );
+    if !remote {
+        let selected = state.row.clone();
+        tabs = tabs
+            .child(
+                action(theme, "git-status", "Worktree")
+                    .when(!confirmed, |b| b.bg(theme.raised))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_changes(false, cx))),
+            )
+            .child(div().flex_1())
+            .child(action(theme, "refresh-git", "刷新").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.refresh_git(selected.clone(), cx);
+                    cx.notify();
+                },
+            )));
+    }
+    root = root.child(tabs);
+    if confirmed {
+        return root
+            .child(scroll("confirmed-files").child(render_changes_tab(
+                theme,
+                active,
+                p.collapsed_diff_files,
+                p.shell.clone(),
+            )))
+            .into_any_element();
+    }
+    let mut body = scroll(if state.row.is_some() {
+        "worktree-patch"
+    } else {
+        "worktree-files"
+    })
+    .gap(px(4.));
+    let draft = store.draft_annotations_for(store.active_thread_id.as_deref());
+    let editor = store
+        .active_thread_id
+        .as_ref()
+        .and_then(|id| state.editors.get(id));
+    for (i, ann) in draft.iter().enumerate() {
+        let Some(anchor) = DiffAnchor::decode(ann).filter(|a| a.stale) else {
+            continue;
+        };
+        let current = state.current_lines.get(&ann.id).and_then(Option::as_ref);
+        let remove = ann.id.clone();
+        let thread = anchor.thread.clone();
+        let mut warning = card(theme)
+            .child(div().text_color(theme.caution).child("已过期 · 对照原行"))
+            .child(anchor.label())
+            .child(format!("原行  {}", anchor.original))
+            .child(format!(
+                "当前  {}",
+                current.map_or("行已移除或无法读取", |v| v.original.as_str())
+            ))
+            .child(ann.note.clone());
+        if let Some(next) = current.cloned() {
+            let id = ann.id.clone();
+            warning = warning.child(
+                action(theme, format!("rebind-{i}"), "重新绑定到当前行")
+                    .on_click(cx.listener(move |this, _, _, cx| this.rebind_diff(&id, &next, cx))),
+            );
+        }
+        body = body.child(
+            warning.child(
+                action(theme, format!("remove-stale-{i}"), "移除")
+                    .text_color(theme.bad)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.remove_diff(&thread, &remove, cx)),
+                    ),
+            ),
+        );
+    }
+    if state.row.is_some() {
+        body = body.child(
+            action(theme, "back-to-status", "← 返回文件列表")
+                .flex_shrink_0()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_git(None, cx);
+                    cx.notify();
+                })),
+        );
+    }
+    let Some(git) = git else {
+        let msg = match &state.snapshot {
+            Some(Err(e)) => format!("无法读取 Git 状态\n{e}"),
+            _ if state.dir.is_none() => "请先选择本地工作区".into(),
+            _ => "正在读取 Git 状态…".into(),
+        };
+        return root.child(body.child(msg)).into_any_element();
+    };
+    let mut editor_shown = false;
+    if let Some(patch) = &git.patch {
+        match patch {
+            Err(e) => body = body.child(e.clone()),
+            Ok(file) => {
+                body = body.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(file.path.clone())
+                        .child(render_diff_stat_pair(theme, file.additions, file.deletions)),
+                );
+                let group = state.row.as_ref().unwrap().group;
+                let thread = store
+                    .active_thread_id
+                    .as_deref()
+                    .filter(|_| !store.is_viewing_archived_thread());
+                let mut index = 0;
+                'hunks: for hunk in &file.hunks {
+                    body = body.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme.text_muted)
+                            .child(hunk.header.clone()),
+                    );
+                    for line in &hunk.lines {
+                        if index == 300 + state.extra_lines {
+                            body = body.child(
+                                action(theme, "more-diff", "继续显示 300 行")
+                                    .flex_shrink_0()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.more_diff_lines(cx)),
+                                    ),
+                            );
+                            break 'hunks;
+                        }
+                        index += 1;
+                        let (sign, ink) = match line.kind {
+                            DiffLineKind::Added => ("+", theme.good),
+                            DiffLineKind::Removed => ("−", theme.bad),
+                            DiffLineKind::Context => (" ", theme.text_muted),
+                        };
+                        let mut row = div()
+                            .flex()
+                            .items_start()
+                            .flex_shrink_0()
+                            .min_h(px(22.))
+                            .line_height(px(22.))
+                            .font(theme.fonts.mono_font.clone())
+                            .when(line.kind != DiffLineKind::Context, |row| {
+                                row.bg(ink.opacity(if theme.mode == ThemeMode::Dark {
+                                    0.15
+                                } else {
+                                    0.09
+                                }))
+                            });
+                        let mut inline = None;
+                        for (old, n) in [(true, line.old_line), (false, line.new_line)] {
+                            let mut gutter = div()
+                                .w(px(46.))
+                                .h(px(22.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted);
+                            if let (Some(thread), Some(number)) = (thread, n) {
+                                let anchor = DiffAnchor {
+                                    thread: thread.into(),
+                                    root: git.root.clone(),
+                                    path: file.path.clone(),
+                                    base: git.base.clone(),
+                                    group,
+                                    old,
+                                    number,
+                                    original: line.content.clone(),
+                                    stale: false,
+                                };
+                                let marked = draft
+                                    .iter()
+                                    .any(|a| DiffAnchor::decode(a).as_ref() == Some(&anchor));
+                                if let Some((editing, input)) = editor
+                                    && editing == &anchor
+                                {
+                                    inline = Some(diff_editor(theme, editing, input, cx));
+                                    editor_shown = true;
+                                }
+                                let click = anchor.clone();
+                                let ring = theme.focus_ring_shadow();
+                                gutter = gutter.child(
+                                    div()
+                                        .id(SharedString::from(format!("line-{index}-{old}")))
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .focus_visible(move |s| s.shadow(vec![ring]))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.active).text_color(theme.brand))
+                                        .child(format!(
+                                            "{}{number}",
+                                            if marked { "●" } else { "+" }
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.edit_diff(click.clone(), window, cx)
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            move |this, e: &gpui::KeyDownEvent, window, cx| {
+                                                if e.keystroke.key == "enter" {
+                                                    cx.stop_propagation();
+                                                    this.edit_diff(anchor.clone(), window, cx);
+                                                }
+                                            },
+                                        )),
+                                );
+                            } else if let Some(number) = n {
+                                gutter = gutter.child(number.to_string());
+                            }
+                            row = row.child(gutter);
+                        }
+                        body = body.child(
+                            row.child(div().w(px(16.)).flex_shrink_0().text_color(ink).child(sign))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .text_color(theme.text)
+                                        .child(line.content.clone()),
+                                ),
+                        );
+                        if let Some(editor) = inline {
+                            body = body.child(editor);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if git.rows.is_empty() {
+            body = body.child("工作树干净");
+        }
+        for group in GitGroup::ALL {
+            let rows: Vec<_> = git.rows.iter().filter(|r| r.group == group).collect();
+            body = body.child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(10.))
+                    .text_color(theme.text_muted)
+                    .child(format!("{}  {}", group.label(), rows.len())),
+            );
+            for (i, r) in rows.into_iter().enumerate() {
+                let row = r.clone();
+                body = body.child(
+                    action(
+                        theme,
+                        format!("git-{}-{i}", group.label()),
+                        format!("{}    {}", row.status, row.path),
+                    )
+                    .flex_shrink_0()
+                    .h(px(32.))
+                    .when(group == GitGroup::Conflict, |el| el.text_color(theme.bad))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.refresh_git(Some(row.clone()), cx);
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+    }
+    if !editor_shown
+        && let Some((line, input)) = editor
+        && store.active_thread_id.as_ref() == Some(&line.thread)
+    {
+        root = root.child(diff_editor(theme, line, input, cx));
+    }
+    root.child(body).into_any_element()
+}
+
+fn diff_editor(
+    theme: &GpuiTheme,
+    line: &DiffAnchor,
+    input: &Entity<TextareaState>,
+    cx: &mut Context<WorkbenchShell>,
+) -> gpui::Div {
+    card(theme)
+        .child(format!("{} → 父会话", line.label()))
+        .child(Textarea::new(input).text_size(px(theme.typo.ui_size)))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    action(theme, "cancel-line", "取消")
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_diff(false, cx))),
+                )
+                .child(
+                    action(theme, "save-line", "保存到父草稿")
+                        .bg(theme.text)
+                        .text_color(theme.panel)
+                        .hover(|s| s.bg(theme.text_muted))
+                        .active(|s| s.bg(theme.text_muted))
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_diff(true, cx))),
+                ),
+        )
+}
+
 fn render_changes_tab(
     theme: &GpuiTheme,
     active_thread: Option<&ThreadSummary>,
@@ -1944,6 +2673,72 @@ mod tests {
         PendingInteractionRef, ThreadWorktreeInfo,
     };
     use workbench_core::peer::RemoteThreadSummary;
+
+    #[test]
+    fn wo039_child_preview_and_swap_keep_parent_and_child_drafts_separate() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let parent = store.active_thread_id.clone().unwrap();
+        let mut child = store.active_thread().unwrap().clone();
+        child.id = "wo039-child".into();
+        child.parent_thread_id = Some(parent.clone());
+        let id = child.id.clone();
+        store.threads.push(child);
+        store.set_draft(Some(&parent), "父草稿".into());
+        store.set_draft(Some(&id), "子草稿".into());
+        assert!(children(&store).iter().any(|t| t.id == id));
+        assert_eq!(store.active_thread_id.as_ref(), Some(&parent));
+        assert!(store.select_thread(&id, None));
+        assert!(children(&store).iter().any(|t| t.id == parent));
+        assert!(store.select_thread(&parent, None));
+        assert_eq!(store.draft_for(Some(&parent)), "父草稿");
+        assert_eq!(store.draft_for(Some(&id)), "子草稿");
+    }
+
+    #[test]
+    fn wo039_rejection_keeps_note_without_resolving_another_request() {
+        use workbench_core::model::InteractionResolution;
+        let mut store = WorkbenchStore::with_demo_data();
+        let previous = store.active_thread_id.clone();
+        let panel = PanelState::default();
+        let request = requests(&store).into_iter()
+            .find(|r| r.key.interaction == "req-approve-patch-window").unwrap();
+        let k = request.key;
+        assert!(!panel.detail(&store, &k).unwrap().diff_files.is_empty());
+        assert!(store.resolve_approval(&k.thread, &k.interaction, false, Some("先跑测试".into())));
+        assert!(!k.pending(&store));
+        assert!(!store.resolve_approval(&k.thread, &k.interaction, true, None));
+        let thread = store.threads.iter().find(|t| t.id == k.thread).unwrap();
+        assert!(thread.transcript.iter().any(|item| matches!(item,
+            TranscriptItem::Interaction { card, .. } if card.id == k.interaction &&
+            matches!(&card.resolution, Some(InteractionResolution::Rejected { note: Some(n) }) if n == "先跑测试")
+        )));
+        assert!(thread.pending_interactions.iter().any(|r| r.id != k.interaction));
+        assert_eq!(store.active_thread_id, previous);
+    }
+
+    #[test]
+    fn wo039_approval_checks_each_coordinate_and_pending_state() {
+        let mut store = WorkbenchStore::with_demo_data();
+        store.threads[0].pending_interactions = vec![PendingInteractionRef {
+            id: "req".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "write".into(),
+        }];
+        let key = requests(&store)[0].key.clone();
+        assert!(key.pending(&store));
+        for i in 0..4 {
+            let mut wrong = key.clone();
+            match i {
+                0 => wrong.host.push('!'),
+                1 => wrong.workspace.push('!'),
+                2 => wrong.thread.push('!'),
+                _ => wrong.interaction.push('!'),
+            }
+            assert!(!wrong.pending(&store));
+        }
+        store.threads[0].pending_interactions.clear();
+        assert!(!key.pending(&store));
+    }
 
     #[test]
     fn v4_20_session_context_builds_local_hierarchy_worktree_and_background_without_memory_telemetry() {
