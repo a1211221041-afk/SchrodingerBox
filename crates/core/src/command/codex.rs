@@ -188,17 +188,19 @@ impl CoreWorker {
         // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
         // cross-turn interleaving under concurrent dispatch or rapid retries.
         if self.pending_turn_launches.has_pending(&thread.id) {
-            self.revert_in_flight_watch_wake_to_pending(
+            let watch_failure_action = self.revert_in_flight_watch_wake_to_pending(
                 &thread.id,
                 "父会话已有正在启动的 Codex 回合",
                 now,
             );
-            self.persist_and_emit_notice(
-                &thread.id,
-                "codex-launch-guard",
-                "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
-                now,
-            );
+            if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+                self.persist_and_emit_notice(
+                    &thread.id,
+                    "codex-launch-guard",
+                    "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
+                    now,
+                );
+            }
             return;
         }
 
@@ -226,17 +228,19 @@ impl CoreWorker {
         {
             Ok(token) => token,
             Err(_) => {
-                self.revert_in_flight_watch_wake_to_pending(
+                let watch_failure_action = self.revert_in_flight_watch_wake_to_pending(
                     &thread.id,
                     "父会话已有正在启动的 Codex 回合",
                     now,
                 );
-                self.persist_and_emit_notice(
-                    &thread.id,
-                    "codex-launch-guard",
-                    "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
-                    now,
-                );
+                if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "codex-launch-guard",
+                        "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
+                        now,
+                    );
+                }
                 return;
             }
         };
@@ -462,15 +466,20 @@ impl CoreWorker {
         });
         // M1-09: if stdio disconnected while `turn/start` was in flight, never blindly
         // auto-resend; record a `PendingDisconnectCheck` so `thread/read` reconciles first.
-        if turn_start_attempted && is_unknown_acceptance_transport_error(&err) {
-            self.fail_in_flight_watch_wake_undeliverable(
-                &thread.id,
-                &format!("Codex 唤醒派发途中连接异常，受理未知（未自动重发）：{}", err.message),
-                now,
-            );
-        } else {
-            self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now);
-        }
+        let watch_failure_action =
+            if turn_start_attempted && is_unknown_acceptance_transport_error(&err) {
+                self.fail_in_flight_watch_wake_undeliverable(
+                    &thread.id,
+                    &format!(
+                        "Codex 唤醒派发途中连接异常，受理未知（未自动重发）：{}",
+                        err.message
+                    ),
+                    now,
+                );
+                WatchWakeFailureAction::NotAWatchWake
+            } else {
+                self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
+            };
         if turn_start_attempted
             && is_transport_disconnect_error(&err)
             && let Some(native_tid) = established_native_tid
@@ -533,19 +542,21 @@ impl CoreWorker {
             Some(&err.message),
             now,
         );
-        let notice = TranscriptItem::system_notice(
-            self.next_notice_id("codex-err"),
-            format!("Codex 启动/派发失败：{}", err.message),
-            "刚刚",
-        );
-        if let Ok(item_seq) = self.db.append_transcript_item(&thread.id, &notice, now) {
-            self.emit(CoreEvent::TranscriptItemAppended {
-                thread_id: thread.id.clone(),
-                item: SequencedTranscriptItem {
-                    item_seq,
-                    item: notice,
-                },
-            });
+        if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+            let notice = TranscriptItem::system_notice(
+                self.next_notice_id("codex-err"),
+                format!("Codex 启动/派发失败：{}", err.message),
+                "刚刚",
+            );
+            if let Ok(item_seq) = self.db.append_transcript_item(&thread.id, &notice, now) {
+                self.emit(CoreEvent::TranscriptItemAppended {
+                    thread_id: thread.id.clone(),
+                    item: SequencedTranscriptItem {
+                        item_seq,
+                        item: notice,
+                    },
+                });
+            }
         }
         self.emit(CoreEvent::Error {
             operation: "CodexSubmitPrompt".into(),
@@ -583,23 +594,7 @@ impl CoreWorker {
             .map(|(tid, _)| tid.clone())
             .collect();
         for tid in codex_watch_parents {
-            if let Some(in_flight) = self.in_flight_watch_wakes.remove(&tid) {
-                if in_flight.dispatch_attempted {
-                    let _ = mark_watches_undeliverable(
-                        &mut self.db,
-                        &in_flight.watch_ids,
-                        &format!("Codex 唤醒派发途中连接断开，受理未知（未自动重发）：{reason}"),
-                        now,
-                    );
-                } else {
-                    let _ = revert_delivering_watches_to_pending(
-                        &mut self.db,
-                        &in_flight.watch_ids,
-                        Some(&reason),
-                        now,
-                    );
-                }
-            }
+            self.handle_in_flight_watch_wake_on_disconnect(&tid, "Codex", &reason, now);
         }
         self.pending_server_requests.clear();
         self.cancelled_codex_turns.clear();

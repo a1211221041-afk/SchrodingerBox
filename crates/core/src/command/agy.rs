@@ -557,42 +557,51 @@ impl CoreWorker {
         desired_thinking: Option<ThinkingLevel>,
     ) -> Result<(), HarnessError> {
         if let Some(mid) = desired_model {
-            let current_opts = self
-                .agy_config_options
-                .get(local_tid)
-                .cloned()
-                .unwrap_or_default();
-            let Some((cfg_id, target_val)) = resolve_agy_model_config_target(&current_opts, mid)
-            else {
+            let trimmed_mid = mid.trim();
+            if !trimmed_mid.is_empty() {
+                let current_opts = self
+                    .agy_config_options
+                    .get(local_tid)
+                    .cloned()
+                    .unwrap_or_default();
                 let available: Vec<&str> = current_opts
                     .iter()
                     .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
                     .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
                     .unwrap_or_default();
-                return Err(HarnessError::new(format!(
-                    "agy 当前会话不支持模型 '{}'（可用列表：[{}]）",
-                    mid.trim(),
-                    available.join(", ")
-                )));
-            };
-            let already_selected = current_opts
-                .iter()
-                .find(|o| o.id == cfg_id)
-                .is_some_and(|o| o.current_value == target_val);
-            if !already_selected {
-                let Some(client) = self.agy_clients.get(local_tid) else {
-                    return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换模型"));
-                };
-                let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
-                if !updated.is_empty() {
-                    let avail = self
-                        .agy_available_models
-                        .get(local_tid)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.agy_config_options
-                        .insert(local_tid.to_string(), updated.clone());
-                    let _ = self.emit_agy_catalog(&updated, &avail, Some(&target_val));
+                // Cold-resumed (`session/load`) or not-yet-populated ACP sessions may omit the
+                // model catalog (`available.is_empty()`); safely skip preflight and keep the
+                // resumed session's active model instead of blocking dispatch.
+                if !available.is_empty() {
+                    let Some((cfg_id, target_val)) =
+                        resolve_agy_model_config_target(&current_opts, trimmed_mid)
+                    else {
+                        return Err(HarnessError::new(format!(
+                            "agy 当前会话不支持模型 '{trimmed_mid}'（可用列表：[{}]）",
+                            available.join(", ")
+                        )));
+                    };
+                    let already_selected = current_opts
+                        .iter()
+                        .find(|o| o.id == cfg_id)
+                        .is_some_and(|o| o.current_value == target_val);
+                    if !already_selected {
+                        let Some(client) = self.agy_clients.get(local_tid) else {
+                            return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换模型"));
+                        };
+                        let updated =
+                            client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                        if !updated.is_empty() {
+                            let avail = self
+                                .agy_available_models
+                                .get(local_tid)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.agy_config_options
+                                .insert(local_tid.to_string(), updated.clone());
+                            let _ = self.emit_agy_catalog(&updated, &avail, Some(&target_val));
+                        }
+                    }
                 }
             }
         }
@@ -602,40 +611,43 @@ impl CoreWorker {
                 .get(local_tid)
                 .cloned()
                 .unwrap_or_default();
-            let Some((cfg_id, target_val)) =
-                resolve_agy_thought_level_target(&current_opts, level)
-            else {
-                let available: Vec<&str> = current_opts
-                    .iter()
-                    .find(|o| {
-                        o.id == "thought_level" || o.category.as_deref() == Some("thought_level")
-                    })
-                    .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
-                    .unwrap_or_default();
-                return Err(HarnessError::new(format!(
-                    "agy 当前会话不支持思考档位 '{}'（可用列表：[{}]）",
-                    level.code(),
-                    available.join(", ")
-                )));
-            };
-            let already_selected = current_opts
+            let available: Vec<&str> = current_opts
                 .iter()
-                .find(|o| o.id == cfg_id)
-                .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
-            if !already_selected {
-                let Some(client) = self.agy_clients.get(local_tid) else {
-                    return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换思考档位"));
+                .find(|o| {
+                    o.id == "thought_level" || o.category.as_deref() == Some("thought_level")
+                })
+                .map(|o| o.options.iter().map(|c| c.value.as_str()).collect())
+                .unwrap_or_default();
+            // Skip preflight when ACP has not reported `thought_level` options (e.g. cold resume).
+            if !available.is_empty() {
+                let Some((cfg_id, target_val)) =
+                    resolve_agy_thought_level_target(&current_opts, level)
+                else {
+                    return Err(HarnessError::new(format!(
+                        "agy 当前会话不支持思考档位 '{}'（可用列表：[{}]）",
+                        level.code(),
+                        available.join(", ")
+                    )));
                 };
-                let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
-                if !updated.is_empty() {
-                    let avail = self
-                        .agy_available_models
-                        .get(local_tid)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.agy_config_options
-                        .insert(local_tid.to_string(), updated.clone());
-                    let _ = self.emit_agy_catalog(&updated, &avail, None);
+                let already_selected = current_opts
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .is_some_and(|o| o.current_value.eq_ignore_ascii_case(&target_val));
+                if !already_selected {
+                    let Some(client) = self.agy_clients.get(local_tid) else {
+                        return Err(HarnessError::new("agy ACP 会话进程未就绪，无法切换思考档位"));
+                    };
+                    let updated = client.session_set_config_option(sid, &cfg_id, &target_val)?;
+                    if !updated.is_empty() {
+                        let avail = self
+                            .agy_available_models
+                            .get(local_tid)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.agy_config_options
+                            .insert(local_tid.to_string(), updated.clone());
+                        let _ = self.emit_agy_catalog(&updated, &avail, None);
+                    }
                 }
             }
         }
@@ -908,11 +920,12 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
-                if attempted && is_unknown_acceptance_transport_error(&err) {
+                let watch_failure_action = if attempted && is_unknown_acceptance_transport_error(&err) {
                     self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
+                    WatchWakeFailureAction::NotAWatchWake
                 } else {
-                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now);
-                }
+                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
+                };
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
@@ -930,12 +943,14 @@ impl CoreWorker {
                     state: idle,
                     turn_metrics: thread.turn_metrics.clone(),
                 });
-                self.persist_and_emit_notice(
-                    &thread.id,
-                    "agy-err",
-                    format!("agy 启动/派发失败：{}", err.message),
-                    now,
-                );
+                if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "agy-err",
+                        format!("agy 启动/派发失败：{}", err.message),
+                        now,
+                    );
+                }
                 self.emit(CoreEvent::Error {
                     operation: "AgySubmitPrompt".into(),
                     message: err.message,
@@ -1079,23 +1094,7 @@ impl CoreWorker {
         self.flush_agy_text_block(&local_tid, now);
         let turn_opt = self.active_agy_turns.remove(&local_tid);
         let had_active_agy_turn = turn_opt.is_some();
-        if let Some(in_flight) = self.in_flight_watch_wakes.remove(&local_tid) {
-            if in_flight.dispatch_attempted {
-                let _ = mark_watches_undeliverable(
-                    &mut self.db,
-                    &in_flight.watch_ids,
-                    &format!("agy 唤醒派发途中连接断开，受理未知：{reason}"),
-                    now,
-                );
-            } else {
-                let _ = revert_delivering_watches_to_pending(
-                    &mut self.db,
-                    &in_flight.watch_ids,
-                    Some(&reason),
-                    now,
-                );
-            }
-        }
+        self.handle_in_flight_watch_wake_on_disconnect(&local_tid, "agy", &reason, now);
         self.pending_agy_interactions
             .retain(|_, p| p.local_thread_id != local_tid);
 

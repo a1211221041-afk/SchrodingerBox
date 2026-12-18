@@ -5038,3 +5038,367 @@ fn wo002_new_session_dangerously_skip_permissions_mode_skips_acp_rpc_and_preserv
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_021_agy_empty_catalog_skips_preflight_and_non_empty_rejects_unknown() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo-021-agy-catalog-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo-021");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let now = unix_epoch_ms();
+
+    // Seed three agy threads:
+    // 1. Cold-resumed thread whose `session/load` returns `configOptions: []`.
+    // 2. Cold-resumed thread whose `session/load` returns a `mode` option + `model` option with
+    //    empty `options: []` and omits `thought_level`.
+    // 3. Fresh thread whose `session/new` returns a non-empty model & thought_level catalog.
+    let (ws_id, tid_empty_opts, tid_empty_choices, tid_non_empty) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let ws = db
+            .open_or_create_project(&workspace.to_string_lossy(), now)
+            .unwrap();
+        let t1 = db
+            .create_thread(
+                &ws.id,
+                "冷恢复空目录",
+                HarnessKind::Agy,
+                Some("gemini-4-neon"),
+                Some(ThinkingLevel::High),
+                Some("agy-cold-empty-1"),
+                now,
+            )
+            .unwrap();
+        let t2 = db
+            .create_thread(
+                &ws.id,
+                "冷恢复空选项列表",
+                HarnessKind::Agy,
+                Some("gemini-4-neon"),
+                Some(ThinkingLevel::Max),
+                Some("agy-cold-empty-2"),
+                now + 1,
+            )
+            .unwrap();
+        let t3 = db
+            .create_thread(
+                &ws.id,
+                "非空目录拒未知模型",
+                HarnessKind::Agy,
+                Some("gemini-nonexistent"),
+                Some(ThinkingLevel::High),
+                None,
+                now + 2,
+            )
+            .unwrap();
+        (ws.id, t1.id, t2.id, t3.id)
+    };
+
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let set_config_calls = Arc::new(AtomicUsize::new(0));
+    let prompt_calls_ref = Arc::clone(&prompt_calls);
+    let set_config_calls_ref = Arc::clone(&set_config_calls);
+    let tid1_ref = tid_empty_opts.clone();
+    let tid2_ref = tid_empty_choices.clone();
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let local_tid = req.local_thread_id.clone();
+        let t1 = tid1_ref.clone();
+        let t2 = tid2_ref.clone();
+        let prompts = Arc::clone(&prompt_calls_ref);
+        let set_cfgs = Arc::clone(&set_config_calls_ref);
+
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = format!("{val}\n");
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": { "loadSession": true }
+                            }
+                        }),
+                    ),
+                    "session/load" => {
+                        let sid = msg["params"]["sessionId"]
+                            .as_str()
+                            .unwrap_or("agy-loaded")
+                            .to_string();
+                        if local_tid == t1 {
+                            send(
+                                &mut s2c_write,
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "sessionId": sid,
+                                        "configOptions": [],
+                                        "models": { "availableModels": [] }
+                                    }
+                                }),
+                            );
+                        } else if local_tid == t2 {
+                            send(
+                                &mut s2c_write,
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "result": {
+                                        "sessionId": sid,
+                                        "configOptions": [
+                                            {
+                                                "id": "mode",
+                                                "name": "Mode",
+                                                "category": "mode",
+                                                "type": "select",
+                                                "currentValue": "plan",
+                                                "options": [{ "value": "plan", "name": "Plan" }]
+                                            },
+                                            {
+                                                "id": "model",
+                                                "name": "Model",
+                                                "category": "model",
+                                                "type": "select",
+                                                "currentValue": "",
+                                                "options": []
+                                            }
+                                        ]
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    "session/new" => send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "sessionId": "agy-non-empty-3",
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "type": "select",
+                                        "currentValue": "gemini-4-hydrogen",
+                                        "options": [
+                                            { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" }
+                                        ]
+                                    },
+                                    {
+                                        "id": "thought_level",
+                                        "name": "Thought Level",
+                                        "category": "thought_level",
+                                        "type": "select",
+                                        "currentValue": "high",
+                                        "options": [
+                                            { "value": "high", "name": "High" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }),
+                    ),
+                    "session/set_config_option" => {
+                        set_cfgs.fetch_add(1, Ordering::SeqCst);
+                        send(
+                            &mut s2c_write,
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "configOptions": [] }
+                            }),
+                        );
+                    }
+                    "session/prompt" => {
+                        prompts.fetch_add(1, Ordering::SeqCst);
+                        send(
+                            &mut s2c_write,
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+        Ok(AgyClient::from_io(s2c_read, c2s_write))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // 1. Cold-resumed thread with `configOptions: []` MUST NOT error and MUST dispatch prompt.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid_empty_opts.clone()),
+            content: "空 configOptions 派发".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut t1_done = false;
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == tid_empty_opts => {
+                t1_done = true;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("empty configOptions must not fail dispatch: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(t1_done, "thread with empty configOptions must complete");
+
+    // 2. Cold-resumed thread with empty `model.options: []` and missing `thought_level` MUST NOT error.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid_empty_choices.clone()),
+            content: "空 options 派发".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::Max),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut t2_done = false;
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == tid_empty_choices => {
+                t2_done = true;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("empty model options / missing thought_level must not fail dispatch: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(t2_done, "thread with empty model options must complete");
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        set_config_calls.load(Ordering::SeqCst),
+        0,
+        "empty catalog must skip session/set_config_option preflight"
+    );
+
+    // 3. Non-empty catalog MUST still reject unknown model with available list.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid_non_empty.clone()),
+            content: "未知模型拒绝".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-nonexistent".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_model_reject = false;
+    while Instant::now() < deadline {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "AgySubmitPrompt"
+        {
+            assert!(
+                message.contains("不支持模型 'gemini-nonexistent'")
+                    && message.contains("gemini-4-hydrogen"),
+                "unexpected model error: {message}"
+            );
+            saw_model_reject = true;
+            break;
+        }
+    }
+    assert!(saw_model_reject, "non-empty catalog must reject unknown model");
+
+    // 4. Non-empty `thought_level` catalog MUST still reject unsupported thinking level.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(tid_non_empty),
+            content: "未知思考档位拒绝".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-hydrogen".into()),
+            thinking_level: Some(ThinkingLevel::Low),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_thinking_reject = false;
+    while Instant::now() < deadline {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "AgySubmitPrompt"
+        {
+            assert!(
+                message.contains("不支持思考档位 'low'") && message.contains("high"),
+                "unexpected thought_level error: {message}"
+            );
+            saw_thinking_reject = true;
+            break;
+        }
+    }
+    assert!(
+        saw_thinking_reject,
+        "non-empty thought_level catalog must reject unsupported level"
+    );
+    assert_eq!(
+        prompt_calls.load(Ordering::SeqCst),
+        2,
+        "rejected model/thinking prompts must never reach session/prompt"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
