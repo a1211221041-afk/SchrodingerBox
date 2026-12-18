@@ -1171,6 +1171,64 @@ pub fn agy_mode_code_tag(mode_id: &str) -> &str {
     }
 }
 
+/// Matches `requested_id` against `models` for `harness`.
+///
+/// Priority:
+/// 1. Exact (case-insensitive) match within `harness`.
+/// 2. For `HarnessKind::Pi` only, bidirectional compatibility between `provider/id` and bare `id`
+///    (e.g. `"magpie/group/deepseek-flash"` <-> `"group/deepseek-flash"`).
+pub fn find_model_option_for_harness<'a>(
+    models: &'a [ModelOption],
+    harness: HarnessKind,
+    requested_id: &str,
+) -> Option<&'a ModelOption> {
+    let trimmed = requested_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(exact) = models
+        .iter()
+        .find(|m| m.harness == harness && m.id.trim() == trimmed)
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| m.harness == harness && m.id.trim().eq_ignore_ascii_case(trimmed))
+        })
+    {
+        return Some(exact);
+    }
+
+    if harness != HarnessKind::Pi {
+        return None;
+    }
+
+    if let Some((provider, rest)) = trimmed.split_once('/') {
+        let provider = provider.trim();
+        let rest = rest.trim();
+        if !provider.is_empty()
+            && !rest.is_empty()
+            && let Some(found) = models
+                .iter()
+                .find(|m| m.harness == HarnessKind::Pi && m.id.trim().eq_ignore_ascii_case(rest))
+        {
+            return Some(found);
+        }
+    }
+
+    models.iter().find(|m| {
+        if m.harness != HarnessKind::Pi {
+            return false;
+        }
+        let Some((provider, rest)) = m.id.trim().split_once('/') else {
+            return false;
+        };
+        let provider = provider.trim();
+        let rest = rest.trim();
+        !provider.is_empty() && !rest.is_empty() && rest.eq_ignore_ascii_case(trimmed)
+    })
+}
+
 /// Resolved composer view model for the active local `agy` execution mode (`V3-09`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyActiveModeView {
@@ -3072,29 +3130,32 @@ impl WorkbenchStore {
             .map(str::trim)
             .filter(|id| !id.is_empty())
         {
-            let belongs_to_other_harness = self
-                .available_models
-                .iter()
-                .find(|m| m.id == model_id)
-                .is_some_and(|m| m.harness != harness);
-            if !belongs_to_other_harness {
-                self.selected_model_id = model_id.to_string();
-            } else if let Some(first_for_harness) =
-                self.available_models.iter().find(|m| m.harness == harness)
+            if let Some(found) =
+                find_model_option_for_harness(&self.available_models, harness, model_id)
             {
-                self.selected_model_id = first_for_harness.id.clone();
-            }
-        } else {
-            let current_matches_harness = self
-                .available_models
-                .iter()
-                .any(|m| m.id == self.selected_model_id && m.harness == harness);
-            if !current_matches_harness
-                && let Some(first_for_harness) =
+                self.selected_model_id = found.id.clone();
+            } else {
+                let belongs_to_other_harness = self
+                    .available_models
+                    .iter()
+                    .find(|m| m.id == model_id)
+                    .is_some_and(|m| m.harness != harness);
+                if !belongs_to_other_harness {
+                    self.selected_model_id = model_id.to_string();
+                } else if let Some(first_for_harness) =
                     self.available_models.iter().find(|m| m.harness == harness)
-            {
-                self.selected_model_id = first_for_harness.id.clone();
+                {
+                    self.selected_model_id = first_for_harness.id.clone();
+                }
             }
+        } else if let Some(found) =
+            find_model_option_for_harness(&self.available_models, harness, &self.selected_model_id)
+        {
+            self.selected_model_id = found.id.clone();
+        } else if let Some(first_for_harness) =
+            self.available_models.iter().find(|m| m.harness == harness)
+        {
+            self.selected_model_id = first_for_harness.id.clone();
         }
 
         if let Some(level) = preferred_thinking {
@@ -3111,22 +3172,31 @@ impl WorkbenchStore {
     }
 
     pub fn selected_model(&self) -> Option<&ModelOption> {
-        self.available_models
-            .iter()
-            .find(|m| m.id == self.selected_model_id)
+        let harness = self.active_harness();
+        find_model_option_for_harness(&self.available_models, harness, &self.selected_model_id)
             .or_else(|| {
-                let harness = self.active_harness();
-                self.available_models.iter().find(|m| m.harness == harness)
+                self.available_models
+                    .iter()
+                    .find(|m| m.id == self.selected_model_id)
             })
+            .or_else(|| self.available_models.iter().find(|m| m.harness == harness))
             .or_else(|| self.available_models.first())
     }
 
     pub fn select_model(&mut self, model_id: &str) -> bool {
-        if let Some(model) = self.available_models.iter().find(|m| m.id == model_id) {
-            let model_harness = model.harness;
-            self.selected_model_id = model_id.to_string();
+        let active_harness = self.active_harness();
+        let matched = self
+            .available_models
+            .iter()
+            .find(|m| m.id == model_id)
+            .or_else(|| {
+                find_model_option_for_harness(&self.available_models, active_harness, model_id)
+            })
+            .map(|m| (m.harness, m.id.clone()));
+        if let Some((model_harness, canonical_id)) = matched {
+            self.selected_model_id = canonical_id.clone();
             if let Some(thread) = self.active_thread_mut() {
-                thread.model_id = Some(model_id.to_string());
+                thread.model_id = Some(canonical_id);
             } else {
                 self.selected_new_thread_harness = model_harness;
             }
@@ -5873,17 +5943,32 @@ impl WorkbenchStore {
         let mut merged = models;
         merged.extend(others);
         let active_harness = self.active_harness();
-        let keep_selected = merged.iter().any(|m| {
-            m.id == self.selected_model_id && (active_harness != harness || m.harness == harness)
-        });
-        if !keep_selected
-            && let Some(first) = merged
+        if active_harness == harness {
+            if let Some(found) =
+                find_model_option_for_harness(&merged, harness, &self.selected_model_id)
+            {
+                self.selected_model_id = found.id.clone();
+            } else if let Some(first) = merged
                 .iter()
-                .find(|m| m.harness == active_harness)
-                .or_else(|| merged.iter().find(|m| m.harness == harness))
+                .find(|m| m.harness == harness)
                 .or(merged.first())
-        {
-            self.selected_model_id = first.id.clone();
+            {
+                self.selected_model_id = first.id.clone();
+            }
+        } else {
+            let keep_selected =
+                find_model_option_for_harness(&merged, active_harness, &self.selected_model_id)
+                    .is_some()
+                    || merged.iter().any(|m| m.id == self.selected_model_id);
+            if !keep_selected
+                && let Some(first) = merged
+                    .iter()
+                    .find(|m| m.harness == active_harness)
+                    .or_else(|| merged.iter().find(|m| m.harness == harness))
+                    .or(merged.first())
+            {
+                self.selected_model_id = first.id.clone();
+            }
         }
         self.available_models = merged;
     }
@@ -8827,5 +8912,145 @@ mod tests {
                 .and_then(|t| t.permission_mode.as_deref()),
             Some(AGY_MODE_PLAN)
         );
+    }
+
+    #[test]
+    fn wo034_pi_model_pill_matches_provider_prefixed_and_bare_ids_without_first_model_fallback() {
+        let make_model = |id: &str, label: &str, harness: HarnessKind| ModelOption {
+            id: id.into(),
+            label: label.into(),
+            harness,
+            context_window_tokens: Some(200_000),
+            supports_image: Some(true),
+        };
+
+        let pi_bare_catalog = vec![
+            make_model(
+                "google-ai-ultra/gemini-3.5-flash-lite",
+                "Gemini 3.5 Flash Lite",
+                HarnessKind::Pi,
+            ),
+            make_model("group/deepseek-flash", "DeepSeek Flash", HarnessKind::Pi),
+        ];
+
+        // 1. Forward case: thread persists `provider/id` ("magpie/group/deepseek-flash") while
+        //    Pi catalog stores bare `id` ("group/deepseek-flash").
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.set_new_thread_harness(HarnessKind::Pi);
+        store.apply_models_loaded(HarnessKind::Pi, pi_bare_catalog.clone());
+
+        store.ensure_composer_matches_harness(
+            HarnessKind::Pi,
+            Some("magpie/group/deepseek-flash"),
+            Some(ThinkingLevel::High),
+        );
+        assert_eq!(store.selected_model_id, "group/deepseek-flash");
+        assert_eq!(
+            store.selected_model().map(|m| m.id.as_str()),
+            Some("group/deepseek-flash")
+        );
+        assert_eq!(store.thinking_level, ThinkingLevel::High);
+
+        // Refreshing catalog while `selected_model_id` holds provider-prefixed form must keep
+        // and normalize to `"group/deepseek-flash"` instead of falling back to the first model.
+        store.selected_model_id = "magpie/group/deepseek-flash".into();
+        assert_eq!(
+            store.selected_model().map(|m| m.id.as_str()),
+            Some("group/deepseek-flash")
+        );
+        store.apply_models_loaded(HarnessKind::Pi, pi_bare_catalog.clone());
+        assert_eq!(store.selected_model_id, "group/deepseek-flash");
+        assert_eq!(
+            store.selected_model().map(|m| m.id.as_str()),
+            Some("group/deepseek-flash")
+        );
+
+        // `select_model` also resolves provider-prefixed Pi IDs to the canonical catalog ID.
+        assert!(store.select_model("google-ai-ultra/gemini-3.5-flash-lite"));
+        assert!(store.select_model("magpie/group/deepseek-flash"));
+        assert_eq!(store.selected_model_id, "group/deepseek-flash");
+
+        // 2. Reverse case: Pi catalog stores `"magpie/group/deepseek-flash"` while thread stores
+        //    bare `"group/deepseek-flash"`.
+        let pi_prefixed_catalog = vec![
+            make_model(
+                "google-ai-ultra/gemini-3.5-flash-lite",
+                "Gemini 3.5 Flash Lite",
+                HarnessKind::Pi,
+            ),
+            make_model(
+                "magpie/group/deepseek-flash",
+                "DeepSeek Flash",
+                HarnessKind::Pi,
+            ),
+        ];
+        store.apply_models_loaded(HarnessKind::Pi, pi_prefixed_catalog.clone());
+        store.ensure_composer_matches_harness(
+            HarnessKind::Pi,
+            Some("group/deepseek-flash"),
+            Some(ThinkingLevel::Medium),
+        );
+        assert_eq!(store.selected_model_id, "magpie/group/deepseek-flash");
+        assert_eq!(
+            store.selected_model().map(|m| m.id.as_str()),
+            Some("magpie/group/deepseek-flash")
+        );
+
+        store.selected_model_id = "group/deepseek-flash".into();
+        store.apply_models_loaded(HarnessKind::Pi, pi_prefixed_catalog);
+        assert_eq!(store.selected_model_id, "magpie/group/deepseek-flash");
+
+        // 3. Non-Pi harnesses (Codex / Agy) must NEVER perform cross-prefix fuzzy matching.
+        let non_pi_catalog = vec![
+            make_model("gpt-5.3-codex", "GPT-5.3 Codex", HarnessKind::Codex),
+            make_model("openai/gpt-5.4-codex", "GPT-5.4 Codex", HarnessKind::Codex),
+            make_model("gemini-2.5-pro", "Gemini 2.5 Pro", HarnessKind::Agy),
+            make_model("google/gemini-3-pro", "Gemini 3 Pro", HarnessKind::Agy),
+        ];
+        assert!(
+            find_model_option_for_harness(
+                &non_pi_catalog,
+                HarnessKind::Codex,
+                "openai/gpt-5.3-codex"
+            )
+            .is_none()
+        );
+        assert!(
+            find_model_option_for_harness(&non_pi_catalog, HarnessKind::Codex, "gpt-5.4-codex")
+                .is_none()
+        );
+        assert!(
+            find_model_option_for_harness(
+                &non_pi_catalog,
+                HarnessKind::Agy,
+                "google/gemini-2.5-pro"
+            )
+            .is_none()
+        );
+        assert!(
+            find_model_option_for_harness(&non_pi_catalog, HarnessKind::Agy, "gemini-3-pro")
+                .is_none()
+        );
+        // Case-insensitive exact match still applies for non-Pi harnesses.
+        assert_eq!(
+            find_model_option_for_harness(&non_pi_catalog, HarnessKind::Codex, "GPT-5.3-Codex")
+                .map(|m| m.id.as_str()),
+            Some("gpt-5.3-codex")
+        );
+        assert_eq!(
+            find_model_option_for_harness(&non_pi_catalog, HarnessKind::Agy, "GEMINI-2.5-PRO")
+                .map(|m| m.id.as_str()),
+            Some("gemini-2.5-pro")
+        );
+
+        // Malformed slash or blank inputs must not match.
+        assert!(
+            find_model_option_for_harness(&pi_bare_catalog, HarnessKind::Pi, "/group/deepseek-flash")
+                .is_none()
+        );
+        assert!(
+            find_model_option_for_harness(&pi_bare_catalog, HarnessKind::Pi, "magpie/").is_none()
+        );
+        assert!(find_model_option_for_harness(&pi_bare_catalog, HarnessKind::Pi, "   ").is_none());
     }
 }

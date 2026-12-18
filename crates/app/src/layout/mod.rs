@@ -55,7 +55,7 @@ use workbench_core::model::{
     AGY_MODE_DEFAULT, AgyModeOption, ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE,
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind, InteractionPayload,
     SlashPromptTemplate, ThinkingLevel, TranscriptItem, WorkbenchStore,
-    attachments_dir_for_db_path, decide_composer_enter_action,
+    attachments_dir_for_db_path, decide_composer_enter_action, find_model_option_for_harness,
 };
 use workbench_core::peer::IssuedPairingCode;
 use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
@@ -401,26 +401,14 @@ impl HarnessModelSyncState {
     }
 }
 
-/// Finds a matching model ID belonging to `harness` (exact match first, then ASCII case-insensitive).
+/// Finds a matching model ID belonging to `harness` (exact match first, then ASCII case-insensitive,
+/// plus bidirectional `provider/id` <-> bare `id` compatibility for Pi).
 pub fn resolve_known_model_id_for_harness(
     store: &WorkbenchStore,
     harness: HarnessKind,
     desired_model_id: &str,
 ) -> Option<String> {
-    let desired = desired_model_id.trim();
-    if desired.is_empty() {
-        return None;
-    }
-    store
-        .available_models
-        .iter()
-        .find(|m| m.harness == harness && m.id == desired)
-        .or_else(|| {
-            store
-                .available_models
-                .iter()
-                .find(|m| m.harness == harness && m.id.eq_ignore_ascii_case(desired))
-        })
+    find_model_option_for_harness(&store.available_models, harness, desired_model_id)
         .map(|m| m.id.clone())
 }
 
