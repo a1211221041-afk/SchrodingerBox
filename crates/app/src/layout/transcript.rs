@@ -831,7 +831,7 @@ impl WorkbenchShell {
 
     /// Requests the lightweight full list of real user-prompt anchors from SQLite for `thread_id`
     /// (`WO-028`). Safe no-op in pure in-memory mode or for optimistic/remote threads.
-    pub(super) fn request_thread_prompt_anchors(&self, thread_id: &str) {
+    pub(super) fn request_thread_prompt_anchors(&mut self, thread_id: &str) {
         if self.core_handle.is_none()
             || self.store.active_remote_thread.is_some()
             || WorkbenchStore::is_optimistic_thread_id(thread_id)
