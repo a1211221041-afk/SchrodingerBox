@@ -277,6 +277,23 @@ impl CoreWorker {
         submitted_at: Option<Instant>,
         now: i64,
     ) -> Result<AgyEnsureOutcome, HarnessError> {
+        self.ensure_agy_client_for_thread_with_launch_hint(
+            local_tid,
+            workspace_id,
+            submitted_at,
+            false,
+            now,
+        )
+    }
+
+    pub(super) fn ensure_agy_client_for_thread_with_launch_hint(
+        &mut self,
+        local_tid: &str,
+        workspace_id: &str,
+        submitted_at: Option<Instant>,
+        force_skip_permissions: bool,
+        now: i64,
+    ) -> Result<AgyEnsureOutcome, HarnessError> {
         if self
             .agy_lifecycles
             .get(local_tid)
@@ -305,6 +322,14 @@ impl CoreWorker {
             .and_then(|m| m.native_session_id.clone())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let saved_mode = saved_meta
+            .as_ref()
+            .and_then(|m| m.permission_mode.as_deref())
+            .map(AgyModeOption::normalize_mode_id)
+            .filter(|s| !s.is_empty());
+        let saved_is_skip_permissions = saved_mode
+            .as_deref()
+            .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id);
 
         let cwd_str = self
             .db
@@ -324,6 +349,7 @@ impl CoreWorker {
             local_thread_id: local_tid.to_string(),
             cwd: Some(PathBuf::from(&cwd_str)),
             env: session_env,
+            require_skip_permissions: force_skip_permissions || saved_is_skip_permissions,
         };
         let mut client = match factory(&req) {
             Ok(client) => client,
@@ -471,22 +497,140 @@ impl CoreWorker {
             );
         }
 
-        if let Some(ref modes) = open_res.modes {
-            if !modes.available_modes.is_empty() {
-                self.emit(CoreEvent::AgyModesLoaded {
-                    modes: AgyModeOption::ensure_dangerously_skip_permissions(
-                        modes
-                            .available_modes
-                            .iter()
-                            .map(AgyModeEntry::to_mode_option)
-                            .collect(),
-                    ),
-                });
-            }
-            if let Some(ref mode_id) = modes.current_mode_id
-                && !mode_id.trim().is_empty()
-            {
-                let confirmed = mode_id.trim().to_string();
+        if let Some(ref modes) = open_res.modes
+            && !modes.available_modes.is_empty()
+        {
+            self.emit(CoreEvent::AgyModesLoaded {
+                modes: AgyModeOption::ensure_dangerously_skip_permissions(
+                    modes
+                        .available_modes
+                        .iter()
+                        .map(AgyModeEntry::to_mode_option)
+                        .collect(),
+                ),
+            });
+        }
+
+        let reported_mode = open_res
+            .modes
+            .as_ref()
+            .and_then(|m| m.current_mode_id.as_deref())
+            .map(AgyModeOption::normalize_mode_id)
+            .filter(|s| !s.is_empty());
+        let reported_is_default_or_none = reported_mode
+            .as_deref()
+            .is_none_or(|m| m.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT));
+
+        if let Some(ref persisted_mode) = saved_mode {
+            if AgyModeOption::is_dangerously_skip_permissions_mode_id(persisted_mode) {
+                // Case A (WO-026): persisted local `--dangerously-skip-permissions` mode.
+                // Never downgrade back to `"default"` when `session/load` / `session/new` reports default.
+                if reported_is_default_or_none
+                    || reported_mode
+                        .as_deref()
+                        .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id)
+                {
+                    let _ = client.session_set_mode(
+                        &sid,
+                        crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS,
+                    );
+                    let confirmed = crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string();
+                    self.agy_current_modes
+                        .insert(local_tid.to_string(), confirmed.clone());
+                    let _ = self.db.append_journal_event(
+                        Some(local_tid),
+                        "agy.mode.restored",
+                        &serde_json::json!({
+                            "mode_id": confirmed,
+                            "launched_with_skip_permissions": client.launched_with_skip_permissions(),
+                            "reported_mode": reported_mode,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    self.emit(CoreEvent::SessionModeUpdated {
+                        thread_id: local_tid.to_string(),
+                        mode_id: confirmed,
+                    });
+                } else if let Some(acp_mode) = reported_mode {
+                    self.agy_current_modes
+                        .insert(local_tid.to_string(), acp_mode.clone());
+                    let _ = self
+                        .db
+                        .update_thread_permission_mode(local_tid, Some(&acp_mode), now);
+                    self.emit(CoreEvent::SessionModeUpdated {
+                        thread_id: local_tid.to_string(),
+                        mode_id: acp_mode,
+                    });
+                }
+            } else if !persisted_mode.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT) {
+                // Case B (WO-026): persisted non-default ACP mode (`auto` / `accept-edits` / `plan`).
+                // When ACP `session/load` or fresh `session/new` falls back to `"default"` / None,
+                // automatically re-apply `session/set_mode` instead of downgrading.
+                if reported_is_default_or_none {
+                    match client.session_set_mode(&sid, persisted_mode) {
+                        Ok(()) => {
+                            let confirmed = persisted_mode.clone();
+                            self.agy_current_modes
+                                .insert(local_tid.to_string(), confirmed.clone());
+                            let _ = self.db.append_journal_event(
+                                Some(local_tid),
+                                "agy.mode.restored",
+                                &serde_json::json!({
+                                    "mode_id": confirmed,
+                                    "reported_mode": reported_mode,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.emit(CoreEvent::SessionModeUpdated {
+                                thread_id: local_tid.to_string(),
+                                mode_id: confirmed,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = self.db.append_journal_event(
+                                Some(local_tid),
+                                "agy.mode.restore_failed",
+                                &serde_json::json!({
+                                    "desired_mode": persisted_mode,
+                                    "fallback_mode": reported_mode,
+                                    "error": err.message,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            if let Some(fallback) = reported_mode {
+                                self.agy_current_modes
+                                    .insert(local_tid.to_string(), fallback.clone());
+                                let _ = self.db.update_thread_permission_mode(
+                                    local_tid,
+                                    Some(&fallback),
+                                    now,
+                                );
+                                self.emit(CoreEvent::SessionModeUpdated {
+                                    thread_id: local_tid.to_string(),
+                                    mode_id: fallback,
+                                });
+                            }
+                        }
+                    }
+                } else if let Some(acp_mode) = reported_mode {
+                    // ACP authoritatively reported a specific non-default mode (e.g. external switch).
+                    self.agy_current_modes
+                        .insert(local_tid.to_string(), acp_mode.clone());
+                    if !acp_mode.eq_ignore_ascii_case(persisted_mode) {
+                        let _ = self
+                            .db
+                            .update_thread_permission_mode(local_tid, Some(&acp_mode), now);
+                    }
+                    self.emit(CoreEvent::SessionModeUpdated {
+                        thread_id: local_tid.to_string(),
+                        mode_id: acp_mode,
+                    });
+                }
+            } else if let Some(confirmed) = reported_mode {
+                // Case C: persisted mode is `"default"`.
                 self.agy_current_modes
                     .insert(local_tid.to_string(), confirmed.clone());
                 self.emit(CoreEvent::SessionModeUpdated {
@@ -494,6 +638,14 @@ impl CoreWorker {
                     mode_id: confirmed,
                 });
             }
+        } else if let Some(confirmed) = reported_mode {
+            // Case C: no persisted mode yet.
+            self.agy_current_modes
+                .insert(local_tid.to_string(), confirmed.clone());
+            self.emit(CoreEvent::SessionModeUpdated {
+                thread_id: local_tid.to_string(),
+                mode_id: confirmed,
+            });
         }
 
         self.agy_config_options
@@ -503,7 +655,11 @@ impl CoreWorker {
         self.agy_session_ids
             .insert(local_tid.to_string(), sid.clone());
         self.agy_clients.insert(local_tid.to_string(), client);
-        if let Some(preserved_mode) = self.agy_pending_mode_restore.remove(local_tid) {
+        // WO-026 DB-persisted `permission_mode` (`saved_mode`) always takes precedence;
+        // only fall back to in-memory `agy_pending_mode_restore` when no DB mode is persisted.
+        if let Some(preserved_mode) = self.agy_pending_mode_restore.remove(local_tid)
+            && saved_mode.is_none()
+        {
             let trimmed_preserved = preserved_mode.trim().to_string();
             let already_same = self
                 .agy_current_modes
@@ -1780,18 +1936,50 @@ impl CoreWorker {
                     }
                 }
                 AgySessionUpdate::ModeUpdate { current_mode_id } => {
-                    if !current_mode_id.trim().is_empty() {
+                    let normalized = AgyModeOption::normalize_mode_id(&current_mode_id);
+                    if !normalized.is_empty() {
+                        let active_is_skip = self
+                            .agy_current_modes
+                            .get(&local_tid)
+                            .is_some_and(|m| {
+                                AgyModeOption::is_dangerously_skip_permissions_mode_id(m)
+                            })
+                            || self
+                                .db
+                                .get_thread_permission_mode(&local_tid)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|m| {
+                                    AgyModeOption::is_dangerously_skip_permissions_mode_id(&m)
+                                });
+                        let launched_with_skip = self
+                            .agy_clients
+                            .get(&local_tid)
+                            .is_some_and(AgyClient::launched_with_skip_permissions);
+                        if active_is_skip
+                            && launched_with_skip
+                            && normalized.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT)
+                        {
+                            self.agy_current_modes.insert(
+                                local_tid,
+                                crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string(),
+                            );
+                            return;
+                        }
                         self.agy_current_modes
-                            .insert(local_tid.clone(), current_mode_id.clone());
+                            .insert(local_tid.clone(), normalized.clone());
+                        let _ = self
+                            .db
+                            .update_thread_permission_mode(&local_tid, Some(&normalized), now);
                         let _ = self.db.append_journal_event(
                             Some(&local_tid),
                             "agy.mode.updated",
-                            &serde_json::json!({ "mode_id": current_mode_id }).to_string(),
+                            &serde_json::json!({ "mode_id": normalized }).to_string(),
                             now,
                         );
                         self.emit(CoreEvent::SessionModeUpdated {
                             thread_id: local_tid,
-                            mode_id: current_mode_id,
+                            mode_id: normalized,
                         });
                     }
                 }
@@ -2821,7 +3009,13 @@ impl CoreWorker {
         };
 
         // Preserve thread's confirmed agy execution mode before tearing down the old process.
-        let preserved_mode = self.agy_current_modes.get(tid).cloned();
+        // WO-026 DB-persisted `permission_mode` takes strict priority on reload; only stash
+        // in-memory mode as a fallback when no persisted mode exists yet.
+        let preserved_mode = if thread.permission_mode.is_none() {
+            self.agy_current_modes.get(tid).cloned()
+        } else {
+            None
+        };
 
         // Tear down old agy process and runtime maps so the rerun boots cleanly on the new session.
         self.shutdown_agy_session_for_thread(tid);

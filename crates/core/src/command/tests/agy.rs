@@ -5404,6 +5404,274 @@ fn wo_021_agy_empty_catalog_skips_preflight_and_non_empty_rejects_unknown() {
 }
 
 #[test]
+fn wo026_agy_cold_resume_restores_persisted_auto_and_skip_permissions_without_downgrade() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::{AGY_MODE_AUTO, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo026-cold-resume-modes-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo026-cold");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir_p1 = dir.join("agy-state-p1");
+    let agy_dir_p2 = dir.join("agy-state-p2");
+    let (_, log_path_p2) = create_fake_agy_launch_config(&agy_dir_p2, &workspace, false);
+
+    // Phase 1: Create two agy sessions (`thread_auto` -> `auto`, `thread_skip` -> `dangerously-skip-permissions`).
+    let agy_dir_p1_c = agy_dir_p1.clone();
+    let ws_p1 = workspace.clone();
+    let factory_p1: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_p1_c,
+            req.cwd.as_deref().unwrap_or(&ws_p1),
+            false,
+        );
+        let cfg = cfg.with_skip_permissions(true);
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle1 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory_p1),
+    );
+    let mut guard1 = EventSeqGuard::new();
+
+    handle1
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle1, &mut guard1).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    let create_and_set_mode =
+        |handle: &CoreHandle, guard: &mut EventSeqGuard, prompt: &str, mode_id: &str| -> String {
+            handle
+                .try_send(UiCommand::SubmitPrompt {
+                    workspace_id: ws_id.clone(),
+                    thread_id: None,
+                    content: prompt.into(),
+                    harness: HarnessKind::Agy,
+                    model_id: Some("gemini-4-neon".into()),
+                    thinking_level: Some(ThinkingLevel::High),
+                    origin: SubmitOrigin::default(),
+                    references: Vec::new(),
+                })
+                .unwrap();
+            let mut tid = String::new();
+            let dl = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < dl {
+                match wait_event(handle, guard).event {
+                    CoreEvent::PromptSubmitted { thread, .. } => {
+                        tid = thread.id;
+                    }
+                    CoreEvent::ThreadStateUpdated {
+                        thread_id: t,
+                        state: ThreadRunState::Completed,
+                        ..
+                    } if !tid.is_empty() && t == tid => break,
+                    CoreEvent::Error { operation, message } => {
+                        panic!("unexpected error in phase 1 prompt: {operation}: {message}");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!tid.is_empty());
+
+            handle
+                .try_send(UiCommand::SetAgySessionMode {
+                    thread_id: tid.clone(),
+                    mode_id: mode_id.into(),
+                })
+                .unwrap();
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut confirmed = false;
+            while Instant::now() < dl && !confirmed {
+                match wait_event(handle, guard).event {
+                    CoreEvent::SessionModeUpdated {
+                        thread_id: t,
+                        mode_id: m,
+                    } if t == tid && m == mode_id => {
+                        confirmed = true;
+                    }
+                    CoreEvent::Error { operation, message } => {
+                        panic!("SetAgySessionMode({mode_id}) failed: {operation}: {message}");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(confirmed, "expected mode {mode_id} confirmed");
+            tid
+        };
+
+    let thread_auto = create_and_set_mode(&handle1, &mut guard1, "Phase 1 auto prompt", AGY_MODE_AUTO);
+    let thread_skip = create_and_set_mode(
+        &handle1,
+        &mut guard1,
+        "Phase 1 skip-permissions prompt",
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS,
+    );
+
+    // Tear down Phase 1 runtime completely (simulates idle reclaim / app restart wiping `agy_current_modes`).
+    handle1.shutdown();
+
+    // Verify SQLite persisted both modes across shutdown.
+    {
+        let db = WorkbenchDb::open(&db_path).unwrap();
+        assert_eq!(
+            db.get_thread_permission_mode(&thread_auto).unwrap().as_deref(),
+            Some(AGY_MODE_AUTO)
+        );
+        assert_eq!(
+            db.get_thread_permission_mode(&thread_skip).unwrap().as_deref(),
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+    }
+
+    // Phase 2: Fresh runtime with fake agy returning `currentModeId: "default"` on `session/load`.
+    let launch_flags = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let launch_flags_c = Arc::clone(&launch_flags);
+    let agy_dir_p2_c = agy_dir_p2.clone();
+    let ws_p2 = workspace.clone();
+    let factory_p2: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        launch_flags_c
+            .lock()
+            .unwrap()
+            .push((req.local_thread_id.clone(), req.require_skip_permissions));
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_p2_c,
+            req.cwd.as_deref().unwrap_or(&ws_p2),
+            false,
+        );
+        let cfg = cfg.with_skip_permissions(req.require_skip_permissions);
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory_p2),
+    );
+    let mut guard2 = EventSeqGuard::new();
+
+    // Cold-resume `thread_auto`: fake `session/load` returns `"default"`, Core MUST auto-call
+    // `session/set_mode("auto")`, NEVER emit `"default"`, and emit `"auto"`.
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_auto.clone()),
+            content: "Phase 2 cold-resume auto".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut auto_modes_emitted = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_auto => {
+                auto_modes_emitted.push(mode_id);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_auto => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("cold-resume auto failed: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !auto_modes_emitted.iter().any(|m| m == AGY_MODE_DEFAULT),
+        "cold-resume of persisted `auto` must NOT downgrade UI to `default`: {auto_modes_emitted:?}"
+    );
+    assert_eq!(
+        auto_modes_emitted.last().map(String::as_str),
+        Some(AGY_MODE_AUTO),
+        "cold-resume of persisted `auto` must confirm `auto`"
+    );
+    let wire_p2 = std::fs::read_to_string(&log_path_p2).expect("read phase 2 wire log");
+    assert!(
+        wire_p2.contains(r#""event":"session_set_mode""#)
+            && wire_p2.contains(r#""modeId":"auto""#),
+        "cold-resume of persisted `auto` must send ACP session/set_mode('auto'):\n{wire_p2}"
+    );
+
+    // Cold-resume `thread_skip`: fake `session/load` returns `"default"`, Core MUST launch with
+    // `require_skip_permissions == true`, NEVER emit `"default"`, and confirm `dangerously-skip-permissions`.
+    handle2
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_skip.clone()),
+            content: "Phase 2 cold-resume skip-permissions".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut skip_modes_emitted = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle2, &mut guard2).event {
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_skip => {
+                skip_modes_emitted.push(mode_id);
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_skip => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("cold-resume skip-permissions failed: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !skip_modes_emitted.iter().any(|m| m == AGY_MODE_DEFAULT),
+        "cold-resume of persisted `dangerously-skip-permissions` must NOT emit `default`: {skip_modes_emitted:?}"
+    );
+    assert_eq!(
+        skip_modes_emitted.last().map(String::as_str),
+        Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS),
+        "cold-resume of persisted `dangerously-skip-permissions` must keep skip-permissions"
+    );
+    let flags = launch_flags.lock().unwrap().clone();
+    assert!(
+        flags
+            .iter()
+            .any(|(tid, req_skip)| tid == &thread_skip && *req_skip),
+        "cold-resume of `dangerously-skip-permissions` must request skip-permissions launch flag: {flags:?}"
+    );
+
+    handle2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn wo029_edit_and_rerun_rejects_busy_or_non_agy_thread_without_mutating_transcript() {
     use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
 

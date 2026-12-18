@@ -274,6 +274,25 @@ impl CoreWorker {
 
         // Non-blocking Phase 1: run `thread/start` or `thread/resume` off the CoreWorker loop
         // so inbound `item/tool/call`, approvals, and control-plane `oneshot` calls never deadlock.
+        let skip_permissions = thread
+            .permission_mode
+            .as_deref()
+            .is_some_and(crate::model::AgyModeOption::is_skip_permissions_delegation_mode)
+            || self
+                .db
+                .get_thread_permission_mode(&thread.id)
+                .ok()
+                .flatten()
+                .as_deref()
+                .is_some_and(crate::model::AgyModeOption::is_skip_permissions_delegation_mode);
+        let (approval_policy, sandbox) = if skip_permissions {
+            (
+                Some("never".to_string()),
+                Some("danger-full-access".to_string()),
+            )
+        } else {
+            (None, None)
+        };
         let result_tx = self.async_result_tx.clone();
         let thread_owned = thread.clone();
         let content_owned = effective_content;
@@ -302,8 +321,9 @@ impl CoreWorker {
                         .thread_start(&ThreadStartRequest {
                             cwd: cwd_for_rpc,
                             model: model_for_rpc,
+                            approval_policy,
+                            sandbox,
                             dynamic_tools: default_workbench_dynamic_tools(),
-                            ..Default::default()
                         })
                         .map(|started| CodexPreparedThread {
                             native_tid: started.thread_id,

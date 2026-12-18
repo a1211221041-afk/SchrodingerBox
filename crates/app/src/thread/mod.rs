@@ -4,6 +4,7 @@
 //! selection, whole-message copy, and bottom floating dock).
 
 pub mod annotations;
+pub mod prompt_rail;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FollowMode, Image, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window, div, img, list,
-    prelude::FluentBuilder as _, px, svg,
+    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window,
+    div, img, list, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{GlobalState, TextSelectionScopeId};
 use gpui_component::input::{InputState, Textarea, TextareaState};
@@ -28,9 +29,10 @@ use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
     ActiveRemoteThreadState, AgyBackgroundStatus, AgyPlanSnapshot, AgyPlanStepStatus,
     DraftAnnotation, FORK_DISK_DISCLAIMER, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand,
-    StreamApplyResult, StreamDeltaBatcher, ThreadForkInfo, ThreadReference, ThreadRunState,
-    ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore,
-    format_fork_origin_summary, is_watch_wake_user_message, parse_workbench_anchor_url,
+    StreamApplyResult, StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
+    ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem,
+    WorkbenchStore, format_fork_origin_summary, is_watch_wake_user_message,
+    parse_workbench_anchor_url,
     resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
@@ -1727,6 +1729,29 @@ impl TranscriptController {
         self.scroll_anchor.show_jump_to_bottom()
     }
 
+    /// Returns the raw `thread.transcript` index corresponding to the top visible virtual-list row
+    /// (`WO-028`), used by the left Prompt Anchor Rail to keep the active tick synchronized on scroll.
+    pub fn top_visible_transcript_index(&self, thread: &ThreadSummary) -> Option<usize> {
+        let top = self.list_state.logical_scroll_top();
+        let cache = self.grouping.cache.borrow();
+        let cache_valid = !cache.dirty
+            && cache.thread_id.as_deref() == Some(thread.id.as_str())
+            && cache.projection.item_to_row.len() == thread.transcript.len();
+        if cache_valid {
+            return cache
+                .projection
+                .rows
+                .get(top.item_ix)
+                .map(TranscriptDisplayRow::first_transcript_index);
+        }
+        drop(cache);
+        let fallback = build_transcript_display_projection(&thread.transcript);
+        fallback
+            .rows
+            .get(top.item_ix)
+            .map(TranscriptDisplayRow::first_transcript_index)
+    }
+
     pub fn show_load_earlier_banner(&self, thread: &ThreadSummary) -> bool {
         self.grouping.show_load_earlier_banner(
             &self.list_state,
@@ -1757,6 +1782,8 @@ impl TranscriptController {
 
 pub struct ThreadSheetProps<'a> {
     pub metrics: &'a LayoutMetrics,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
     pub chrome_mode: WindowChromeMode,
     pub store: &'a WorkbenchStore,
     pub composer: &'a Entity<TextareaState>,
@@ -1775,6 +1802,11 @@ pub struct ThreadSheetProps<'a> {
     pub archived_pages_remaining: usize,
     pub agy_plan_expanded: bool,
     pub core_error: Option<&'a str>,
+    pub prompt_anchors: &'a [ThreadPromptAnchor],
+    pub active_prompt_anchor_id: Option<&'a str>,
+    pub hovered_prompt_anchor_index: Option<usize>,
+    pub pending_prompt_anchor_jump_item_id: Option<&'a str>,
+    pub prompt_rail_scroll: &'a ScrollHandle,
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
@@ -1964,6 +1996,14 @@ pub fn render_thread_sheet(
                     props.show_jump_to_bottom,
                     props.show_load_earlier,
                     props.archived_pages_remaining,
+                    props.viewport_width,
+                    props.viewport_height,
+                    metrics.main_width,
+                    props.prompt_anchors,
+                    props.active_prompt_anchor_id,
+                    props.hovered_prompt_anchor_index,
+                    props.pending_prompt_anchor_jump_item_id,
+                    props.prompt_rail_scroll,
                     props.shell.clone(),
                     cx,
                 ))
@@ -3849,6 +3889,14 @@ fn render_thread_transcript_body(
     show_jump_to_bottom: bool,
     show_load_earlier: bool,
     archived_pages_remaining: usize,
+    viewport_width: f32,
+    viewport_height: f32,
+    main_width: f32,
+    prompt_anchors: &[ThreadPromptAnchor],
+    active_prompt_anchor_id: Option<&str>,
+    hovered_prompt_anchor_index: Option<usize>,
+    pending_prompt_anchor_jump_item_id: Option<&str>,
+    prompt_rail_scroll: &ScrollHandle,
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -3857,6 +3905,27 @@ fn render_thread_transcript_body(
     let completed_label = matches!(thread.state, ThreadRunState::Completed)
         .then(|| format!("回合已完成 · {}", thread.updated_label));
     let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
+    let list_viewport_h = f32::from(list_state.viewport_bounds().size.height);
+    let transcript_viewport_height = if list_viewport_h > 80.0 {
+        list_viewport_h
+    } else {
+        (viewport_height - 190.0).max(240.0)
+    };
+    let prompt_rail_overlay = prompt_rail::render_prompt_anchor_rail(
+        theme,
+        prompt_rail::PromptAnchorRailProps {
+            thread,
+            anchors: prompt_anchors,
+            active_anchor_id: active_prompt_anchor_id,
+            hovered_index: hovered_prompt_anchor_index,
+            pending_jump_item_id: pending_prompt_anchor_jump_item_id,
+            viewport_width,
+            main_width,
+            transcript_viewport_height,
+            rail_scroll: prompt_rail_scroll,
+        },
+        cx,
+    );
 
     div()
         .id("workbench-thread-transcript-shell")
@@ -3952,6 +4021,7 @@ fn render_thread_transcript_body(
                         paired_peers: Vec<PairedPeerRecord>,
                         focused_interaction_id: Option<String>,
                         is_search_target: bool,
+                        is_anchor_jump_target: bool,
                         remote_host_label: Option<String>,
                         copied_key: Option<String>,
                         anchor_annotations: Vec<DraftAnnotation>,
@@ -4029,6 +4099,8 @@ fn render_thread_transcript_body(
                                 .is_some_and(|jump| {
                                     jump.thread_id == active_thread.id && jump.item_id == item.id()
                                 });
+                            let is_anchor_jump_target =
+                                shell_ref.is_anchor_jump_highlighted(&active_thread.id, item.id());
                             let user_edit_state = match item {
                                 TranscriptItem::UserMessage { id, content, .. } => {
                                     let is_remote = remote_host_label.is_some();
@@ -4075,6 +4147,7 @@ fn render_thread_transcript_body(
                                     .focused_interaction_id
                                     .clone(),
                                 is_search_target,
+                                is_anchor_jump_target,
                                 remote_host_label,
                                 copied_key: shell_ref.copied_feedback_key().map(str::to_string),
                                 anchor_annotations,
@@ -4467,6 +4540,7 @@ fn render_thread_transcript_body(
                         paired_peers,
                         focused_interaction_id,
                         is_search_target,
+                        is_anchor_jump_target,
                         remote_host_label,
                         copied_key,
                         anchor_annotations,
@@ -4540,6 +4614,7 @@ fn render_thread_transcript_body(
                             &paired_peers,
                             focused_interaction_id.as_deref(),
                             is_search_target,
+                            is_anchor_jump_target,
                             remote_host_label.as_deref(),
                             copied_key.as_deref(),
                             text_view_state,
@@ -4679,6 +4754,12 @@ fn render_thread_transcript_body(
                     ),
             )
         })
+        // Left-docked Prompt Anchor Rail + anti-overflow hover preview popover (`WO-028`)
+        .when_some(prompt_rail_overlay, |container, (rail_el, preview_el)| {
+            container
+                .child(rail_el)
+                .when_some(preview_el, |c, card| c.child(card))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4689,6 +4770,7 @@ fn render_virtual_transcript_row(
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
     is_search_target: bool,
+    is_anchor_jump_target: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -4724,6 +4806,7 @@ fn render_virtual_transcript_row(
                     paired_peers,
                     focused_interaction_id,
                     is_search_target,
+                    is_anchor_jump_target,
                     remote_host_label,
                     copied_key,
                     text_view_state,
@@ -4748,6 +4831,7 @@ fn render_transcript_item(
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
     is_search_target: bool,
+    is_anchor_jump_target: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -4781,6 +4865,7 @@ fn render_transcript_item(
             paired_peers,
             text_view_state,
             is_search_target,
+            is_anchor_jump_target,
             copied_key,
             user_edit_state,
             shell,
@@ -4966,6 +5051,7 @@ fn render_user_message(
     paired_peers: &[PairedPeerRecord],
     text_view_state: Option<Entity<TextViewState>>,
     is_search_target: bool,
+    is_anchor_jump_target: bool,
     copied_key: Option<&str>,
     edit_state: UserMessageEditRenderState,
     shell: WeakEntity<WorkbenchShell>,
@@ -5140,13 +5226,17 @@ fn render_user_message(
                 .px(px(14.))
                 .py(px(10.))
                 .rounded(theme.r_shell)
-                .bg(if is_search_target {
+                .bg(if is_anchor_jump_target {
+                    theme.brand.opacity(0.11)
+                } else if is_search_target {
                     theme.caution.opacity(0.09)
                 } else {
                     theme.raised
                 })
                 .border_1()
-                .border_color(if is_search_target {
+                .border_color(if is_anchor_jump_target {
+                    theme.brand.opacity(0.75)
+                } else if is_search_target {
                     theme.search_match_border()
                 } else {
                     theme.line
@@ -6169,6 +6259,7 @@ mod tests {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         }
     }
 

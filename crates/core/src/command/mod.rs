@@ -868,6 +868,9 @@ fn agy_factory_from_mode(mode: &CoreAgyMode) -> Option<AgyClientFactory> {
                 if let Some(ref cwd) = req.cwd {
                     launch = launch.with_cwd(cwd);
                 }
+                if req.require_skip_permissions && !launch.has_skip_permissions() {
+                    launch = launch.with_skip_permissions(true);
+                }
                 launch = launch.with_env_vars(&req.env);
                 AgyClient::spawn(&launch)
             }))
@@ -878,6 +881,9 @@ fn agy_factory_from_mode(mode: &CoreAgyMode) -> Option<AgyClientFactory> {
                 let mut launch = base.clone();
                 if let Some(ref cwd) = req.cwd {
                     launch = launch.with_cwd(cwd);
+                }
+                if req.require_skip_permissions && !launch.has_skip_permissions() {
+                    launch = launch.with_skip_permissions(true);
                 }
                 launch = launch.with_env_vars(&req.env);
                 AgyClient::spawn(&launch)

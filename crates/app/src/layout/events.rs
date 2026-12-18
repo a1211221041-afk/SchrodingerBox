@@ -2,7 +2,8 @@ use gpui::{Context, Window};
 use workbench_core::command::{CoreEvent, UiCommand};
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    AgyModeOption, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, TranscriptItem, WorkbenchStore,
+    AgyModeOption, DEFAULT_TRANSCRIPT_PAGE_SIZE, HarnessKind, ThreadRunState, TranscriptItem,
+    WorkbenchStore, is_watch_wake_prompt_text,
 };
 use workbench_core::peer::RemoteThreadViewUpdate;
 
@@ -209,6 +210,7 @@ impl WorkbenchShell {
                 if self.store.active_thread_id.as_deref() != Some(thread.id.as_str()) {
                     return false;
                 }
+                let selected_tid = thread.id.clone();
                 self.cold_start_ignition.interrupt();
                 self.store.apply_thread_tail_page(thread, tail_page, draft);
                 self.mention_pinned_loaded_key = None;
@@ -222,6 +224,7 @@ impl WorkbenchShell {
                     )));
                 }
                 self.sync_composer_from_store_draft(window, cx);
+                self.request_thread_prompt_anchors(&selected_tid);
                 true
             }
             CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
@@ -241,6 +244,7 @@ impl WorkbenchShell {
                     self.question_textareas.clear();
                     self.reset_transcript_for_thread_switch(None, window, cx);
                     self.ensure_question_inputs_for_active_thread(window, cx);
+                    self.request_thread_prompt_anchors(&target_tid);
                 } else if let Some(existing) =
                     self.store.threads.iter_mut().find(|t| t.id == target_tid)
                 {
@@ -285,22 +289,57 @@ impl WorkbenchShell {
             }
             CoreEvent::OlderTranscriptPageLoaded(page) => {
                 if self.store.active_thread_id.as_deref() != Some(page.thread_id.as_str()) {
+                    if self
+                        .pending_prompt_anchor_jump
+                        .as_ref()
+                        .is_some_and(|(tid, _, _)| tid == &page.thread_id)
+                    {
+                        self.pending_prompt_anchor_jump = None;
+                    }
                     return false;
                 }
+                let page_thread_id = page.thread_id.clone();
                 let fallback_top = self
                     .pending_history_anchor
                     .take()
-                    .filter(|(tid, _)| tid == &page.thread_id)
+                    .filter(|(tid, _)| tid == &page_thread_id)
                     .and_then(|(_, snap)| snap);
                 let prepended = self.store.apply_older_transcript_page(page);
                 if prepended > 0
-                    && let Some(thread) = self.store.active_thread()
+                    && let Some(thread) = self.store.active_display_thread()
                 {
                     self.transcript
                         .apply_history_prepend(thread, prepended, fallback_top);
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
+                let pending_target = self
+                    .pending_prompt_anchor_jump
+                    .as_ref()
+                    .filter(|(tid, _, _)| tid == &page_thread_id)
+                    .map(|(tid, item_id, _)| (tid.clone(), item_id.clone()));
+                if let Some((tid, target_item_id)) = pending_target {
+                    let target_now_loaded = self
+                        .store
+                        .active_display_thread()
+                        .filter(|t| t.id == tid)
+                        .is_some_and(|t| t.find_transcript_item_index(&target_item_id).is_some());
+                    if target_now_loaded {
+                        self.pending_prompt_anchor_jump = None;
+                        let _ = self.reveal_and_highlight_prompt_anchor(&tid, &target_item_id, cx);
+                    } else if self
+                        .store
+                        .active_display_thread()
+                        .is_none_or(|t| !t.has_more_history())
+                    {
+                        self.pending_prompt_anchor_jump = None;
+                    }
+                }
                 true
+            }
+            CoreEvent::ThreadPromptAnchorsLoaded { thread_id, anchors } => {
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                self.store.apply_thread_prompt_anchors(thread_id, anchors);
+                is_active
             }
             CoreEvent::PayloadChunkLoaded(slice) => {
                 let thread_id = slice.thread_id.clone();
@@ -374,6 +413,11 @@ impl WorkbenchShell {
             } => {
                 self.mention_pinned_loaded_key = None;
                 let target_thread_id = thread.id.clone();
+                let is_real_user_prompt = matches!(
+                    &user_item.item,
+                    TranscriptItem::UserMessage { content, .. }
+                        if !is_watch_wake_prompt_text(content)
+                );
                 // Background origins (Delegation / WatchWake) MUST NEVER unlock the user's
                 // submit guard or replace the user's optimistic placeholder thread.
                 let optimistic_temp_id = self.submit_guard.on_prompt_submitted(
@@ -455,6 +499,11 @@ impl WorkbenchShell {
                     // Background origin (Delegation / WatchWake): NEVER switch active thread,
                     // NEVER reset transcript, NEVER touch composer_textarea or user drafts.
                     self.transcript.on_user_message_appended(idx);
+                }
+                if is_real_user_prompt
+                    && self.store.active_thread_id.as_deref() == Some(target_thread_id.as_str())
+                {
+                    self.request_thread_prompt_anchors(&target_thread_id);
                 }
                 true
             }
@@ -547,6 +596,16 @@ impl WorkbenchShell {
             }
             CoreEvent::TranscriptItemAppended { thread_id, item } => {
                 let is_interaction = matches!(item.item, TranscriptItem::Interaction { .. });
+                let affects_prompt_anchors = match &item.item {
+                    TranscriptItem::UserMessage { content, .. } => {
+                        !is_watch_wake_prompt_text(content)
+                    }
+                    TranscriptItem::AssistantMessage {
+                        is_streaming: false,
+                        ..
+                    } => true,
+                    _ => false,
+                };
                 let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
                 if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
                     thread.total_transcript_items = thread.total_transcript_items.saturating_add(1);
@@ -560,6 +619,9 @@ impl WorkbenchShell {
                 }
                 if is_interaction && is_active {
                     self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                if is_active && affects_prompt_anchors {
+                    self.request_thread_prompt_anchors(&thread_id);
                 }
                 true
             }
@@ -704,6 +766,11 @@ impl WorkbenchShell {
                 } else {
                     self.sync_composer_placeholder(window, cx);
                 }
+                if state == ThreadRunState::Completed
+                    && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                {
+                    self.request_thread_prompt_anchors(&thread_id);
+                }
                 true
             }
             CoreEvent::TurnMetricsUpdated {
@@ -716,6 +783,16 @@ impl WorkbenchShell {
             }
             CoreEvent::TranscriptItemUpserted { thread_id, item } => {
                 let is_interaction = matches!(item.item, TranscriptItem::Interaction { .. });
+                let affects_prompt_anchors = match &item.item {
+                    TranscriptItem::UserMessage { content, .. } => {
+                        !is_watch_wake_prompt_text(content)
+                    }
+                    TranscriptItem::AssistantMessage {
+                        is_streaming: false,
+                        ..
+                    } => true,
+                    _ => false,
+                };
                 let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
                 if matches!(item.item, TranscriptItem::AssistantMessage { .. }) {
                     self.flush_pending_stream_deltas(true, cx);
@@ -727,6 +804,9 @@ impl WorkbenchShell {
                 }
                 if is_interaction && is_active {
                     self.ensure_question_inputs_for_active_thread(window, cx);
+                }
+                if is_active && affects_prompt_anchors {
+                    self.request_thread_prompt_anchors(&thread_id);
                 }
                 true
             }
@@ -1227,6 +1307,9 @@ impl WorkbenchShell {
                 if operation == "EditAndRerunAgyMessage" {
                     self.editing_user_message_submitting = false;
                     self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
+                }
+                if operation == "LoadTranscriptUntilSeq" {
+                    self.pending_prompt_anchor_jump = None;
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true

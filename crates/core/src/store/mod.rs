@@ -30,10 +30,10 @@ use crate::model::{
     InitialStoreSnapshot, InteractionPayload, InteractionResolution, PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadRunState, ThreadSummary,
-    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
-    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
-    compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
+    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
+    ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem,
+    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    attachments_dir_for_db_path, build_prompt_anchors_from_items, compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
     encode_draft_attachments_json, format_fork_thread_title, is_draft_attachments_json_empty,
     normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
     validate_image_attachments_batch,
@@ -796,7 +796,7 @@ impl WorkbenchDb {
                 elapsed_secs, context_used_tokens, context_window_tokens,
                 created_at_ms, updated_at_ms,
                 turn_changes_json, has_unread_changes,
-                parent_thread_id, delegation_request_id
+                parent_thread_id, delegation_request_id, permission_mode
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -804,7 +804,7 @@ impl WorkbenchDb {
                 ?12, ?13, ?14,
                 ?15, ?16,
                 ?17, ?18,
-                ?19, ?20
+                ?19, ?20, ?21
              )
              ON CONFLICT(id) DO UPDATE SET
                 project_id = excluded.project_id,
@@ -827,7 +827,8 @@ impl WorkbenchDb {
                 END,
                 has_unread_changes = excluded.has_unread_changes,
                 parent_thread_id = COALESCE(excluded.parent_thread_id, threads.parent_thread_id),
-                delegation_request_id = COALESCE(excluded.delegation_request_id, threads.delegation_request_id)",
+                delegation_request_id = COALESCE(excluded.delegation_request_id, threads.delegation_request_id),
+                permission_mode = COALESCE(excluded.permission_mode, threads.permission_mode)",
             params![
                 thread.id,
                 thread.workspace_id,
@@ -849,6 +850,7 @@ impl WorkbenchDb {
                 has_unread_changes,
                 thread.parent_thread_id,
                 thread.delegation_request_id,
+                thread.permission_mode,
             ],
         )?;
         Ok(())
@@ -907,6 +909,7 @@ impl WorkbenchDb {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         };
         self.upsert_thread(&thread, now_ms)?;
         let _ = self.touch_project(workspace_id, now_ms);
@@ -958,7 +961,8 @@ impl WorkbenchDb {
                             AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
                         OR dr.child_thread_id = t.id
                      ORDER BY dr.updated_at_ms DESC
-                     LIMIT 1)
+                     LIMIT 1),
+                    t.permission_mode
                  FROM threads t
                  WHERE t.id = ?1",
                 params![thread_id],
@@ -1070,6 +1074,46 @@ impl WorkbenchDb {
             ],
         )?;
         Ok(rows > 0)
+    }
+
+    /// Persists or clears a thread's execution/permission mode (`Schema v14`, `WO-026`).
+    pub fn update_thread_permission_mode(
+        &self,
+        thread_id: &str,
+        permission_mode: Option<&str>,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let normalized = permission_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::model::AgyModeOption::normalize_mode_id);
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET permission_mode = ?1,
+                 updated_at_ms = MAX(updated_at_ms, ?2)
+             WHERE id = ?3",
+            params![normalized, updated_at_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Reads the persisted `permission_mode` for `thread_id`, if any (`Schema v14`, `WO-026`).
+    pub fn get_thread_permission_mode(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT permission_mode FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
     }
 
     /// Updates a thread's title automatically from a Harness (e.g. agy ACP `session_info_update`).
@@ -1397,6 +1441,7 @@ impl WorkbenchDb {
                     OR dr.child_thread_id = t.id
                  ORDER BY dr.updated_at_ms DESC
                  LIMIT 1),
+                t.permission_mode,
                 p.name,
                 p.path,
                 t.archived_at_ms,
@@ -1409,10 +1454,10 @@ impl WorkbenchDb {
         )?;
         let rows = stmt.query_map([], |row| {
             let thread = parse_thread_summary_row(row, now_ms)?;
-            let workspace_name: String = row.get(19)?;
-            let workspace_path: String = row.get(20)?;
-            let archived_at_ms: i64 = row.get(21)?;
-            let parent_title: Option<String> = row.get(22)?;
+            let workspace_name: String = row.get(20)?;
+            let workspace_path: String = row.get(21)?;
+            let archived_at_ms: i64 = row.get(22)?;
+            let parent_title: Option<String> = row.get(23)?;
             Ok(RawArchivedRow {
                 thread,
                 workspace_name,
@@ -1888,7 +1933,8 @@ impl WorkbenchDb {
                 native_session_file,
                 parent_thread_id, delegation_request_id,
                 worktree_path, worktree_branch, worktree_base_ref,
-                forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode
+                forked_from_thread_id, forked_from_item_seq, forked_from_title, fork_mode,
+                permission_mode
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, 'idle', NULL,
@@ -1899,7 +1945,8 @@ impl WorkbenchDb {
                 ?9,
                 NULL, NULL,
                 ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16
+                ?13, ?14, ?15, ?16,
+                ?17
              )",
             params![
                 new_id,
@@ -1918,6 +1965,7 @@ impl WorkbenchDb {
                 fork_info.forked_from_item_seq,
                 fork_info.forked_from_title.as_str(),
                 fork_info.fork_mode.code(),
+                source.permission_mode.as_deref(),
             ],
         )?;
         if let Some(draft_text) = excerpt_draft_text.filter(|s| !s.trim().is_empty()) {
@@ -1961,6 +2009,7 @@ impl WorkbenchDb {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: source.permission_mode.clone(),
         })
     }
 
@@ -2589,6 +2638,102 @@ impl WorkbenchDb {
         items.reverse();
 
         self.build_transcript_page(thread_id, items, total_items)
+    }
+
+    /// Loads all transcript items in `[target_seq, before_seq)` chronologically ascending in a
+    /// single batch so clicking an unloaded Prompt Anchor prepends the full history up to
+    /// `target_seq` and computes accurate `earliest_seq` / `has_more` metadata (`WO-028`).
+    pub fn load_transcript_page_until_seq(
+        &self,
+        thread_id: &str,
+        target_seq: i64,
+        before_seq: i64,
+    ) -> Result<TranscriptPage, StoreError> {
+        let total_items: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
+
+        if target_seq >= before_seq {
+            let has_more = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_items
+                    WHERE thread_id = ?1 AND item_seq < ?2
+                )",
+                params![thread_id, before_seq],
+                |r| r.get::<_, bool>(0),
+            )?;
+            return Ok(TranscriptPage {
+                thread_id: thread_id.to_string(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items,
+                has_more,
+                payload_blobs: Vec::new(),
+            });
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq >= ?2 AND item_seq < ?3
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, target_seq, before_seq], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            let (item_seq, json) = row?;
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            items.push(SequencedTranscriptItem { item_seq, item });
+        }
+
+        let mut page = self.build_transcript_page(thread_id, items, total_items)?;
+        if page.earliest_seq.is_none() {
+            page.has_more = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_items
+                    WHERE thread_id = ?1 AND item_seq < ?2
+                )",
+                params![thread_id, before_seq],
+                |r| r.get::<_, bool>(0),
+            )?;
+        }
+        Ok(page)
+    }
+
+    /// Lists all real user-prompt navigation anchors for `thread_id` across the entire persisted
+    /// transcript (including unloaded history), strictly excluding `thread watch` wake messages
+    /// and attaching the last non-empty assistant reply preview per turn (`WO-028`).
+    pub fn list_thread_user_prompt_anchors(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ThreadPromptAnchor>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1
+               AND item_kind IN ('user', 'assistant')
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut parsed: Vec<(i64, TranscriptItem)> = Vec::new();
+        for row in rows {
+            let (item_seq, json) = row?;
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            parsed.push((item_seq, item));
+        }
+
+        Ok(build_prompt_anchors_from_items(
+            parsed.iter().map(|(seq, item)| (*seq, item)),
+        ))
     }
 
     /// Loads up to `limit` newer transcript items strictly following `after_seq` (`item_seq > after_seq`,
@@ -4358,6 +4503,7 @@ impl WorkbenchDb {
                     OR dr.child_thread_id = t.id
                  ORDER BY dr.updated_at_ms DESC
                  LIMIT 1),
+                t.permission_mode,
                 sw.shared_workspace_id
              FROM threads t
              INNER JOIN shared_workspaces sw ON sw.project_id = t.project_id AND sw.enabled = 1
@@ -4373,7 +4519,7 @@ impl WorkbenchDb {
             params![sw_filter, like_pattern, cursor_ts, cursor_id, (limit + 1) as i64],
             |row| {
                 let summary = parse_thread_summary_row(row, now_ms)?;
-                let shared_ws_id: String = row.get(19)?;
+                let shared_ws_id: String = row.get(20)?;
                 Ok((shared_ws_id, summary))
             },
         )?;
@@ -5634,6 +5780,10 @@ pub(super) fn parse_thread_summary_row(
     let parent_thread_id: Option<String> = row.get(16)?;
     let delegation_request_id: Option<String> = row.get(17)?;
     let delegation_phase_code: Option<String> = row.get(18)?;
+    let permission_mode: Option<String> = row
+        .get::<_, Option<String>>(19)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let pending_interactions: Vec<PendingInteractionRef> =
         serde_json::from_str(&pending_json).unwrap_or_default();
@@ -5668,6 +5818,7 @@ pub(super) fn parse_thread_summary_row(
         delegation_phase: delegation_phase_code
             .as_deref()
             .and_then(DelegationPhase::from_code),
+        permission_mode,
     })
 }
 
@@ -9169,5 +9320,234 @@ mod tests {
         let refreshed = db.get_thread_metadata(&thread.id, t0 + 100).unwrap().unwrap();
         assert_eq!(refreshed.updated_at_ms, t0 + 100);
         assert!(refreshed.pending_interactions.is_empty());
+    }
+
+    #[test]
+    fn wo028_sqlite_list_prompt_anchors_and_load_until_seq() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_767_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\Projects\wo028-rail-sqlite", t0)
+            .unwrap();
+        let thread = db
+            .create_thread(
+                &ws.id,
+                "WO-028 25轮标尺与全量补载测试",
+                HarnessKind::Codex,
+                Some("gpt-5.3-codex"),
+                Some(ThinkingLevel::High),
+                None,
+                t0 + 1,
+            )
+            .unwrap();
+
+        let mut user_seqs: Vec<i64> = Vec::new();
+        for turn in 1..=25usize {
+            let ts = format!("10:{:02}", turn);
+            let u_seq = db
+                .append_transcript_item(
+                    &thread.id,
+                    &TranscriptItem::user(
+                        format!("u-{turn}"),
+                        format!("第 {turn} 轮真实提问：优化 `模块 {turn}`"),
+                        ts.clone(),
+                    ),
+                    t0 + (turn as i64) * 10,
+                )
+                .unwrap();
+            user_seqs.push(u_seq);
+
+            db.append_transcript_item(
+                &thread.id,
+                &TranscriptItem::assistant(
+                    format!("a-{turn}"),
+                    format!("**完成第 {turn} 轮**：验证 [报告](https://example.com/{turn})"),
+                    ts.clone(),
+                    false,
+                ),
+                t0 + (turn as i64) * 10 + 1,
+            )
+            .unwrap();
+
+            // Interleave both watch wake prefixes on periodic turns.
+            if turn % 4 == 0 {
+                let wake_text = if turn % 8 == 0 {
+                    format!("[codexhost thread watch] 子任务 {turn} 已完成")
+                } else {
+                    format!("[workbench thread watch] 子任务 {turn} 已完成")
+                };
+                db.append_transcript_item(
+                    &thread.id,
+                    &TranscriptItem::user(format!("wake-{turn}"), wake_text, ts),
+                    t0 + (turn as i64) * 10 + 2,
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Full prompt anchor query returns all 25 real prompts (including unloaded early turns)
+        //    and excludes every watch wake message.
+        let anchors = db.list_thread_user_prompt_anchors(&thread.id).unwrap();
+        assert_eq!(anchors.len(), 25);
+        for (idx, anchor) in anchors.iter().enumerate() {
+            let turn = idx + 1;
+            assert_eq!(anchor.turn_index, turn);
+            assert_eq!(anchor.item_id, format!("u-{turn}"));
+            assert_eq!(anchor.item_seq, user_seqs[idx]);
+            assert_eq!(anchor.prompt_preview, format!("第 {turn} 轮真实提问：优化 模块 {turn}"));
+            assert_eq!(
+                anchor.reply_preview.as_deref(),
+                Some(format!("完成第 {turn} 轮：验证 报告").as_str())
+            );
+        }
+
+        // 2. Load only a small tail page (10 items -> last ~5 turns), leaving early turns unloaded.
+        let tail = db.load_transcript_tail(&thread.id, 10).unwrap();
+        assert!(tail.has_more);
+        let before_seq = tail.earliest_seq.expect("tail earliest_seq");
+        let turn_3_seq = anchors[2].item_seq;
+        assert!(turn_3_seq < before_seq, "turn 3 must be in unloaded history");
+
+        // 3. Load everything in `[turn_3_seq, before_seq)` in a single call.
+        let until_turn_3 = db
+            .load_transcript_page_until_seq(&thread.id, turn_3_seq, before_seq)
+            .unwrap();
+        assert_eq!(until_turn_3.earliest_seq, Some(turn_3_seq));
+        assert!(
+            until_turn_3.has_more,
+            "turns 1 and 2 precede turn 3 so has_more must remain true"
+        );
+        assert!(
+            until_turn_3
+                .items
+                .iter()
+                .all(|it| it.item_seq >= turn_3_seq && it.item_seq < before_seq)
+        );
+        assert_eq!(until_turn_3.items.first().unwrap().item.id(), "u-3");
+        assert_eq!(
+            until_turn_3.items.last().unwrap().item_seq,
+            before_seq - 1
+        );
+
+        // 4. Load down to turn 1 -> `earliest_seq == turn_1_seq` and `has_more == false`.
+        let turn_1_seq = anchors[0].item_seq;
+        let until_turn_1 = db
+            .load_transcript_page_until_seq(&thread.id, turn_1_seq, turn_3_seq)
+            .unwrap();
+        assert_eq!(until_turn_1.earliest_seq, Some(turn_1_seq));
+        assert!(!until_turn_1.has_more);
+        assert_eq!(until_turn_1.items.first().unwrap().item.id(), "u-1");
+    }
+
+    #[test]
+    fn wo026_schema_v14_migration_and_permission_mode_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo026-v14-migration-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy-v1-to-v14.db");
+        let t0 = 1_767_000_000_000_i64;
+
+        // 1. Seed a legacy Schema v1 DB without `threads.permission_mode`.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_m1_schema', 1767000000000);
+                 CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE, short_badge TEXT NOT NULL, last_active_at_ms INTEGER NOT NULL);
+                 CREATE TABLE threads (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL, native_session_id TEXT, model_id TEXT, thinking_level TEXT, status_kind TEXT NOT NULL, status_summary TEXT, pending_interactions_json TEXT NOT NULL DEFAULT '[]', pending_count INTEGER NOT NULL DEFAULT 0, elapsed_secs INTEGER, context_used_tokens INTEGER, context_window_tokens INTEGER, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE transcript_items (thread_id TEXT NOT NULL, item_seq INTEGER NOT NULL, item_id TEXT NOT NULL, item_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_seq), UNIQUE (thread_id, item_id));
+                 CREATE TABLE payload_blobs (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (thread_id, item_id));
+                 CREATE TABLE event_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE drafts (draft_key TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO projects VALUES ('ws-wo026', 'wo026', 'D:\\wo026', 'WO', 1767000000000);
+                 INSERT INTO threads VALUES ('thr-legacy-agy', 'ws-wo026', '老库 agy 会话', 'agy', 'agy-nat-1', NULL, NULL, 'idle', NULL, '[]', 0, NULL, NULL, NULL, 1767000000000, 1767000000000);",
+            )
+            .unwrap();
+        }
+
+        // 2. Opening with WorkbenchDb migrates smoothly to Schema v14 and reads/writes `permission_mode`.
+        {
+            let db = WorkbenchDb::open(&db_path).expect("migrate legacy DB to v14");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            let legacy = db
+                .get_thread_metadata("thr-legacy-agy", t0 + 1)
+                .unwrap()
+                .expect("legacy thread present");
+            assert_eq!(legacy.permission_mode, None);
+            assert_eq!(db.get_thread_permission_mode("thr-legacy-agy").unwrap(), None);
+
+            assert!(
+                db.update_thread_permission_mode(
+                    "thr-legacy-agy",
+                    Some("--dangerously-skip-permissions"),
+                    t0 + 10
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                db.get_thread_permission_mode("thr-legacy-agy")
+                    .unwrap()
+                    .as_deref(),
+                Some("dangerously-skip-permissions")
+            );
+            let meta = db
+                .get_thread_metadata("thr-legacy-agy", t0 + 11)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                meta.permission_mode.as_deref(),
+                Some("dangerously-skip-permissions")
+            );
+            let snap = db.load_initial_snapshot(20, t0 + 12).unwrap();
+            let listed = snap
+                .threads_page
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-legacy-agy")
+                .expect("thread listed in snapshot");
+            assert_eq!(
+                listed.permission_mode.as_deref(),
+                Some("dangerously-skip-permissions")
+            );
+
+            // Updating to `auto` and clearing to `None` round-trips cleanly.
+            assert!(
+                db.update_thread_permission_mode("thr-legacy-agy", Some("auto"), t0 + 20)
+                    .unwrap()
+            );
+            assert_eq!(
+                db.get_thread_permission_mode("thr-legacy-agy")
+                    .unwrap()
+                    .as_deref(),
+                Some("auto")
+            );
+        }
+
+        // 3. Re-running migration 14 when column already exists is idempotent and preserves data.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM schema_migrations WHERE version = 14", [])
+                .unwrap();
+        }
+        {
+            let db = WorkbenchDb::open(&db_path).expect("idempotent v14 re-migration");
+            assert_eq!(db.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+            assert_eq!(
+                db.get_thread_permission_mode("thr-legacy-agy")
+                    .unwrap()
+                    .as_deref(),
+                Some("auto")
+            );
+            assert!(
+                db.update_thread_permission_mode("thr-legacy-agy", None, t0 + 30)
+                    .unwrap()
+            );
+            assert_eq!(db.get_thread_permission_mode("thr-legacy-agy").unwrap(), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
