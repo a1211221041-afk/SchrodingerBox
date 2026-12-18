@@ -32,6 +32,7 @@ use crate::thread::annotations::{AnnotatableSelection, PendingAnnotationPopover}
 use super::{WorkbenchShell, question_input_key};
 
 const INITIAL_PAYLOAD_CHUNK_BYTES: usize = 32 * 1024;
+const ANCHOR_JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1800);
 
 impl WorkbenchShell {
     pub(super) fn ensure_question_inputs_for_active_thread(
@@ -306,6 +307,10 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.annotation_popover = None;
+        self.hovered_prompt_anchor_index = None;
+        self.pending_prompt_anchor_jump = None;
+        self.anchor_jump_highlight = None;
+        self.anchor_jump_highlight_task = None;
         TextSelection::clear(window, cx);
         self.evict_inactive_thumbnail_caches(cx);
         self.transcript
@@ -822,6 +827,154 @@ impl WorkbenchShell {
     pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.transcript.jump_to_bottom();
         cx.notify();
+    }
+
+    /// Requests the lightweight full list of real user-prompt anchors from SQLite for `thread_id`
+    /// (`WO-028`). Safe no-op in pure in-memory mode or for optimistic/remote threads.
+    pub(super) fn request_thread_prompt_anchors(&mut self, thread_id: &str) {
+        if self.core_handle.is_none()
+            || self.store.active_remote_thread.is_some()
+            || WorkbenchStore::is_optimistic_thread_id(thread_id)
+        {
+            return;
+        }
+        self.dispatch_core_command(UiCommand::LoadThreadPromptAnchors {
+            thread_id: thread_id.to_string(),
+        });
+    }
+
+    /// Tracks hover state on individual ticks of the left Prompt Anchor Rail (`WO-028`).
+    pub fn on_prompt_anchor_tick_hover(
+        &mut self,
+        index: usize,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            if self.hovered_prompt_anchor_index != Some(index) {
+                self.hovered_prompt_anchor_index = Some(index);
+                cx.notify();
+            }
+        } else if self.hovered_prompt_anchor_index == Some(index) {
+            self.hovered_prompt_anchor_index = None;
+            cx.notify();
+        }
+    }
+
+    /// Scrolls the active thread's virtual list to a loaded user prompt anchor and triggers a
+    /// temporary visual highlight on the target user bubble (`WO-028`).
+    pub(super) fn reveal_and_highlight_prompt_anchor(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(row_ix) = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            .and_then(|t| t.find_transcript_item_index(item_id))
+        else {
+            return false;
+        };
+        if let Some(thread) = self.store.active_display_thread() {
+            self.transcript
+                .scroll_to_transcript_item_in_thread(thread, row_ix, true);
+        } else {
+            self.transcript.scroll_to_item(row_ix);
+        }
+        let target_tid = thread_id.to_string();
+        let target_id = item_id.to_string();
+        self.anchor_jump_highlight = Some((target_tid.clone(), target_id.clone()));
+        if let Some(thread) = self.store.active_display_thread() {
+            self.transcript
+                .remeasure_transcript_item_in_thread(thread, row_ix);
+        }
+        self.anchor_jump_highlight_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(ANCHOR_JUMP_HIGHLIGHT_DURATION)
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this
+                    .anchor_jump_highlight
+                    .as_ref()
+                    .is_some_and(|(tid, iid)| tid == &target_tid && iid == &target_id)
+                {
+                    this.anchor_jump_highlight = None;
+                    this.anchor_jump_highlight_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+        true
+    }
+
+    /// Jumps to a real user prompt anchor clicked on the left Prompt Anchor Rail (`WO-028`).
+    ///
+    /// - If already loaded in `thread.transcript`, scrolls directly to its display row and
+    ///   flashes the target user bubble.
+    /// - If older than `earliest_loaded_seq`, records `pending_prompt_anchor_jump` and dispatches
+    ///   `UiCommand::LoadTranscriptUntilSeq` so the full intermediate history prepends in one
+    ///   batch and automatically scrolls + highlights upon arrival.
+    pub fn jump_to_prompt_anchor(
+        &mut self,
+        anchor: workbench_core::model::ThreadPromptAnchor,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((thread_id, already_loaded, earliest_loaded_seq, is_remote)) = self
+            .store
+            .active_display_thread()
+            .map(|thread| {
+                (
+                    thread.id.clone(),
+                    thread.find_transcript_item_index(&anchor.item_id).is_some(),
+                    thread.earliest_loaded_seq,
+                    self.store.active_remote_thread.is_some(),
+                )
+            })
+        else {
+            return;
+        };
+
+        self.hovered_prompt_anchor_index = None;
+
+        if already_loaded {
+            self.pending_prompt_anchor_jump = None;
+            let _ = self.reveal_and_highlight_prompt_anchor(&thread_id, &anchor.item_id, cx);
+            return;
+        }
+
+        if self.core_handle.is_some() && !is_remote {
+            let Some(before_seq) = earliest_loaded_seq else {
+                return;
+            };
+            if anchor.item_seq >= before_seq {
+                return;
+            }
+            self.pending_history_anchor = None;
+            self.pending_prompt_anchor_jump =
+                Some((thread_id.clone(), anchor.item_id.clone(), anchor.item_seq));
+            self.dispatch_core_command(UiCommand::LoadTranscriptUntilSeq {
+                thread_id,
+                target_seq: anchor.item_seq,
+                before_seq,
+            });
+            cx.notify();
+            return;
+        }
+
+        if !is_remote {
+            let prepended = self
+                .store
+                .load_earlier_history_until_item(&thread_id, &anchor.item_id);
+            if prepended > 0
+                && let Some(thread) = self.store.active_display_thread()
+            {
+                self.transcript.apply_history_prepend(thread, prepended, None);
+            }
+            let _ = self.reveal_and_highlight_prompt_anchor(&thread_id, &anchor.item_id, cx);
+        }
     }
 
     pub fn load_earlier_history(&mut self, cx: &mut Context<Self>) {

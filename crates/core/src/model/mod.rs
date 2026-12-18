@@ -13,7 +13,7 @@ pub mod search;
 pub mod slash;
 pub mod transcript;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -372,6 +372,250 @@ pub struct TranscriptPage {
     pub has_more: bool,
     /// Out-of-line large payload blob metadata associated with items in this page.
     pub payload_blobs: Vec<PayloadBlobMeta>,
+}
+
+/// Default character cap for `ThreadPromptAnchor::prompt_preview` (`WO-028`).
+pub const DEFAULT_PROMPT_PREVIEW_MAX_CHARS: usize = 120;
+/// Default character cap for `ThreadPromptAnchor::reply_preview` (`WO-028`).
+pub const DEFAULT_REPLY_PREVIEW_MAX_CHARS: usize = 160;
+
+/// Lightweight user-prompt navigation anchor displayed on the left Prompt Anchor Rail (`WO-028`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadPromptAnchor {
+    pub item_seq: i64,
+    pub item_id: String,
+    /// 1-based real user prompt index (strictly excluding `thread watch` wake messages).
+    pub turn_index: usize,
+    pub prompt_preview: String,
+    pub reply_preview: Option<String>,
+    pub timestamp: String,
+}
+
+/// Returns `true` when `content` is a system-injected `thread watch` wake message rather than
+/// a real user prompt (`WO-028`).
+pub fn is_watch_wake_prompt_text(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    const WORKBENCH_PREFIX: &str = "[workbench thread watch]";
+    const CODEXHOST_PREFIX: &str = "[codexhost thread watch]";
+    trimmed
+        .get(..WORKBENCH_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WORKBENCH_PREFIX))
+        || trimmed
+            .get(..CODEXHOST_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CODEXHOST_PREFIX))
+}
+
+fn strip_line_markdown_prefix(line: &str) -> &str {
+    let mut s = line.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+            continue;
+        }
+        let hash_count = s.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hash_count)
+            && s.as_bytes()
+                .get(hash_count)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            s = s[hash_count..].trim_start();
+            continue;
+        }
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("+ "))
+            .or_else(|| s.strip_prefix("-\t"))
+            .or_else(|| s.strip_prefix("*\t"))
+            .or_else(|| s.strip_prefix("+\t"))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        let digit_count = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_count > 0
+            && s.as_bytes()
+                .get(digit_count)
+                .is_some_and(|&b| b == b'.' || b == b')')
+            && s.as_bytes()
+                .get(digit_count + 1)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            s = s[digit_count + 2..].trim_start();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn strip_markdown_links_and_images(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    let bytes = input.as_bytes();
+    while idx < bytes.len() {
+        let is_img = bytes[idx] == b'!' && bytes.get(idx + 1) == Some(&b'[');
+        if is_img || bytes[idx] == b'[' {
+            let label_start = if is_img { idx + 2 } else { idx + 1 };
+            if let Some(rel_close_bracket) = input[label_start..].find(']') {
+                let close_bracket = label_start + rel_close_bracket;
+                if bytes.get(close_bracket + 1) == Some(&b'(') {
+                    let url_start = close_bracket + 2;
+                    if let Some(rel_close_paren) = input[url_start..].find(')') {
+                        out.push_str(&input[label_start..close_bracket]);
+                        idx = url_start + rel_close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let Some(ch) = input[idx..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_inline_emphasis_stars(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' && i + 2 < chars.len() && !chars[i + 1].is_whitespace() {
+            let mut j = i + 1;
+            let mut found = None;
+            while j < chars.len() {
+                if chars[j] == '*' && !chars[j - 1].is_whitespace() {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(close) = found {
+                for &c in &chars[i + 1..close] {
+                    out.push(c);
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Strips raw Markdown formatting markers (`**`, `__`, `` ` ``, `# `, `- `, `[label](url)`, etc.),
+/// collapses whitespace/newlines to single spaces, and truncates safely on UTF-8 char boundaries
+/// (`WO-028`).
+pub fn clean_markdown_preview(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 || raw.trim().is_empty() {
+        return String::new();
+    }
+    let mut joined = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            continue;
+        }
+        let stripped = strip_line_markdown_prefix(trimmed);
+        if stripped.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(stripped);
+    }
+
+    let without_links = strip_markdown_links_and_images(&joined);
+    let without_markers = without_links
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "");
+    let without_emphasis = strip_inline_emphasis_stars(&without_markers);
+
+    let mut collapsed = String::with_capacity(without_emphasis.len());
+    let mut prev_space = true;
+    for ch in without_emphasis.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let collapsed = collapsed.trim_end();
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    if collapsed.chars().count() <= max_chars {
+        return collapsed.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut truncated: String = collapsed.chars().take(max_chars - 1).collect();
+    while truncated.chars().last().is_some_and(char::is_whitespace) {
+        truncated.pop();
+    }
+    truncated.push('…');
+    truncated
+}
+
+/// Projects chronologically ordered `(item_seq, &TranscriptItem)` rows into real user-prompt
+/// navigation anchors, filtering out `thread watch` wake messages and attaching the last non-empty
+/// assistant reply preview before the next real user turn (`WO-028`).
+pub fn build_prompt_anchors_from_items<'a, I>(items: I) -> Vec<ThreadPromptAnchor>
+where
+    I: IntoIterator<Item = (i64, &'a TranscriptItem)>,
+{
+    let mut anchors: Vec<ThreadPromptAnchor> = Vec::new();
+    for (item_seq, item) in items {
+        match item {
+            TranscriptItem::UserMessage {
+                id,
+                content,
+                timestamp,
+                images,
+                ..
+            } => {
+                if is_watch_wake_prompt_text(content) {
+                    continue;
+                }
+                let mut prompt_preview =
+                    clean_markdown_preview(content, DEFAULT_PROMPT_PREVIEW_MAX_CHARS);
+                if prompt_preview.is_empty() && !images.is_empty() {
+                    prompt_preview = format!("[图片消息 ×{}]", images.len());
+                }
+                let turn_index = anchors.len() + 1;
+                anchors.push(ThreadPromptAnchor {
+                    item_seq,
+                    item_id: id.clone(),
+                    turn_index,
+                    prompt_preview,
+                    reply_preview: None,
+                    timestamp: timestamp.clone(),
+                });
+            }
+            TranscriptItem::AssistantMessage { content, .. } => {
+                if let Some(last) = anchors.last_mut() {
+                    let preview = clean_markdown_preview(content, DEFAULT_REPLY_PREVIEW_MAX_CHARS);
+                    if !preview.is_empty() {
+                        last.reply_preview = Some(preview);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    anchors
 }
 
 /// One page of lightweight thread summaries & optional body match highlights returned by SQLite
@@ -1637,6 +1881,9 @@ pub struct WorkbenchStore {
     pub archived_threads: Vec<ArchivedThreadRecord>,
     /// Currently previewed archived thread opened from Settings without returning it to the sidebar (`WO-007`).
     pub viewing_archived_thread: Option<ThreadSummary>,
+    /// Cached full real-user prompt anchors keyed by `thread_id` (populated from SQLite via
+    /// `CoreEvent::ThreadPromptAnchorsLoaded`; pure in-memory mode derives live from `thread`, `WO-028`).
+    pub prompt_anchors: HashMap<String, Vec<ThreadPromptAnchor>>,
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -1710,6 +1957,7 @@ impl WorkbenchStore {
             active_remote_thread: None,
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
+            prompt_anchors: HashMap::new(),
             workspaces,
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -1776,6 +2024,7 @@ impl WorkbenchStore {
             active_remote_thread: None,
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
+            prompt_anchors: HashMap::new(),
             workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -2451,6 +2700,7 @@ impl WorkbenchStore {
             active_remote_thread: None,
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
+            prompt_anchors: HashMap::new(),
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -6369,6 +6619,82 @@ impl WorkbenchStore {
         count
     }
 
+    /// Prepends older in-memory `archived_history_pages` until `target_item_id` is resident in
+    /// `thread_id`'s `transcript` (pure in-memory / demo fallback for Prompt Anchor Rail, `WO-028`).
+    pub fn load_earlier_history_until_item(&mut self, thread_id: &str, target_item_id: &str) -> usize {
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return 0;
+        };
+        if thread
+            .transcript
+            .iter()
+            .any(|item| item.id() == target_item_id)
+        {
+            return 0;
+        }
+        let mut total_prepended = 0usize;
+        while let Some(page) = thread.archived_history_pages.pop() {
+            let contains_target = page.iter().any(|item| item.id() == target_item_id);
+            total_prepended = total_prepended.saturating_add(page.len());
+            thread.transcript.splice(0..0, page);
+            if contains_target {
+                break;
+            }
+        }
+        total_prepended
+    }
+
+    /// Updates the cached SQLite-backed prompt anchors for `thread_id` (`WO-028`).
+    pub fn apply_thread_prompt_anchors(
+        &mut self,
+        thread_id: String,
+        anchors: Vec<ThreadPromptAnchor>,
+    ) {
+        self.prompt_anchors.insert(thread_id, anchors);
+    }
+
+    /// Clears cached prompt anchors for `thread_id` (`WO-028`).
+    pub fn clear_prompt_anchors_for(&mut self, thread_id: &str) {
+        self.prompt_anchors.remove(thread_id);
+    }
+
+    /// Returns the prompt anchors for `thread`: prefers the authoritative SQLite cache populated
+    /// by `CoreEvent::ThreadPromptAnchorsLoaded`, and falls back to deriving live from
+    /// `thread.archived_history_pages` + `thread.transcript` in pure in-memory/test mode (`WO-028`).
+    pub fn prompt_anchors_for_thread(&self, thread: &ThreadSummary) -> Vec<ThreadPromptAnchor> {
+        if let Some(cached) = self.prompt_anchors.get(&thread.id) {
+            return cached.clone();
+        }
+        let is_active = self.active_thread_id.as_deref() == Some(thread.id.as_str());
+        let archived_count: usize = thread.archived_history_pages.iter().map(Vec::len).sum();
+        let base_seq: i64 = thread
+            .earliest_loaded_seq
+            .map(|earliest| earliest.saturating_sub(archived_count as i64).max(1))
+            .unwrap_or(1);
+        let mut next_seq = base_seq;
+        let mut sequenced: Vec<(i64, &TranscriptItem)> =
+            Vec::with_capacity(archived_count + thread.transcript.len());
+        for page in &thread.archived_history_pages {
+            for item in page {
+                sequenced.push((next_seq, item));
+                next_seq = next_seq.saturating_add(1);
+            }
+        }
+        for item in &thread.transcript {
+            let seq = if is_active {
+                self.active_thread_item_seqs
+                    .get(item.id())
+                    .copied()
+                    .unwrap_or(next_seq)
+            } else {
+                next_seq
+            };
+            next_seq = seq.saturating_add(1);
+            sequenced.push((seq, item));
+        }
+        build_prompt_anchors_from_items(sequenced)
+    }
+
     /// Commits a coalesced [`StreamBatchFlush`] into the target thread's transcript, updating an
     /// existing matching assistant message in place or appending a new streaming assistant message.
     pub fn apply_stream_batch(&mut self, batch: &StreamBatchFlush) -> Option<StreamApplyResult> {
@@ -8273,6 +8599,103 @@ mod tests {
         store.apply_archived_threads_loaded(Vec::new());
         assert!(!store.is_viewing_archived_thread());
         assert!(store.viewing_archived_thread.is_none());
+    }
+
+    #[test]
+    fn wo028_prompt_anchors_filter_watch_wake_and_clean_markdown_preview() {
+        assert!(is_watch_wake_prompt_text(
+            "[workbench thread watch] 子会话已完成"
+        ));
+        assert!(is_watch_wake_prompt_text(
+            "   [codexhost thread watch] wake payload"
+        ));
+        assert!(is_watch_wake_prompt_text(
+            "\n  [Workbench Thread Watch] mixed case"
+        ));
+        assert!(!is_watch_wake_prompt_text("请帮我排查 thread watch 逻辑"));
+
+        let cleaned = clean_markdown_preview(
+            "# 性能结论\n- 首屏耗时从 **386 ms** 降至 __94 ms__\n> 执行 `EXPLAIN QUERY PLAN` 查看 [索引设计](https://example.com/spec)\n\n~~旧方案~~ 已废弃",
+            200,
+        );
+        assert_eq!(
+            cleaned,
+            "性能结论 首屏耗时从 386 ms 降至 94 ms 执行 EXPLAIN QUERY PLAN 查看 索引设计 旧方案 已废弃"
+        );
+        assert!(!cleaned.contains("**"));
+        assert!(!cleaned.contains("__"));
+        assert!(!cleaned.contains('`'));
+        assert!(!cleaned.contains("https://"));
+
+        // Safe UTF-8 truncation on multi-byte CJK boundaries.
+        let truncated = clean_markdown_preview("这是一段包含中文和表情🚀的长文本用于测试安全截断", 10);
+        assert_eq!(truncated.chars().count(), 10);
+        assert!(truncated.ends_with('…'));
+
+        let items = vec![
+            (
+                1,
+                TranscriptItem::user("u-1", "第一个真实提问：检查 `SQLite` 索引", "10:00"),
+            ),
+            (
+                2,
+                TranscriptItem::assistant("a-1a", "中间草稿输出", "10:00", false),
+            ),
+            (
+                3,
+                TranscriptItem::assistant(
+                    "a-1b",
+                    "## 总结\n已定位到 **主查询** 缺少 [复合索引](https://example.com)",
+                    "10:01",
+                    false,
+                ),
+            ),
+            (
+                4,
+                TranscriptItem::user(
+                    "u-wake-1",
+                    "[workbench thread watch] child thread finished",
+                    "10:02",
+                ),
+            ),
+            (
+                5,
+                TranscriptItem::user(
+                    "u-wake-2",
+                    "  [codexhost thread watch] background wake",
+                    "10:03",
+                ),
+            ),
+            (
+                6,
+                TranscriptItem::user("u-2", "第二个真实提问：补齐分页单测", "10:04"),
+            ),
+            (
+                7,
+                TranscriptItem::assistant("a-2", "- 已新增 `wo028` 分页测试", "10:05", false),
+            ),
+        ];
+
+        let anchors = build_prompt_anchors_from_items(items.iter().map(|(seq, it)| (*seq, it)));
+        assert_eq!(anchors.len(), 2);
+        assert_eq!(anchors[0].turn_index, 1);
+        assert_eq!(anchors[0].item_seq, 1);
+        assert_eq!(anchors[0].item_id, "u-1");
+        assert_eq!(anchors[0].prompt_preview, "第一个真实提问：检查 SQLite 索引");
+        assert_eq!(
+            anchors[0].reply_preview.as_deref(),
+            Some("总结 已定位到 主查询 缺少 复合索引")
+        );
+        assert_eq!(anchors[0].timestamp, "10:00");
+
+        assert_eq!(anchors[1].turn_index, 2);
+        assert_eq!(anchors[1].item_seq, 6);
+        assert_eq!(anchors[1].item_id, "u-2");
+        assert_eq!(anchors[1].prompt_preview, "第二个真实提问：补齐分页单测");
+        assert_eq!(
+            anchors[1].reply_preview.as_deref(),
+            Some("已新增 wo028 分页测试")
+        );
     }
 
     #[test]

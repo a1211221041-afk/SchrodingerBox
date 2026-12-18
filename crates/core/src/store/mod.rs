@@ -30,10 +30,10 @@ use crate::model::{
     InitialStoreSnapshot, InteractionPayload, InteractionResolution, PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference, ThreadRunState, ThreadSummary,
-    ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage, TurnMetrics,
-    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
-    compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
+    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
+    ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem,
+    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    attachments_dir_for_db_path, build_prompt_anchors_from_items, compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
     encode_draft_attachments_json, format_fork_thread_title, is_draft_attachments_json_empty,
     normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
     validate_image_attachments_batch,
@@ -2454,6 +2454,102 @@ impl WorkbenchDb {
         items.reverse();
 
         self.build_transcript_page(thread_id, items, total_items)
+    }
+
+    /// Loads all transcript items in `[target_seq, before_seq)` chronologically ascending in a
+    /// single batch so clicking an unloaded Prompt Anchor prepends the full history up to
+    /// `target_seq` and computes accurate `earliest_seq` / `has_more` metadata (`WO-028`).
+    pub fn load_transcript_page_until_seq(
+        &self,
+        thread_id: &str,
+        target_seq: i64,
+        before_seq: i64,
+    ) -> Result<TranscriptPage, StoreError> {
+        let total_items: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
+
+        if target_seq >= before_seq {
+            let has_more = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_items
+                    WHERE thread_id = ?1 AND item_seq < ?2
+                )",
+                params![thread_id, before_seq],
+                |r| r.get::<_, bool>(0),
+            )?;
+            return Ok(TranscriptPage {
+                thread_id: thread_id.to_string(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items,
+                has_more,
+                payload_blobs: Vec::new(),
+            });
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1 AND item_seq >= ?2 AND item_seq < ?3
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, target_seq, before_seq], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            let (item_seq, json) = row?;
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            items.push(SequencedTranscriptItem { item_seq, item });
+        }
+
+        let mut page = self.build_transcript_page(thread_id, items, total_items)?;
+        if page.earliest_seq.is_none() {
+            page.has_more = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_items
+                    WHERE thread_id = ?1 AND item_seq < ?2
+                )",
+                params![thread_id, before_seq],
+                |r| r.get::<_, bool>(0),
+            )?;
+        }
+        Ok(page)
+    }
+
+    /// Lists all real user-prompt navigation anchors for `thread_id` across the entire persisted
+    /// transcript (including unloaded history), strictly excluding `thread watch` wake messages
+    /// and attaching the last non-empty assistant reply preview per turn (`WO-028`).
+    pub fn list_thread_user_prompt_anchors(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ThreadPromptAnchor>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_seq, payload_json
+             FROM transcript_items
+             WHERE thread_id = ?1
+               AND item_kind IN ('user', 'assistant')
+             ORDER BY item_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut parsed: Vec<(i64, TranscriptItem)> = Vec::new();
+        for row in rows {
+            let (item_seq, json) = row?;
+            let item: TranscriptItem = serde_json::from_str(&json)?;
+            parsed.push((item_seq, item));
+        }
+
+        Ok(build_prompt_anchors_from_items(
+            parsed.iter().map(|(seq, item)| (*seq, item)),
+        ))
     }
 
     /// Loads up to `limit` newer transcript items strictly following `after_seq` (`item_seq > after_seq`,
@@ -8970,6 +9066,123 @@ mod tests {
             .unwrap();
         assert!(!after_clear.contains_key(&HarnessKind::Codex));
         assert!(after_clear.contains_key(&HarnessKind::Agy));
+    }
+
+    #[test]
+    fn wo028_sqlite_list_prompt_anchors_and_load_until_seq() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_767_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"D:\Projects\wo028-rail-sqlite", t0)
+            .unwrap();
+        let thread = db
+            .create_thread(
+                &ws.id,
+                "WO-028 25轮标尺与全量补载测试",
+                HarnessKind::Codex,
+                Some("gpt-5.3-codex"),
+                Some(ThinkingLevel::High),
+                None,
+                t0 + 1,
+            )
+            .unwrap();
+
+        let mut user_seqs: Vec<i64> = Vec::new();
+        for turn in 1..=25usize {
+            let ts = format!("10:{:02}", turn);
+            let u_seq = db
+                .append_transcript_item(
+                    &thread.id,
+                    &TranscriptItem::user(
+                        format!("u-{turn}"),
+                        format!("第 {turn} 轮真实提问：优化 `模块 {turn}`"),
+                        ts.clone(),
+                    ),
+                    t0 + (turn as i64) * 10,
+                )
+                .unwrap();
+            user_seqs.push(u_seq);
+
+            db.append_transcript_item(
+                &thread.id,
+                &TranscriptItem::assistant(
+                    format!("a-{turn}"),
+                    format!("**完成第 {turn} 轮**：验证 [报告](https://example.com/{turn})"),
+                    ts.clone(),
+                    false,
+                ),
+                t0 + (turn as i64) * 10 + 1,
+            )
+            .unwrap();
+
+            // Interleave both watch wake prefixes on periodic turns.
+            if turn % 4 == 0 {
+                let wake_text = if turn % 8 == 0 {
+                    format!("[codexhost thread watch] 子任务 {turn} 已完成")
+                } else {
+                    format!("[workbench thread watch] 子任务 {turn} 已完成")
+                };
+                db.append_transcript_item(
+                    &thread.id,
+                    &TranscriptItem::user(format!("wake-{turn}"), wake_text, ts),
+                    t0 + (turn as i64) * 10 + 2,
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Full prompt anchor query returns all 25 real prompts (including unloaded early turns)
+        //    and excludes every watch wake message.
+        let anchors = db.list_thread_user_prompt_anchors(&thread.id).unwrap();
+        assert_eq!(anchors.len(), 25);
+        for (idx, anchor) in anchors.iter().enumerate() {
+            let turn = idx + 1;
+            assert_eq!(anchor.turn_index, turn);
+            assert_eq!(anchor.item_id, format!("u-{turn}"));
+            assert_eq!(anchor.item_seq, user_seqs[idx]);
+            assert_eq!(anchor.prompt_preview, format!("第 {turn} 轮真实提问：优化 模块 {turn}"));
+            assert_eq!(
+                anchor.reply_preview.as_deref(),
+                Some(format!("完成第 {turn} 轮：验证 报告").as_str())
+            );
+        }
+
+        // 2. Load only a small tail page (10 items -> last ~5 turns), leaving early turns unloaded.
+        let tail = db.load_transcript_tail(&thread.id, 10).unwrap();
+        assert!(tail.has_more);
+        let before_seq = tail.earliest_seq.expect("tail earliest_seq");
+        let turn_3_seq = anchors[2].item_seq;
+        assert!(turn_3_seq < before_seq, "turn 3 must be in unloaded history");
+
+        // 3. Load everything in `[turn_3_seq, before_seq)` in a single call.
+        let until_turn_3 = db
+            .load_transcript_page_until_seq(&thread.id, turn_3_seq, before_seq)
+            .unwrap();
+        assert_eq!(until_turn_3.earliest_seq, Some(turn_3_seq));
+        assert!(
+            until_turn_3.has_more,
+            "turns 1 and 2 precede turn 3 so has_more must remain true"
+        );
+        assert!(
+            until_turn_3
+                .items
+                .iter()
+                .all(|it| it.item_seq >= turn_3_seq && it.item_seq < before_seq)
+        );
+        assert_eq!(until_turn_3.items.first().unwrap().item.id(), "u-3");
+        assert_eq!(
+            until_turn_3.items.last().unwrap().item_seq,
+            before_seq - 1
+        );
+
+        // 4. Load down to turn 1 -> `earliest_seq == turn_1_seq` and `has_more == false`.
+        let turn_1_seq = anchors[0].item_seq;
+        let until_turn_1 = db
+            .load_transcript_page_until_seq(&thread.id, turn_1_seq, turn_3_seq)
+            .unwrap();
+        assert_eq!(until_turn_1.earliest_seq, Some(turn_1_seq));
+        assert!(!until_turn_1.has_more);
+        assert_eq!(until_turn_1.items.first().unwrap().item.id(), "u-1");
     }
 
     #[test]
