@@ -19,7 +19,7 @@ use gpui::{
     div, img, list, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{GlobalState, TextSelectionScopeId};
-use gpui_component::input::{InputState, TextareaState};
+use gpui_component::input::{InputState, Textarea, TextareaState};
 use gpui_component::text::{TextView, TextViewState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
@@ -31,7 +31,8 @@ use workbench_core::model::{
     DraftAnnotation, FORK_DISK_DISCLAIMER, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand,
     StreamApplyResult, StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
     ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem,
-    WorkbenchStore, format_fork_origin_summary, parse_workbench_anchor_url,
+    WorkbenchStore, format_fork_origin_summary, is_watch_wake_user_message,
+    parse_workbench_anchor_url,
     resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
@@ -4026,6 +4027,7 @@ fn render_thread_transcript_body(
                         anchor_annotations: Vec<DraftAnnotation>,
                         question_input: Option<Entity<InputState>>,
                         question_textarea: Option<Entity<TextareaState>>,
+                        user_edit_state: UserMessageEditRenderState,
                         is_first: bool,
                         is_last: bool,
                     },
@@ -4099,6 +4101,43 @@ fn render_thread_transcript_body(
                                 });
                             let is_anchor_jump_target =
                                 shell_ref.is_anchor_jump_highlighted(&active_thread.id, item.id());
+                            let user_edit_state = match item {
+                                TranscriptItem::UserMessage { id, content, .. } => {
+                                    let is_remote = remote_host_label.is_some();
+                                    let is_archived = shell_ref.store().is_viewing_archived_thread()
+                                        || shell_ref.store().is_thread_archived(&active_thread.id);
+                                    let is_idle = matches!(
+                                        active_thread.state,
+                                        ThreadRunState::Idle | ThreadRunState::Completed
+                                    ) && !active_thread.has_pending_interactions();
+                                    if shell_ref.editing_user_message()
+                                        == Some((active_thread.id.as_str(), id.as_str()))
+                                    {
+                                        let textarea = shell_ref.user_message_edit_textarea();
+                                        let can_submit =
+                                            !textarea.read(cx).value().trim().is_empty();
+                                        let submitting =
+                                            shell_ref.is_editing_user_message_submitting();
+                                        UserMessageEditRenderState::InlineEditing {
+                                            textarea,
+                                            can_submit,
+                                            submitting,
+                                        }
+                                    } else if can_show_user_message_edit_button(
+                                        &active_thread.id,
+                                        active_thread.harness,
+                                        is_remote,
+                                        is_archived,
+                                        is_idle,
+                                        content,
+                                    ) {
+                                        UserMessageEditRenderState::EditableButton
+                                    } else {
+                                        UserMessageEditRenderState::Hidden
+                                    }
+                                }
+                                _ => UserMessageEditRenderState::Hidden,
+                            };
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
                                 item: Box::new(item.clone()),
@@ -4114,6 +4153,7 @@ fn render_thread_transcript_body(
                                 anchor_annotations,
                                 question_input,
                                 question_textarea,
+                                user_edit_state,
                                 is_first,
                                 is_last,
                             }
@@ -4506,6 +4546,7 @@ fn render_thread_transcript_body(
                         anchor_annotations,
                         question_input,
                         question_textarea,
+                        user_edit_state,
                         is_first,
                         is_last,
                     } => {
@@ -4582,6 +4623,7 @@ fn render_thread_transcript_body(
                             &referenced_anchor_indices,
                             question_input,
                             question_textarea,
+                            user_edit_state,
                             approve_sweep,
                             is_first,
                             is_last,
@@ -4737,6 +4779,7 @@ fn render_virtual_transcript_row(
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
+    user_edit_state: UserMessageEditRenderState,
     approve_sweep: Option<f32>,
     is_first: bool,
     is_last: bool,
@@ -4772,6 +4815,7 @@ fn render_virtual_transcript_row(
                     referenced_anchor_indices,
                     question_input,
                     question_textarea,
+                    user_edit_state,
                     approve_sweep,
                     shell,
                 )),
@@ -4796,6 +4840,7 @@ fn render_transcript_item(
     referenced_anchor_indices: &[usize],
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
+    user_edit_state: UserMessageEditRenderState,
     approve_sweep: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
@@ -4809,6 +4854,7 @@ fn render_transcript_item(
             images,
         } => render_user_message(
             theme,
+            thread_id,
             id,
             content,
             timestamp,
@@ -4821,6 +4867,7 @@ fn render_transcript_item(
             is_search_target,
             is_anchor_jump_target,
             copied_key,
+            user_edit_state,
             shell,
         )
         .into_any_element(),
@@ -4959,9 +5006,41 @@ fn render_empty_corner_crosshair(
         )
 }
 
+#[derive(Clone)]
+enum UserMessageEditRenderState {
+    Hidden,
+    EditableButton,
+    InlineEditing {
+        textarea: Entity<TextareaState>,
+        can_submit: bool,
+        submitting: bool,
+    },
+}
+
+/// Returns `true` when the「编辑」action button should be rendered on a user message bubble (`WO-029`).
+///
+/// Strictly limited to local, non-archived, idle `agy` threads and non-`[workbench thread watch]`
+/// user messages (never shown on Codex, Pi, remote, archived, optimistic, busy, or watch-wake messages).
+pub(crate) fn can_show_user_message_edit_button(
+    thread_id: &str,
+    harness: HarnessKind,
+    is_remote: bool,
+    is_archived: bool,
+    is_idle: bool,
+    content: &str,
+) -> bool {
+    harness == HarnessKind::Agy
+        && !is_remote
+        && !is_archived
+        && is_idle
+        && !WorkbenchStore::is_optimistic_thread_id(thread_id)
+        && !is_watch_wake_user_message(content)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_user_message(
     theme: &GpuiTheme,
+    thread_id: &str,
     item_id: &str,
     content: &str,
     timestamp: &str,
@@ -4974,10 +5053,167 @@ fn render_user_message(
     is_search_target: bool,
     is_anchor_jump_target: bool,
     copied_key: Option<&str>,
+    edit_state: UserMessageEditRenderState,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
     let copied = copied_key == Some(feedback_key.as_str());
+
+    let show_edit_btn = match edit_state {
+        UserMessageEditRenderState::InlineEditing {
+            textarea,
+            can_submit,
+            submitting,
+        } => {
+            let cancel_shell = shell.clone();
+            let submit_shell = shell.clone();
+            let submit_enabled = can_submit && !submitting;
+
+            return div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(620.))
+                        .px(px(14.))
+                        .py(px(12.))
+                        .rounded(theme.r_shell)
+                        .bg(theme.raised)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h(px(72.))
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_size(px(theme.typo.ui_size))
+                                .line_height(px(theme.typo.ui_line_height))
+                                .text_color(theme.text)
+                                .child(
+                                    Textarea::new(&textarea)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(px(theme.typo.ui_size)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .child("Esc 取消 · Ctrl+Enter 回退并重跑"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-cancel-edit-msg-{item_id}"
+                                                )))
+                                                .h(px(30.))
+                                                .px(px(11.))
+                                                .rounded(theme.r_control)
+                                                .bg(theme.panel)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .active(|s| s.bg(theme.active))
+                                                .on_click(move |_, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = cancel_shell.update(cx, |this, cx| {
+                                                        this.cancel_edit_user_message(cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .text_color(theme.text_muted)
+                                                        .child("取消"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-submit-edit-msg-{item_id}"
+                                                )))
+                                                .h(px(30.))
+                                                .px(px(12.))
+                                                .rounded(theme.r_control)
+                                                .bg(if submit_enabled {
+                                                    theme.ink
+                                                } else {
+                                                    theme.inset
+                                                })
+                                                .border_1()
+                                                .border_color(if submit_enabled {
+                                                    theme.ink
+                                                } else {
+                                                    theme.line
+                                                })
+                                                .when(submit_enabled, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.opacity(0.92))
+                                                        .active(|s| s.opacity(0.84))
+                                                        .on_click(move |_, window, cx| {
+                                                            cx.stop_propagation();
+                                                            let _ =
+                                                                submit_shell.update(cx, |this, cx| {
+                                                                    this.submit_edit_and_rerun_user_message(
+                                                                        window, cx,
+                                                                    );
+                                                                });
+                                                        })
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.caption_size))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if submit_enabled {
+                                                            theme.ink_fg
+                                                        } else {
+                                                            theme.text_faint
+                                                        })
+                                                        .child(if submitting {
+                                                            "回退重跑中…"
+                                                        } else {
+                                                            "回退并重跑"
+                                                        }),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                );
+        }
+        UserMessageEditRenderState::EditableButton => true,
+        UserMessageEditRenderState::Hidden => false,
+    };
 
     div()
         .w_full()
@@ -5062,6 +5298,15 @@ fn render_user_message(
                                 .text_color(theme.text_faint)
                                 .child(timestamp.to_string()),
                         )
+                        .when(show_edit_btn, |row| {
+                            row.child(render_user_message_edit_button(
+                                theme,
+                                thread_id,
+                                item_id,
+                                content.to_string(),
+                                shell.clone(),
+                            ))
+                        })
                         .child(render_message_copy_button(
                             theme,
                             item_id,
@@ -5071,6 +5316,53 @@ fn render_user_message(
                             shell,
                         )),
                 ),
+        )
+}
+
+fn render_user_message_edit_button(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    item_id: &str,
+    original_content: String,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let tid = thread_id.to_string();
+    let mid = item_id.to_string();
+    div()
+        .id(SharedString::from(format!("btn-edit-msg-{item_id}")))
+        .h(px(26.))
+        .px(px(7.))
+        .rounded(theme.r_sm)
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = shell.update(cx, |this, cx| {
+                this.begin_edit_user_message(
+                    tid.clone(),
+                    mid.clone(),
+                    original_content.clone(),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .child(
+            svg()
+                .path(IconName::Pencil.path())
+                .size(px(11.))
+                .text_color(theme.text_faint),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_faint)
+                .child("编辑"),
         )
 }
 
@@ -6973,5 +7265,81 @@ mod tests {
         assert!(truncated.ends_with('…'));
         assert!(!truncated.contains('\r'));
         assert!(!truncated.contains('\n'));
+    }
+
+    #[test]
+    fn wo029_user_message_edit_button_only_visible_for_local_idle_agy_non_watch_messages() {
+        // Local idle non-archived agy normal user message -> visible.
+        assert!(can_show_user_message_edit_button(
+            "thr-agy-1",
+            HarnessKind::Agy,
+            false,
+            false,
+            true,
+            "请帮我重构这个模块",
+        ));
+
+        // Codex & Pi -> hidden.
+        assert!(!can_show_user_message_edit_button(
+            "thr-codex-1",
+            HarnessKind::Codex,
+            false,
+            false,
+            true,
+            "请帮我重构这个模块",
+        ));
+        assert!(!can_show_user_message_edit_button(
+            "thr-pi-1",
+            HarnessKind::Pi,
+            false,
+            false,
+            true,
+            "请帮我重构这个模块",
+        ));
+
+        // Remote / archived / busy / optimistic -> hidden.
+        assert!(!can_show_user_message_edit_button(
+            "thr-agy-1",
+            HarnessKind::Agy,
+            true,
+            false,
+            true,
+            "远端 agy 消息",
+        ));
+        assert!(!can_show_user_message_edit_button(
+            "thr-agy-1",
+            HarnessKind::Agy,
+            false,
+            true,
+            true,
+            "已归档 agy 消息",
+        ));
+        assert!(!can_show_user_message_edit_button(
+            "thr-agy-1",
+            HarnessKind::Agy,
+            false,
+            false,
+            false,
+            "运行中 agy 消息",
+        ));
+        let optimistic_id = format!("{}1", WorkbenchStore::OPTIMISTIC_THREAD_ID_PREFIX);
+        assert!(!can_show_user_message_edit_button(
+            &optimistic_id,
+            HarnessKind::Agy,
+            false,
+            false,
+            true,
+            "乐观占位会话",
+        ));
+
+        // System `[workbench thread watch]` wake user message -> hidden.
+        assert!(!can_show_user_message_edit_button(
+            "thr-agy-1",
+            HarnessKind::Agy,
+            false,
+            false,
+            true,
+            "[workbench thread watch] Watched child thread(s) reached terminal state.",
+        ));
     }
 }

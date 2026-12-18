@@ -109,8 +109,9 @@ pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,
     InlineStyleKind, MarkdownBlock, MarkdownListItem, ScrollAnchorState, ScrollCommand,
     SelectionBlockKey, StreamBatchFlush, StreamDeltaBatcher, StyledRange, TranscriptItem,
-    TranscriptSelection, find_interaction_item_index, merge_highlight_spans, parse_inline_spans,
-    parse_markdown_blocks, snap_to_char_boundary, word_range_at,
+    TranscriptSelection, WORKBENCH_WATCH_WAKE_PREFIX, find_interaction_item_index,
+    is_watch_wake_user_message, merge_highlight_spans, parse_inline_spans, parse_markdown_blocks,
+    snap_to_char_boundary, word_range_at,
 };
 
 /// Supported local agent harnesses.

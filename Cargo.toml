@@ -24,7 +24,7 @@ gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 ring = "0.17"
-rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"

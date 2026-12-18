@@ -825,6 +825,9 @@ pub struct WorkbenchShell {
     drag_tracker: ThreadDragThresholdTracker,
     question_inputs: BTreeMap<String, Entity<InputState>>,
     question_textareas: BTreeMap<String, Entity<TextareaState>>,
+    editing_user_message: Option<(String, String)>,
+    editing_user_message_submitting: bool,
+    user_message_edit_textarea: Entity<TextareaState>,
     collapsed_diff_files: BTreeSet<String>,
     expanded_agy_plan_threads: BTreeSet<String>,
     agy_background_card_expanded: bool,
@@ -1010,6 +1013,12 @@ impl WorkbenchShell {
                 .auto_grow(4, 10)
                 .submit_on_enter(false)
         });
+        let user_message_edit_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("编辑消息内容…")
+                .auto_grow(2, 10)
+                .submit_on_enter(false)
+        });
         let right_panel_tab = RightPanelViewTab::from(config.initial_tab);
         let right_files = RightPanelFilesState::new(cx);
 
@@ -1149,6 +1158,19 @@ impl WorkbenchShell {
                         );
                         if action == ComposerEnterAction::Submit {
                             this.submit_composer(window, cx);
+                        }
+                    }
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                },
+            ),
+            cx.subscribe_in(
+                &user_message_edit_textarea,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { secondary, shift } => {
+                        if *secondary && !*shift && !state.read(cx).is_composing() {
+                            this.submit_edit_and_rerun_user_message(window, cx);
                         }
                     }
                     InputEvent::Focus | InputEvent::Blur => cx.notify(),
@@ -1540,6 +1562,9 @@ impl WorkbenchShell {
             drag_tracker: ThreadDragThresholdTracker::default(),
             question_inputs,
             question_textareas,
+            editing_user_message: None,
+            editing_user_message_submitting: false,
+            user_message_edit_textarea,
             collapsed_diff_files: BTreeSet::new(),
             expanded_agy_plan_threads: BTreeSet::new(),
             agy_background_card_expanded: false,
@@ -1627,6 +1652,20 @@ impl WorkbenchShell {
             .or_else(|| self.inline_check.active_key())
     }
 
+    pub fn editing_user_message(&self) -> Option<(&str, &str)> {
+        self.editing_user_message
+            .as_ref()
+            .map(|(tid, mid)| (tid.as_str(), mid.as_str()))
+    }
+
+    pub fn is_editing_user_message_submitting(&self) -> bool {
+        self.editing_user_message_submitting
+    }
+
+    pub fn user_message_edit_textarea(&self) -> Entity<TextareaState> {
+        self.user_message_edit_textarea.clone()
+    }
+
     pub fn preferred_restore_focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
         self.composer_textarea.read(cx).focus_handle(cx)
     }
@@ -1644,6 +1683,7 @@ impl WorkbenchShell {
             || self.slash_template_desc_input.read(cx).is_composing()
             || self.slash_template_model_input.read(cx).is_composing()
             || self.slash_template_body_textarea.read(cx).is_composing()
+            || self.user_message_edit_textarea.read(cx).is_composing()
             || self
                 .question_inputs
                 .values()

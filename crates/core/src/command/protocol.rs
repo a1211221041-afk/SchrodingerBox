@@ -455,6 +455,14 @@ pub enum UiCommand {
         thread_id: String,
         mode_id: String,
     },
+    /// Edits a previous user message in a local idle `agy` thread by cloning & truncating its
+    /// native SQLite history (or starting a fresh session for Turn 1), truncating Workbench SQLite
+    /// from that message onwards, and immediately rerunning with `new_content` (`WO-029`).
+    EditAndRerunAgyMessage {
+        thread_id: String,
+        item_id: String,
+        new_content: String,
+    },
     /// Reads workspace-cached `agy` slash commands from SQLite `app_preferences` without ever
     /// spawning `agy.EXE` (`V3-10`).
     LoadWorkspaceAgyCommands {
@@ -679,6 +687,7 @@ impl UiCommand {
             Self::ConfirmDisconnectRetry { .. } => "ConfirmDisconnectRetry",
             Self::DismissDisconnectRetry { .. } => "DismissDisconnectRetry",
             Self::SetAgySessionMode { .. } => "SetAgySessionMode",
+            Self::EditAndRerunAgyMessage { .. } => "EditAndRerunAgyMessage",
             Self::LoadWorkspaceAgyCommands { .. } => "LoadWorkspaceAgyCommands",
             Self::UpsertSlashTemplate { .. } => "UpsertSlashTemplate",
             Self::DeleteSlashTemplate { .. } => "DeleteSlashTemplate",
@@ -735,6 +744,11 @@ pub enum CoreEvent {
         thread: ThreadSummary,
         tail_page: TranscriptPage,
         draft: Option<DraftPayload>,
+    },
+    /// Refreshed transcript tail page emitted after an in-place thread rollback/truncation (`WO-029`).
+    ThreadTailPageLoaded {
+        thread: ThreadSummary,
+        tail_page: TranscriptPage,
     },
     SearchResults(ThreadSearchPage),
     OlderTranscriptPageLoaded(TranscriptPage),

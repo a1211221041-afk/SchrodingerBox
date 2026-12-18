@@ -5670,3 +5670,410 @@ fn wo026_agy_cold_resume_restores_persisted_auto_and_skip_permissions_without_do
     handle2.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo029_edit_and_rerun_rejects_busy_or_non_agy_thread_without_mutating_transcript() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo029-reject-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    let agy_dir = dir.join("agy-state");
+    let agy_home = dir.join("agy-home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let make_agy_factory = |agy_dir: PathBuf, workspace: PathBuf| -> AgyClientFactory {
+        Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir,
+                req.cwd.as_deref().unwrap_or(&workspace),
+                false,
+            );
+            AgyClient::spawn(&cfg)
+        })
+    };
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default()
+            .with_control_pipe(false)
+            .with_agy_native_home(Some(agy_home)),
+        None,
+        None,
+        Some(make_agy_factory(agy_dir, workspace.clone())),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Non-agy (Codex) thread must be rejected without mutating transcript.
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "Codex 线程".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let codex_tid = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+    handle
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: codex_tid.clone(),
+            item: Box::new(TranscriptItem::user("codex-u1", "Codex 原问题", "10:00")),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::TranscriptItemAppended { ref thread_id, .. } if thread_id == &codex_tid
+        ) {
+            break;
+        }
+    }
+
+    handle
+        .try_send(UiCommand::EditAndRerunAgyMessage {
+            thread_id: codex_tid.clone(),
+            item_id: "codex-u1".into(),
+            new_content: "尝试编辑 Codex 消息".into(),
+        })
+        .unwrap();
+    let mut saw_non_agy_err = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "EditAndRerunAgyMessage"
+        {
+            assert!(
+                message.contains("仅本地 agy 会话支持"),
+                "unexpected non-agy error: {message}"
+            );
+            saw_non_agy_err = true;
+            break;
+        }
+    }
+    assert!(saw_non_agy_err, "non-agy thread must return explicit error");
+
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: codex_tid.clone(),
+            tail_limit: 20,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::ThreadSelected {
+            thread, tail_page, ..
+        } = wait_event(&handle, &mut guard).event
+            && thread.id == codex_tid
+        {
+            assert_eq!(tail_page.items.len(), 1);
+            assert_eq!(tail_page.items[0].item.id(), "codex-u1");
+            break;
+        }
+    }
+
+    // 2. Busy agy thread (`WAIT_FOR_STEER` keeps turn running) must be rejected without mutation.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "WAIT_FOR_STEER".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut agy_tid = String::new();
+    let mut agy_user_item_id = String::new();
+    let mut saw_partial = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !saw_partial {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread, user_item, ..
+            } => {
+                agy_tid = thread.id;
+                agy_user_item_id = user_item.item.id().to_string();
+            }
+            CoreEvent::StreamTextDelta {
+                thread_id, delta, ..
+            } if thread_id == agy_tid && delta.contains("Initial partial") => {
+                saw_partial = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(!agy_tid.is_empty());
+    assert!(!agy_user_item_id.is_empty());
+    assert!(saw_partial, "agy thread must be actively running");
+
+    handle
+        .try_send(UiCommand::EditAndRerunAgyMessage {
+            thread_id: agy_tid.clone(),
+            item_id: agy_user_item_id.clone(),
+            new_content: "忙态尝试编辑".into(),
+        })
+        .unwrap();
+    let mut saw_busy_err = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle, &mut guard).event
+            && operation == "EditAndRerunAgyMessage"
+        {
+            assert!(
+                message.contains("会话正在运行中，请先停止当前回合再编辑重跑"),
+                "unexpected busy error: {message}"
+            );
+            saw_busy_err = true;
+            break;
+        }
+    }
+    assert!(saw_busy_err, "busy agy thread must return explicit busy error");
+
+    // Verify original user message in SQLite is still intact.
+    let db_check = WorkbenchDb::open(&db_path).unwrap();
+    let agy_tail = db_check.load_transcript_tail(&agy_tid, 20).unwrap();
+    assert!(
+        agy_tail
+            .items
+            .iter()
+            .any(|s| s.item.id() == agy_user_item_id),
+        "busy rejection must never truncate original user message"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo029_edit_and_rerun_agy_truncates_and_reruns_with_cloned_db() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use rusqlite::{Connection, params};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo029-rerun-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    let agy_dir = dir.join("agy-state");
+    let agy_home = dir.join("agy-home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let make_agy_factory = |agy_dir: PathBuf, workspace: PathBuf| -> AgyClientFactory {
+        Arc::new(move |req: &AgySessionLaunchRequest| {
+            let (cfg, _) = create_fake_agy_launch_config(
+                &agy_dir,
+                req.cwd.as_deref().unwrap_or(&workspace),
+                false,
+            );
+            AgyClient::spawn(&cfg)
+        })
+    };
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default()
+            .with_control_pipe(false)
+            .with_agy_native_home(Some(agy_home.clone())),
+        None,
+        None,
+        Some(make_agy_factory(agy_dir, workspace.clone())),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Turn 1
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "Turn 1 原提问".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut tid = String::new();
+    let mut native_sid = String::new();
+    let mut turn1_item_id = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread, user_item, ..
+            } => {
+                tid = thread.id;
+                turn1_item_id = user_item.item.id().to_string();
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id,
+                native_session_id: Some(sid),
+            } if thread_id == tid => {
+                native_sid = sid;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == tid => break,
+            _ => {}
+        }
+    }
+    assert!(!tid.is_empty() && !native_sid.is_empty() && !turn1_item_id.is_empty());
+
+    // Turn 2
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(tid.clone()),
+            content: "Turn 2 原提问".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut turn2_item_id = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted {
+                thread, user_item, ..
+            } if thread.id == tid => {
+                turn2_item_id = user_item.item.id().to_string();
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == tid => break,
+            _ => {}
+        }
+    }
+    assert!(!turn2_item_id.is_empty());
+
+    // Prepare matching native agy SQLite DB for `native_sid` with 2 user turns (idx 0, 2).
+    let conversations_dir = agy_conversations_dir(Some(&agy_home));
+    std::fs::create_dir_all(&conversations_dir).unwrap();
+    let source_db_path = conversations_dir.join(format!("{native_sid}.db"));
+    {
+        let conn = Connection::open(&source_db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?1, 'traj-1')",
+            params![native_sid],
+        )
+        .unwrap();
+        for (idx, st) in [(0, 14), (1, 15), (2, 14), (3, 15)] {
+            conn.execute(
+                "INSERT INTO steps (idx, step_type) VALUES (?1, ?2)",
+                params![idx, st],
+            )
+            .unwrap();
+        }
+    }
+    let source_bytes_before = std::fs::read(&source_db_path).unwrap();
+
+    // Edit & rerun Turn 2 -> clones native DB, keeps Turn 1, reloads tail page, reruns Turn 2.
+    handle
+        .try_send(UiCommand::EditAndRerunAgyMessage {
+            thread_id: tid.clone(),
+            item_id: turn2_item_id,
+            new_content: "Turn 2 修改后重跑".into(),
+        })
+        .unwrap();
+    let mut saw_tail_reload = false;
+    let mut cloned_sid: Option<String> = None;
+    let mut saw_rerun_prompt = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::NativeSessionUpdated {
+                thread_id,
+                native_session_id: Some(sid),
+            } if thread_id == tid && sid != native_sid => {
+                cloned_sid = Some(sid);
+            }
+            CoreEvent::ThreadTailPageLoaded { thread, tail_page } if thread.id == tid => {
+                saw_tail_reload = true;
+                assert!(
+                    tail_page.items.iter().any(|s| s.item.id() == turn1_item_id),
+                    "Turn 1 prefix must remain in reloaded tail page"
+                );
+                assert!(
+                    !tail_page
+                        .items
+                        .iter()
+                        .any(|s| matches!(&s.item, TranscriptItem::UserMessage { content, .. } if content == "Turn 2 原提问")),
+                    "truncated Turn 2 must be removed from reloaded tail page"
+                );
+            }
+            CoreEvent::PromptSubmitted {
+                thread, user_item, ..
+            } if thread.id == tid => {
+                if let TranscriptItem::UserMessage { content, .. } = user_item.item {
+                    assert_eq!(content, "Turn 2 修改后重跑");
+                    saw_rerun_prompt = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == tid && saw_rerun_prompt => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_tail_reload, "must emit ThreadTailPageLoaded");
+    assert!(saw_rerun_prompt, "must re-submit edited Turn 2 prompt");
+    let new_sid = cloned_sid.expect("must switch to cloned native session ID");
+    assert!(conversations_dir.join(format!("{new_sid}.db")).is_file());
+    assert_eq!(
+        std::fs::read(&source_db_path).unwrap(),
+        source_bytes_before,
+        "source agy DB must remain byte-for-byte untouched"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

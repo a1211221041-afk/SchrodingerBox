@@ -1094,6 +1094,14 @@ impl CoreWorker {
                 }
                 return;
             }
+            UiCommand::EditAndRerunAgyMessage {
+                thread_id,
+                item_id,
+                new_content,
+            } => {
+                self.handle_edit_and_rerun_agy_message(thread_id, item_id, new_content, now);
+                return;
+            }
             UiCommand::SampleMemoryTelemetry => {
                 self.sample_and_emit_memory();
                 return;
@@ -1942,6 +1950,7 @@ impl CoreWorker {
             | UiCommand::ReclaimIdleProcess { .. }
             | UiCommand::PreparePiSession { .. }
             | UiCommand::SetAgySessionMode { .. }
+            | UiCommand::EditAndRerunAgyMessage { .. }
             | UiCommand::CheckDisconnectRecovery { .. }
             | UiCommand::ConfirmDisconnectRetry { .. }
             | UiCommand::DismissDisconnectRetry { .. }

@@ -227,6 +227,38 @@ impl WorkbenchShell {
                 self.request_thread_prompt_anchors(&selected_tid);
                 true
             }
+            CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
+                let target_tid = thread.id.clone();
+                if self
+                    .editing_user_message
+                    .as_ref()
+                    .is_some_and(|(tid, _)| tid == &target_tid)
+                {
+                    self.editing_user_message = None;
+                    self.editing_user_message_submitting = false;
+                }
+                if self.store.active_thread_id.as_deref() == Some(target_tid.as_str()) {
+                    self.store.apply_thread_tail_page(thread, tail_page, None);
+                    self.mention_pinned_loaded_key = None;
+                    self.question_inputs.clear();
+                    self.question_textareas.clear();
+                    self.reset_transcript_for_thread_switch(None, window, cx);
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                    self.request_thread_prompt_anchors(&target_tid);
+                } else if let Some(existing) =
+                    self.store.threads.iter_mut().find(|t| t.id == target_tid)
+                {
+                    existing.native_session_id = thread.native_session_id;
+                    existing.state = thread.state;
+                    existing.updated_at_ms = thread.updated_at_ms;
+                    existing.updated_label = thread.updated_label;
+                    existing.pending_interactions = thread.pending_interactions;
+                    existing.total_transcript_items = tail_page.total_items;
+                    existing.transcript.clear();
+                    existing.transcript_loaded = false;
+                }
+                true
+            }
             CoreEvent::SearchResults(page) => {
                 let mut handled = false;
                 if self.palette.open
@@ -1271,6 +1303,10 @@ impl WorkbenchShell {
                 }
                 if operation == "CountThreadDescendants" {
                     self.pending_archive_confirm = None;
+                }
+                if operation == "EditAndRerunAgyMessage" {
+                    self.editing_user_message_submitting = false;
+                    self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
                 }
                 if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;

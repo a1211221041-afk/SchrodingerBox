@@ -212,6 +212,7 @@ impl CoreWorker {
         self.agy_available_models.clear();
         self.agy_prompt_image_support.clear();
         self.agy_current_modes.clear();
+        self.agy_pending_mode_restore.clear();
         self.active_agy_turns.clear();
         self.agy_aborted_prompt_ids.clear();
         self.pending_agy_interactions.clear();
@@ -654,6 +655,29 @@ impl CoreWorker {
         self.agy_session_ids
             .insert(local_tid.to_string(), sid.clone());
         self.agy_clients.insert(local_tid.to_string(), client);
+        // WO-026 DB-persisted `permission_mode` (`saved_mode`) always takes precedence;
+        // only fall back to in-memory `agy_pending_mode_restore` when no DB mode is persisted.
+        if let Some(preserved_mode) = self.agy_pending_mode_restore.remove(local_tid)
+            && saved_mode.is_none()
+        {
+            let trimmed_preserved = preserved_mode.trim().to_string();
+            let already_same = self
+                .agy_current_modes
+                .get(local_tid)
+                .is_some_and(|m| m.eq_ignore_ascii_case(&trimmed_preserved));
+            if !trimmed_preserved.is_empty()
+                && !already_same
+                && let Some(live_client) = self.agy_clients.get(local_tid)
+                && live_client.session_set_mode(&sid, &trimmed_preserved).is_ok()
+            {
+                self.agy_current_modes
+                    .insert(local_tid.to_string(), trimmed_preserved.clone());
+                self.emit(CoreEvent::SessionModeUpdated {
+                    thread_id: local_tid.to_string(),
+                    mode_id: trimmed_preserved,
+                });
+            }
+        }
         self.agy_lifecycles
             .entry(local_tid.to_string())
             .or_default()
@@ -2767,6 +2791,7 @@ impl CoreWorker {
         self.agy_available_models.remove(local_tid);
         self.agy_prompt_image_support.remove(local_tid);
         self.agy_current_modes.remove(local_tid);
+        self.agy_pending_mode_restore.remove(local_tid);
         self.agy_lifecycles.remove(local_tid);
 
         let mut synced_native = false;
@@ -2795,5 +2820,301 @@ impl CoreWorker {
             return true;
         }
         synced_native
+    }
+
+    /// Gracefully closes a single idle `agy` thread's subprocess and clears all in-memory
+    /// per-thread `agy` runtime caches without altering SQLite persistence (`WO-029`).
+    pub(super) fn shutdown_agy_session_for_thread(&mut self, local_tid: &str) {
+        self.session_credentials
+            .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+        if let Some(rx) = self.agy_reclaim_done_rxs.remove(local_tid) {
+            let _ = rx.recv_timeout(Duration::from_secs(4));
+        }
+        if let Some(handle) = self.agy_reclaim_workers.remove(local_tid) {
+            let _ = handle.join();
+        }
+        let native_sid = self.agy_session_ids.remove(local_tid);
+        self.active_agy_turns.remove(local_tid);
+        self.agy_aborted_prompt_ids.remove(local_tid);
+        self.pending_agy_interactions
+            .retain(|_, p| p.local_thread_id != local_tid);
+        self.agy_background_trackers.remove(local_tid);
+        self.agy_wake_observers.remove(local_tid);
+        self.agy_last_emitted_bg_status.remove(local_tid);
+        self.agy_last_activity_at.remove(local_tid);
+        self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
+        self.agy_config_options.remove(local_tid);
+        self.agy_available_models.remove(local_tid);
+        self.agy_prompt_image_support.remove(local_tid);
+        self.agy_current_modes.remove(local_tid);
+        self.agy_lifecycles.remove(local_tid);
+
+        if let Some(mut client) = self.agy_clients.remove(local_tid) {
+            let _ = client.cancel_all_pending_server_requests();
+            if let Some(ref sid) = native_sid {
+                let _ = client.session_close(sid);
+            }
+            let _ = client.shutdown(Duration::from_secs(2));
+        }
+    }
+
+    /// Handles [`UiCommand::EditAndRerunAgyMessage`] (`WO-029`):
+    /// validates local idle `agy` state, clones & truncates the native `agy` SQLite DB
+    /// (or resets to a fresh session when editing Turn 1), tears down the old `agy` process,
+    /// truncates Workbench SQLite from `item_id` onwards, emits [`CoreEvent::ThreadTailPageLoaded`],
+    /// and immediately submits `new_content` for rerun.
+    pub(super) fn handle_edit_and_rerun_agy_message(
+        &mut self,
+        thread_id: String,
+        item_id: String,
+        new_content: String,
+        now: i64,
+    ) {
+        const OP: &str = "EditAndRerunAgyMessage";
+        let emit_err = |worker: &Self, message: String| {
+            worker.emit(CoreEvent::Error {
+                operation: OP.to_string(),
+                message,
+            });
+        };
+
+        let tid = thread_id.trim();
+        let mid = item_id.trim();
+        let trimmed_content = new_content.trim();
+        if tid.is_empty() || mid.is_empty() {
+            emit_err(self, "编辑重跑失败：缺少目标会话或消息 ID".to_string());
+            return;
+        }
+        if trimmed_content.is_empty() {
+            emit_err(self, "编辑后的消息内容不能为空".to_string());
+            return;
+        }
+
+        let thread = match self.db.get_thread_metadata(tid, now) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                emit_err(self, format!("未找到会话：{tid}"));
+                return;
+            }
+            Err(err) => {
+                emit_err(self, format!("读取会话元数据失败：{err}"));
+                return;
+            }
+        };
+
+        if self
+            .db
+            .get_thread_archived_at_ms(tid)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            emit_err(
+                self,
+                "已归档会话仅支持查看，请先取消归档再编辑重跑".to_string(),
+            );
+            return;
+        }
+
+        if thread.harness != HarnessKind::Agy {
+            emit_err(
+                self,
+                format!(
+                    "当前会话 Harness 为 {}，仅本地 agy 会话支持编辑回退并重跑",
+                    thread.harness.label()
+                ),
+            );
+            return;
+        }
+
+        let is_busy = matches!(
+            thread.state,
+            ThreadRunState::Running { .. } | ThreadRunState::NeedsAttention
+        ) || thread.has_pending_interactions()
+            || self.active_agy_turns.contains_key(tid)
+            || self
+                .pending_agy_interactions
+                .values()
+                .any(|p| p.local_thread_id == tid)
+            || self
+                .agy_lifecycles
+                .get(tid)
+                .is_some_and(|q| q.is_reclaiming() || q.queued_prompt_count() > 0)
+            || self
+                .agy_background_trackers
+                .get(tid)
+                .is_some_and(|t| t.active_task_count() > 0 || t.running_subagent_count() > 0);
+        if is_busy {
+            emit_err(
+                self,
+                "会话正在运行中，请先停止当前回合再编辑重跑".to_string(),
+            );
+            return;
+        }
+
+        let target = match self.db.resolve_agy_rollback_target(tid, mid) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                emit_err(
+                    self,
+                    "未在当前会话中找到可编辑的目标用户消息，未修改历史记录".to_string(),
+                );
+                return;
+            }
+            Err(err) => {
+                emit_err(self, format!("解析目标用户消息失败：{err}"));
+                return;
+            }
+        };
+
+        if target.target_is_watch_wake {
+            emit_err(self, "系统监听唤醒消息不支持编辑回退".to_string());
+            return;
+        }
+
+        // Fail-closed native DB clone & truncation BEFORE tearing down the process or mutating SQLite.
+        let conversations_dir = agy_conversations_dir(self.agy_native_home.as_deref());
+        let old_native_sid = thread
+            .native_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let next_native_sid: Option<String> = if target.keep_user_turns_before == 0 {
+            None
+        } else {
+            let Some(ref source_sid) = old_native_sid else {
+                emit_err(
+                    self,
+                    "当前 agy 会话缺少原生会话 ID，无法安全回退历史（未修改当前记录）"
+                        .to_string(),
+                );
+                return;
+            };
+            match clone_and_truncate_agy_native_db(
+                &conversations_dir,
+                source_sid,
+                target.keep_user_turns_before,
+            ) {
+                Ok(new_sid) => Some(new_sid),
+                Err(err) => {
+                    emit_err(
+                        self,
+                        format!("克隆并裁剪 agy 原生会话库失败（未修改当前记录）：{}", err.message),
+                    );
+                    return;
+                }
+            }
+        };
+
+        // Preserve thread's confirmed agy execution mode before tearing down the old process.
+        // WO-026 DB-persisted `permission_mode` takes strict priority on reload; only stash
+        // in-memory mode as a fallback when no persisted mode exists yet.
+        let preserved_mode = if thread.permission_mode.is_none() {
+            self.agy_current_modes.get(tid).cloned()
+        } else {
+            None
+        };
+
+        // Tear down old agy process and runtime maps so the rerun boots cleanly on the new session.
+        self.shutdown_agy_session_for_thread(tid);
+
+        if let Err(err) = self
+            .db
+            .truncate_thread_transcript_from_seq(tid, target.target_item_seq, now)
+        {
+            if let Some(ref derived_sid) = next_native_sid {
+                remove_derived_agy_db(&conversations_dir, derived_sid);
+            }
+            emit_err(self, format!("截断本地会话记录失败：{err}"));
+            return;
+        }
+
+        if let Err(err) = self
+            .db
+            .update_thread_native_session(tid, next_native_sid.as_deref(), now)
+        {
+            emit_err(self, format!("更新 agy 原生会话 ID 失败：{err}"));
+            return;
+        }
+        self.emit(CoreEvent::NativeSessionUpdated {
+            thread_id: tid.to_string(),
+            native_session_id: next_native_sid.clone(),
+        });
+
+        let _ = self.db.append_journal_event(
+            Some(tid),
+            "agy.thread.rolled_back",
+            &serde_json::json!({
+                "target_item_id": mid,
+                "target_item_seq": target.target_item_seq,
+                "keep_user_turns_before": target.keep_user_turns_before,
+                "old_native_session_id": old_native_sid,
+                "new_native_session_id": next_native_sid,
+            })
+            .to_string(),
+            now,
+        );
+
+        // Reload tail page and push to UI so truncated suffix disappears immediately.
+        if let (Ok(Some(mut refreshed_thread)), Ok(tail_page)) = (
+            self.db.get_thread_metadata(tid, now),
+            self.db
+                .load_transcript_tail(tid, DEFAULT_TRANSCRIPT_PAGE_SIZE),
+        ) {
+            if let Ok(changes) = self.db.load_thread_turn_changes(tid) {
+                refreshed_thread.turn_changes = changes;
+            }
+            self.emit(CoreEvent::ThreadTailPageLoaded {
+                thread: refreshed_thread,
+                tail_page,
+            });
+        }
+
+        if let Some(mode_id) = preserved_mode {
+            self.agy_pending_mode_restore
+                .insert(tid.to_string(), mode_id);
+        }
+
+        // Immediately submit the edited prompt on the same thread, preserving model/thinking/mode.
+        let origin = SubmitOrigin::User {
+            draft_key: "__edit_rerun__".to_string(),
+            draft_version: 0,
+        };
+        match self.db.submit_prompt_with_attachments(
+            &thread.workspace_id,
+            Some(tid),
+            trimmed_content,
+            HarnessKind::Agy,
+            thread.model_id.as_deref(),
+            thread.thinking_level,
+            &origin,
+            &[],
+            &[],
+            &[],
+            now,
+        ) {
+            Ok((submitted_thread, user_item, created_new_thread)) => {
+                let model_id = thread.model_id.clone();
+                let thinking_level = thread.thinking_level;
+                self.emit(CoreEvent::PromptSubmitted {
+                    thread: submitted_thread.clone(),
+                    user_item,
+                    created_new_thread,
+                    origin,
+                });
+                self.enqueue_and_dispatch_prompt(
+                    submitted_thread,
+                    trimmed_content.to_string(),
+                    model_id,
+                    thinking_level,
+                    now,
+                );
+            }
+            Err(err) => {
+                emit_err(self, format!("重新提交编辑后的提示词失败：{err}"));
+            }
+        }
     }
 }
