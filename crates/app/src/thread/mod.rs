@@ -2983,8 +2983,6 @@ fn render_empty_state(
     };
     let empty_enter_hint = if is_submitting {
         "正在提交，请稍候…"
-    } else if is_composing {
-        "输入法组合中 · Enter 上屏"
     } else {
         "Enter 发送 · Shift+Enter 换行"
     };
@@ -3225,11 +3223,7 @@ fn render_empty_state(
                     div()
                         .id("empty-enter-hint")
                         .text_size(px(theme.typo.caption_size))
-                        .text_color(if is_composing {
-                            theme.signal_running_ink
-                        } else {
-                            theme.text_faint
-                        })
+                        .text_color(theme.text_faint)
                         .child(empty_enter_hint),
                 ),
         )

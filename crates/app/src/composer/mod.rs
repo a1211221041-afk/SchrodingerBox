@@ -1184,15 +1184,6 @@ pub fn render_composer_card(
                                         .items_center()
                                         .gap(px(6.))
                                         .flex_shrink_0()
-                                        .when(props.is_composing && !is_empty_placement, |row| {
-                                            row.child(
-                                                div()
-                                                    .text_size(px(theme.typo.caption_size))
-                                                    .text_color(theme.signal_running_ink)
-                                                    .flex_shrink_0()
-                                                    .child("输入法组合中 · Enter 上屏"),
-                                            )
-                                        })
                                         .when(show_stop, |row| {
                                             row.when(send_enabled, |row| {
                                                 row.child(

@@ -4784,6 +4784,27 @@ fn wo_017_new_session_mode_remembers_last_started_harness_mode_and_blocks_auto()
     assert!(theme_src.contains("record_last_new_session_mode_preference"));
 }
 
+#[test]
+fn wo_027_removes_ime_composing_hint_while_preserving_ime_guards() {
+    let composer_src = include_str!("../composer/mod.rs");
+    let thread_src = include_str!("../thread/mod.rs");
+    let compose_src = include_str!("compose.rs");
+
+    assert!(!composer_src.contains("输入法组合中 · Enter 上屏"));
+    assert!(!thread_src.contains("输入法组合中 · Enter 上屏"));
+
+    // Preserve empty-state Enter hint and submitting hint without composing flicker.
+    assert!(thread_src.contains("正在提交，请稍候…"));
+    assert!(thread_src.contains("Enter 发送 · Shift+Enter 换行"));
+
+    // Preserve IME anti-misfire guards across composer send button and keyboard handlers.
+    assert!(
+        composer_src
+            .contains("let send_enabled = props.can_send && !props.is_composing && !props.is_submitting;")
+    );
+    assert!(compose_src.contains("is_composing()"));
+}
+
 
 
 
