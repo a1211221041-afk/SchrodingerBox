@@ -200,7 +200,7 @@ impl ColorPalette {
     pub const LIGHT: Self = Self {
         bg: 0xf1efea,
         panel: 0xfbfaf7,
-        shell_tint: 0xf6f4ef,
+        shell_tint: 0xf4f2ed,
         floating: 0xffffff,
         beacon: 0xe9e1d5,
         brand_hover: 0x4a60e0,
@@ -248,9 +248,9 @@ impl ColorPalette {
     };
 
     pub const DARK: Self = Self {
-        bg: 0x16171b,
+        bg: 0x0e1015,
         panel: 0x131417,
-        shell_tint: 0x101114,
+        shell_tint: 0x0b0d12,
         floating: 0x1e1f25,
         beacon: 0x352d25,
         brand_hover: 0x9baeff,
@@ -541,10 +541,16 @@ mod tests {
 
     #[test]
     fn wo_036_material_surfaces_and_dual_focus_meet_contrast_targets() {
+        assert_eq!(ColorPalette::DARK.shell_tint, 0x0b0d12);
+        assert_eq!(ColorPalette::LIGHT.shell_tint, 0xf4f2ed);
+        for p in [ColorPalette::DARK, ColorPalette::LIGHT] {
+            assert!(relative_luminance(p.bg) < relative_luminance(p.panel));
+            assert!(relative_luminance(p.shell_tint) < relative_luminance(p.panel));
+        }
         for (p, surfaces, accents) in [
             (
                 ColorPalette::DARK,
-                [0x16171b, 0x131417, 0x1b1c20, 0x1e1f25, 0x0f1013],
+                [0x0e1015, 0x131417, 0x1b1c20, 0x1e1f25, 0x0f1013],
                 [0x8ea2ff, 0xf0b762],
             ),
             (

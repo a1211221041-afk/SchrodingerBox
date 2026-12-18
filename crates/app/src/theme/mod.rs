@@ -64,6 +64,31 @@ pub struct FontConfig {
 }
 
 impl FontConfig {
+    // Fixed v4 chrome sizes keep the engine mark, group labels and keycaps
+    // aligned with their slots independently of the reading density.
+    const ENGINE_BADGE_DIP: f32 = 10.0;
+    const MICRO_LABEL_DIP: f32 = 11.0;
+
+    pub fn engine_badge(&self) -> Pixels {
+        px(Self::ENGINE_BADGE_DIP)
+    }
+
+    pub fn micro_label(&self) -> Pixels {
+        px(Self::MICRO_LABEL_DIP)
+    }
+
+    pub fn meta(&self) -> Pixels {
+        px(workbench_core::theme::METADATA_DIP)
+    }
+
+    pub fn caption(&self) -> Pixels {
+        px(TypographyScale::DEFAULT.caption_size)
+    }
+
+    pub fn ui_sm(&self) -> Pixels {
+        px(TypographyScale::DEFAULT.ui_sm_size)
+    }
+
     /// Picks the first installed font from each preferred stack and attaches the rest as fallbacks.
     pub fn detect(cx: &App) -> Self {
         let installed = cx.text_system().all_font_names();
@@ -986,7 +1011,7 @@ impl GpuiTheme {
             text_faint: Hsla::from(rgb(p.text_faint)),
             text_ghost: Hsla::from(rgb(p.text_ghost)),
             shell: if crate::window::mica_enabled() {
-                Hsla::from(rgb(p.shell_tint)).opacity(choose(0.62, 0.58))
+                Hsla::from(rgb(p.shell_tint)).opacity(choose(0.42, 0.45))
             } else {
                 Hsla::from(rgb(p.bg))
             },
@@ -1054,6 +1079,21 @@ impl GpuiTheme {
             ink: Hsla::from(rgb(p.ink)),
             ink_fg: Hsla::from(rgb(p.ink_fg)),
         }
+    }
+
+    pub fn subtle_fill(&self) -> Hsla {
+        self.line.alpha(if self.mode == ThemeMode::Dark {
+            0.045
+        } else {
+            0.04
+        })
+    }
+    pub fn ghost_hover(&self) -> Hsla {
+        self.line.alpha(if self.mode == ThemeMode::Dark {
+            0.06
+        } else {
+            0.05
+        })
     }
 
     pub fn for_composer(&self) -> Self {
@@ -2256,6 +2296,17 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let theme = GpuiTheme::new(mode, fonts.clone());
             assert_eq!(theme.mode, mode);
+            let tint = Hsla::from(rgb(theme.palette.shell_tint));
+            let alpha = if mode == ThemeMode::Dark { 0.42 } else { 0.45 };
+            assert_eq!(
+                theme.shell,
+                if crate::window::mica_enabled() {
+                    tint.opacity(alpha)
+                } else {
+                    theme.bg
+                }
+            );
+            assert_eq!(theme.r_canvas, px(10.));
             assert_ne!(theme.accent, theme.signal_running);
             assert_eq!(theme.bad_ink, Hsla::from(rgb(theme.palette.bad_ink)));
             assert_eq!(theme.signal_idle, Hsla::from(rgb(theme.palette.signal_idle)));
