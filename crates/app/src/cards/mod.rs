@@ -16,9 +16,9 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    ApprovalDetail, DiffLineKind, InteractionCard, InteractionPayload,
-    QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
-    TranscriptItem, UnifiedDiffFile, extract_markdown_artifact_path,
+    ApprovalDetail, DiffLineKind, InteractionCard, InteractionPayload, QuestionDetail,
+    QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
+    UnifiedDiffFile, extract_markdown_artifact_path,
 };
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 
@@ -40,10 +40,7 @@ pub struct DiffRenderPlan {
 }
 
 /// Computes which hunks and how many lines of each hunk should be rendered within `max_lines`.
-pub fn plan_diff_render_lines(
-    file: &UnifiedDiffFile,
-    max_lines: Option<usize>,
-) -> DiffRenderPlan {
+pub fn plan_diff_render_lines(file: &UnifiedDiffFile, max_lines: Option<usize>) -> DiffRenderPlan {
     let total_lines: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
     let limit = max_lines.unwrap_or(usize::MAX);
     let mut remaining = limit;
@@ -225,10 +222,7 @@ pub fn render_unified_diff_file(
                                     .on_click(move |_, _window, cx| {
                                         cx.stop_propagation();
                                         let _ = shell.update(cx, |this, cx| {
-                                            this.toggle_diff_file_full_expand(
-                                                full_key.clone(),
-                                                cx,
-                                            );
+                                            this.toggle_diff_file_full_expand(full_key.clone(), cx);
                                         });
                                     })
                                     .child(
@@ -247,8 +241,7 @@ pub fn render_unified_diff_file(
             } else if show_all_lines && plan.total_lines > DEFAULT_DIFF_MAX_RENDER_LINES {
                 expand_all_toggle.map(|(shell, full_key)| {
                     let summary_text = format!("已展开全部 {} 行", plan.total_lines);
-                    let collapse_label =
-                        format!("收起至前 {} 行", DEFAULT_DIFF_MAX_RENDER_LINES);
+                    let collapse_label = format!("收起至前 {} 行", DEFAULT_DIFF_MAX_RENDER_LINES);
                     div()
                         .w_full()
                         .px(px(10.))
@@ -336,18 +329,18 @@ pub fn render_unified_diff_file(
                                         .child(hunk.header.clone()),
                                 )
                                 .children(hunk.lines.iter().take(line_limit).map(|line| {
-                                    let (row_bg, marker, marker_color, text_color) =
-                                        match line.kind {
-                                            DiffLineKind::Added => {
-                                                (Some(added_bg), "+", theme.good_ink, theme.text)
-                                            }
-                                            DiffLineKind::Removed => {
-                                                (Some(removed_bg), "-", theme.bad, theme.text)
-                                            }
-                                            DiffLineKind::Context => {
-                                                (None, " ", theme.text_ghost, theme.text_muted)
-                                            }
-                                        };
+                                    let (row_bg, marker, marker_color, text_color) = match line.kind
+                                    {
+                                        DiffLineKind::Added => {
+                                            (Some(added_bg), "+", theme.good_ink, theme.text)
+                                        }
+                                        DiffLineKind::Removed => {
+                                            (Some(removed_bg), "-", theme.bad, theme.text)
+                                        }
+                                        DiffLineKind::Context => {
+                                            (None, " ", theme.text_ghost, theme.text_muted)
+                                        }
+                                    };
                                     let line_no = match line.kind {
                                         DiffLineKind::Removed => line
                                             .old_line
@@ -430,41 +423,136 @@ pub fn render_diff_stat_pair(
         .font_features(theme.tabular_nums())
         .text_size(px(theme.typo.caption_size))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .child(div().text_color(theme.good_ink).child(format!("+{additions}")))
+        .child(
+            div()
+                .text_color(theme.good_ink)
+                .child(format!("+{additions}")),
+        )
         .child(div().text_color(theme.bad).child(format!("-{deletions}")))
 }
 
-/// High-fidelity Oryn-style rounded tool call card (`r-lg = 13 DIP`, M0-08).
-///
-/// Clicking the collapsed/expanded header row toggles the recessed `--inset` detail well showing
-/// command + output, red/green unified Diff, file read preview, or web/agent details.
+/// Hard limits for each user-requested page, including the first one.
+pub(crate) const OUTPUT_PAGE_BYTES: usize = 32 * 1024;
+const OUTPUT_PAGE_LINES: usize = 200;
+
+fn output_page_end(text: &str, start: usize) -> usize {
+    let limit = text.floor_char_boundary(start.saturating_add(OUTPUT_PAGE_BYTES).min(text.len()));
+    text[start..limit]
+        .match_indices('\n')
+        .nth(OUTPUT_PAGE_LINES - 1)
+        .map_or(limit, |(i, _)| start + i + 1)
+}
+
+fn failure_label(record: &ToolCallRecord) -> Option<String> {
+    if record.status != ToolStatus::Failed {
+        return None;
+    }
+    Some(match &record.payload {
+        ToolPayload::Command {
+            exit_code: Some(code),
+            ..
+        } => format!("退出码 {code}"),
+        ToolPayload::Command { .. } => "失败或中断 · 无退出码".into(),
+        _ => "失败或中断".into(),
+    })
+}
+
+fn tool_sentence(record: &ToolCallRecord) -> (&'static str, String) {
+    let verb = match ToolGroupKind::from_record(record) {
+        ToolGroupKind::Read => "读取",
+        ToolGroupKind::Edit => "编辑",
+        ToolGroupKind::Exec => "运行",
+        ToolGroupKind::Agent => "调用",
+        ToolGroupKind::Web => "检索",
+        ToolGroupKind::Reasoning => "思考",
+    };
+    let object = match &record.payload {
+        ToolPayload::ReadResult { path, .. } => path.clone(),
+        ToolPayload::Diff { files } if !files.is_empty() => files[0].path.clone(),
+        ToolPayload::Command { command, .. } if !command.is_empty() => command
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect(),
+        _ => record
+            .collapsed_summary()
+            .trim_start_matches(verb)
+            .trim()
+            .to_string(),
+    };
+    (
+        verb,
+        if object.is_empty() {
+            record.tool_name.clone()
+        } else {
+            object
+        },
+    )
+}
+
+/// The list snapshot only carries header metadata. Read the original output or
+/// diff lazily in the expanded body, after the shell borrow has ended.
+pub(crate) fn tool_header(record: &ToolCallRecord) -> ToolCallRecord {
+    let payload = match &record.payload {
+        ToolPayload::Command {
+            command, exit_code, ..
+        } => ToolPayload::Command {
+            command: command.chars().take(160).collect(),
+            exit_code: *exit_code,
+            output: String::new(),
+            cwd: None,
+        },
+        ToolPayload::Diff { files } => ToolPayload::Diff {
+            files: files
+                .iter()
+                .map(|file| UnifiedDiffFile {
+                    path: file.path.clone(),
+                    additions: file.additions,
+                    deletions: file.deletions,
+                    confirmed: file.confirmed,
+                    hunks: Vec::new(),
+                })
+                .collect(),
+        },
+        ToolPayload::ReadResult { path, .. } => ToolPayload::ReadResult {
+            path: path.clone(),
+            line_range: None,
+            preview: String::new(),
+        },
+        ToolPayload::Text { .. } => ToolPayload::Text {
+            detail: String::new(),
+        },
+    };
+    ToolCallRecord {
+        id: record.id.clone(),
+        category: record.category,
+        tool_name: record.tool_name.clone(),
+        summary: record.summary.chars().take(240).collect(),
+        status: record.status,
+        line_count: record.line_count,
+        duration_ms: record.duration_ms,
+        payload,
+        expanded: record.expanded,
+    }
+}
+
 pub fn render_tool_call_card(
     theme: &GpuiTheme,
     thread_id: &str,
     record: &ToolCallRecord,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let icon = match record.category {
-        ToolCategory::Read => IconName::FileText,
-        ToolCategory::Edit => IconName::Pencil,
-        ToolCategory::Exec => IconName::Terminal,
-        ToolCategory::Web => IconName::Globe,
-        ToolCategory::Agent => IconName::Bot,
+    let kind = ToolGroupKind::from_record(record);
+    let icon = kind.icon();
+    let (verb, object) = tool_sentence(record);
+    let bar = match record.status {
+        ToolStatus::Failed => theme.bad,
+        ToolStatus::Running => theme.brand,
+        ToolStatus::Succeeded => theme.line_strong,
     };
-    let cat_color = theme.category_color(record.category);
-    let cat_bg = theme.category_tile_bg(record.category);
-    let border_color = match record.status {
-        ToolStatus::Failed => theme.signal_error.opacity(0.45),
-        ToolStatus::Running => theme.signal_running.opacity(0.45),
-        ToolStatus::Succeeded => theme.line,
-    };
-
-    let diff_stats = record.diff_stats();
-    let secondary_stat = if diff_stats.is_none() {
-        record.secondary_stat_label()
-    } else {
-        None
-    };
+    let failure = failure_label(record);
 
     let toggle_thread = thread_id.to_string();
     let toggle_tool = record.id.clone();
@@ -474,10 +562,12 @@ pub fn render_tool_call_card(
     div()
         .id(SharedString::from(format!("tool-card-{}", record.id)))
         .w_full()
-        .rounded(theme.r_shell)
+        .rounded(px(8.))
         .bg(theme.raised)
         .border_1()
-        .border_color(border_color)
+        .border_color(theme.line)
+        .when(!record.expanded, |el| el.h(px(32.)))
+        .when(record.expanded, |el| el.shadow(theme.sh_floating.clone()))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -486,8 +576,13 @@ pub fn render_tool_call_card(
             div()
                 .id(SharedString::from(format!("tool-card-hdr-{}", record.id)))
                 .w_full()
-                .h(px(40.))
-                .px(px(10.))
+                .h(px(30.))
+                .flex_shrink_0()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(theme.active))
+                .pl(px(7.))
+                .pr(px(10.))
                 .overflow_hidden()
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
@@ -501,54 +596,64 @@ pub fn render_tool_call_card(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(9.))
-                // Low-chroma 24×24 category icon square
+                .gap(px(4.))
                 .child(
                     div()
-                        .w(px(24.))
-                        .h(px(24.))
-                        .rounded(theme.r_control)
-                        .bg(cat_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(svg().path(icon.path()).size(px(13.)).text_color(cat_color)),
+                        .w(px(2.))
+                        .h(px(14.))
+                        .rounded_full()
+                        .bg(bar)
+                        .flex_shrink_0(),
                 )
-                // Tool category verb (monospace semibold)
                 .child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .flex_shrink_0()
-                        .child(record.tool_name.clone()),
+                    svg()
+                        .path(icon.path())
+                        .size(px(14.))
+                        .text_color(theme.text_muted)
+                        .flex_shrink_0(),
                 )
-                // Concise intent / action summary (guaranteed single-line to prevent vertical clipping)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
                         .text_size(px(theme.typo.ui_sm_size))
                         .text_color(theme.text_muted)
-                        .child(record.collapsed_summary()),
+                        .flex_shrink_0()
+                        .child(verb),
                 )
-                // Diff +N -M stat or line/duration stat
-                .when_some(diff_stats, |row, (add, del)| {
-                    row.child(render_diff_stat_pair(theme, add, del))
-                })
-                .when_some(secondary_stat, |row, stat| {
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .truncate()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(theme.typo.code_size))
+                        .text_color(theme.text)
+                        .child(object),
+                )
+                .when_some(failure, |row, label| {
                     row.child(
                         div()
-                            .font(theme.fonts.mono_font.clone())
+                            .flex_shrink_0()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.bad_ink)
+                            .child(label),
+                    )
+                    .when(!record.expanded, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.brand)
+                                .child("查看输出"),
+                        )
+                    })
+                })
+                .when_some(record.duration_label(), |row, stat| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
                             .font_features(theme.tabular_nums())
                             .text_size(px(theme.typo.caption_size))
                             .text_color(theme.text_faint)
-                            .flex_shrink_0()
                             .child(stat),
                     )
                 })
@@ -595,11 +700,19 @@ pub fn render_tool_call_card(
                     )
                 })
                 // Status indicator + expand/collapse chevron
-                .child(render_tool_status_cluster(theme, record.status, record.expanded)),
+                .child(render_tool_status_cluster(
+                    theme,
+                    record.status,
+                    record.expanded,
+                )),
         )
         // Expanded recessed `--inset` well
         .when(record.expanded, |card| {
-            card.child(render_tool_expanded_body(theme, &record.id, &record.payload))
+            card.child(ToolBody {
+                thread: thread_id.to_owned(),
+                id: record.id.clone(),
+                shell,
+            })
         })
 }
 
@@ -626,16 +739,6 @@ impl ToolGroupKind {
                 ToolCategory::Web => Self::Web,
                 ToolCategory::Agent => Self::Agent,
             }
-        }
-    }
-
-    pub const fn category(self) -> ToolCategory {
-        match self {
-            Self::Reasoning | Self::Agent => ToolCategory::Agent,
-            Self::Exec => ToolCategory::Exec,
-            Self::Read => ToolCategory::Read,
-            Self::Edit => ToolCategory::Edit,
-            Self::Web => ToolCategory::Web,
         }
     }
 
@@ -826,15 +929,147 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
     }
 }
 
-/// Renders a merged group of >= 2 adjacent tool calls (`WO-005`).
-///
-/// - **Collapsed (default)**: compact stacked activity-group capsule with overlapping category
-///   icon cluster, count badge, live/category breakdown summary, aggregate status pill, and
-///   subtle stacked-deck bottom edge (distinct from standalone tool cards).
-/// - **Expanded**: lightweight framed group container with top collapse strip, left timeline rail,
-///   and the full stack of existing standalone [`render_tool_call_card`] widgets preserving all
-///   per-card detail expand/collapse & preview interactions.
-#[allow(clippy::too_many_arguments)]
+fn compact_tool_row(
+    theme: &GpuiTheme,
+    id: String,
+    sentence: String,
+    duration: Option<String>,
+    failure: Option<&(String, String)>,
+    running: bool,
+    search_hit: bool,
+    shell: WeakEntity<WorkbenchShell>,
+    thread: &str,
+    toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let color = if failure.is_some() {
+        theme.bad
+    } else if running {
+        theme.brand
+    } else {
+        theme.line_strong
+    };
+    div()
+        .id(SharedString::from(id))
+        .h(px(32.))
+        .w_full()
+        .pl(px(7.))
+        .pr(px(10.))
+        .rounded(px(8.))
+        .bg(theme.raised)
+        .border_1()
+        .border_color(if search_hit {
+            theme.search_match_border()
+        } else {
+            theme.line
+        })
+        .overflow_hidden()
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .focus_visible(|s| s.bg(theme.active))
+        .hover(|s| s.bg(theme.hover))
+        .on_click(toggle)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(theme.typo.caption_size))
+        .child(
+            div()
+                .w(px(2.))
+                .h(px(14.))
+                .rounded_full()
+                .bg(color)
+                .flex_shrink_0(),
+        )
+        .child(
+            svg()
+                .path(IconName::Terminal.path())
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(theme.text_muted),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(theme.typo.ui_sm_size))
+                .text_color(theme.text)
+                .child(sentence),
+        )
+        .when_some(failure, |row, (id, label)| {
+            let tid = thread.to_owned();
+            let tool = id.clone();
+            row.child(
+                div()
+                    .text_color(theme.bad_ink)
+                    .flex_shrink_0()
+                    .child(label.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("show-failure-{id}")))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(theme.active))
+                    .text_color(theme.brand)
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .child("查看输出")
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = shell.update(cx, |this, cx| {
+                            if this.jump_to_transcript_tool_item(tool.clone(), cx)
+                                && tool_record(this, &tid, &tool).is_none()
+                            {
+                                this.toggle_tool_call(tid.clone(), tool.clone(), cx);
+                            }
+                        });
+                    }),
+            )
+        })
+        .when_some(duration, |row, d| {
+            row.child(
+                div()
+                    .font_features(theme.tabular_nums())
+                    .text_color(theme.text_faint)
+                    .flex_shrink_0()
+                    .child(d),
+            )
+        })
+        .child(
+            svg()
+                .path(IconName::ChevronRight.path())
+                .size(px(14.))
+                .text_color(theme.text_faint),
+        )
+        .into_any_element()
+}
+
+fn group_sentence(records: &[ToolCallRecord]) -> String {
+    let mut kinds = Vec::<(ToolGroupKind, usize)>::new();
+    for r in records {
+        let kind = ToolGroupKind::from_record(r);
+        if let Some((_, count)) = kinds.iter_mut().find(|(k, _)| *k == kind) {
+            *count += 1;
+        } else {
+            kinds.push((kind, 1));
+        }
+    }
+    kinds
+        .into_iter()
+        .map(|(k, n)| match k {
+            ToolGroupKind::Read => format!("读取 {n} 个文件"),
+            ToolGroupKind::Edit => format!("编辑 {n} 次"),
+            ToolGroupKind::Exec => format!("运行 {n} 条命令"),
+            ToolGroupKind::Web => format!("检索 {n} 次"),
+            ToolGroupKind::Agent => format!("调用 {n} 次代理"),
+            ToolGroupKind::Reasoning => format!("思考 {n} 次"),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 pub fn render_tool_call_group_card(
     theme: &GpuiTheme,
     thread_id: &str,
@@ -870,195 +1105,29 @@ pub fn render_tool_call_group_card(
     let toggle_shell = shell.clone();
 
     if !expanded {
-        let deck_bg = match theme.mode {
-            ThemeMode::Light => theme.inset.opacity(0.82),
-            ThemeMode::Dark => theme.inset.opacity(0.68),
-        };
-        let secondary_duration = if summary.diff_stats.is_none() {
-            summary.total_duration_label.clone()
-        } else {
-            None
-        };
-        return div()
-            .id(SharedString::from(format!("tool-group-{group_key}")))
-            .w_full()
-            .flex()
-            .flex_col()
-            // Primary compact activity-group capsule
-            .child(
-                div()
-                    .id(SharedString::from(format!("tool-group-hdr-{group_key}")))
-                    .w_full()
-                    .min_h(px(46.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(theme.r_shell)
-                    .bg(if has_search_hit {
-                        theme.caution.opacity(0.08)
-                    } else {
-                        theme.inset
-                    })
-                    .border_1()
-                    .border_color(border_color)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
-                    .active(|s| s.bg(theme.active))
-                    .on_click(move |_, _window, cx| {
-                        cx.stop_propagation();
-                        let _ = toggle_shell.update(cx, |this, cx| {
-                            this.toggle_tool_group(toggle_thread.clone(), toggle_group.clone(), cx);
-                        });
-                    })
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(9.))
-                    // Left 3px semantic activity indicator bar
-                    .child(
-                        div()
-                            .w(px(3.))
-                            .h(px(24.))
-                            .rounded_full()
-                            .bg(accent_bar_color)
-                            .flex_shrink_0(),
-                    )
-                    // Overlapping category icon cluster + numeric count pill
-                    .child(render_tool_group_icon_stack(
-                        theme,
-                        &summary.distinct_kinds,
-                        summary.total_count,
-                    ))
-                    // Two-line compact summary: headline (+ active tool chip) & breakdown
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .min_w(px(0.))
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.ui_sm_size))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(summary.headline.clone()),
-                                    )
-                                    .when_some(summary.active_tool_name.clone(), |row, tool_name| {
-                                        let sig = theme.signal(SignalPriority::Running);
-                                        row.child(
-                                            div()
-                                                .px(px(6.))
-                                                .h(px(24.))
-                                                .rounded(theme.r_chip)
-                                                .bg(sig.bg)
-                                                .border_1()
-                                                .border_color(sig.border)
-                                                .flex()
-                                                .items_center()
-                                                .flex_shrink_0()
-                                                .child(
-                                                    div()
-                                                        .font(theme.fonts.mono_font.clone())
-                                                        .text_size(px(theme.typo.caption_size))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(sig.ink)
-                                                        .child(tool_name),
-                                                ),
-                                        )
-                                    }),
-                            )
-                            .when(!summary.subtitle.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.text_muted)
-                                        .child(summary.subtitle.clone()),
-                                )
-                            }),
-                    )
-                    // Aggregate diff stats or total duration
-                    .when_some(summary.diff_stats, |row, (add, del)| {
-                        row.child(render_diff_stat_pair(theme, add, del))
-                    })
-                    .when_some(secondary_duration, |row, dur| {
-                        row.child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .font_features(theme.tabular_nums())
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .flex_shrink_0()
-                                .child(dur),
-                        )
-                    })
-                    // Aggregate status indicator
-                    .child(render_tool_group_status_badge(theme, &summary))
-                    // Expand action chip
-                    .child(
-                        div()
-                            .h(px(26.))
-                            .px(px(7.))
-                            .rounded(theme.r_chip)
-                            .bg(theme.panel)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(3.))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text_muted)
-                                    .child("展开"),
-                            )
-                            .child(
-                                svg()
-                                    .path(IconName::ChevronRight.path())
-                                    .size(px(12.))
-                                    .text_color(theme.text_faint),
-                            ),
-                    ),
-            )
-            // Subtle stacked-deck edge underneath signifying grouped cards
-            .child(
-                div()
-                    .mx(px(12.))
-                    .h(px(4.))
-                    .rounded_b(theme.r_control)
-                    .bg(deck_bg)
-                    .border_l_1()
-                    .border_r_1()
-                    .border_b_1()
-                    .border_color(border_color.opacity(0.65)),
-            )
-            .into_any_element();
+        let failure = records
+            .iter()
+            .rev()
+            .find_map(|r| failure_label(r).map(|label| (r.id.clone(), label)));
+        return compact_tool_row(
+            theme,
+            format!("tool-group-hdr-{group_key}"),
+            group_sentence(records),
+            summary.total_duration_label,
+            failure.as_ref(),
+            summary.running_count > 0,
+            has_search_hit,
+            shell,
+            thread_id,
+            move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = toggle_shell.update(cx, |this, cx| {
+                    this.toggle_tool_group(toggle_thread.clone(), toggle_group.clone(), cx)
+                });
+            },
+        );
     }
-
-    // Expanded state: framed container with top collapse bar, left timeline rail, and
-    // the full existing standalone tool-call cards.
-    let container_bg = match theme.mode {
-        ThemeMode::Light => theme.inset.opacity(0.55),
-        ThemeMode::Dark => theme.inset.opacity(0.45),
-    };
+    let container_bg = theme.raised;
     let show_bottom_collapse = records.len() >= 5;
     let bottom_thread = thread_id.to_string();
     let bottom_group = group_key.to_string();
@@ -1068,7 +1137,8 @@ pub fn render_tool_call_group_card(
     div()
         .id(SharedString::from(format!("tool-group-{group_key}")))
         .w_full()
-        .rounded(theme.r_shell)
+        .rounded(px(8.))
+        .shadow(theme.sh_floating.clone())
         .bg(container_bg)
         .border_1()
         .border_color(border_color)
@@ -1257,83 +1327,7 @@ pub fn render_tool_call_group_card(
         .into_any_element()
 }
 
-fn render_tool_group_icon_stack(
-    theme: &GpuiTheme,
-    kinds: &[ToolGroupKind],
-    total_count: usize,
-) -> impl IntoElement {
-    let shown = kinds.iter().take(4);
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .flex_shrink_0()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .children(shown.enumerate().map(|(idx, kind)| {
-                    let cat = kind.category();
-                    let icon_color = theme.category_color(cat);
-                    let tile_bg = theme.category_tile_bg(cat);
-                    div()
-                        .w(px(22.))
-                        .h(px(22.))
-                        .when(idx > 0, |el| el.ml(px(-5.)))
-                        .rounded(theme.r_control)
-                        .bg(theme.panel)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .w(px(18.))
-                                .h(px(18.))
-                                .rounded(px(4.))
-                                .bg(tile_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    svg()
-                                        .path(kind.icon().path())
-                                        .size(px(11.5))
-                                        .text_color(icon_color),
-                                ),
-                        )
-                })),
-        )
-        .child(
-            div()
-                .px(px(6.))
-                .h(px(24.))
-                .rounded(theme.r_chip)
-                .bg(theme.panel)
-                .border_1()
-                .border_color(theme.line)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .font_features(theme.tabular_nums())
-                        .text_size(px(theme.typo.caption_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_muted)
-                        .child(total_count.to_string()),
-                ),
-        )
-}
-
-fn render_tool_group_status_badge(
-    theme: &GpuiTheme,
-    summary: &ToolCallGroupSummary,
-) -> AnyElement {
+fn render_tool_group_status_badge(theme: &GpuiTheme, summary: &ToolCallGroupSummary) -> AnyElement {
     match summary.status {
         ToolGroupAggregateStatus::Running => {
             let sig = theme.signal(SignalPriority::Running);
@@ -1418,6 +1412,7 @@ fn render_tool_group_status_badge(
 /// Precomputed summary metadata for a completed turn's folded thinking & execution process (`WO-006`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnProcessSummary {
+    pub failure: Option<(String, String)>,
     pub total_steps: usize,
     pub reasoning_count: usize,
     pub tool_count: usize,
@@ -1506,6 +1501,10 @@ pub fn summarize_turn_process(items: &[TranscriptItem]) -> TurnProcessSummary {
     let breakdown = parts.join(" · ");
 
     TurnProcessSummary {
+        failure: items.iter().rev().find_map(|item| match item {
+            TranscriptItem::ToolCall(r) => failure_label(r).map(|label| (r.id.clone(), label)),
+            _ => None,
+        }),
         total_steps,
         reasoning_count,
         tool_count,
@@ -1540,222 +1539,60 @@ pub fn render_turn_process_card(
     expanded_children: Vec<AnyElement>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
-    let success_sig = theme.signal(SignalPriority::Success);
-    let error_sig = theme.signal(SignalPriority::Error);
-    let has_failed = summary.failed_count > 0;
-    let border_color = if has_search_hit {
-        theme.search_match_border()
-    } else if has_failed {
-        theme.signal_error.opacity(0.36)
-    } else {
-        theme.line
+    let toggle_thread = thread_id.to_owned();
+    let toggle_turn = turn_key.to_owned();
+    let toggle_shell = shell.clone();
+    let toggle = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+        cx.stop_propagation();
+        let _ = toggle_shell.update(cx, |this, cx| {
+            this.toggle_turn_process(toggle_thread.clone(), toggle_turn.clone(), cx)
+        });
     };
-    let rail_color = if has_failed {
-        theme.signal_error.opacity(0.45)
+    if !expanded {
+        return compact_tool_row(
+            theme,
+            format!("turn-process-hdr-{turn_key}"),
+            format!("已执行 · {}", summary.breakdown),
+            summary.total_duration_label.clone(),
+            summary.failure.as_ref(),
+            false,
+            has_search_hit,
+            shell,
+            thread_id,
+            toggle,
+        );
+    }
+    let rail_color = if summary.failed_count > 0 {
+        theme.bad
     } else {
         theme.line_strong
     };
-
-    let toggle_thread = thread_id.to_string();
-    let toggle_turn = turn_key.to_string();
-    let toggle_shell = shell.clone();
-    let secondary_duration = if summary.diff_stats.is_none() {
-        summary.total_duration_label.clone()
+    let border_color = if has_search_hit {
+        theme.search_match_border()
     } else {
-        None
+        theme.line
     };
-
-    let header_bg = if has_search_hit {
-        theme.caution.opacity(0.08)
-    } else {
-        match theme.mode {
-            ThemeMode::Light => theme.inset.opacity(0.68),
-            ThemeMode::Dark => theme.inset.opacity(0.56),
-        }
-    };
-
+    let container_bg = theme.raised;
     let header_row = div()
         .id(SharedString::from(format!("turn-process-hdr-{turn_key}")))
-        .w_full()
-        .min_h(px(38.))
-        .px(px(11.))
-        .py(px(6.))
-        .when(!expanded, |el| el.bg(header_bg))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
-        .active(|s| s.bg(theme.active))
-        .on_click(move |_, _window, cx| {
-            cx.stop_propagation();
-            let _ = toggle_shell.update(cx, |this, cx| {
-                this.toggle_turn_process(toggle_thread.clone(), toggle_turn.clone(), cx);
-            });
-        })
+        .h(px(32.))
+        .px(px(12.))
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
         .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.))
-                .child(
-                    svg()
-                        .path(if has_failed {
-                            IconName::CircleAlert.path()
-                        } else {
-                            IconName::CircleCheck.path()
-                        })
-                        .size(px(13.))
-                        .flex_shrink_0()
-                        .text_color(if has_failed {
-                            error_sig.dot
-                        } else {
-                            theme.signal_success
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
-                        .flex_shrink_0()
-                        .child("思考与执行过程"),
-                )
-                // "已结束" status badge
-                .child(
-                    div()
-                        .h(px(24.))
-                        .px(px(6.))
-                        .rounded(theme.r_chip)
-                        .bg(success_sig.bg)
-                        .border_1()
-                        .border_color(success_sig.border)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(success_sig.ink)
-                                .child("已结束"),
-                        ),
-                )
-                .when(has_failed, |row| {
-                    row.child(
-                        div()
-                            .h(px(24.))
-                            .px(px(6.))
-                            .rounded(theme.r_chip)
-                            .bg(error_sig.bg)
-                            .border_1()
-                            .border_color(error_sig.border)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(3.))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .font_features(theme.tabular_nums())
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(error_sig.ink)
-                                    .child(format!("{} 项失败", summary.failed_count)),
-                            ),
-                    )
-                })
-                .when(!summary.breakdown.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_faint)
-                            .child(summary.breakdown.clone()),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.))
-                .flex_shrink_0()
-                .when_some(summary.diff_stats, |row, (add, del)| {
-                    row.child(render_diff_stat_pair(theme, add, del))
-                })
-                .when_some(secondary_duration, |row, dur| {
-                    row.child(
-                        div()
-                            .font(theme.fonts.mono_font.clone())
-                            .font_features(theme.tabular_nums())
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_faint)
-                            .flex_shrink_0()
-                            .child(dur),
-                    )
-                })
-                .child(
-                    div()
-                        .h(px(26.))
-                        .px(px(7.))
-                        .rounded(theme.r_chip)
-                        .bg(theme.panel)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
-                                .child(if expanded { "收起" } else { "展开" }),
-                        )
-                        .child(
-                            svg()
-                                .path(if expanded {
-                                    IconName::ChevronUp.path()
-                                } else {
-                                    IconName::ChevronRight.path()
-                                })
-                                .size(px(11.5))
-                                .text_color(theme.text_faint),
-                        ),
-                ),
-        );
-
-    if !expanded {
-        return div()
-            .id(SharedString::from(format!("turn-process-{turn_key}")))
-            .w_full()
-            .rounded(theme.r_shell)
-            .border_1()
-            .border_color(border_color)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(header_row)
-            .into_any_element();
-    }
-
-    let container_bg = match theme.mode {
-        ThemeMode::Light => theme.inset.opacity(0.42),
-        ThemeMode::Dark => theme.inset.opacity(0.38),
-    };
+        .items_center()
+        .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .hover(|s| s.bg(theme.hover))
+        .focus_visible(|s| s.bg(theme.active))
+        .on_click(toggle)
+        .text_size(px(theme.typo.ui_sm_size))
+        .text_color(theme.text_muted)
+        .child(div().flex_1().truncate().child(summary.breakdown.clone()))
+        .when_some(summary.diff_stats, |row, (add, del)| {
+            row.child(render_diff_stat_pair(theme, add, del))
+        })
+        .child("收起");
     let bottom_thread = thread_id.to_string();
     let bottom_turn = turn_key.to_string();
     let bottom_shell = shell;
@@ -1764,7 +1601,8 @@ pub fn render_turn_process_card(
     div()
         .id(SharedString::from(format!("turn-process-{turn_key}")))
         .w_full()
-        .rounded(theme.r_shell)
+        .rounded(px(8.))
+        .shadow(theme.sh_floating.clone())
         .bg(container_bg)
         .border_1()
         .border_color(border_color)
@@ -1882,9 +1720,9 @@ fn render_tool_status_cluster(
                 )
                 .into_any_element(),
             ToolStatus::Succeeded => svg()
-                .path(IconName::CircleCheck.path())
+                .path(IconName::Check.path())
                 .size(px(14.))
-                .text_color(theme.signal_success)
+                .text_color(theme.text_muted)
                 .into_any_element(),
             ToolStatus::Failed => div()
                 .flex()
@@ -1918,186 +1756,257 @@ fn render_tool_status_cluster(
         )
 }
 
-fn render_tool_expanded_body(
-    theme: &GpuiTheme,
-    tool_id: &str,
-    payload: &ToolPayload,
-) -> AnyElement {
+#[derive(IntoElement)]
+struct ToolBody {
+    thread: String,
+    id: String,
+    shell: WeakEntity<WorkbenchShell>,
+}
+
+fn tool_record<'a>(
+    shell: &'a WorkbenchShell,
+    thread: &str,
+    id: &str,
+) -> Option<&'a ToolCallRecord> {
+    let thread = shell
+        .store()
+        .active_display_thread()
+        .filter(|t| t.id == thread)?;
+    match thread
+        .transcript
+        .get(thread.find_transcript_item_index(id)?)?
+    {
+        TranscriptItem::ToolCall(r) if r.expanded => Some(r),
+        _ => None,
+    }
+}
+
+pub(crate) fn output_text(payload: &ToolPayload) -> &str {
     match payload {
-        ToolPayload::Command {
-            command,
-            output,
-            exit_code,
-            cwd,
-        } => div()
+        ToolPayload::Command { output, .. } => output,
+        ToolPayload::ReadResult { preview, .. } => preview,
+        ToolPayload::Text { detail } => detail,
+        ToolPayload::Diff { .. } => "",
+    }
+}
+
+impl RenderOnce for ToolBody {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(entity) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        let shell = entity.read(cx);
+        let Some(record) = tool_record(shell, &self.thread, &self.id) else {
+            return div().into_any_element();
+        };
+        let theme = cx.global::<GpuiTheme>();
+        let well = div()
             .w_full()
+            .bg(theme.inset)
             .border_t_1()
             .border_color(theme.line)
-            .bg(theme.inset)
-            .p(px(12.))
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            // Command line + cwd / exit code metadata
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(theme.typo.code_size))
-                                    .text_color(theme.text)
-                                    .child(format!("$ {command}")),
-                            )
-                            .when_some(*exit_code, |row, code| {
-                                let sig = theme.signal(if code == 0 {
-                                    SignalPriority::Success
-                                } else {
-                                    SignalPriority::Error
-                                });
-                                row.child(
-                                    div()
-                                        .px(px(6.))
-                                        .h(px(24.))
-                                        .rounded(theme.r_chip)
-                                        .bg(sig.bg)
-                                        .flex()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .font(theme.fonts.mono_font.clone())
-                                                .font_features(theme.tabular_nums())
-                                                .text_size(px(theme.typo.caption_size))
-                                                .text_color(sig.ink)
-                                                .child(format!("exit {code}")),
-                                        ),
-                                )
-                            }),
+            .flex_col();
+        if let ToolPayload::Diff { files } = &record.payload {
+            return well
+                .id(SharedString::from(format!("tool-diffs-{}", self.id)))
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .p(px(10.))
+                .gap(px(8.))
+                .children(files.iter().enumerate().map(|(i, file)| {
+                    render_unified_diff_file(
+                        theme,
+                        SharedString::from(format!("tool-diff-{}-{i}", self.id)),
+                        file,
+                        false,
+                        None,
+                        false,
+                        false,
+                        None,
                     )
-                    .when_some(cwd.as_deref(), |col, dir| {
-                        col.child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .truncate()
-                                .child(format!("cwd: {dir}")),
-                        )
-                    }),
-            )
-            // Divider + monospace output well
-            .when(!output.is_empty(), |col| {
-                col.child(div().w_full().h(px(1.)).bg(theme.line)).child(
-                    div()
-                        .w_full()
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(px(theme.typo.code_size))
-                        .line_height(px(theme.typo.code_line_height))
-                        .text_color(theme.text_muted)
-                        .child(output.clone()),
-                )
-            })
-            .into_any_element(),
-        ToolPayload::Diff { files } => div()
-            .w_full()
-            .border_t_1()
-            .border_color(theme.line)
-            .bg(theme.inset)
-            .p(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(files.iter().enumerate().map(|(ix, file)| {
-                render_unified_diff_file(
-                    theme,
-                    SharedString::from(format!("tool-diff-{tool_id}-{ix}")),
-                    file,
-                    false,
-                    None,
-                    false,
-                    false,
-                    None,
-                )
-            }))
-            .into_any_element(),
-        ToolPayload::ReadResult {
-            path,
-            line_range,
-            preview,
-        } => div()
-            .w_full()
-            .border_t_1()
-            .border_color(theme.line)
-            .bg(theme.inset)
-            .p(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
+                }))
+                .into_any_element();
+        }
+        let text = output_text(&record.payload);
+        let (start, scroll) = shell.tool_output_position(&self.id);
+        let start = if text.is_char_boundary(start) {
+            start
+        } else {
+            0
+        };
+        let end = output_page_end(text, start);
+        let slice = shell
+            .store()
+            .payload_slices
+            .get(&self.id)
+            .filter(|s| s.thread_id == self.thread);
+        let loading = shell.store().has_unloaded_payload_blob(&self.id)
+            || (start > 0 && start == text.len() && slice.is_some_and(|s| s.has_more));
+        let more = end < text.len() || slice.is_some_and(|s| s.has_more);
+        let visible = &text[..end];
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        for line in visible.split_inclusive('\n') {
+            let next = offset + line.len();
+            // Break very long lines into bounded runs. A byte-limited page may
+            // end mid-line, so do not inject a newline at page boundaries.
+            while next - offset > 1024 {
+                let split = visible.floor_char_boundary(offset + 1024);
+                rows.push(offset..split);
+                offset = split;
+            }
+            rows.push(offset..next);
+            offset = next;
+        }
+        let lines = visible.lines().count();
+        let header = match &record.payload {
+            ToolPayload::Command {
+                command,
+                cwd,
+                exit_code,
+                ..
+            } => {
+                let mut header = format!(
+                    "$ {}",
+                    &command[..command.floor_char_boundary(command.len().min(4096))]
+                );
+                if let Some(dir) = cwd {
+                    header.push_str(&format!("  ·  {dir}"));
+                }
+                if let Some(code) = exit_code {
+                    header.push_str(&format!("  ·  exit {code}"));
+                }
+                Some(header)
+            }
+            ToolPayload::ReadResult {
+                path, line_range, ..
+            } => Some(format!(
+                "{path}  {}",
+                line_range.as_deref().unwrap_or_default()
+            )),
+            _ => None,
+        };
+        let item = self.id.clone();
+        let thread = self.thread.clone();
+        let weak = self.shell.clone();
+        let height = if more || loading {
+            220.
+        } else {
+            (rows.len().max(1) as f32 * theme.typo.code_line_height).min(220.)
+        };
+        let list = gpui::uniform_list(
+            SharedString::from(format!("tool-lines-{item}")),
+            rows.len(),
+            move |range, _, cx| {
+                let Some(entity) = weak.upgrade() else {
+                    return vec![];
+                };
+                let Some(record) = tool_record(entity.read(cx), &thread, &item) else {
+                    return vec![];
+                };
+                let text = output_text(&record.payload);
+                let theme = cx.global::<GpuiTheme>();
+                range
+                    .map(|ix| {
                         div()
+                            .h(px(theme.typo.code_line_height))
+                            .px(px(12.))
                             .font(theme.fonts.mono_font.clone())
-                            .text_size(px(theme.typo.caption_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_size(px(theme.typo.code_size))
+                            .line_height(px(theme.typo.code_line_height))
+                            .whitespace_nowrap()
                             .text_color(theme.text)
-                            .truncate()
-                            .child(path.clone()),
-                    )
-                    .when_some(line_range.as_deref(), |row, range| {
-                        row.child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .flex_shrink_0()
-                                .child(range.to_string()),
-                        )
-                    }),
-            )
-            .child(
+                            .child(
+                                text.get(rows[ix].clone())
+                                    .unwrap_or_default()
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_owned(),
+                            )
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&scroll)
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+        .w_full()
+        .h(px(height));
+        let (id, thread, weak) = (self.id.clone(), self.thread.clone(), self.shell.clone());
+        well.when_some(header, |el, h| {
+            el.child(
                 div()
-                    .w_full()
-                    .pt(px(4.))
-                    .border_t_1()
-                    .border_color(theme.line)
+                    .id(SharedString::from(format!("tool-cmd-{}", self.id)))
+                    .overflow_x_scroll()
+                    .whitespace_nowrap()
+                    .px(px(12.))
+                    .py(px(6.))
                     .font(theme.fonts.mono_font.clone())
                     .text_size(px(theme.typo.code_size))
-                    .line_height(px(theme.typo.code_line_height))
                     .text_color(theme.text_muted)
-                    .child(preview.clone()),
+                    .child(h),
             )
-            .into_any_element(),
-        ToolPayload::Text { detail } => div()
-            .w_full()
-            .border_t_1()
-            .border_color(theme.line)
-            .bg(theme.inset)
-            .p(px(12.))
-            .font(theme.fonts.mono_font.clone())
-            .text_size(px(theme.typo.code_size))
-            .line_height(px(theme.typo.code_line_height))
-            .text_color(theme.text_muted)
-            .child(detail.clone())
-            .into_any_element(),
+        })
+        .child(list)
+        .child(
+            div()
+                .h(px(32.))
+                .px(px(12.))
+                .bg(theme.raised)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .child(format!("已显示 {lines} 行 · {end} B")),
+                )
+                .when(loading, |el| el.child("加载中…"))
+                .when(more && !loading, |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("load-tool-{id}")))
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.bg(theme.active))
+                            .cursor_pointer()
+                            .text_color(theme.brand)
+                            .child("继续加载")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = weak.update(cx, |shell, cx| {
+                                    shell.load_more_tool_output(&thread, &id, end, cx)
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("copy-tool-{}", self.id)))
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(theme.active))
+                        .cursor_pointer()
+                        .child("复制")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = self.shell.update(cx, |shell, cx| {
+                                if let Some(r) = tool_record(shell, &self.thread, &self.id)
+                                    && let Some(text) = output_text(&r.payload).get(..end)
+                                {
+                                    shell.copy_text_to_clipboard(
+                                        format!("tool:{}", self.id),
+                                        text.to_owned(),
+                                        cx,
+                                    );
+                                }
+                            });
+                        }),
+                ),
+        )
+        .into_any_element()
     }
 }
 
@@ -2435,11 +2344,7 @@ fn render_approval_body(
                             .justify_center()
                             .gap(px(5.))
                             .hover(|s| s.opacity(0.92))
-                            .active(move |s| {
-                                s.bg(press_ink_bg)
-                                    .pt(px(1.))
-                                    .shadow(Vec::new())
-                            })
+                            .active(move |s| s.bg(press_ink_bg).pt(px(1.)).shadow(Vec::new()))
                             .when_some(approve_sweep, |btn, p| {
                                 let bar_w = 0.36_f32;
                                 let left = (-bar_w + (1.0 + bar_w) * p).clamp(0.0, 1.0);
@@ -2570,15 +2475,7 @@ fn render_question_body(
         // Multi-question independent sections (`WO-063`) OR legacy single-question layout
         .when(is_multi_prompt, |col| {
             col.children(detail.prompts.iter().enumerate().map(|(pi, item)| {
-                render_prompt_section(
-                    theme,
-                    thread_id,
-                    &card.id,
-                    pi,
-                    item,
-                    pending,
-                    shell.clone(),
-                )
+                render_prompt_section(theme, thread_id, &card.id, pi, item, pending, shell.clone())
             }))
         })
         .when(!is_multi_prompt, |col| {
@@ -2604,16 +2501,22 @@ fn render_question_body(
                 ))
             })
             // Optional free-text custom input (single-line Input or multiline Textarea for Pi `editor`)
-            .when(pending && detail.allow_free_text && detail.multiline, |col| {
-                col.when_some(question_textarea.clone(), |c, textarea_entity| {
-                    c.child(render_question_textarea_box(theme, textarea_entity))
-                })
-            })
-            .when(pending && detail.allow_free_text && !detail.multiline, |col| {
-                col.when_some(question_input.clone(), |c, input_entity| {
-                    c.child(render_question_input_box(theme, input_entity))
-                })
-            })
+            .when(
+                pending && detail.allow_free_text && detail.multiline,
+                |col| {
+                    col.when_some(question_textarea.clone(), |c, textarea_entity| {
+                        c.child(render_question_textarea_box(theme, textarea_entity))
+                    })
+                },
+            )
+            .when(
+                pending && detail.allow_free_text && !detail.multiline,
+                |col| {
+                    col.when_some(question_input.clone(), |c, input_entity| {
+                        c.child(render_question_input_box(theme, input_entity))
+                    })
+                },
+            )
         })
         // Pending Submit / Cancel buttons OR immutable audit trail
         .when(pending, |col| {
@@ -2630,17 +2533,9 @@ fn render_question_body(
                             .h(px(30.))
                             .px(px(14.))
                             .rounded(theme.r_control)
-                            .bg(if can_submit {
-                                theme.ink
-                            } else {
-                                theme.inset
-                            })
+                            .bg(if can_submit { theme.ink } else { theme.inset })
                             .border_1()
-                            .border_color(if can_submit {
-                                theme.ink
-                            } else {
-                                theme.line
-                            })
+                            .border_color(if can_submit { theme.ink } else { theme.line })
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2661,16 +2556,13 @@ fn render_question_body(
                                         });
                                     })
                             })
-                            .child(
-                                svg()
-                                    .path(IconName::Check.path())
-                                    .size(px(13.))
-                                    .text_color(if can_submit {
-                                        theme.ink_fg
-                                    } else {
-                                        theme.text_ghost
-                                    }),
-                            )
+                            .child(svg().path(IconName::Check.path()).size(px(13.)).text_color(
+                                if can_submit {
+                                    theme.ink_fg
+                                } else {
+                                    theme.text_ghost
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_size(px(theme.typo.ui_sm_size))
@@ -2720,10 +2612,7 @@ fn render_question_body(
         })
         .when_some(resolved_summary, |col, summary| {
             col.child(render_resolution_audit_strip(
-                theme,
-                &summary,
-                positive,
-                None,
+                theme, &summary, positive, None,
             ))
         })
 }
@@ -2978,7 +2867,10 @@ fn render_question_options_list(
         }))
 }
 
-fn render_question_input_box(theme: &GpuiTheme, input_entity: Entity<InputState>) -> impl IntoElement {
+fn render_question_input_box(
+    theme: &GpuiTheme,
+    input_entity: Entity<InputState>,
+) -> impl IntoElement {
     div()
         .w_full()
         .h(px(34.))
@@ -3113,6 +3005,47 @@ mod tests {
     use super::*;
     use workbench_core::model::UnifiedDiffFile;
 
+    #[test]
+    fn wo037_header_keeps_failure_without_copying_output() {
+        let mut tool = sample_tool(
+            "exit",
+            ToolCategory::Exec,
+            "shell",
+            "check",
+            ToolStatus::Failed,
+            None,
+        );
+        tool.payload = ToolPayload::Command {
+            command: "check".into(),
+            output: "x".repeat(50000),
+            exit_code: Some(17),
+            cwd: None,
+        };
+        let header = tool_header(&tool);
+        assert_eq!(failure_label(&header).as_deref(), Some("退出码 17"));
+        assert_eq!(tool_sentence(&header), ("运行", "check".to_owned()));
+        assert!(output_text(&header.payload).is_empty());
+        let failed = summarize_turn_process(&[TranscriptItem::ToolCall(header)]);
+        assert_eq!(
+            failed.failure,
+            Some(("exit".to_owned(), "退出码 17".to_owned()))
+        );
+    }
+
+    #[test]
+    fn wo037_output_pages_preserve_utf8_and_stop_at_first_budget() {
+        let lines = "行\r\n".repeat(201);
+        let end = output_page_end(&lines, 0);
+        assert_eq!(&lines[end..], "行\r\n");
+        assert_eq!(output_page_end(&lines, end), lines.len());
+        let huge = format!("{}🦀\n末行", "x".repeat(32767));
+        let end = output_page_end(&huge, 0);
+        assert_eq!(end, 32767);
+        assert_eq!(&huge[end..output_page_end(&huge, end)], "🦀\n末行");
+        assert_eq!(output_page_end("", 0), 0);
+        assert_eq!(output_page_end(&"a\n".repeat(200), 0), 400);
+    }
+
     fn sample_tool(
         id: &str,
         category: ToolCategory,
@@ -3198,7 +3131,10 @@ mod tests {
                 ToolGroupKind::Edit,
             ]
         );
-        assert_eq!(summary.category_breakdown, "1 次思考 · 2 次读文件 · 1 次编辑");
+        assert_eq!(
+            summary.category_breakdown,
+            "1 次思考 · 2 次读文件 · 1 次编辑"
+        );
         assert_eq!(summary.headline, "已执行 4 项工具调用");
         assert_eq!(summary.diff_stats, Some((24, 6)));
         assert_eq!(summary.total_duration_label.as_deref(), Some("1s"));

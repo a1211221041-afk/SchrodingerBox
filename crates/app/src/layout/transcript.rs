@@ -32,8 +32,8 @@ use crate::thread::annotations::{AnnotatableSelection, PendingAnnotationPopover}
 
 use super::{WorkbenchShell, question_input_key};
 
-const INITIAL_PAYLOAD_CHUNK_BYTES: usize = 32 * 1024;
-const ANCHOR_JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1800);
+const INITIAL_PAYLOAD_CHUNK_BYTES: usize = crate::cards::OUTPUT_PAGE_BYTES;
+const ANCHOR_JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(160);
 
 impl WorkbenchShell {
     pub(super) fn ensure_question_inputs_for_active_thread(
@@ -256,7 +256,11 @@ impl WorkbenchShell {
     pub fn finish_stream_item(&mut self, thread_id: &str, item_id: &str, cx: &mut Context<Self>) {
         self.flush_pending_stream_deltas(true, cx);
         if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id)
-            && let Some(item) = thread.transcript.iter_mut().rev().find(|it| it.id() == item_id)
+            && let Some(item) = thread
+                .transcript
+                .iter_mut()
+                .rev()
+                .find(|it| it.id() == item_id)
             && matches!(
                 item,
                 TranscriptItem::AssistantMessage {
@@ -359,6 +363,10 @@ impl WorkbenchShell {
         }
     }
 
+    pub(crate) fn original_image_path(&self, relative: &str) -> Option<std::path::PathBuf> {
+        workbench_core::model::resolve_attachment_path(&self.attachments_dir, relative).ok()
+    }
+
     /// Lazily loads a bounded (`<= 240px`) PNG thumbnail for one active-thread user message image.
     pub fn ensure_thread_thumbnail(
         &mut self,
@@ -375,10 +383,7 @@ impl WorkbenchShell {
         let png_bytes =
             workbench_core::model::load_thumbnail_png_bytes(&self.attachments_dir, attachment)
                 .ok()?;
-        let img = std::sync::Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            png_bytes,
-        ));
+        let img = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes));
         self.thread_thumb_cache
             .insert(attachment.sha256.clone(), img.clone());
         Some(img)
@@ -388,10 +393,7 @@ impl WorkbenchShell {
     pub(super) fn sync_active_draft_thumbnails(&mut self, cx: &mut Context<Self>) {
         self.prune_unused_draft_thumbnails(cx);
         let active_key = self.store.active_composer_draft_key();
-        let images = self
-            .store
-            .draft_images_for(active_key.as_deref())
-            .to_vec();
+        let images = self.store.draft_images_for(active_key.as_deref()).to_vec();
         for att in images {
             if self.draft_thumb_cache.contains_key(&att.sha256) {
                 continue;
@@ -399,10 +401,8 @@ impl WorkbenchShell {
             if let Ok(png_bytes) =
                 workbench_core::model::load_thumbnail_png_bytes(&self.attachments_dir, &att)
             {
-                let img = std::sync::Arc::new(gpui::Image::from_bytes(
-                    gpui::ImageFormat::Png,
-                    png_bytes,
-                ));
+                let img =
+                    std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes));
                 self.draft_thumb_cache.insert(att.sha256, img);
             }
         }
@@ -535,7 +535,10 @@ impl WorkbenchShell {
             )
             .with_extra_ranges(popover.extra_ranges);
             self.transcript.focused_annotation_id = Some(ann_id);
-            Some(self.store.upsert_draft_annotation(active_key.as_deref(), ann))
+            Some(
+                self.store
+                    .upsert_draft_annotation(active_key.as_deref(), ann),
+            )
         };
         if let Some(payload) = payload
             && self.core_handle.is_some()
@@ -589,15 +592,11 @@ impl WorkbenchShell {
         let Some(ann_idx) = anchor_index.checked_sub(1) else {
             return;
         };
-        let Some(ann) = self
-            .store
-            .active_display_thread()
-            .and_then(|thread| {
-                resolve_assistant_annotation_context(&thread.transcript, assistant_item_id)
-                    .get(ann_idx)
-                    .cloned()
-            })
-        else {
+        let Some(ann) = self.store.active_display_thread().and_then(|thread| {
+            resolve_assistant_annotation_context(&thread.transcript, assistant_item_id)
+                .get(ann_idx)
+                .cloned()
+        }) else {
             return;
         };
         self.jump_to_annotation_target(&ann, cx);
@@ -639,7 +638,13 @@ impl WorkbenchShell {
                 TranscriptItem::UserMessage { content, .. } => (content.clone(), false, 0),
                 _ => return None,
             };
-            Some((thread.id.clone(), row_ix, raw_content, is_streaming, anchor_max))
+            Some((
+                thread.id.clone(),
+                row_ix,
+                raw_content,
+                is_streaming,
+                anchor_max,
+            ))
         });
 
         let Some((thread_id, row_ix, raw_content, is_streaming, anchor_max)) = target_lookup else {
@@ -661,9 +666,11 @@ impl WorkbenchShell {
             anchor_max,
             cx,
         );
-        self.transcript
-            .text_views
-            .reveal_source_range(&ann.target_item_id, ann.primary_range(), cx);
+        self.transcript.text_views.reveal_source_range(
+            &ann.target_item_id,
+            ann.primary_range(),
+            cx,
+        );
         cx.notify();
     }
 
@@ -706,8 +713,11 @@ impl WorkbenchShell {
         group_key: String,
         cx: &mut Context<Self>,
     ) {
-        self.transcript
-            .toggle_tool_group(&thread_id, &group_key, self.store.active_display_thread());
+        self.transcript.toggle_tool_group(
+            &thread_id,
+            &group_key,
+            self.store.active_display_thread(),
+        );
         cx.notify();
     }
 
@@ -731,7 +741,23 @@ impl WorkbenchShell {
     }
 
     pub fn is_turn_process_expanded(&self, thread_id: &str, turn_key: &str) -> bool {
-        self.transcript.is_turn_process_expanded(thread_id, turn_key)
+        self.transcript
+            .is_turn_process_expanded(thread_id, turn_key)
+    }
+
+    pub(crate) fn open_watch_target(
+        &mut self,
+        target: &crate::thread::watch_notice::WatchTarget,
+        handle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout
+            .ensure_right_panel_visible(f32::from(window.viewport_size().width));
+        self.select_right_tab(RightPanelTab::Session, window, cx);
+        self.pending_panel = handle && target.interaction.is_some();
+        self.needs_you_expanded |= self.pending_panel;
+        cx.notify();
     }
 
     pub fn is_watch_notice_raw_expanded(&self, item_id: &str) -> bool {
@@ -898,24 +924,6 @@ impl WorkbenchShell {
         });
     }
 
-    /// Tracks hover state on individual ticks of the left Prompt Anchor Rail (`WO-028`).
-    pub fn on_prompt_anchor_tick_hover(
-        &mut self,
-        index: usize,
-        hovered: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if hovered {
-            if self.hovered_prompt_anchor_index != Some(index) {
-                self.hovered_prompt_anchor_index = Some(index);
-                cx.notify();
-            }
-        } else if self.hovered_prompt_anchor_index == Some(index) {
-            self.hovered_prompt_anchor_index = None;
-            cx.notify();
-        }
-    }
-
     /// Scrolls the active thread's virtual list to a loaded user prompt anchor and triggers a
     /// temporary visual highlight on the target user bubble (`WO-028`).
     pub(super) fn reveal_and_highlight_prompt_anchor(
@@ -965,7 +973,7 @@ impl WorkbenchShell {
         true
     }
 
-    /// Jumps to a real user prompt anchor clicked on the left Prompt Anchor Rail (`WO-028`).
+    /// Jumps to a real user prompt anchor clicked on the right Prompt Anchor Rail (`WO-028`).
     ///
     /// - If already loaded in `thread.transcript`, scrolls directly to its display row and
     ///   flashes the target user bubble.
@@ -977,10 +985,8 @@ impl WorkbenchShell {
         anchor: workbench_core::model::ThreadPromptAnchor,
         cx: &mut Context<Self>,
     ) {
-        let Some((thread_id, already_loaded, earliest_loaded_seq, is_remote)) = self
-            .store
-            .active_display_thread()
-            .map(|thread| {
+        let Some((thread_id, already_loaded, earliest_loaded_seq, is_remote)) =
+            self.store.active_display_thread().map(|thread| {
                 (
                     thread.id.clone(),
                     thread.find_transcript_item_index(&anchor.item_id).is_some(),
@@ -1026,7 +1032,8 @@ impl WorkbenchShell {
             if prepended > 0
                 && let Some(thread) = self.store.active_display_thread()
             {
-                self.transcript.apply_history_prepend(thread, prepended, None);
+                self.transcript
+                    .apply_history_prepend(thread, prepended, None);
             }
             let _ = self.reveal_and_highlight_prompt_anchor(&thread_id, &anchor.item_id, cx);
         }
@@ -1123,67 +1130,159 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub fn toggle_tool_call(&mut self, thread_id: String, tool_id: String, cx: &mut Context<Self>) {
-        if let Some(row_idx) = self.store.toggle_tool_call(&thread_id, &tool_id) {
-            let expanded_tool = self
-                .store
-                .threads
-                .iter()
-                .find(|t| t.id == thread_id)
-                .and_then(|t| t.transcript.get(row_idx))
-                .and_then(|item| match item {
-                    TranscriptItem::ToolCall(rec) if rec.expanded => Some(rec.clone()),
-                    _ => None,
-                });
-            let is_active_display = self.store.active_remote_thread.is_none()
-                && self
-                    .store
-                    .active_display_thread()
-                    .is_some_and(|t| t.id == thread_id);
-            if let Some(ref rec) = expanded_tool {
-                if self.core_handle.is_some() && self.store.has_unloaded_payload_blob(&tool_id) {
-                    self.dispatch_core_command(UiCommand::LoadPayloadChunk {
-                        thread_id: thread_id.clone(),
-                        item_id: tool_id.clone(),
-                        range: PayloadSliceRange::Bytes {
-                            offset: 0,
-                            limit: INITIAL_PAYLOAD_CHUNK_BYTES,
-                        },
-                    });
-                }
-                if is_active_display {
-                    let is_background_tool = self
-                        .store
-                        .agy_background_status_for(&thread_id)
-                        .is_some_and(|bg| {
-                            bg.tasks.iter().any(|t| t.tool_item_id == tool_id)
-                                || bg.subagents.iter().any(|s| s.tool_item_id == tool_id)
-                        })
-                        || (rec.category == ToolCategory::Agent
-                            && rec.status == ToolStatus::Running);
-                    if is_background_tool {
-                        self.open_right_panel_session_background(cx);
-                    } else if let ToolPayload::Diff { files } = &rec.payload
-                        && rec.status == ToolStatus::Succeeded
-                        && files.iter().any(|f| f.confirmed)
-                    {
-                        let paths: Vec<String> = files
-                            .iter()
-                            .filter(|f| f.confirmed)
-                            .map(|f| f.path.clone())
-                            .collect();
-                        self.open_right_panel_changes(&paths, cx);
-                    }
-                }
-            }
-            if is_active_display
-                && let Some(thread) = self.store.active_display_thread()
-            {
-                self.transcript
-                    .remeasure_transcript_item_in_thread(thread, row_idx);
-            }
-            cx.notify();
+    fn lock_tool_anchor(&mut self, row: usize) {
+        let Some(thread) = self.store.active_display_thread() else {
+            return;
+        };
+        let top = self.transcript.top_anchor_snapshot(thread);
+        self.transcript.list_state.pause_following_tail();
+        if let Some((id, offset)) = top {
+            self.transcript
+                .scroll_anchor
+                .on_user_scroll(false, Some(&id), offset);
         }
+        self.transcript
+            .remeasure_transcript_item_in_thread(thread, row);
+    }
+
+    pub(crate) fn tool_output_position(&self, id: &str) -> (usize, gpui::UniformListScrollHandle) {
+        self.transcript
+            .tool_pages
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn load_more_tool_output(
+        &mut self,
+        thread_id: &str,
+        tool_id: &str,
+        end: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+        else {
+            return;
+        };
+        let Some(row) = thread.find_transcript_item_index(tool_id) else {
+            return;
+        };
+        let Some(TranscriptItem::ToolCall(record)) = thread.transcript.get(row) else {
+            return;
+        };
+        let text = crate::cards::output_text(&record.payload);
+        let page = self
+            .transcript
+            .tool_pages
+            .entry(tool_id.to_owned())
+            .or_default();
+        if !record.expanded || end <= page.0 || !text.is_char_boundary(end) {
+            return;
+        }
+        // Reveal the unread part of the *resident* slice before asking SQLite for more.
+        // Advancing before dispatch makes a second click on the same cursor a no-op.
+        let fetch = end == text.len();
+        if fetch
+            && (self.core_handle.is_none()
+                || self.store.active_remote_thread.is_some()
+                || !self.store.payload_slices.get(tool_id).is_some_and(|s| {
+                    s.thread_id == thread_id
+                        && s.has_more
+                        && s.next_cursor == end
+                        && matches!(s.range, PayloadSliceRange::Bytes { .. })
+                }))
+        {
+            return;
+        }
+        let previous = page.0;
+        page.0 = end;
+        self.lock_tool_anchor(row);
+        if fetch
+            && let Err(error) = self.try_dispatch_core_command(UiCommand::LoadPayloadChunk {
+                thread_id: thread_id.to_owned(),
+                item_id: tool_id.to_owned(),
+                range: PayloadSliceRange::Bytes {
+                    offset: end,
+                    limit: INITIAL_PAYLOAD_CHUNK_BYTES,
+                },
+            })
+        {
+            if let Some(page) = self.transcript.tool_pages.get_mut(tool_id) {
+                page.0 = previous;
+            }
+            self.show_toast(crate::theme::ToastTone::Error, error, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_tool_call(&mut self, thread_id: String, tool_id: String, cx: &mut Context<Self>) {
+        let Some(row) = self.store.toggle_tool_call(&thread_id, &tool_id) else {
+            return;
+        };
+        let Some(thread) = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+        else {
+            return;
+        };
+        let Some(TranscriptItem::ToolCall(record)) = thread.transcript.get(row) else {
+            return;
+        };
+        let local = self.store.active_remote_thread.is_none();
+        let expanded = record.expanded;
+        let background = local
+            && expanded
+            && (self
+                .store
+                .agy_background_status_for(&thread_id)
+                .is_some_and(|bg| {
+                    bg.tasks.iter().any(|t| t.tool_item_id == tool_id)
+                        || bg.subagents.iter().any(|s| s.tool_item_id == tool_id)
+                })
+                || (record.category == ToolCategory::Agent
+                    && record.status == ToolStatus::Running));
+        let paths: Vec<_> = match &record.payload {
+            ToolPayload::Diff { files }
+                if local && expanded && record.status == ToolStatus::Succeeded =>
+            {
+                files
+                    .iter()
+                    .filter(|f| f.confirmed)
+                    .map(|f| f.path.clone())
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        self.lock_tool_anchor(row);
+        if expanded {
+            self.transcript
+                .tool_pages
+                .entry(tool_id.clone())
+                .or_default();
+            if local && self.core_handle.is_some() && self.store.has_unloaded_payload_blob(&tool_id)
+            {
+                self.dispatch_core_command(UiCommand::LoadPayloadChunk {
+                    thread_id,
+                    item_id: tool_id,
+                    range: PayloadSliceRange::Bytes {
+                        offset: 0,
+                        limit: INITIAL_PAYLOAD_CHUNK_BYTES,
+                    },
+                });
+            }
+            if background {
+                self.open_right_panel_session_background(cx);
+            } else if !paths.is_empty() {
+                self.open_right_panel_changes(&paths, cx);
+            }
+        } else {
+            self.transcript.tool_pages.remove(&tool_id);
+        }
+        cx.notify();
     }
 
     pub fn toggle_question_option(
@@ -1541,10 +1640,12 @@ impl WorkbenchShell {
             return;
         }
 
-        if self
-            .store
-            .resolve_question(&thread_id, &interaction_id, selected_options, Some(free_text))
-        {
+        if self.store.resolve_question(
+            &thread_id,
+            &interaction_id,
+            selected_options,
+            Some(free_text),
+        ) {
             self.remove_question_inputs_for_card(&interaction_id);
             if self.store.active_thread_id.as_deref() == Some(thread_id.as_str()) {
                 self.transcript.remeasure_item(row_idx);

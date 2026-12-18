@@ -1,22 +1,15 @@
-//! Structured parser and GPUI renderer for `[workbench thread watch]` parent wake notices (`WO-031`).
-//!
-//! Faithfully implements **方案 A · 协作脉络** (WO-024 v2):
-//! - Left-aligned, borderless, low-noise collaborative activity stream inside the main 760px column.
-//! - Top summary row with subtle branch icon, outcome count / attention count, timestamp, and
-//!   secondary「原文」toggle.
-//! - Fine-line branch tree (`1px` connector with rounded last-item elbow) showing per-child semantic
-//!   status, clickable truncated title (switching to local or remote child threads), optional micro
-//!   harness tag resolved from `WorkbenchStore`, muted `seq` cursor, and indented failure/timeout
-//!   reason summary.
-//! - Collapsible raw wake text drawer with copy action so model-facing CLI instructions stay out of
-//!   default sight while remaining one click away for debugging.
+//! Watch wake parser and the v4 collaboration deck. The raw protocol message
+//! stays available for audit, independently of live request and execution state.
 
 use gpui::{
     FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_kit_assets::IconName;
-use workbench_core::model::{HarnessKind, is_watch_wake_user_message};
+use workbench_core::model::{
+    InteractionResolution, PendingInteractionKind, ThreadSummary, TranscriptItem, WorkbenchStore,
+    is_watch_wake_user_message,
+};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
@@ -148,8 +141,7 @@ impl WatchWakeNotice {
 /// Snapshot passed from `RowRenderSnapshot::Single` into [`render_watch_wake_notice`].
 #[derive(Debug, Clone)]
 pub(crate) struct WatchNoticeRenderState {
-    pub notice: WatchWakeNotice,
-    pub entry_harnesses: Vec<Option<HarnessKind>>,
+    pub branches: Vec<WatchBranch>,
     pub raw_expanded: bool,
     pub entries_collapsed: bool,
 }
@@ -293,43 +285,237 @@ fn parse_notice_uri_target(uri: &str) -> (Option<String>, Option<(String, String
     (None, None)
 }
 
-fn outcome_icon_and_color(theme: &GpuiTheme, outcome: WatchNoticeOutcome) -> (IconName, Hsla) {
-    match outcome {
-        WatchNoticeOutcome::Succeeded | WatchNoticeOutcome::Completed => {
-            (IconName::CircleCheck, theme.good_ink)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BranchFact {
+    Pending,
+    Approved,
+    Rejected,
+    Delivered,
+    Timeout,
+    Waiting,
+    Failed,
+    Cancelled,
+}
+
+impl BranchFact {
+    fn from_outcome(outcome: WatchNoticeOutcome) -> Self {
+        match outcome {
+            WatchNoticeOutcome::Succeeded | WatchNoticeOutcome::Completed => Self::Delivered,
+            WatchNoticeOutcome::TimedOut => Self::Timeout,
+            WatchNoticeOutcome::NeedsInput => Self::Waiting,
+            WatchNoticeOutcome::Cancelled => Self::Cancelled,
+            WatchNoticeOutcome::Failed => Self::Failed,
         }
-        WatchNoticeOutcome::Failed => (IconName::CircleX, theme.bad_ink),
-        WatchNoticeOutcome::TimedOut => (IconName::Clock, theme.caution_ink),
-        WatchNoticeOutcome::NeedsInput => (IconName::CircleAlert, theme.caution_ink),
-        WatchNoticeOutcome::Cancelled => (IconName::Ban, theme.text_faint),
     }
-}
 
-fn outcome_text_color(theme: &GpuiTheme, outcome: WatchNoticeOutcome) -> Hsla {
-    match outcome {
-        WatchNoticeOutcome::Succeeded | WatchNoticeOutcome::Completed => theme.text_muted,
-        WatchNoticeOutcome::Failed => theme.bad_ink,
-        WatchNoticeOutcome::TimedOut | WatchNoticeOutcome::NeedsInput => theme.caution_ink,
-        WatchNoticeOutcome::Cancelled => theme.text_faint,
-    }
-}
-
-fn summary_icon_color(theme: &GpuiTheme, notice: &WatchWakeNotice) -> Hsla {
-    if notice.entries.len() == 1 {
-        match notice.entries[0].outcome {
-            WatchNoticeOutcome::Failed => theme.bad_ink,
-            WatchNoticeOutcome::TimedOut | WatchNoticeOutcome::NeedsInput => theme.caution_ink,
-            WatchNoticeOutcome::Succeeded | WatchNoticeOutcome::Completed => theme.good_ink,
-            WatchNoticeOutcome::Cancelled => theme.text_faint,
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "待审批",
+            Self::Approved => "已批准，等待执行",
+            Self::Rejected => "已拒绝",
+            Self::Delivered => "已送达",
+            Self::Timeout => "监听超时",
+            Self::Waiting => "等待输入",
+            Self::Failed => "执行失败",
+            Self::Cancelled => "已取消",
         }
-    } else if notice.attention_count() > 0 {
-        theme.bad_ink
-    } else {
-        theme.text_muted
+    }
+
+    fn color(self, theme: &GpuiTheme) -> Hsla {
+        match self {
+            Self::Pending | Self::Waiting => theme.caution_ink,
+            Self::Rejected | Self::Failed | Self::Timeout => theme.bad_ink,
+            _ => theme.text_muted,
+        }
     }
 }
 
-/// Renders a `[workbench thread watch]` wake notice using **方案 A · 协作脉络**.
+#[derive(Debug, Clone)]
+pub(crate) struct WatchTarget {
+    pub host: Option<String>,
+    pub workspace: Option<String>,
+    pub thread: String,
+    pub interaction: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WatchBranch {
+    number: usize,
+    title: String,
+    engine: String,
+    fact: BranchFact,
+    reason: Option<String>,
+    target: Option<WatchTarget>,
+}
+
+// A decision is a receipt, never an execution result. Stop at the next
+// user turn or actual tool activity rather than recycling an old approval.
+fn last_receipt(thread: &ThreadSummary) -> Option<BranchFact> {
+    for item in thread.transcript.iter().rev() {
+        match item {
+            TranscriptItem::UserMessage { .. } | TranscriptItem::ToolCall(_) => break,
+            TranscriptItem::Interaction { card, .. }
+                if card.kind() == PendingInteractionKind::Approval =>
+            {
+                return match &card.resolution {
+                    Some(InteractionResolution::Approved { .. }) => Some(BranchFact::Approved),
+                    Some(InteractionResolution::Rejected { .. }) => Some(BranchFact::Rejected),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn project_branches(
+    store: &WorkbenchStore,
+    parent: &str,
+    notice: &WatchWakeNotice,
+) -> Vec<WatchBranch> {
+    let children: Vec<_> = store
+        .threads
+        .iter()
+        .filter(|t| t.parent_thread_id.as_deref() == Some(parent))
+        .collect();
+    notice
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let mut branch = WatchBranch {
+                number: idx + 1,
+                title: entry.label.clone(),
+                engine: String::new(),
+                fact: BranchFact::from_outcome(entry.outcome),
+                reason: entry.reason.clone(),
+                target: None,
+            };
+            if let Some((host, id)) = &entry.remote_target {
+                let pending = store.remote_host_states.get(host).and_then(|state| {
+                    state
+                        .pending_interactions
+                        .iter()
+                        .filter(|p| p.host_id == *host && p.thread_id == *id)
+                        .min_by_key(|p| p.kind != PendingInteractionKind::Approval)
+                });
+                branch.engine =
+                    pending.map_or_else(|| format!("@{host}"), |p| p.harness.label().to_string());
+                if let Some(p) = pending {
+                    branch.fact = if p.kind == PendingInteractionKind::Approval {
+                        BranchFact::Pending
+                    } else {
+                        BranchFact::Waiting
+                    };
+                }
+                branch.target = Some(WatchTarget {
+                    host: Some(host.clone()),
+                    workspace: pending.map(|p| p.shared_workspace_id.clone()),
+                    thread: id.clone(),
+                    interaction: pending
+                        .filter(|p| p.kind == PendingInteractionKind::Approval)
+                        .map(|p| p.interaction_id.clone()),
+                });
+            } else if let Some(id) = &entry.target_thread_id
+                && store.active_remote_thread.is_none()
+            {
+                let child = store.threads.iter().find(|t| t.id == *id);
+                let pending = child.and_then(|t| {
+                    t.pending_interactions
+                        .iter()
+                        .min_by_key(|p| p.kind != PendingInteractionKind::Approval)
+                });
+                if let Some(t) = child {
+                    branch.number = children
+                        .iter()
+                        .position(|c| c.id == *id)
+                        .map_or(idx + 1, |i| i + 1);
+                    branch.engine = t.harness.label().into();
+                    if !t.title.trim().is_empty() {
+                        branch.title = t.title.clone();
+                    }
+                    if let Some(p) = pending {
+                        branch.fact = if p.kind == PendingInteractionKind::Approval {
+                            BranchFact::Pending
+                        } else {
+                            BranchFact::Waiting
+                        };
+                    } else if entry.outcome == WatchNoticeOutcome::NeedsInput
+                        && let Some(receipt) = last_receipt(t)
+                    {
+                        branch.fact = receipt;
+                    }
+                }
+                branch.target = Some(WatchTarget {
+                    host: None,
+                    workspace: child.map(|t| t.workspace_id.clone()),
+                    thread: id.clone(),
+                    interaction: pending
+                        .filter(|p| p.kind == PendingInteractionKind::Approval)
+                        .map(|p| p.id.clone()),
+                });
+            }
+            branch
+        })
+        .collect()
+}
+
+// A watch wake is terminal. A sibling can be waiting for its first decision
+// before any wake exists. Keep those rows on the current turn only.
+pub(crate) fn append_live_branches(
+    store: &WorkbenchStore,
+    parent: &str,
+    branches: &mut Vec<WatchBranch>,
+) {
+    if store.active_remote_thread.is_some() {
+        return;
+    }
+    for (i, child) in store
+        .threads
+        .iter()
+        .filter(|t| t.parent_thread_id.as_deref() == Some(parent))
+        .enumerate()
+    {
+        if branches.iter().any(|b| {
+            b.target
+                .as_ref()
+                .is_some_and(|t| t.host.is_none() && t.thread == child.id)
+        }) {
+            continue;
+        }
+        let pending = child
+            .pending_interactions
+            .iter()
+            .min_by_key(|p| p.kind != PendingInteractionKind::Approval);
+        let fact = match pending {
+            Some(p) if p.kind == PendingInteractionKind::Approval => BranchFact::Pending,
+            Some(_) => BranchFact::Waiting,
+            None => match last_receipt(child) {
+                Some(fact) => fact,
+                None => continue,
+            },
+        };
+        branches.push(WatchBranch {
+            number: i + 1,
+            title: child.title.clone(),
+            engine: child.harness.label().to_string(),
+            fact,
+            reason: None,
+            target: Some(WatchTarget {
+                host: None,
+                workspace: Some(child.workspace_id.clone()),
+                thread: child.id.clone(),
+                interaction: pending
+                    .filter(|p| p.kind == PendingInteractionKind::Approval)
+                    .map(|p| p.id.clone()),
+            }),
+        });
+    }
+    branches.sort_by_key(|b| b.number);
+}
+
+/// Renders a `[workbench thread watch]` wake notice without leaving the parent thread.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_watch_wake_notice(
     theme: &GpuiTheme,
@@ -342,11 +528,10 @@ pub(crate) fn render_watch_wake_notice(
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let notice = &state.notice;
-    let summary = notice.summary();
-    let is_multi = notice.entries.len() > 1;
+    let headline = format!("并行协作 · {} 个子会话", state.branches.len());
+    let is_multi = !raw_content.is_empty() && state.branches.len() > 1;
     let show_entries = !is_multi || !state.entries_collapsed;
-    let tree_line_color = theme.line_strong.opacity(0.6);
+    let tree_line_color = theme.line_strong;
 
     let fold_shell = shell.clone();
     let fold_tid = thread_id.to_string();
@@ -366,7 +551,9 @@ pub(crate) fn render_watch_wake_notice(
     let copy_payload = raw_content.to_string();
 
     let header_left = div()
-        .id(SharedString::from(format!("watch-notice-summary-{item_id}")))
+        .id(SharedString::from(format!(
+            "watch-notice-summary-{item_id}"
+        )))
         .min_w(px(0.))
         .flex()
         .flex_row()
@@ -395,7 +582,7 @@ pub(crate) fn render_watch_wake_notice(
                 .path(IconName::GitBranch.path())
                 .size(px(15.))
                 .flex_shrink_0()
-                .text_color(summary_icon_color(theme, notice)),
+                .text_color(theme.text_muted),
         )
         .child(
             div()
@@ -404,19 +591,8 @@ pub(crate) fn render_watch_wake_notice(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text)
                 .truncate()
-                .child(summary.headline),
+                .child(headline),
         )
-        .when_some(summary.attention_suffix, |row, suffix| {
-            row.child(
-                div()
-                    .text_size(px(theme.typo.caption_size))
-                    .line_height(px(theme.typo.caption_line_height))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.bad_ink)
-                    .flex_shrink_0()
-                    .child(suffix),
-            )
-        })
         .when(is_multi, |row| {
             row.child(
                 svg()
@@ -491,45 +667,55 @@ pub(crate) fn render_watch_wake_notice(
                         } else {
                             theme.text_muted
                         })
-                        .child(if state.raw_expanded { "收起原文" } else { "原文" }),
+                        .child(if state.raw_expanded {
+                            "收起原文"
+                        } else {
+                            "原文"
+                        }),
                 ),
         );
 
-    let entry_count = notice.entries.len();
-    let branch_rows: Vec<_> = notice
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| {
-            let is_last = idx + 1 == entry_count;
-            let harness_opt = state.entry_harnesses.get(idx).copied().flatten();
-            render_watch_branch_row(
-                theme,
-                item_id,
-                idx,
-                entry,
-                harness_opt,
-                is_last,
-                tree_line_color,
-                shell.clone(),
-            )
-        })
-        .collect();
+    let entry_count = state.branches.len();
+    let branch_rows = state.branches.iter().enumerate().map(|(idx, branch)| {
+        let is_last = idx + 1 == entry_count;
+        render_watch_branch_row(
+            theme,
+            item_id,
+            idx,
+            branch,
+            is_last,
+            tree_line_color,
+            shell.clone(),
+        )
+    });
 
     div()
         .w_full()
-        .py(px(2.))
-        .when(is_search_target, |el| {
-            el.px(px(10.))
-                .py(px(8.))
-                .rounded(theme.r_shell)
-                .bg(theme.caution.opacity(0.08))
-                .border_1()
-                .border_color(theme.search_match_border())
+        .relative()
+        .pl(px(13.))
+        .pr(px(16.))
+        .py(px(10.))
+        .rounded(px(12.))
+        .bg(theme.raised)
+        .border_1()
+        .border_color(if is_search_target {
+            theme.search_match_border()
+        } else {
+            theme.line
         })
+        .shadow(theme.sh_xs.clone())
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(6.))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .left(px(12.))
+                .right(px(12.))
+                .h(px(1.))
+                .bg(theme.glass_edge),
+        )
         // Top activity summary row
         .child(
             div()
@@ -549,15 +735,14 @@ pub(crate) fn render_watch_wake_notice(
                         .items_center()
                         .child(header_left),
                 )
-                .child(header_right),
+                .when(!raw_content.is_empty(), |el| el.child(header_right)),
         )
         // Fine-line branch tree connecting watched child threads
         .when(show_entries, |col| {
             col.child(
                 div()
                     .w_full()
-                    .pl(px(11.))
-                    .pt(px(2.))
+                    .pl(px(2.))
                     .flex()
                     .flex_col()
                     .children(branch_rows),
@@ -664,7 +849,11 @@ pub(crate) fn render_watch_wake_notice(
                                                     } else {
                                                         theme.text_muted
                                                     })
-                                                    .child(if raw_copied { "已复制" } else { "复制" }),
+                                                    .child(if raw_copied {
+                                                        "已复制"
+                                                    } else {
+                                                        "复制"
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -718,199 +907,150 @@ fn render_watch_branch_row(
     theme: &GpuiTheme,
     item_id: &str,
     idx: usize,
-    entry: &WatchNoticeEntry,
-    harness: Option<HarnessKind>,
+    branch: &WatchBranch,
     is_last: bool,
     tree_line_color: Hsla,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let (status_icon, status_icon_color) = outcome_icon_and_color(theme, entry.outcome);
-    let status_label_color = outcome_text_color(theme, entry.outcome);
-    let can_jump = entry.target_thread_id.is_some() || entry.remote_target.is_some();
-
-    let local_target = entry.target_thread_id.clone();
-    let remote_target = entry.remote_target.clone();
-    let jump_shell = shell;
-
-    let title_button = div()
-        .id(SharedString::from(format!("btn-watch-jump-{item_id}-{idx}")))
-        .flex_initial()
-        .min_w(px(0.))
-        .px(px(5.))
-        .py(px(2.))
-        .rounded(theme.r_control)
-        .text_color(theme.text)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.))
-        .when(can_jump, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(theme.hover).text_color(theme.brand).underline())
-                .active(|s| s.bg(theme.active))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    let _ = jump_shell.update(cx, |this, cx| {
-                        if let Some(tid) = local_target.clone() {
-                            this.select_thread(tid, None, window, cx);
-                        } else if let Some((host_id, tid)) = remote_target.clone() {
-                            this.open_remote_thread(host_id, tid, None, window, cx);
-                        }
-                    });
-                })
-        })
-        .child(
-            div()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(theme.typo.ui_size))
-                .line_height(px(theme.typo.ui_line_height))
-                .font_weight(FontWeight::MEDIUM)
-                .child(entry.label.clone()),
-        )
-        .when(can_jump, |el| {
-            el.child(
-                svg()
-                    .path(IconName::ArrowUpRight.path())
-                    .size(px(14.))
-                    .flex_shrink_0()
-                    .text_color(theme.text_faint),
-            )
-        });
-
-    let secondary_tag = harness
-        .map(|h| h.label().to_string())
-        .or_else(|| entry.remote_target.as_ref().map(|(host, _)| format!("@{host}")));
-
-    let reason_color = match entry.outcome {
-        WatchNoticeOutcome::Failed => theme.bad_ink,
-        WatchNoticeOutcome::TimedOut | WatchNoticeOutcome::NeedsInput => theme.caution_ink,
-        WatchNoticeOutcome::Succeeded
-        | WatchNoticeOutcome::Completed
-        | WatchNoticeOutcome::Cancelled => theme.text_muted,
+    let pending = branch
+        .target
+        .as_ref()
+        .is_some_and(|t| t.interaction.is_some());
+    let color = branch.fact.color(theme);
+    let action = |name: &'static str, handle: bool| {
+        let shell = shell.clone();
+        div()
+            .id(SharedString::from(format!("watch-{name}-{item_id}-{idx}")))
+            .when_some(branch.target.clone(), |el, target| {
+                el.focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(theme.active))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.brand).underline())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = shell.update(cx, |this, cx| {
+                            this.open_watch_target(&target, handle, window, cx)
+                        });
+                    })
+            })
     };
-
     div()
         .w_full()
         .flex()
-        .flex_row()
         .items_stretch()
-        // 1px fine-line twig matching Scheme A `.A .twig`
         .child(
             div()
-                .w(px(22.))
+                .w(px(16.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .h(px(18.))
-                        .w(px(14.))
+                        .w(px(10.))
                         .border_l_1()
                         .border_b_1()
                         .border_color(tree_line_color)
-                        .when(is_last, |el| el.rounded_bl(px(7.))),
+                        .when(is_last, |el| el.rounded_bl(px(5.))),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .w(px(14.))
                         .when(!is_last, |el| el.border_l_1().border_color(tree_line_color)),
                 ),
         )
-        // Branch entry body (main line + optional indented reason)
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .py(px(3.))
                 .flex()
                 .flex_col()
-                .gap(px(2.))
                 .child(
                     div()
                         .w_full()
-                        .min_h(px(30.))
+                        .h(px(36.))
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap(px(10.))
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(theme.typo.caption_size))
                         .child(
                             div()
+                                .w(px(32.))
+                                .flex_shrink_0()
+                                .font_features(theme.tabular_nums())
+                                .text_color(theme.text_muted)
+                                .child(format!("#{}", branch.number)),
+                        )
+                        .child(
+                            action("title", false)
                                 .flex_1()
                                 .min_w(px(0.))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(
-                                    svg()
-                                        .path(status_icon.path())
-                                        .size(px(14.))
-                                        .flex_shrink_0()
-                                        .text_color(status_icon_color),
-                                )
-                                .child(title_button)
-                                .when_some(secondary_tag, |row, tag| {
-                                    row.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(6.))
-                                            .rounded(theme.r_chip)
-                                            .bg(theme.inset)
-                                            .border_1()
-                                            .border_color(theme.line)
-                                            .text_size(px(theme.typo.caption_size))
-                                            .line_height(px(theme.typo.caption_line_height))
-                                            .text_color(theme.text_faint)
-                                            .child(tag),
-                                    )
-                                }),
+                                .truncate()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(branch.title.clone()),
                         )
                         .child(
                             div()
+                                .w(px(78.))
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_color(theme.text_faint)
+                                .child(branch.engine.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(146.))
                                 .flex_shrink_0()
                                 .flex()
-                                .flex_row()
                                 .items_center()
-                                .gap(px(8.))
-                                .when_some(entry.result_cursor_seq, |right, seq| {
-                                    right.child(
-                                        div()
-                                            .font(theme.fonts.mono_font.clone())
-                                            .font_features(theme.tabular_nums())
-                                            .text_size(px(theme.typo.caption_size))
-                                            .line_height(px(theme.typo.caption_line_height))
-                                            .text_color(theme.text_faint)
-                                            .child(format!("seq {seq}")),
+                                .gap(px(5.))
+                                .text_color(color)
+                                .when(pending, |el| {
+                                    el.child(div().size(px(6.)).rounded_full().bg(theme.caution))
+                                })
+                                .when(branch.fact == BranchFact::Delivered, |el| {
+                                    el.child(
+                                        svg()
+                                            .path(IconName::Check.path())
+                                            .size(px(14.))
+                                            .text_color(color),
                                     )
                                 })
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .line_height(px(theme.typo.caption_line_height))
-                                        .font_weight(if entry.outcome.is_attention() {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(status_label_color)
-                                        .child(entry.outcome.label()),
-                                ),
-                        ),
+                                .child(branch.fact.label()),
+                        )
+                        .when(branch.target.is_some(), |el| {
+                            el.child(
+                                action("action", pending)
+                                    .w(px(86.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .text_color(if pending {
+                                        theme.caution_ink
+                                    } else {
+                                        theme.brand
+                                    })
+                                    .child(if pending {
+                                        "去处理 →"
+                                    } else {
+                                        "查看对照 →"
+                                    }),
+                            )
+                        }),
                 )
-                .when_some(entry.reason.as_ref(), |col, reason_text| {
-                    col.child(
+                .when_some(branch.reason.clone(), |el, reason| {
+                    el.child(
                         div()
-                            .w_full()
-                            .pl(px(26.))
-                            .pr(px(4.))
-                            .pb(px(2.))
+                            .pl(px(40.))
+                            .pb(px(4.))
                             .text_size(px(theme.typo.caption_size))
-                            .line_height(px(theme.typo.caption_line_height))
-                            .text_color(reason_color)
-                            .child(reason_text.clone()),
+                            .text_color(theme.text_muted)
+                            .child(reason),
                     )
                 }),
         )
@@ -921,6 +1061,46 @@ mod tests {
     use super::{WatchNoticeOutcome, WatchWakeNotice, parse_watch_wake_notice};
 
     const HEADER: &str = "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `workbench-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:";
+
+    #[test]
+    fn wo037_pending_sibling_uses_family_number_and_exact_request() {
+        use super::*;
+        let mut store = WorkbenchStore::with_demo_data();
+        let mut first = store.threads[0].clone();
+        first.id = "one".into();
+        first.parent_thread_id = Some("parent".into());
+        first.pending_interactions = vec![workbench_core::model::PendingInteractionRef {
+            id: "approval-A".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "写入".into(),
+        }];
+        let mut second = first.clone();
+        second.id = "two".into();
+        second.pending_interactions.clear();
+        second.transcript.clear();
+        store.threads = vec![first, second];
+        let wake = parse_watch_wake_notice(&format!("{HEADER}\n- [检查](thread://two): succeeded"))
+            .unwrap();
+        let mut rows = project_branches(&store, "parent", &wake);
+        append_live_branches(&store, "parent", &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].number, rows[0].fact), (1, BranchFact::Pending));
+        assert_eq!(
+            rows[0].target.as_ref().unwrap().interaction.as_deref(),
+            Some("approval-A")
+        );
+        assert_eq!((rows[1].number, rows[1].fact), (2, BranchFact::Delivered));
+    }
+
+    #[test]
+    fn wo037_watch_receipts_do_not_imply_delivery() {
+        use super::{BranchFact, WatchNoticeOutcome::*};
+        assert_eq!(BranchFact::from_outcome(TimedOut).label(), "监听超时");
+        assert_eq!(BranchFact::from_outcome(Succeeded).label(), "已送达");
+        assert_eq!(BranchFact::Approved.label(), "已批准，等待执行");
+        assert_eq!(BranchFact::Rejected.label(), "已拒绝");
+        assert_eq!(BranchFact::Pending.label(), "待审批");
+    }
 
     #[test]
     fn wo031_parse_watch_wake_notice_single_and_multi_outcomes() {

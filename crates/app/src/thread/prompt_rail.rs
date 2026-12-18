@@ -1,43 +1,20 @@
-//! Left-docked magnetic Prompt Anchor Rail & anti-overflow hover preview popover (`WO-028`).
-//!
-//! 1:1 desktop GPUI implementation of the approved WO-025 prototype:
-//! - Docked cleanly on the left edge of the conversation stream without encroaching on the 760px prose column.
-//! - Displays only real user prompts (strictly excluding `thread watch` wake messages), including
-//!   unloaded earlier history turns.
-//! - Distinguishes four visual tick states (`Active`, `Loaded`, `Unloaded`, `LoadingTarget`) plus a
-//!   subtle history-loaded boundary divider between the last unloaded and first loaded tick.
-//! - Hovering a tick reveals a viewport-clamped preview card showing turn counter, timestamp,
-//!   status badge, user prompt summary, and cleaned assistant reply summary (all typography >= 15px).
-
+//! Right-gutter prompt navigation. Only an explicit jump updates the workbench.
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity,
+    Window, div, prelude::FluentBuilder as _, px,
 };
+use std::{ops::Range, time::Duration};
 use workbench_core::model::{ThreadPromptAnchor, ThreadSummary, TranscriptItem};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
-/// Minimum window viewport width (DIP) required to show the Prompt Anchor Rail (`WO-028`).
-pub const PROMPT_RAIL_MIN_VIEWPORT_WIDTH: f32 = 820.0;
-/// Minimum center thread-sheet width (DIP) ensuring the left gutter fits ticks without touching prose.
-pub const PROMPT_RAIL_MIN_MAIN_WIDTH: f32 = 480.0;
-/// Center thread-sheet width (DIP) above which the rail uses the generous 10 DIP left inset.
-pub const PROMPT_RAIL_WIDE_MAIN_WIDTH: f32 = 820.0;
-/// Interactive hit-target height per tick row (DIP).
-pub const PROMPT_RAIL_TICK_ROW_HEIGHT: f32 = 16.0;
-/// Vertical slot height reserved for the subtle history-loaded boundary divider (DIP).
-pub const PROMPT_RAIL_BOUNDARY_HEIGHT: f32 = 9.0;
-/// Maximum number of ticks shown before the rail switches to internal vertical scrolling.
-pub const PROMPT_RAIL_MAX_UNSCROLLED_TICKS: usize = 28;
-/// Outer vertical safety margin (DIP) used when clamping the hover preview card inside the viewport.
-pub const PROMPT_RAIL_PREVIEW_MARGIN: f32 = 12.0;
-/// Fixed hover preview card width (DIP, within SPEC 300–320 DIP).
-pub const PROMPT_RAIL_PREVIEW_WIDTH: f32 = 312.0;
-/// Rail interactive hit-strip width (DIP).
-pub const PROMPT_RAIL_WIDTH: f32 = 28.0;
-/// Vertical padding inside the scrollable tick track (top + bottom = 8 DIP).
-const PROMPT_RAIL_TRACK_PAD_Y: f32 = 4.0;
+const PROMPT_RAIL_MIN_VIEWPORT_WIDTH: f32 = 820.;
+const PROMPT_RAIL_MIN_MAIN_WIDTH: f32 = 480.;
+const HIT: f32 = 24.;
+const PROMPT_RAIL_PREVIEW_MARGIN: f32 = 12.;
+const PROMPT_RAIL_PREVIEW_WIDTH: f32 = 288.;
 
 /// Visual & behavioral state of one tick on the Prompt Anchor Rail (`WO-028`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +37,7 @@ impl PromptAnchorTickState {
 }
 
 /// Returns `true` when the Prompt Anchor Rail has at least one anchor and enough horizontal space
-/// to dock cleanly on the left edge without obscuring the 760px prose column.
+/// to dock cleanly in the right gutter without obscuring the reading column.
 pub fn should_show_prompt_anchor_rail(
     anchor_count: usize,
     viewport_width: f32,
@@ -73,14 +50,11 @@ pub fn should_show_prompt_anchor_rail(
         && main_width >= PROMPT_RAIL_MIN_MAIN_WIDTH
 }
 
-/// Computes the left inset (DIP) for the rail strip based on center sheet width so ticks never
-/// collide with transcript content even when both side panels are open.
-pub fn prompt_rail_left_inset(main_width: f32) -> f32 {
-    if main_width >= PROMPT_RAIL_WIDE_MAIN_WIDTH {
-        10.0
-    } else {
-        4.0
-    }
+// The outside 4 DIP belong to the scrollbar. In a 784 DIP pane the center is
+// exactly 16 DIP past the 720 DIP reading column.
+fn rail_right(main_width: f32) -> f32 {
+    let gutter = ((main_width - 720.) / 2.).max(32.);
+    gutter - (gutter - 16.).min(28.) - HIT / 2.
 }
 
 /// Returns `true` if `anchor` is currently loaded in `thread`'s resident transcript window.
@@ -99,14 +73,19 @@ pub fn is_prompt_anchor_loaded(anchor: &ThreadPromptAnchor, thread: &ThreadSumma
 }
 
 /// Returns the index of the first loaded anchor strictly when at least one unloaded anchor precedes
-/// it (`idx > 0`), marking where to draw the subtle "history loaded boundary" hairline.
+/// it (`idx > 0`). Older marks remain navigable via the history loader.
 pub fn first_loaded_anchor_index(
     anchors: &[ThreadPromptAnchor],
     thread: &ThreadSummary,
 ) -> Option<usize> {
-    let first_loaded = anchors
-        .iter()
-        .position(|anchor| is_prompt_anchor_loaded(anchor, thread))?;
+    let first_loaded = if let Some(seq) = thread.earliest_loaded_seq {
+        let pos = anchors.partition_point(|anchor| anchor.item_seq < seq);
+        (pos < anchors.len()).then_some(pos)?
+    } else {
+        anchors
+            .iter()
+            .position(|anchor| is_prompt_anchor_loaded(anchor, thread))?
+    };
     (first_loaded > 0).then_some(first_loaded)
 }
 
@@ -172,57 +151,39 @@ pub fn compute_active_prompt_anchor_id(
         .map(str::to_string)
 }
 
-/// Computes `(rail_top, rail_max_height)` in DIP for vertically centering the tick rail inside
-/// `viewport_height` while capping height to at most 28 ticks (or viewport minus breathing room).
-pub fn compute_rail_layout_geometry(
-    anchor_count: usize,
-    has_loaded_boundary: bool,
-    viewport_height: f32,
-) -> (f32, f32) {
-    let safe_vh = if viewport_height.is_finite() && viewport_height > 0.0 {
-        viewport_height
-    } else {
-        480.0
-    };
-    let cap_by_ticks = PROMPT_RAIL_MAX_UNSCROLLED_TICKS as f32 * PROMPT_RAIL_TICK_ROW_HEIGHT
-        + PROMPT_RAIL_TRACK_PAD_Y * 2.0
-        + if has_loaded_boundary {
-            PROMPT_RAIL_BOUNDARY_HEIGHT
-        } else {
-            0.0
-        };
-    let rail_max_height = (safe_vh - 48.0).clamp(96.0, cap_by_ticks.max(96.0));
-    let content_height = anchor_count as f32 * PROMPT_RAIL_TICK_ROW_HEIGHT
-        + PROMPT_RAIL_TRACK_PAD_Y * 2.0
-        + if has_loaded_boundary {
-            PROMPT_RAIL_BOUNDARY_HEIGHT
-        } else {
-            0.0
-        };
-    let visible_height = content_height.min(rail_max_height);
-    let rail_top = ((safe_vh - visible_height) * 0.5).max(8.0);
-    (rail_top, rail_max_height)
+struct TickGroup {
+    y: f32,
+    range: Range<usize>,
 }
 
-/// Computes the center Y coordinate (DIP, relative to the transcript container top) of tick `index`,
-/// accounting for the optional history-loaded boundary divider and rail scroll offset.
-pub fn compute_tick_center_y(
-    rail_top: f32,
-    index: usize,
-    boundary_index: Option<usize>,
-    scroll_offset_y: f32,
-) -> f32 {
-    let boundary_shift = if boundary_index.is_some_and(|b| index >= b) {
-        PROMPT_RAIL_BOUNDARY_HEIGHT
-    } else {
-        0.0
+// Sequence numbers include the intervening answers and tool calls, including
+// those outside the resident history page.
+fn tick_groups(anchors: &[ThreadPromptAnchor], height: f32) -> Vec<TickGroup> {
+    let mut groups: Vec<TickGroup> = Vec::new();
+    let Some(first) = anchors.first() else {
+        return groups;
     };
-    rail_top
-        + PROMPT_RAIL_TRACK_PAD_Y
-        + index as f32 * PROMPT_RAIL_TICK_ROW_HEIGHT
-        + boundary_shift
-        + PROMPT_RAIL_TICK_ROW_HEIGHT * 0.5
-        + scroll_offset_y
+    let span = anchors
+        .last()
+        .unwrap()
+        .item_seq
+        .saturating_sub(first.item_seq);
+    for (i, a) in anchors.iter().enumerate() {
+        let ratio = if span > 0 {
+            a.item_seq.saturating_sub(first.item_seq) as f32 / span as f32
+        } else {
+            0.5
+        };
+        let y = (height - HIT).max(0.) * ratio.clamp(0., 1.);
+        if let Some(prev) = groups.last_mut()
+            && y - prev.y < HIT
+        {
+            prev.range.end = i + 1;
+        } else {
+            groups.push(TickGroup { y, range: i..i + 1 });
+        }
+    }
+    groups
 }
 
 /// Clamps the hover preview card's `top` coordinate (DIP) so neither its top nor bottom edge ever
@@ -240,316 +201,357 @@ pub fn clamp_preview_card_top(
     desired.clamp(min_top, max_top)
 }
 
-/// Render properties for the left-docked Prompt Anchor Rail and its hover preview card.
 pub struct PromptAnchorRailProps<'a> {
     pub thread: &'a ThreadSummary,
     pub anchors: &'a [ThreadPromptAnchor],
     pub active_anchor_id: Option<&'a str>,
-    pub hovered_index: Option<usize>,
     pub pending_jump_item_id: Option<&'a str>,
     pub viewport_width: f32,
     pub main_width: f32,
     pub transcript_viewport_height: f32,
-    pub rail_scroll: &'a ScrollHandle,
 }
 
-/// Renders `(rail_element, optional_hover_preview_card)` as independent absolute overlays inside
-/// the transcript container so empty left-gutter space never blocks scroll or text selection.
+struct PromptRailView {
+    shell: WeakEntity<WorkbenchShell>,
+    anchors: Vec<ThreadPromptAnchor>,
+    active: Option<usize>,
+    loading: Option<usize>,
+    pending: Option<usize>,
+    first_loaded: usize,
+    height: f32,
+    focus: Vec<FocusHandle>,
+    preview: Option<usize>,
+    requested: Option<usize>,
+    delay: Option<Task<()>>,
+}
+
 pub fn render_prompt_anchor_rail(
-    theme: &GpuiTheme,
     props: PromptAnchorRailProps<'_>,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
-) -> Option<(AnyElement, Option<AnyElement>)> {
+) -> Option<AnyElement> {
     if !should_show_prompt_anchor_rail(props.anchors.len(), props.viewport_width, props.main_width)
     {
         return None;
     }
-
-    let boundary_idx = first_loaded_anchor_index(props.anchors, props.thread);
-    let (rail_top, rail_max_height) = compute_rail_layout_geometry(
-        props.anchors.len(),
-        boundary_idx.is_some(),
-        props.transcript_viewport_height,
+    let shell = cx.weak_entity();
+    // use_keyed_state observes its value on behalf of the owner. Keep a stable
+    // handle in that slot, never the actual hover state.
+    let slot = window.use_keyed_state(
+        SharedString::from(format!("rail:{}", props.thread.id)),
+        cx,
+        |_, cx| {
+            cx.new(|_| PromptRailView {
+                shell,
+                anchors: Vec::new(),
+                active: None,
+                loading: None,
+                pending: None,
+                first_loaded: 0,
+                height: 0.,
+                focus: Vec::new(),
+                preview: None,
+                requested: None,
+                delay: None,
+            })
+        },
     );
-    let rail_left = prompt_rail_left_inset(props.main_width);
-    let hovered_index = props.hovered_index.filter(|&i| i < props.anchors.len());
-
-    let mut tick_track = div()
-        .id("prompt-anchor-rail-ticks")
-        .w_full()
-        .max_h(px(rail_max_height))
-        .overflow_y_scroll()
-        .track_scroll(props.rail_scroll)
-        .py(px(PROMPT_RAIL_TRACK_PAD_Y))
-        .flex()
-        .flex_col();
-
-    for (idx, anchor) in props.anchors.iter().enumerate() {
-        if boundary_idx == Some(idx) {
-            tick_track = tick_track.child(
-                div()
-                    .id("prompt-anchor-loaded-boundary")
-                    .w_full()
-                    .h(px(PROMPT_RAIL_BOUNDARY_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(16.))
-                            .h(px(1.))
-                            .bg(theme.line_strong.opacity(0.75)),
-                    ),
-            );
+    let view = slot.read(cx).clone();
+    let height = (props.transcript_viewport_height - 24.).max(HIT);
+    view.update(cx, |rail, _| {
+        if rail.anchors != props.anchors {
+            rail.anchors = props.anchors.to_vec();
+            rail.delay = None;
+            rail.requested = None;
+            rail.preview = None;
         }
-
-        let is_loaded = is_prompt_anchor_loaded(anchor, props.thread);
-        let state = resolve_prompt_anchor_tick_state(
-            anchor,
-            is_loaded,
-            props.active_anchor_id,
-            props.pending_jump_item_id,
-        );
-        let is_hovered = hovered_index == Some(idx);
-        let is_near = hovered_index.is_some_and(|h| h.abs_diff(idx) == 1);
-        let anchor_for_click = anchor.clone();
-
-        let tick_visual: AnyElement = match state {
-            PromptAnchorTickState::LoadingTarget => div()
-                .w(px(20.))
-                .h(px(3.))
-                .rounded_full()
-                .bg(theme.signal_running)
-                .into_any_element(),
-            PromptAnchorTickState::Active => div()
-                .w(px(20.))
-                .h(px(3.))
-                .rounded_full()
-                .bg(theme.brand)
-                .into_any_element(),
-            PromptAnchorTickState::Loaded => {
-                let (width, height, color) = if is_hovered {
-                    (18.0, 3.0, theme.text)
-                } else if is_near {
-                    (15.0, 2.0, theme.text_muted)
+        let index =
+            |id: Option<&str>| id.and_then(|id| props.anchors.iter().position(|a| a.item_id == id));
+        rail.active = index(props.active_anchor_id);
+        rail.loading = index(props.pending_jump_item_id);
+        rail.pending = props
+            .thread
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TranscriptItem::Interaction { card, .. } if card.is_pending() => Some(item.id()),
+                _ => None,
+            })
+            .and_then(|id| props.thread.find_transcript_item_index(id))
+            .and_then(|ix| {
+                props.thread.transcript[..ix]
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        TranscriptItem::UserMessage { id, .. } => index(Some(id)),
+                        _ => None,
+                    })
+            });
+        rail.first_loaded =
+            first_loaded_anchor_index(props.anchors, props.thread).unwrap_or_else(|| {
+                if is_prompt_anchor_loaded(&props.anchors[0], props.thread) {
+                    0
                 } else {
-                    (12.0, 2.0, theme.text_faint.opacity(0.75))
-                };
-                div()
-                    .w(px(width))
-                    .h(px(height))
-                    .rounded_full()
-                    .bg(color)
-                    .into_any_element()
-            }
-            PromptAnchorTickState::Unloaded => {
-                let (seg_count, seg_w, opacity, color) = if is_hovered {
-                    (3usize, 4.5, 0.92, theme.text)
-                } else if is_near {
-                    (2usize, 4.5, 0.72, theme.text_muted)
-                } else {
-                    (2usize, 3.0, 0.45, theme.text_faint)
-                };
-                let mut dashed = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.))
-                    .opacity(opacity);
-                for _ in 0..seg_count {
-                    dashed = dashed.child(div().w(px(seg_w)).h(px(2.)).rounded_full().bg(color));
+                    props.anchors.len()
                 }
-                dashed.into_any_element()
-            }
-        };
+            });
+        rail.height = height;
+    });
+    Some(
+        div()
+            .absolute()
+            .right(px(rail_right(props.main_width)))
+            .top(px(12.))
+            .w(px(HIT))
+            .h(px(height))
+            .child(view)
+            .into_any_element(),
+    )
+}
 
-        tick_track = tick_track.child(
-            div()
-                .id(("prompt-anchor-tick", idx))
-                .w_full()
-                .h(px(PROMPT_RAIL_TICK_ROW_HEIGHT))
-                .flex()
-                .flex_row()
-                .items_center()
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                    this.on_prompt_anchor_tick_hover(idx, *hovered, cx);
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.jump_to_prompt_anchor(anchor_for_click.clone(), cx);
-                }))
-                .child(tick_visual),
-        );
+impl PromptRailView {
+    fn show(&mut self, target: Option<usize>, cx: &mut Context<Self>) {
+        self.requested = target;
+        self.delay = None;
+        if self.preview != target {
+            self.preview = target;
+            cx.notify();
+        }
     }
 
-    let rail_el = div()
-        .id("prompt-anchor-rail")
-        .absolute()
-        .left(px(rail_left))
-        .top(px(rail_top))
-        .w(px(PROMPT_RAIL_WIDTH))
-        .max_h(px(rail_max_height))
-        .flex()
-        .flex_col()
-        .items_start()
-        .child(tick_track)
-        .into_any_element();
+    fn hover(&mut self, index: usize, over: bool, cx: &mut Context<Self>) {
+        if !over && self.requested != Some(index) {
+            return;
+        }
+        let target = over.then_some(index);
+        if self.requested == target {
+            return;
+        }
+        self.requested = target;
+        self.delay = None;
+        if target == self.preview {
+            return;
+        }
+        self.delay = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(if over { 200 } else { 140 }))
+                .await;
+            let _ = weak.update(cx, |rail, cx| {
+                if rail.requested == target {
+                    rail.show(target, cx);
+                }
+            });
+        }));
+    }
 
-    let preview_card = hovered_index.and_then(|idx| {
-        let anchor = props.anchors.get(idx)?;
-        let is_loaded = is_prompt_anchor_loaded(anchor, props.thread);
-        let state = resolve_prompt_anchor_tick_state(
-            anchor,
-            is_loaded,
-            props.active_anchor_id,
-            props.pending_jump_item_id,
-        );
-        let scroll_y = f32::from(props.rail_scroll.offset().y);
-        let tick_center_y = compute_tick_center_y(rail_top, idx, boundary_idx, scroll_y);
-        let has_reply = anchor
-            .reply_preview
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let estimated_height = if has_reply { 184.0 } else { 116.0 };
-        let card_top = clamp_preview_card_top(
-            tick_center_y,
-            estimated_height,
-            props.transcript_viewport_height,
-            PROMPT_RAIL_PREVIEW_MARGIN,
-        );
-        let card_left = (rail_left + PROMPT_RAIL_WIDTH + 4.0).max(40.0);
-        let card_width = PROMPT_RAIL_PREVIEW_WIDTH
-            .min((props.main_width - card_left - 16.0).max(220.0));
-
-        let (badge_bg, badge_fg) = match state {
-            PromptAnchorTickState::LoadingTarget => {
-                (theme.signal_running.opacity(0.16), theme.signal_running_ink)
-            }
-            PromptAnchorTickState::Active => (theme.brand.opacity(0.14), theme.accent_ink),
-            PromptAnchorTickState::Loaded | PromptAnchorTickState::Unloaded => {
-                (theme.inset, theme.text_muted)
-            }
+    fn jump(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(anchor) = self.anchors.get(index).cloned() else {
+            return;
         };
+        self.show(None, cx);
+        let _ = self
+            .shell
+            .update(cx, |shell, cx| shell.jump_to_prompt_anchor(anchor, cx));
+    }
+}
 
-        let prompt_text = if anchor.prompt_preview.trim().is_empty() {
-            "（空提问）".to_string()
-        } else {
-            anchor.prompt_preview.clone()
-        };
-
-        Some(
-            div()
-                .id("prompt-anchor-preview-card")
+impl Render for PromptRailView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<GpuiTheme>().clone();
+        let groups = tick_groups(&self.anchors, self.height);
+        self.focus
+            .resize_with(groups.len(), || cx.focus_handle().tab_stop(true));
+        let mut rail = div()
+            .id("prompt-anchor-rail")
+            .relative()
+            .size_full()
+            .on_key_down(cx.listener(|rail, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    rail.show(None, cx);
+                    window.blur(cx);
+                    cx.stop_propagation();
+                }
+            }));
+        let mut preview = None;
+        for (i, group) in groups.iter().enumerate() {
+            let start = group.range.start;
+            let contains = |ix: Option<usize>| ix.is_some_and(|ix| group.range.contains(&ix));
+            let active = contains(self.active);
+            let loading = contains(self.loading);
+            let multiple = group.range.len() > 1;
+            let color = if loading {
+                theme.signal_running
+            } else if active {
+                theme.brand
+            } else if group.range.end <= self.first_loaded {
+                theme.text_faint.opacity(0.65)
+            } else {
+                theme.text_faint
+            };
+            let mark = || {
+                div()
+                    .w(px(if active { 12. } else { 6. }))
+                    .h(px(if active { 2. } else { 1. }))
+                    .bg(color)
+            };
+            if self.preview == Some(start)
+                || (self.requested.is_none()
+                    && self.focus[i].is_focused(window)
+                    && window.last_input_was_keyboard())
+            {
+                preview = Some(group);
+            }
+            rail = rail.child(
+                div()
+                    .id(("prompt-anchor-tick", start))
+                    .track_focus(&self.focus[i])
+                    .absolute()
+                    .top(px(group.y))
+                    .size(px(HIT))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .focus_visible(|s| s.bg(theme.active))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .on_hover(
+                        cx.listener(move |rail, over: &bool, _, cx| rail.hover(start, *over, cx)),
+                    )
+                    .on_click(cx.listener(move |rail, _, _, cx| {
+                        cx.stop_propagation();
+                        if multiple {
+                            rail.show(Some(start), cx);
+                        } else {
+                            rail.jump(start, cx);
+                        }
+                    }))
+                    .child(mark())
+                    .when(multiple, |el| el.child(mark()))
+                    .when(contains(self.pending), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(0.))
+                                .top(px(10.))
+                                .size(px(4.))
+                                .rounded_full()
+                                .bg(theme.caution),
+                        )
+                    }),
+            );
+        }
+        if let Some(group) = preview {
+            let start = group.range.start;
+            let multiple = group.range.len() > 1;
+            let h = (if multiple {
+                group.range.len() as f32 * 32. + 18.
+            } else {
+                90.
+            })
+            .min(self.height);
+            let top = clamp_preview_card_top(
+                group.y + HIT / 2.,
+                h,
+                self.height + 24.,
+                PROMPT_RAIL_PREVIEW_MARGIN,
+            ) - 12.;
+            let mut card = div()
+                .id(("prompt-anchor-preview", start))
                 .absolute()
-                .left(px(card_left))
-                .top(px(card_top))
-                .w(px(card_width))
-                .px(px(14.))
-                .py(px(12.))
-                .rounded(theme.r_shell)
-                .bg(theme.floating)
+                .right(px(HIT + 4.))
+                .top(px(top))
+                .w(px(PROMPT_RAIL_PREVIEW_WIDTH))
+                .h(px(h))
+                .p(px(8.))
+                .rounded(px(10.))
+                .bg(theme.raised)
                 .border_1()
                 .border_color(theme.line_strong)
                 .shadow(theme.sh_floating.clone())
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
+                .overflow_y_scroll()
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text)
+                .on_hover(
+                    cx.listener(move |rail, over: &bool, _, cx| rail.hover(start, *over, cx)),
+                );
+            for ix in group.range.clone() {
+                let a = &self.anchors[ix];
+                let state = resolve_prompt_anchor_tick_state(
+                    a,
+                    ix >= self.first_loaded,
+                    self.active.map(|i| self.anchors[i].item_id.as_str()),
+                    self.loading.map(|i| self.anchors[i].item_id.as_str()),
+                );
+                card = card.child(
                     div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .font_features(theme.tabular_nums())
-                                        .text_size(px(theme.typo.caption_size))
-                                        .line_height(px(theme.typo.caption_line_height))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.brand)
-                                        .whitespace_nowrap()
-                                        .child(format!(
-                                            "#{} / {}",
-                                            anchor.turn_index,
-                                            props.anchors.len()
-                                        )),
-                                )
-                                .when(!anchor.timestamp.trim().is_empty(), |meta| {
-                                    meta.child(
-                                        div()
-                                            .font_features(theme.tabular_nums())
-                                            .text_size(px(theme.typo.caption_size))
-                                            .line_height(px(theme.typo.caption_line_height))
-                                            .text_color(theme.text_faint)
-                                            .whitespace_nowrap()
-                                            .child(anchor.timestamp.clone()),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(theme.r_control)
-                                .bg(badge_bg)
-                                .text_size(px(theme.typo.caption_size))
-                                .line_height(px(theme.typo.caption_line_height))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(badge_fg)
-                                .whitespace_nowrap()
-                                .flex_shrink_0()
-                                .child(state.badge_label()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(theme.typo.ui_size))
-                        .line_height(px(theme.typo.ui_line_height))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .line_clamp(2)
+                        .id(("prompt-choose", ix))
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .focus_visible(|s| s.bg(theme.active))
+                        .px(px(5.))
+                        .h(px(if multiple { 32. } else { 70. }))
                         .overflow_hidden()
-                        .child(prompt_text),
-                )
-                .when_some(
-                    anchor
-                        .reply_preview
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty()),
-                    |card, reply| {
-                        card.child(
-                            div()
-                                .w_full()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .line_height(px(theme.typo.ui_sm_line_height))
-                                .text_color(theme.text_muted)
-                                .line_clamp(3)
-                                .overflow_hidden()
-                                .child(reply.to_string()),
-                        )
-                    },
-                )
-                .into_any_element(),
-        )
-    });
-
-    Some((rail_el, preview_card))
+                        .on_click(cx.listener(move |rail, _, _, cx| {
+                            cx.stop_propagation();
+                            rail.jump(ix, cx);
+                        }))
+                        .when(multiple, |el| {
+                            el.line_height(px(32.))
+                                .truncate()
+                                .child(format!("#{}  {}", a.turn_index, a.prompt_preview))
+                        })
+                        .when(!multiple, |el| {
+                            el.child(
+                                div()
+                                    .line_height(px(24.))
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "第 {} 问 · {} · {}",
+                                        a.turn_index,
+                                        a.timestamp,
+                                        state.badge_label()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .line_height(px(20.))
+                                    .max_h(px(40.))
+                                    .overflow_hidden()
+                                    .child(a.prompt_preview.clone()),
+                            )
+                        }),
+                );
+            }
+            rail = rail.child(card);
+        }
+        rail
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use workbench_core::model::{HarnessKind, ThreadRunState, TurnMetrics};
+
+    #[test]
+    fn wo037_gutter_geometry_and_dense_ticks_do_not_overlap() {
+        assert_eq!(rail_right(912.), 56.);
+        assert_eq!(rail_right(784.), 4.);
+        assert_eq!(rail_right(540.), 4.);
+        let anchors: Vec<_> = (0..100)
+            .map(|i| make_anchor(i, "a", i as usize + 1))
+            .collect();
+        let groups = tick_groups(&anchors, 400.);
+        assert_eq!(groups.iter().map(|g| g.range.len()).sum::<usize>(), 100);
+        assert!(groups.windows(2).all(|g| g[1].y - g[0].y >= 24.));
+        assert!(groups.last().unwrap().y <= 376.);
+    }
 
     fn make_anchor(seq: i64, id: &str, turn_index: usize) -> ThreadPromptAnchor {
         ThreadPromptAnchor {
@@ -602,8 +604,6 @@ mod tests {
         assert!(!should_show_prompt_anchor_rail(5, 1280.0, 420.0));
         assert!(should_show_prompt_anchor_rail(5, 1280.0, 540.0));
         assert!(should_show_prompt_anchor_rail(5, 1440.0, 960.0));
-        assert_eq!(prompt_rail_left_inset(960.0), 10.0);
-        assert_eq!(prompt_rail_left_inset(680.0), 4.0);
 
         let anchors = vec![
             make_anchor(1, "u-1", 1),
@@ -719,13 +719,5 @@ mod tests {
 
         // Tiny viewport shorter than card -> never panics, pins cleanly to margin.
         assert_eq!(clamp_preview_card_top(60.0, card_h, 120.0, margin), margin);
-
-        // Rail geometry caps height for > 28 ticks and preserves boundary offset math.
-        let (rail_top, rail_max_h) = compute_rail_layout_geometry(40, true, 720.0);
-        assert!(rail_top >= 8.0);
-        assert!(rail_max_h <= 28.0 * PROMPT_RAIL_TICK_ROW_HEIGHT + 20.0);
-        let y_before = compute_tick_center_y(rail_top, 4, Some(5), 0.0);
-        let y_after = compute_tick_center_y(rail_top, 5, Some(5), 0.0);
-        assert!((y_after - y_before - (PROMPT_RAIL_TICK_ROW_HEIGHT + PROMPT_RAIL_BOUNDARY_HEIGHT)).abs() < 0.01);
     }
 }
