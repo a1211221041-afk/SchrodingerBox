@@ -20,26 +20,57 @@ pub use tray::{TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController};
 pub(crate) const TOPBAR_HEIGHT: f32 = 44.;
 pub(crate) const CAPTION_WIDTH: f32 = 46.;
 
-/// Read once, so DWM and the shell tint always use the same fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backdrop {
+    Acrylic,
+    Mica,
+    Opaque,
+}
+
+fn select_backdrop(setting: &str, legacy_mica: &str) -> Backdrop {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "acrylic" => Backdrop::Acrylic,
+        "mica" => Backdrop::Mica,
+        "opaque" => Backdrop::Opaque,
+        _ => match legacy_mica.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => Backdrop::Opaque,
+            _ => Backdrop::Acrylic,
+        },
+    }
+}
+
+// Keep shell tint, initial creation and subsequent theme switches in sync.
+static BACKDROP: std::sync::LazyLock<Backdrop> = std::sync::LazyLock::new(|| {
+    if cfg!(target_os = "windows") {
+        select_backdrop(
+            &std::env::var("WORKBENCH_BACKDROP").unwrap_or_default(),
+            &std::env::var("WORKBENCH_MICA").unwrap_or_default(),
+        )
+    } else {
+        Backdrop::Opaque
+    }
+});
+
 pub(crate) fn mica_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        cfg!(target_os = "windows")
-            && !std::env::var("WORKBENCH_MICA").is_ok_and(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                )
-            })
-    });
-    *ENABLED
+    *BACKDROP != Backdrop::Opaque
 }
 
 pub(crate) fn backdrop(mode: ThemeMode, enabled: bool) -> WindowBackgroundAppearance {
-    match (enabled, mode) {
-        (false, _) => WindowBackgroundAppearance::Opaque,
-        (true, ThemeMode::Dark) => WindowBackgroundAppearance::MicaAltBackdrop,
-        (true, ThemeMode::Light) => WindowBackgroundAppearance::MicaBackdrop,
+    match (enabled, *BACKDROP, mode) {
+        (false, _, _) | (_, Backdrop::Opaque, _) => WindowBackgroundAppearance::Opaque,
+        (_, Backdrop::Acrylic, _) => WindowBackgroundAppearance::Blurred,
+        (_, Backdrop::Mica, ThemeMode::Dark) => WindowBackgroundAppearance::MicaAltBackdrop,
+        (_, Backdrop::Mica, ThemeMode::Light) => WindowBackgroundAppearance::MicaBackdrop,
     }
+}
+
+#[test]
+fn backdrop_defaults_to_acrylic_and_explicit_selection_overrides_legacy_switch() {
+    assert_eq!(select_backdrop("", ""), Backdrop::Acrylic);
+    assert_eq!(select_backdrop("", "0"), Backdrop::Opaque);
+    assert_eq!(select_backdrop("mica", "0"), Backdrop::Mica);
+    assert_eq!(select_backdrop(" Acrylic ", "off"), Backdrop::Acrylic);
+    assert_eq!(select_backdrop("opaque", "1"), Backdrop::Opaque);
 }
 
 /// Product display brand name.

@@ -1130,6 +1130,17 @@ pub fn render_composer_card(
                 .w_full()
                 .rounded(px(16.))
                 .bg(theme.floating)
+                .when(!is_empty_placement, |dock| {
+                    let tint = match theme.mode {
+                        workbench_core::theme::ThemeMode::Dark => {
+                            gpui::Hsla::from(gpui::rgb(0x1a1c22)).opacity(0.74)
+                        }
+                        workbench_core::theme::ThemeMode::Light => {
+                            gpui::Hsla::from(gpui::rgb(0xffffff)).opacity(0.78)
+                        }
+                    };
+                    dock.backdrop_blur(px(18.)).bg(tint)
+                })
                 .border_1()
                 .border_color(border_color)
                 .shadow(theme.sh_dock.clone())
@@ -1246,7 +1257,6 @@ pub fn render_composer_card(
                                 .line_height(px(24.))
                                 .min_h(px(48.))
                                 .max_h(px(120.))
-                                .bg(theme.floating)
                                 .child(
                                     Textarea::new(props.textarea)
                                         .appearance(false)
@@ -1254,7 +1264,7 @@ pub fn render_composer_card(
                                         .text_size(px(theme.typo.ui_size))
                                         .line_height(px(24.))
                                         .text_color(theme.text)
-                                        .bg(theme.floating)
+                                        .bg(gpui::transparent_black())
                                         .on_paste(move |clipboard, _window, cx| {
                                             paste_shell
                                                 .update(cx, |this, cx| {
