@@ -50,8 +50,9 @@ use workbench_core::model::{
 use workbench_core::process::ENV_WORKBENCH_PARENT_PID;
 use workbench_core::store::{WorkbenchDb, unix_epoch_ms};
 use workbench_core::watch::{
-    InitialTerminalSnapshot, RegisterWatchRequest, WatchListFilter, WatchRecord, WatchState,
-    WatchTerminalOutcome, claim_pending_watches_for_parent, register_watch,
+    InitialTerminalSnapshot, LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS, RegisterWatchRequest,
+    WatchListFilter, WatchRecord, WatchState, WatchTerminalOutcome,
+    claim_pending_watches_for_parent, register_watch,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -840,6 +841,10 @@ fn m5_01_three_harness_watch_settlement_needs_input_and_agy_gate4_e2e() {
     assert!(pi_cli_listed_count.load(Ordering::SeqCst) >= 1);
     let pi_wid = pi_cli_watch_id.lock().unwrap().clone().unwrap();
     let delivered_pi = handle.control().get_watch(&pi_wid).unwrap().unwrap();
+    assert_eq!(
+        delivered_pi.expires_at_ms, LIFECYCLE_BOUND_WATCH_EXPIRES_AT_MS,
+        "delegate start --watch without --watch-timeout-ms must register a lifecycle-bound watch"
+    );
     assert!(matches!(
         delivered_pi.delivery_acceptance,
         Some(NativeAcceptanceEvidence::Pi { .. })

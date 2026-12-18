@@ -857,7 +857,10 @@ fn print_usage() {
             "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
             "  thread cancel  [--delegation-id <id>] [--request-id <id>] [--thread-id <id|uri>] [--host <id>] [--reason <text>]\n",
             "  thread watch   --thread-id <id|uri> [--host <id>] [--notify-thread-id <id>] [--watch-timeout-ms <ms>] [--delegation-id <id>]\n",
-            "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n"
+            "  thread watches [--thread-id <id>] [--notify-thread-id <id>] [--state <state>] [--include-terminal] [--limit <n>]\n\n",
+            "NOTES:\n",
+            "  Watches default to child-thread lifecycle binding (stay armed until the child reaches terminal state,\n",
+            "  is cancelled, or fails crash reconciliation); pass --watch-timeout-ms <ms> to enable an absolute timeout.\n"
         )
     );
 }

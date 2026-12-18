@@ -976,8 +976,14 @@ pub fn parse_thread_read_pin_args(
 }
 
 /// Parses optional `(watch, watch_timeout_ms)` flags on `delegate_start`.
-/// Returns `Ok(Some(timeout_ms))` when a watch should be registered, `Ok(None)` otherwise.
-pub fn parse_delegate_watch_option(arguments: &Value) -> Result<Option<i64>, String> {
+///
+/// Returns:
+/// - `Ok(None)` when no watch should be registered;
+/// - `Ok(Some(None))` when a lifecycle-bound watch should be registered (`watch: true` without
+///   an explicit `watch_timeout_ms`, `WO-032`);
+/// - `Ok(Some(Some(timeout_ms)))` when a watch with an explicit normalized timeout should be
+///   registered.
+pub fn parse_delegate_watch_option(arguments: &Value) -> Result<Option<Option<i64>>, String> {
     let watch_flag = match arguments.get("watch") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),

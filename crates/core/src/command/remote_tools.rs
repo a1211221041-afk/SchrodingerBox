@@ -197,7 +197,7 @@ impl CoreWorker {
                     return;
                 }
 
-                let watch_timeout_ms = parse_delegate_watch_option(arguments).ok().flatten();
+                let watch_opt = parse_delegate_watch_option(arguments).ok().flatten();
                 let prompt = arguments
                     .get("prompt")
                     .and_then(serde_json::Value::as_str)
@@ -216,8 +216,8 @@ impl CoreWorker {
                     model_id,
                     thinking_level,
                     references: Vec::new(),
-                    watch: watch_timeout_ms.is_some(),
-                    watch_timeout_ms,
+                    watch: watch_opt.is_some(),
+                    watch_timeout_ms: watch_opt.flatten(),
                     worktree_branch: local_rec.worktree_branch.clone(),
                     worktree_base_ref: local_rec.worktree_base_ref.clone(),
                 };
@@ -246,7 +246,7 @@ impl CoreWorker {
                         target_host_id,
                         caller_thread_id: caller_tid,
                         caller_principal,
-                        watch_timeout_ms,
+                        watch_opt,
                         result,
                         reply_target,
                     });
@@ -653,7 +653,7 @@ impl CoreWorker {
         target_host_id: &str,
         caller_thread_id: &str,
         caller_principal: &str,
-        watch_timeout_ms: Option<i64>,
+        watch_opt: Option<Option<i64>>,
         result: Result<RemoteDelegateStartResponse, PeerRpcError>,
         reply_target: RemoteToolReplyTarget,
         now: i64,
@@ -689,7 +689,7 @@ impl CoreWorker {
                     }
                 }
                 let mut watch_json: Option<serde_json::Value> = None;
-                if let (Some(timeout_ms), Some(child_tid)) = (watch_timeout_ms, &remote_child_tid) {
+                if let (Some(timeout_ms), Some(child_tid)) = (watch_opt, &remote_child_tid) {
                     let initial_terminal = WatchTerminalOutcome::from_delegation_phase(
                         remote_resp.delegation.phase,
                     )
@@ -703,7 +703,7 @@ impl CoreWorker {
                         target_thread_id: child_tid.clone(),
                         target_host_id: Some(target_host_id.to_string()),
                         notify_thread_id: caller_thread_id.to_string(),
-                        timeout_ms: Some(timeout_ms),
+                        timeout_ms,
                     };
                     if let Ok(outcome) =
                         register_watch(&mut self.db, &wreq, initial_terminal.as_ref(), now)

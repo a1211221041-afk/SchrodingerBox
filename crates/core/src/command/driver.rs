@@ -494,7 +494,7 @@ impl CoreWorker {
                 target_host_id,
                 caller_thread_id,
                 caller_principal,
-                watch_timeout_ms,
+                watch_opt,
                 result,
                 reply_target,
             } => {
@@ -503,7 +503,7 @@ impl CoreWorker {
                     &target_host_id,
                     &caller_thread_id,
                     &caller_principal,
-                    watch_timeout_ms,
+                    watch_opt,
                     result,
                     reply_target,
                     now,

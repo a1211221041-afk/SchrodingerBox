@@ -1164,7 +1164,7 @@ enum WorkerAsyncResult {
         target_host_id: String,
         caller_thread_id: String,
         caller_principal: String,
-        watch_timeout_ms: Option<i64>,
+        watch_opt: Option<Option<i64>>,
         result: Result<RemoteDelegateStartResponse, PeerRpcError>,
         reply_target: RemoteToolReplyTarget,
     },
