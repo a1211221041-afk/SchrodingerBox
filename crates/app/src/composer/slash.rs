@@ -170,12 +170,8 @@ pub fn render_slash_autocomplete_popover(
     let pulse_gen = cx
         .try_global::<crate::theme::motion::ShellMotionSnapshot>()
         .map_or(0, |s| s.slash_menu_gen);
-    let pulse = crate::theme::motion::sample_popover_pulse(
-        "popover-pulse-slash",
-        pulse_gen,
-        window,
-        cx,
-    );
+    let pulse =
+        crate::theme::motion::sample_popover_pulse("popover-pulse-slash", pulse_gen, window, cx);
     let proj = &state.projection;
     let query = proj.query.as_str();
     let header_title = if query.is_empty() {
@@ -674,11 +670,7 @@ fn section_header(
                     .px(px(6.))
                     .h(px(24.))
                     .rounded(theme.r_chip)
-                    .bg(if badge_live {
-                        live_sig.bg
-                    } else {
-                        theme.inset
-                    })
+                    .bg(if badge_live { live_sig.bg } else { theme.inset })
                     .border_1()
                     .border_color(if badge_live {
                         live_sig.border
@@ -1187,6 +1179,8 @@ pub fn render_slash_template_modal(
                                                 .child(field_label(theme, "命令名（不含 /）"))
                                                 .child(
                                                     Input::new(props.name_input)
+                                                        .bg(theme.floating)
+                                                        .text_color(theme.text)
                                                         .text_size(px(theme.typo.ui_size)),
                                                 ),
                                         )
@@ -1200,6 +1194,8 @@ pub fn render_slash_template_modal(
                                                 .child(field_label(theme, "简介（可选）"))
                                                 .child(
                                                     Input::new(props.desc_input)
+                                                        .bg(theme.floating)
+                                                        .text_color(theme.text)
                                                         .text_size(px(theme.typo.ui_size)),
                                                 ),
                                         ),
@@ -1282,6 +1278,8 @@ pub fn render_slash_template_modal(
                                         .child(field_label(theme, "2/3 · model（可选模型 ID）"))
                                         .child(
                                             Input::new(props.model_input)
+                                                .bg(theme.floating)
+                                                .text_color(theme.text)
                                                 .text_size(px(theme.typo.ui_size)),
                                         ),
                                 )
@@ -1375,6 +1373,8 @@ pub fn render_slash_template_modal(
                                                 .p(px(6.))
                                                 .child(
                                                     Textarea::new(props.body_textarea)
+                                                        .bg(theme.floating)
+                                                        .text_color(theme.text)
                                                         .appearance(false)
                                                         .bordered(false)
                                                         .text_size(px(theme.typo.ui_size)),

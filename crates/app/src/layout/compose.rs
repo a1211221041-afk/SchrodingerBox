@@ -20,14 +20,13 @@ use workbench_core::model::{
 };
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
+use crate::composer::mention::MentionMenuOverlayState;
+use crate::composer::slash::{
+    ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState, strip_slash_trigger_for_chip,
+};
 use crate::composer::{
     ComposerPopupMenu, ComposerQueuedMessagesState, QueuedMessagePreview,
     build_composer_placeholder, format_queued_message_preview,
-};
-use crate::composer::mention::MentionMenuOverlayState;
-use crate::composer::slash::{
-    ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState,
-    strip_slash_trigger_for_chip,
 };
 
 use super::WorkbenchShell;
@@ -173,14 +172,61 @@ pub(super) fn merge_queued_messages_for_steer(
     })
 }
 
+const STALE_NOTICE: &str = "批注已过期，请先对照原文并重绑或移除";
+
+// WO-039 stores the escaped owner first and the latched stale bit last in
+// workbench-diff-v1. This check is safe during render: no file reads or Git.
+fn blocked_diff_target(target: &str, key: Option<&str>) -> bool {
+    let Some(fields) = target.strip_prefix("workbench-diff-v1|") else {
+        return false;
+    };
+    let mut parts = fields.split('|');
+    let owner = parts
+        .next()
+        .unwrap_or_default()
+        .replace("%7C", "|")
+        .replace("%25", "%");
+    key != Some(owner.as_str()) || parts.nth(6) != Some("false") || parts.next().is_some()
+}
+
+fn stale_excerpt(ann: &DraftAnnotation, text: &str, exact: bool) -> bool {
+    let Some(source) = text.get(ann.primary_range()) else {
+        return true;
+    };
+    if source.is_empty() {
+        return true;
+    }
+    exact && source.trim() != ann.quote.trim()
+}
+
+type EditorSelections = Vec<(std::ops::Range<usize>, bool)>;
+
 /// Per-thread isolated FIFO message queue for running sessions (`WO-014`).
 #[derive(Debug, Clone, Default)]
 pub(super) struct ThreadMessageQueueState {
     next_id: u64,
     queues: BTreeMap<String, VecDeque<QueuedMessage>>,
+    editor_owner: Option<String>,
+    selections: BTreeMap<String, EditorSelections>,
 }
 
 impl ThreadMessageQueueState {
+    // The live editor owns its selection. Only inactive threads need a saved copy.
+    fn switch_editor(
+        &mut self,
+        key: String,
+        current: EditorSelections,
+    ) -> Option<EditorSelections> {
+        if self.editor_owner.as_ref() == Some(&key) {
+            return None;
+        }
+        let restore = self.selections.remove(&key).unwrap_or_default();
+        if let Some(previous) = self.editor_owner.replace(key) {
+            self.selections.insert(previous, current);
+        }
+        Some(restore)
+    }
+
     pub(super) fn enqueue(
         &mut self,
         thread_key: &str,
@@ -218,11 +264,7 @@ impl ThreadMessageQueueState {
 
     pub(super) fn pop_front(&mut self, thread_key: &str) -> Option<QueuedMessage> {
         let popped = self.queues.get_mut(thread_key)?.pop_front();
-        if self
-            .queues
-            .get(thread_key)
-            .is_some_and(VecDeque::is_empty)
-        {
+        if self.queues.get(thread_key).is_some_and(VecDeque::is_empty) {
             self.queues.remove(thread_key);
         }
         popped
@@ -268,17 +310,25 @@ impl ThreadMessageQueueState {
     pub(super) fn clear_threads(&mut self, thread_ids: &[String]) {
         for tid in thread_ids {
             self.queues.remove(tid);
+            self.selections.remove(tid);
         }
     }
 
     pub(super) fn clear_remote_host(&mut self, host_id: &str) {
         let prefix = format!("remote::{}::", host_id.trim());
         self.queues.retain(|k, _| !k.starts_with(&prefix));
+        self.selections.retain(|k, _| !k.starts_with(&prefix));
     }
 
     pub(super) fn rekey_thread(&mut self, old_key: &str, new_key: &str) {
         if old_key == new_key {
             return;
+        }
+        if self.editor_owner.as_deref() == Some(old_key) {
+            self.editor_owner = Some(new_key.to_string());
+        }
+        if let Some(saved) = self.selections.remove(old_key) {
+            self.selections.insert(new_key.to_string(), saved);
         }
         if let Some(items) = self.queues.remove(old_key) {
             let target = self.queues.entry(new_key.to_string()).or_default();
@@ -307,7 +357,21 @@ impl ThreadMessageQueueState {
     pub(super) fn previews_for(&self, thread_key: &str) -> Vec<QueuedMessagePreview> {
         self.queues
             .get(thread_key)
-            .map(|q| q.iter().map(QueuedMessage::to_preview).collect())
+            .map(|q| {
+                q.iter()
+                    .map(|msg| {
+                        let mut preview = msg.to_preview();
+                        if msg
+                            .annotations
+                            .iter()
+                            .any(|ann| blocked_diff_target(&ann.target_item_id, Some(thread_key)))
+                        {
+                            preview.summary.insert_str(0, "批注已过期 · ");
+                        }
+                        preview
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -321,8 +385,20 @@ pub(super) fn enqueue_draft_into_queue(
     thread_key: &str,
     textarea_text: String,
 ) -> Option<(QueuedMessage, DraftPayload)> {
+    if store.active_composer_draft_key().as_deref() != Some(thread_key) {
+        return None;
+    }
     let draft_payload = store.draft_payload_for(Some(thread_key));
-    let confirmed_slash = confirmed_slash_commands.get(&Some(thread_key.to_string())).cloned();
+    if draft_payload
+        .annotations
+        .iter()
+        .any(|ann| blocked_diff_target(&ann.target_item_id, Some(thread_key)))
+    {
+        return None;
+    }
+    let confirmed_slash = confirmed_slash_commands
+        .get(&Some(thread_key.to_string()))
+        .cloned();
     let queued = queue.enqueue(
         thread_key,
         textarea_text,
@@ -490,9 +566,7 @@ impl SubmitGuardState {
         }
         let guard = self.active.as_ref()?;
         match &guard.kind {
-            PendingSubmitKind::OptimisticNewLocal {
-                temp_thread_id, ..
-            } if created_new_thread => {
+            PendingSubmitKind::OptimisticNewLocal { temp_thread_id, .. } if created_new_thread => {
                 let Some(PendingSubmitGuard {
                     kind: PendingSubmitKind::OptimisticNewLocal { temp_thread_id, .. },
                     ..
@@ -569,9 +643,7 @@ impl SubmitGuardState {
                 self.active = None;
                 None
             }
-            (PendingSubmitKind::Remote { .. }, op)
-                if op.starts_with("SendRemoteThreadPrompt(") =>
-            {
+            (PendingSubmitKind::Remote { .. }, op) if op.starts_with("SendRemoteThreadPrompt(") => {
                 self.active = None;
                 None
             }
@@ -697,6 +769,43 @@ impl WorkbenchShell {
     }
 
     pub(super) fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        if !self.editor_matches_target() {
+            // Windows can commit the outgoing editor's marked range after navigation.
+            // Keep the final text with the owner, including an empty workspace draft.
+            if let Some(owner) = self.queued_messages.editor_owner.as_deref() {
+                if let Some(ws) = owner.strip_prefix("empty::") {
+                    if self.empty_drafts.owner_workspace_id.as_deref() == Some(ws) {
+                        let payload = self.store.set_draft_text(None, text);
+                        if self.core_handle.is_some() {
+                            self.dispatch_core_command(UiCommand::SaveDraft { payload });
+                        }
+                    } else {
+                        let draft = self
+                            .empty_drafts
+                            .stashed
+                            .entry(ws.to_string())
+                            .or_insert_with(|| super::navigation::StashedEmptyDraft {
+                                payload: DraftPayload::empty_for(None, 0),
+                                confirmed_slash: None,
+                            });
+                        draft.payload.text = text;
+                    }
+                } else {
+                    let payload = self.store.set_draft_text(Some(owner), text);
+                    if self.core_handle.is_some() {
+                        self.dispatch_core_command(UiCommand::SaveDraft { payload });
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if matches!(
+            self.composer_menu,
+            Some(ComposerPopupMenu::Tray | ComposerPopupMenu::More)
+        ) {
+            self.composer_menu = None;
+        }
         let interrupted_ignition = self.cold_start_ignition.interrupt();
         if self.slash_menu_dismissed_text.as_deref() != Some(text.as_str()) {
             self.slash_menu_dismissed_text = None;
@@ -730,10 +839,17 @@ impl WorkbenchShell {
     }
 
     pub(super) fn schedule_draft_save(&mut self, payload: DraftPayload, cx: &mut Context<Self>) {
+        if self
+            .pending_draft_flush
+            .as_ref()
+            .is_some_and(|prev| prev.draft_key != payload.draft_key)
+        {
+            self.flush_pending_draft_save();
+        }
         let should_stage = self
             .pending_draft_flush
             .as_ref()
-            .is_none_or(|prev| prev.draft_key != payload.draft_key || payload.version >= prev.version);
+            .is_none_or(|prev| payload.version >= prev.version);
         if should_stage {
             self.pending_draft_flush = Some(payload);
         }
@@ -1102,7 +1218,8 @@ impl WorkbenchShell {
                     mode_id: normalized,
                 });
             } else {
-                self.store.apply_session_mode_updated(&thread_id, normalized);
+                self.store
+                    .apply_session_mode_updated(&thread_id, normalized);
             }
         } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&normalized) {
             self.last_core_error = Some(msg.to_string());
@@ -1134,7 +1251,108 @@ impl WorkbenchShell {
         }
     }
 
+    fn editor_key(&self) -> String {
+        self.store
+            .active_composer_draft_key()
+            .unwrap_or_else(|| format!("empty::{}", self.store.active_workspace_id))
+    }
+
+    fn editor_matches_target(&self) -> bool {
+        self.queued_messages
+            .editor_owner
+            .as_ref()
+            .is_none_or(|owner| owner == &self.editor_key())
+    }
+
+    fn annotation_is_stale(&self, key: Option<&str>, ann: &DraftAnnotation) -> bool {
+        if blocked_diff_target(&ann.target_item_id, key) {
+            return true;
+        }
+        let active = key == self.store.active_composer_draft_key().as_deref();
+        if active
+            && let Some(preview) = &self.right_files.preview
+            && preview.annotation_target_id() == ann.target_item_id
+        {
+            return preview
+                .doc
+                .text_view_markdown()
+                .is_none_or(|text| stale_excerpt(ann, text, !preview.doc.is_markdown()));
+        }
+        let thread = if active {
+            self.store.active_display_thread()
+        } else {
+            self.store
+                .threads
+                .iter()
+                .find(|t| Some(t.id.as_str()) == key)
+        };
+        let Some(thread) = thread else {
+            return false;
+        };
+        // A missing transcript page is not evidence that a quote was deleted. Rendered
+        // Markdown and multi-message quotes are not byte-for-byte source fragments.
+        ann.all_spans().any(|(id, range)| {
+            let Some(item) = thread.transcript.iter().find(|item| item.id() == id) else {
+                return false;
+            };
+            match item {
+                TranscriptItem::UserMessage { content, .. }
+                | TranscriptItem::AssistantMessage { content, .. } => {
+                    content.get(range).is_none()
+                        || (ann.extra_ranges.is_empty() && stale_excerpt(ann, content, false))
+                }
+                _ => false,
+            }
+        })
+    }
+
+    fn reject_stale_annotations(
+        &mut self,
+        key: &str,
+        annotations: &[DraftAnnotation],
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if annotations
+            .iter()
+            .any(|ann| self.annotation_is_stale(Some(key), ann))
+        {
+            self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
+            return Err(STALE_NOTICE.into());
+        }
+        Ok(())
+    }
+
+    fn can_submit_current_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.editor_matches_target() || self.is_any_input_composing(cx) || self.palette.open {
+            return false;
+        }
+        let key = self.store.active_composer_draft_key();
+        if self
+            .store
+            .draft_annotations_for(key.as_deref())
+            .iter()
+            .any(|ann| self.annotation_is_stale(key.as_deref(), ann))
+        {
+            self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
+            return false;
+        }
+        true
+    }
+
     pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_or_queue(false, window, cx);
+    }
+
+    /// Secondary Enter is bound to this entry point by the shell. v4 queues the
+    /// current draft only. Sending the entire queue requires the explicit menu action.
+    pub fn submit_or_steer_all_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_or_queue(true, window, cx);
+    }
+
+    fn send_or_queue(&mut self, force_queue: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_any_input_composing(cx) {
+            return;
+        }
         // Safety net: clear any stale lock that exceeded `SUBMIT_GUARD_TIMEOUT` even before the
         // background timeout timer fires.
         if let Some(expired) = self
@@ -1165,18 +1383,16 @@ impl WorkbenchShell {
         }
         // Re-entrancy guard: block rapid button clicks and repeated Enter presses while an
         // in-flight submission (new thread, follow-up, or remote prompt) is awaiting receipt.
-        if self.submit_guard.is_submitting() {
+        if self.submit_guard.is_submitting() || !self.can_submit_current_draft(cx) {
             return;
         }
-        // State-layer IME protection: never submit while an active IME marked range is composing.
-        let snapshot = self.composer_textarea.read(cx);
-        if snapshot.is_composing() {
-            return;
-        }
-        let textarea_text = snapshot.value().to_string();
+        let textarea_text = self.composer_textarea.read(cx).value().to_string();
         let active_draft_key = self.store.active_composer_draft_key();
         let active_harness = self.store.active_harness();
-        let confirmed_slash = self.confirmed_slash_commands.get(&active_draft_key).cloned();
+        let confirmed_slash = self
+            .confirmed_slash_commands
+            .get(&active_draft_key)
+            .cloned();
         let raw = match confirmed_slash {
             Some(ref chip) => chip.compose_submit_text_for_harness(active_harness, &textarea_text),
             None => textarea_text.clone(),
@@ -1201,6 +1417,23 @@ impl WorkbenchShell {
             );
             return;
         }
+        if self.store.active_remote_thread.is_some() && has_images {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                "远端会话不支持图片附件，已保留草稿",
+                cx,
+            );
+            return;
+        }
+        let queue = force_queue || self.is_active_thread_running_for_queue();
+        if queue && self.active_queue_key().is_none() {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "请先发送首条消息，再将后续消息加入队列",
+                cx,
+            );
+            return;
+        }
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.workspace_quick_menu = None;
@@ -1215,37 +1448,32 @@ impl WorkbenchShell {
         self.draft_save_task = None;
         self.pending_draft_flush = None;
 
-        if let Some(remote) = self.store.active_remote_thread.clone() {
-            let draft_key = remote.draft_key();
-            let draft_payload = self.store.draft_payload_for(Some(&draft_key));
-            if !draft_payload.images.is_empty() {
-                self.last_core_error = Some(
-                    "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                        .to_string(),
-                );
-                cx.notify();
-                return;
-            }
-            if remote.summary.state.is_running() {
-                if let Some((_, cleared_payload)) = enqueue_draft_into_queue(
+        if queue {
+            if let Some(key) = self.active_queue_key()
+                && let Some((_, cleared_payload)) = enqueue_draft_into_queue(
                     &mut self.store,
                     &mut self.confirmed_slash_commands,
                     &mut self.queued_messages,
-                    &draft_key,
+                    &key,
                     textarea_text,
-                ) {
-                    if self.core_handle.is_some() {
-                        self.dispatch_core_command(UiCommand::SaveDraft {
-                            payload: cleared_payload,
-                        });
-                    }
-                    self.composer_textarea
-                        .update(cx, |textarea, cx| textarea.set_value("", window, cx));
-                    self.sync_composer_placeholder(window, cx);
-                    cx.notify();
+                )
+            {
+                if self.core_handle.is_some() {
+                    self.dispatch_core_command(UiCommand::SaveDraft {
+                        payload: cleared_payload,
+                    });
                 }
-                return;
+                self.prune_unused_draft_thumbnails(cx);
+                self.composer_textarea
+                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
+                self.sync_composer_placeholder(window, cx);
+                cx.notify();
             }
+            return;
+        }
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let draft_key = remote.draft_key();
+            let draft_payload = self.store.draft_payload_for(Some(&draft_key));
             if self.core_handle.is_some() {
                 let Some(guard_id) = self.submit_guard.try_begin(
                     PendingSubmitKind::Remote {
@@ -1291,41 +1519,6 @@ impl WorkbenchShell {
                 }
             }
             cx.notify();
-            return;
-        }
-
-        // WO-014: When the active local thread is currently running, enqueue instead of steering
-        // directly so the user can edit, delete, manually steer, or let it auto-dequeue on finish.
-        if let Some(local_tid) = self
-            .store
-            .active_thread_id
-            .clone()
-            .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
-            && self
-                .store
-                .threads
-                .iter()
-                .find(|t| t.id == local_tid)
-                .is_some_and(is_thread_running_for_queue)
-        {
-            if let Some((_, cleared_payload)) = enqueue_draft_into_queue(
-                &mut self.store,
-                &mut self.confirmed_slash_commands,
-                &mut self.queued_messages,
-                &local_tid,
-                textarea_text,
-            ) {
-                if self.core_handle.is_some() {
-                    self.dispatch_core_command(UiCommand::SaveDraft {
-                        payload: cleared_payload,
-                    });
-                }
-                self.prune_unused_draft_thumbnails(cx);
-                self.composer_textarea
-                    .update(cx, |textarea, cx| textarea.set_value("", window, cx));
-                self.sync_composer_placeholder(window, cx);
-                cx.notify();
-            }
             return;
         }
 
@@ -1530,7 +1723,9 @@ impl WorkbenchShell {
         let new_session_harness = self.store.active_harness();
         let new_session_model = self.store.selected_model_id.clone();
         let new_session_mode = was_new_session
-            .then(|| super::resolve_draft_new_session_mode_for_record(&self.store, new_session_harness))
+            .then(|| {
+                super::resolve_draft_new_session_mode_for_record(&self.store, new_session_harness)
+            })
             .flatten();
         if let Some(new_tid) = self.store.submit_message(&raw) {
             if was_new_session {
@@ -1608,7 +1803,29 @@ impl WorkbenchShell {
             .as_deref()
             .map(|k| self.queued_messages.previews_for(k))
             .unwrap_or_default();
-        ComposerQueuedMessagesState { is_running, items }
+        let key = self.store.active_composer_draft_key();
+        let stale = self
+            .store
+            .draft_annotations_for(key.as_deref())
+            .iter()
+            .filter(|ann| self.annotation_is_stale(key.as_deref(), ann))
+            .map(|ann| ann.id.clone())
+            .collect();
+        let target = self
+            .store
+            .active_display_thread()
+            .map(|thread| thread.title.clone())
+            .unwrap_or_default();
+        ComposerQueuedMessagesState {
+            is_running,
+            items,
+            stale,
+            target,
+            permission: self
+                .store
+                .active_display_thread()
+                .and_then(|thread| thread.permission_mode.clone()),
+        }
     }
 
     pub(super) fn sync_composer_placeholder(
@@ -1616,6 +1833,11 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if (self.queued_messages.editor_owner.is_none() || !self.editor_matches_target())
+            && !self.composer_textarea.read(cx).is_composing()
+        {
+            self.sync_editor_contents(window, cx);
+        }
         let is_running = self.is_active_thread_running_for_queue();
         let queued_count = self
             .active_queue_key()
@@ -1643,6 +1865,21 @@ impl WorkbenchShell {
         let Some(thread_key) = self.active_queue_key() else {
             return;
         };
+        let key = Some(thread_key.as_str());
+        if !self.store.draft_for(key).is_empty()
+            || !self.store.draft_images_for(key).is_empty()
+            || !self.store.draft_references_for(key).is_empty()
+            || !self.store.draft_annotations_for(key).is_empty()
+            || self.active_confirmed_slash_command().is_some()
+        {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "请先处理当前草稿，再编辑排队消息",
+                cx,
+            );
+            return;
+        }
+        self.composer_menu = None;
         let Some(item) = self.queued_messages.remove_by_id(&thread_key, msg_id) else {
             return;
         };
@@ -1674,7 +1911,11 @@ impl WorkbenchShell {
         let Some(thread_key) = self.active_queue_key() else {
             return;
         };
-        if self.queued_messages.remove_by_id(&thread_key, msg_id).is_some() {
+        if self
+            .queued_messages
+            .remove_by_id(&thread_key, msg_id)
+            .is_some()
+        {
             self.sync_composer_placeholder(window, cx);
             cx.notify();
         }
@@ -1688,6 +1929,9 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_input_composing(cx) || !self.editor_matches_target() {
+            return;
+        }
         if self.store.is_viewing_archived_thread() {
             self.show_toast(
                 crate::theme::ToastTone::Error,
@@ -1699,12 +1943,27 @@ impl WorkbenchShell {
         let Some(thread_key) = self.active_queue_key() else {
             return;
         };
+        if self
+            .queued_messages
+            .queues
+            .get(&thread_key)
+            .and_then(|items| items.iter().find(|msg| msg.id == msg_id))
+            .is_some_and(|msg| {
+                msg.annotations
+                    .iter()
+                    .any(|ann| self.annotation_is_stale(Some(&thread_key), ann))
+            })
+        {
+            self.show_toast(crate::theme::ToastTone::Error, STALE_NOTICE, cx);
+            return;
+        }
         let Some(item) = self.queued_messages.remove_by_id(&thread_key, msg_id) else {
             return;
         };
         let harness = self.store.active_harness();
         let Some(resolved) = merge_queued_messages_for_steer(std::slice::from_ref(&item), harness)
         else {
+            self.queued_messages.push_front(&thread_key, item);
             self.sync_composer_placeholder(window, cx);
             cx.notify();
             return;
@@ -1730,16 +1989,12 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Handles `Ctrl+Enter` / `Cmd+Enter`: immediately steers/sends ALL queued messages for the
-    /// active thread together with any non-empty composer input (`WO-014`).
-    pub fn submit_or_steer_all_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (is_composing, textarea_text) = {
-            let snapshot = self.composer_textarea.read(cx);
-            (snapshot.is_composing(), snapshot.value().to_string())
-        };
-        if is_composing {
+    /// Explicitly send or steer the whole queue, including the current draft.
+    pub fn send_all_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.submit_guard.is_submitting() || !self.can_submit_current_draft(cx) {
             return;
         }
+        let textarea_text = self.composer_textarea.read(cx).value().to_string();
         if self.store.is_viewing_archived_thread() {
             self.show_toast(
                 crate::theme::ToastTone::Error,
@@ -1780,8 +2035,7 @@ impl WorkbenchShell {
         let is_remote = self.store.active_remote_thread.is_some();
         if is_remote && !draft_payload.images.is_empty() {
             self.last_core_error = Some(
-                "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                    .to_string(),
+                "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）".to_string(),
             );
             cx.notify();
             return;
@@ -1798,8 +2052,7 @@ impl WorkbenchShell {
         self.mention_menu_selected_index = 0;
         self.thread_context_menu = None;
         self.annotation_popover = None;
-        self.draft_save_task = None;
-        self.pending_draft_flush = None;
+        self.flush_pending_draft_save();
 
         let queued_batch = self.queued_messages.take_all(&thread_key);
         let mut combined_items = queued_batch.clone();
@@ -1808,6 +2061,8 @@ impl WorkbenchShell {
         }
         let harness = self.store.active_harness();
         let Some(resolved) = merge_queued_messages_for_steer(&combined_items, harness) else {
+            self.queued_messages
+                .restore_front_batch(&thread_key, queued_batch);
             self.sync_composer_placeholder(window, cx);
             cx.notify();
             return;
@@ -1829,7 +2084,9 @@ impl WorkbenchShell {
         if dispatch_res.is_ok() {
             if has_composer_input {
                 let ver = self.store.draft_version_for(Some(&thread_key));
-                let _ = self.store.clear_draft_if_version_matches(Some(&thread_key), ver);
+                let _ = self
+                    .store
+                    .clear_draft_if_version_matches(Some(&thread_key), ver);
                 self.confirmed_slash_commands
                     .remove(&Some(thread_key.clone()));
                 if self.core_handle.is_some() {
@@ -1935,7 +2192,14 @@ impl WorkbenchShell {
         resolved: ResolvedQueuedSubmission,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id).cloned() else {
+        self.reject_stale_annotations(thread_id, &resolved.annotations, cx)?;
+        let Some(thread) = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .cloned()
+        else {
             return Err("目标会话不存在".to_string());
         };
         if self.core_handle.is_some() {
@@ -2033,9 +2297,10 @@ impl WorkbenchShell {
         resolved: ResolvedQueuedSubmission,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.reject_stale_annotations(&draft_key, &resolved.annotations, cx)?;
         if !resolved.images.is_empty() {
-            let msg = "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）"
-                .to_string();
+            let msg =
+                "跨电脑远端会话不支持发送图片附件，已拒绝发送（绝不丢图降级为纯文本）".to_string();
             self.last_core_error = Some(msg.clone());
             return Err(msg);
         }
@@ -2073,6 +2338,34 @@ impl WorkbenchShell {
         Ok(())
     }
 
+    fn sync_editor_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snapshot = self.composer_textarea.read(cx);
+        if snapshot.is_composing() {
+            return;
+        }
+        let first_sync = self.queued_messages.editor_owner.is_none();
+        let owner = self.editor_key();
+        let restore = self
+            .queued_messages
+            .switch_editor(owner, snapshot.selections());
+        let key = self.store.active_composer_draft_key();
+        let draft = self.store.draft_for(key.as_deref());
+        // Even equal strings need an undo boundary when the editor changes owner.
+        if restore.is_some() || snapshot.value().as_ref() != draft {
+            self.composer_textarea.update(cx, |input, cx| {
+                if first_sync {
+                    input.set_auto_grow(2, 5, cx);
+                }
+                input.set_value(draft.to_string(), window, cx);
+                if let Some(selection) = restore.filter(|ranges| !ranges.is_empty()) {
+                    input.set_selections(selection, cx);
+                } else {
+                    input.set_selected_range(draft.len()..draft.len(), cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn sync_composer_from_store_draft(
         &mut self,
         window: &mut Window,
@@ -2084,17 +2377,18 @@ impl WorkbenchShell {
         self.mention_menu_manual_open = false;
         self.mention_menu_dismissed_text = None;
         self.mention_menu_selected_index = 0;
-        let active_key = self.store.active_composer_draft_key();
-        let draft = self.store.draft_for(active_key.as_deref()).to_string();
-        if self.composer_textarea.read(cx).value().as_ref() != draft.as_str() {
-            self.composer_textarea
-                .update(cx, |textarea, cx| textarea.set_value(draft, window, cx));
-        }
+        self.sync_editor_contents(window, cx);
         self.sync_composer_placeholder(window, cx);
     }
 
-    pub(super) fn compute_slash_overlay_state(&mut self, cx: &Context<Self>) -> SlashMenuOverlayState {
-        if self.slash_template_modal_open || self.peer_manager_open || self.composer_menu.is_some()
+    pub(super) fn compute_slash_overlay_state(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> SlashMenuOverlayState {
+        if self.palette.open
+            || self.slash_template_modal_open
+            || self.peer_manager_open
+            || self.composer_menu.is_some()
         {
             return SlashMenuOverlayState::default();
         }
@@ -2308,7 +2602,10 @@ impl WorkbenchShell {
         &mut self,
         cx: &Context<Self>,
     ) -> MentionMenuOverlayState {
-        if self.slash_template_modal_open || self.peer_manager_open || self.composer_menu.is_some()
+        if self.palette.open
+            || self.slash_template_modal_open
+            || self.peer_manager_open
+            || self.composer_menu.is_some()
         {
             return MentionMenuOverlayState::default();
         }
@@ -2341,8 +2638,7 @@ impl WorkbenchShell {
         };
         let is_scanning =
             self.store.active_remote_thread.is_none() && self.mention_file_scan_in_flight;
-        let truncated =
-            self.store.active_remote_thread.is_none() && self.mention_files_truncated;
+        let truncated = self.store.active_remote_thread.is_none() && self.mention_files_truncated;
         let projection =
             self.store
                 .build_mention_menu_projection(&query, files, is_scanning, truncated);
@@ -2588,8 +2884,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         if self.palette.open {
-            if !self.palette_input.read(cx).is_composing() && self.palette.active_item_count() > 0
-            {
+            if !self.palette_input.read(cx).is_composing() && self.palette.active_item_count() > 0 {
                 self.palette.step_selection(-1);
                 cx.stop_propagation();
                 cx.notify();
@@ -2608,8 +2903,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         if self.palette.open {
-            if !self.palette_input.read(cx).is_composing() && self.palette.active_item_count() > 0
-            {
+            if !self.palette_input.read(cx).is_composing() && self.palette.active_item_count() > 0 {
                 self.palette.step_selection(1);
                 cx.stop_propagation();
                 cx.notify();
@@ -2628,7 +2922,10 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         if self.palette.open {
-            cx.stop_propagation();
+            if !self.is_any_input_composing(cx) {
+                self.cycle_palette_scope(false, window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
         if self.apply_autocomplete_key_action("tab", false, false, window, cx) {
@@ -2648,7 +2945,7 @@ impl WorkbenchShell {
                 && !action.secondary
                 && self.palette.active_item_count() > 0
             {
-                self.activate_palette_selected(window, cx);
+                self.accept_palette_row(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -2674,6 +2971,11 @@ impl WorkbenchShell {
         }
         if self.apply_autocomplete_key_action("escape", false, false, window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        if self.composer_menu.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if self.pending_slash_template_delete_confirm.take().is_some() {
@@ -2784,6 +3086,11 @@ impl WorkbenchShell {
 
         if self.palette.open {
             let ctrl_or_alt = mods.control || mods.alt || mods.platform;
+            if !ctrl_or_alt && event.keystroke.key.eq_ignore_ascii_case("tab") {
+                self.cycle_palette_scope(mods.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
             match super::palette::decide_palette_key_action(
                 true,
                 self.palette_input.read(cx).is_composing(),
@@ -2803,7 +3110,7 @@ impl WorkbenchShell {
                     cx.notify();
                 }
                 super::palette::PaletteKeyAction::AcceptSelected => {
-                    self.activate_palette_selected(window, cx);
+                    self.accept_palette_row(window, cx);
                     cx.stop_propagation();
                 }
                 super::palette::PaletteKeyAction::Dismiss => {
@@ -3210,11 +3517,7 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    pub fn request_delete_slash_template(
-        &mut self,
-        name: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn request_delete_slash_template(&mut self, name: String, cx: &mut Context<Self>) {
         self.pending_slash_template_delete_confirm = Some(name);
         cx.notify();
     }
@@ -3330,9 +3633,7 @@ pub(super) fn ingest_clipboard_item_into_store(
 
     // Cross-host remote threads strictly forbid image attachments (v3 hard redline).
     if store.active_remote_thread.is_some() {
-        *last_error = Some(
-            "跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string(),
-        );
+        *last_error = Some("跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string());
         return ClipboardPasteOutcome {
             handled: true,
             draft_payload: None,
@@ -3403,5 +3704,117 @@ pub(super) fn ingest_clipboard_item_into_store(
     ClipboardPasteOutcome {
         handled: true,
         draft_payload: last_payload,
+    }
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+
+    #[test]
+    fn queue_rejects_text_from_a_different_thread_without_consuming_the_draft() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let child = "other-thread";
+        store.set_draft_text(Some(child), "child".into());
+        store.upsert_draft_annotation(
+            Some(child),
+            DraftAnnotation::new("a", "m", 0..1, "x", "note"),
+        );
+        let mut queue = ThreadMessageQueueState::default();
+        assert!(
+            enqueue_draft_into_queue(
+                &mut store,
+                &mut BTreeMap::new(),
+                &mut queue,
+                child,
+                "parent".into()
+            )
+            .is_none()
+        );
+        assert_eq!(store.draft_for(Some(child)), "child");
+        assert_eq!(store.draft_annotations_for(Some(child)).len(), 1);
+        assert!(queue.is_empty_for(child));
+    }
+
+    #[test]
+    fn stale_queue_attempt_keeps_the_complete_payload() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let key = store.active_composer_draft_key().unwrap();
+        store.set_draft_text(Some(&key), "follow up".into());
+        store.upsert_draft_annotation(
+            Some(&key),
+            DraftAnnotation::new(
+                "a",
+                format!("workbench-diff-v1|{key}|root|file|base|未暂存|false|409|true"),
+                0..1,
+                "x",
+                "note",
+            ),
+        );
+        let before = store.draft_payload_for(Some(&key));
+        let mut queue = ThreadMessageQueueState::default();
+        assert!(
+            enqueue_draft_into_queue(
+                &mut store,
+                &mut BTreeMap::new(),
+                &mut queue,
+                &key,
+                before.text.clone()
+            )
+            .is_none()
+        );
+        assert_eq!(store.draft_payload_for(Some(&key)), before);
+        assert!(queue.is_empty_for(&key));
+    }
+
+    #[test]
+    fn switching_equal_drafts_preserves_zero_and_reversed_selection() {
+        let mut state = ThreadMessageQueueState::default();
+        assert_eq!(state.switch_editor("parent".into(), vec![]), Some(vec![]));
+        assert_eq!(
+            state.switch_editor("child".into(), vec![(0..0, false)]),
+            Some(vec![])
+        );
+        assert_eq!(
+            state.switch_editor("parent".into(), vec![(0..6, true)]),
+            Some(vec![(0..0, false)])
+        );
+        assert_eq!(
+            state.switch_editor("parent".into(), vec![(3..3, false)]),
+            None
+        );
+        assert_eq!(
+            state.switch_editor("child".into(), vec![(0..0, false)]),
+            Some(vec![(0..6, true)])
+        );
+    }
+
+    #[test]
+    fn diff_owner_and_stale_flag_guard_both_draft_and_queue() {
+        let target = "workbench-diff-v1|p%7C1|root|file|base|未暂存|false|409|false";
+        assert!(!blocked_diff_target(target, Some("p|1")));
+        assert!(blocked_diff_target(target, Some("child")));
+        assert!(blocked_diff_target(target, None));
+        assert!(blocked_diff_target(
+            &target.replace("409|false", "409|true"),
+            Some("p|1")
+        ));
+        assert!(blocked_diff_target(
+            "workbench-diff-v1|p%7C1|false",
+            Some("p|1")
+        ));
+        assert!(!blocked_diff_target("message-id", Some("child")));
+    }
+
+    #[test]
+    fn stale_source_does_not_become_valid_when_the_note_is_edited() {
+        let mut ann = DraftAnnotation::new("a", "m", 0..6, "原文", "note");
+        assert!(!stale_excerpt(&ann, "原文", true));
+        ann.note = "new".into();
+        assert!(stale_excerpt(&ann, "改动", true));
+        assert!(stale_excerpt(&ann, "短", true));
+        assert!(stale_excerpt(&ann, "**原文**", false)); // 6 is inside the second UTF-8 character.
+        ann.source_end = "**原文**".len();
+        assert!(!stale_excerpt(&ann, "**原文**", false));
     }
 }
