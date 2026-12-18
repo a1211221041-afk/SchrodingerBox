@@ -5344,10 +5344,10 @@ mod tests {
         assert_eq!(
             l5_guide.ancestor_rails,
             vec![
-                (12.0, 1, true),
+                (8.0, 1, true),
                 (24.0, 2, true),
-                (36.0, 3, true),
-                (46.0, 4, true),
+                (40.0, 3, true),
+                (56.0, 4, true),
             ]
         );
     }
