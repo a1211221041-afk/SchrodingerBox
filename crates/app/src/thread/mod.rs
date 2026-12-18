@@ -7231,8 +7231,9 @@ mod tests {
             false,
             "运行中 agy 消息",
         ));
+        let optimistic_id = format!("{}1", WorkbenchStore::OPTIMISTIC_THREAD_ID_PREFIX);
         assert!(!can_show_user_message_edit_button(
-            "__optimistic-1",
+            &optimistic_id,
             HarnessKind::Agy,
             false,
             false,
