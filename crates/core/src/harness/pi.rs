@@ -646,12 +646,14 @@ impl PiNativeModel {
     }
 }
 
-/// Resolves a workbench model identifier (`provider/modelId` or bare `modelId`) against Pi's live
-/// model catalog into `(provider, modelId)` suitable for Pi's `set_model` RPC command (`V3-04`).
+/// Resolves a workbench model identifier (`provider/modelId` or bare `modelId`, including bare IDs
+/// containing `/` such as `group/deepseek-flash`) against Pi's live model catalog into
+/// `(provider, modelId)` suitable for Pi's `set_model` RPC command (`V3-04`, `WO-023`).
 ///
 /// Never guesses fallback providers (`anthropic`/`openai`/`google`/`default`):
-/// - When `catalog` is non-empty, `model_ref` MUST match an entry in `catalog` (either by
-///   `provider/id` or by bare `id`); otherwise returns `None`.
+/// - When `catalog` is non-empty, first rejects malformed leading/trailing `/` inputs, then tries
+///   an exact `provider/id` match (Priority 1), and finally falls back to bare `m.id` / canonical
+///   `m.model_ref()` matching (Priority 2); otherwise returns `None`.
 /// - When `catalog` is empty, only explicit `provider/id` references with both segments non-empty
 ///   are accepted; bare model IDs return `None`.
 pub fn split_pi_model_ref(model_ref: &str, catalog: &[PiNativeModel]) -> Option<(String, String)> {
@@ -663,16 +665,14 @@ pub fn split_pi_model_ref(model_ref: &str, catalog: &[PiNativeModel]) -> Option<
         if let Some((provider, id)) = trimmed.split_once('/') {
             let p = provider.trim();
             let mid = id.trim();
-            if p.is_empty() || mid.is_empty() {
+            if p.is_empty() || mid.is_empty() || mid.ends_with('/') {
                 return None;
             }
-            return catalog
-                .iter()
-                .find(|m| {
-                    (m.provider.eq_ignore_ascii_case(p) && m.id.eq_ignore_ascii_case(mid))
-                        || m.model_ref().eq_ignore_ascii_case(trimmed)
-                })
-                .map(|found| (found.provider.clone(), found.id.clone()));
+            if let Some(found) = catalog.iter().find(|m| {
+                m.provider.trim().eq_ignore_ascii_case(p) && m.id.trim().eq_ignore_ascii_case(mid)
+            }) {
+                return Some((found.provider.clone(), found.id.clone()));
+            }
         }
         return catalog
             .iter()
@@ -3870,6 +3870,125 @@ mod tests {
             )
             .unwrap(),
             "high"
+        );
+    }
+
+    #[test]
+    fn wo_023_pi_split_model_ref_handles_slash_bare_id_precedence_and_thinking_validation() {
+        let make_model = |provider: &str, id: &str, reasoning: bool| PiNativeModel {
+            provider: provider.into(),
+            id: id.into(),
+            name: Some(id.into()),
+            reasoning,
+            api: None,
+            context_window: Some(128_000),
+            supports_image: Some(false),
+        };
+
+        // 1. Bare model ID containing `/` resolves via Priority 2 fallback; exact provider/id via Priority 1.
+        let catalog = vec![make_model("magpie", "group/deepseek-flash", true)];
+        assert_eq!(
+            split_pi_model_ref("magpie/group/deepseek-flash", &catalog),
+            Some(("magpie".into(), "group/deepseek-flash".into()))
+        );
+        assert_eq!(
+            split_pi_model_ref("group/deepseek-flash", &catalog),
+            Some(("magpie".into(), "group/deepseek-flash".into()))
+        );
+        assert_eq!(
+            split_pi_model_ref("GROUP/DeepSeek-Flash", &catalog),
+            Some(("magpie".into(), "group/deepseek-flash".into()))
+        );
+        assert_eq!(
+            split_pi_model_ref("wrong/group/deepseek-flash", &catalog),
+            None
+        );
+        assert_eq!(split_pi_model_ref("/group/deepseek-flash", &catalog), None);
+        assert_eq!(split_pi_model_ref("group/deepseek-flash/", &catalog), None);
+        assert_eq!(split_pi_model_ref("/foo", &catalog), None);
+        assert_eq!(split_pi_model_ref("foo/", &catalog), None);
+
+        // 2. Conflict precedence: exact `provider/id` takes precedence over bare slash-containing `m.id`
+        // regardless of catalog ordering.
+        let conflict_slash_first = vec![
+            make_model("magpie", "group/deepseek-flash", true),
+            make_model("group", "deepseek-flash", true),
+        ];
+        assert_eq!(
+            split_pi_model_ref("group/deepseek-flash", &conflict_slash_first),
+            Some(("group".into(), "deepseek-flash".into()))
+        );
+        assert_eq!(
+            split_pi_model_ref("magpie/group/deepseek-flash", &conflict_slash_first),
+            Some(("magpie".into(), "group/deepseek-flash".into()))
+        );
+
+        let conflict_exact_first = vec![
+            make_model("group", "deepseek-flash", true),
+            make_model("magpie", "group/deepseek-flash", true),
+        ];
+        assert_eq!(
+            split_pi_model_ref("group/deepseek-flash", &conflict_exact_first),
+            Some(("group".into(), "deepseek-flash".into()))
+        );
+        assert_eq!(
+            split_pi_model_ref("magpie/group/deepseek-flash", &conflict_exact_first),
+            Some(("magpie".into(), "group/deepseek-flash".into()))
+        );
+
+        // 3. `validate_pi_thinking_level` resolves slash-containing bare IDs & full refs and checks `reasoning`.
+        let levels = vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High];
+        let reasoning_catalog = vec![
+            make_model("magpie", "group/deepseek-flash", true),
+            make_model("magpie", "group/deepseek-chat", false),
+        ];
+        assert_eq!(
+            validate_pi_thinking_level(
+                &reasoning_catalog,
+                &levels,
+                Some("group/deepseek-flash"),
+                ThinkingLevel::High,
+            )
+            .unwrap(),
+            "high"
+        );
+        assert_eq!(
+            validate_pi_thinking_level(
+                &reasoning_catalog,
+                &levels,
+                Some("magpie/group/deepseek-flash"),
+                ThinkingLevel::High,
+            )
+            .unwrap(),
+            "high"
+        );
+        assert!(
+            validate_pi_thinking_level(
+                &reasoning_catalog,
+                &levels,
+                Some("group/deepseek-chat"),
+                ThinkingLevel::High,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pi_thinking_level(
+                &reasoning_catalog,
+                &levels,
+                Some("magpie/group/deepseek-chat"),
+                ThinkingLevel::High,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_pi_thinking_level(
+                &reasoning_catalog,
+                &levels,
+                Some("group/deepseek-chat"),
+                ThinkingLevel::Off,
+            )
+            .unwrap(),
+            "off"
         );
     }
 
