@@ -5332,6 +5332,7 @@ mod tests {
             parent_thread_id: parent.map(str::to_string),
             delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
             delegation_phase: phase,
+            permission_mode: None,
         }
     }
 

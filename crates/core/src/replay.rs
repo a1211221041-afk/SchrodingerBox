@@ -548,6 +548,7 @@ pub fn generate_stress_sqlite_db(
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         });
     }
 
