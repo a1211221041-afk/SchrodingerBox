@@ -314,6 +314,8 @@ impl WorkbenchShell {
         self.pending_prompt_anchor_jump = None;
         self.anchor_jump_highlight = None;
         self.anchor_jump_highlight_task = None;
+        self.expanded_watch_notice_raw_ids.clear();
+        self.collapsed_watch_notice_ids.clear();
         TextSelection::clear(window, cx);
         self.evict_inactive_thumbnail_caches(cx);
         self.transcript
@@ -730,6 +732,56 @@ impl WorkbenchShell {
 
     pub fn is_turn_process_expanded(&self, thread_id: &str, turn_key: &str) -> bool {
         self.transcript.is_turn_process_expanded(thread_id, turn_key)
+    }
+
+    pub fn is_watch_notice_raw_expanded(&self, item_id: &str) -> bool {
+        self.expanded_watch_notice_raw_ids.contains(item_id)
+    }
+
+    pub fn toggle_watch_notice_raw(
+        &mut self,
+        thread_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_watch_notice_raw_ids.remove(&item_id) {
+            self.expanded_watch_notice_raw_ids.insert(item_id.clone());
+        }
+        if let Some(thread) = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            && let Some(ix) = thread.find_transcript_item_index(&item_id)
+        {
+            self.transcript
+                .remeasure_transcript_item_in_thread(thread, ix);
+        }
+        cx.notify();
+    }
+
+    pub fn is_watch_notice_collapsed(&self, item_id: &str) -> bool {
+        self.collapsed_watch_notice_ids.contains(item_id)
+    }
+
+    pub fn toggle_watch_notice_collapsed(
+        &mut self,
+        thread_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.collapsed_watch_notice_ids.remove(&item_id) {
+            self.collapsed_watch_notice_ids.insert(item_id.clone());
+        }
+        if let Some(thread) = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            && let Some(ix) = thread.find_transcript_item_index(&item_id)
+        {
+            self.transcript
+                .remeasure_transcript_item_in_thread(thread, ix);
+        }
+        cx.notify();
     }
 
     pub(crate) fn transcript_display_row_at(
