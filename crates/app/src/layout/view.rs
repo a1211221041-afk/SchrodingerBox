@@ -1,18 +1,26 @@
 use std::time::Instant;
 
+use crate::window::{
+    CAPTION_WIDTH, TOPBAR_HEIGHT, backdrop, drag_spacer, mica_enabled, render_window_controls,
+};
 use gpui::{
-    ClipboardItem, Context, CursorStyle, DragMoveEvent, Focusable as _, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, ClipboardItem, Context, CursorStyle, DragMoveEvent, Focusable as _,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::TextSelection;
+use gpui_component::input::Input;
+use gpui_component::tooltip::Tooltip;
+use gpui_kit_assets::IconName;
 use workbench_core::command::UiCommand;
-use workbench_core::layout::{OUTER_GAP, RIGHT_PANEL_DEFAULT_WIDTH, THREAD_HEADER_HEIGHT};
+use workbench_core::layout::{LayoutMetrics, LayoutState, WindowChromeMode, WindowControlsSlot};
+use workbench_core::model::{FORK_DISK_DISCLAIMER, HarnessKind, WorkbenchStore};
 
+use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::composer::{
     ComposerAgyModeState, ComposerModelSyncState, ComposerPopoverViewportState, DraggedThreadRef,
 };
-use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
 use crate::sidebar::{
     SidebarRenderProps, SidebarRowPressTarget, render_archive_thread_confirm_modal,
@@ -27,6 +35,54 @@ use crate::thread::{
 
 use super::palette::render_command_palette_modal;
 use super::{WorkbenchShell, WorkspaceQuickMenuTarget};
+
+pub(super) const DRAWER_WIDTH: f32 = 440.;
+const TREE_WIDTH: f32 = 248.;
+const RAIL_WIDTH: f32 = 56.;
+const MIN_CANVAS: f32 = 720. + 2. * 32.;
+const DOCK_MIN_WIDTH: f32 = RAIL_WIDTH + MIN_CANVAS + DRAWER_WIDTH;
+
+pub(super) fn shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> LayoutMetrics {
+    let mut frame = layout.metrics(vw, vh);
+    // Only the shell owns caption hit targets, never the two embedded headers.
+    frame.controls_slot = WindowControlsSlot::SystemTitlebar;
+    frame.outer_gap = 0.;
+    frame.right_panel_is_drawer = frame.right_panel_visible && vw < DOCK_MIN_WIDTH;
+    frame.show_right_panel_close_x = frame.right_panel_visible;
+    frame.right_panel_resizable = frame.right_panel_visible && !frame.right_panel_is_drawer;
+    frame.right_panel_width = if !frame.right_panel_visible {
+        0.
+    } else if frame.right_panel_is_drawer {
+        DRAWER_WIDTH.min(vw - 48.)
+    } else {
+        layout
+            .right_panel_desired_width
+            .clamp(360., vw - RAIL_WIDTH - MIN_CANVAS)
+    };
+    let docked = if frame.right_panel_is_drawer {
+        0.
+    } else {
+        frame.right_panel_width
+    };
+    frame.sidebar_auto_collapsed =
+        docked > 0. && vw < TREE_WIDTH + MIN_CANVAS + docked.max(DRAWER_WIDTH);
+    frame.sidebar_visible = true;
+    frame.sidebar_width =
+        if !frame.is_drawer_mode && layout.sidebar_user_open && !frame.sidebar_auto_collapsed {
+            TREE_WIDTH
+        } else {
+            RAIL_WIDTH
+        };
+    frame.main_width = vw - docked - frame.sidebar_width;
+    frame
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalTab {
+    Pending,
+    Children,
+    Changes,
+}
 
 /// Guard state controlling global main-window shortcuts (`R-073 N1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -267,7 +323,14 @@ impl WorkbenchShell {
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         let vw = f32::from(window.viewport_size().width);
-        self.layout.toggle_sidebar(vw);
+        let frame = shell_metrics(&self.layout, vw, 900.);
+        if frame.sidebar_auto_collapsed {
+            self.tree_overlay = !self.tree_overlay;
+        } else if frame.is_drawer_mode {
+            self.layout.toggle_sidebar(vw);
+        } else {
+            self.layout.sidebar_user_open = !self.layout.sidebar_user_open;
+        }
         cx.notify();
     }
 
@@ -275,6 +338,7 @@ impl WorkbenchShell {
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         let vw = f32::from(window.viewport_size().width);
+        self.initial_panel_pending = false;
         self.layout.toggle_right_panel(vw);
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
         self.clear_active_unread_changes_if_viewing_in_window(window);
@@ -374,21 +438,26 @@ impl WorkbenchShell {
 
     pub fn close_right_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vw = f32::from(window.viewport_size().width);
+        self.initial_panel_pending = false;
+        self.tree_overlay = false;
         self.layout.close_right_panel(vw);
         self.last_right_panel_visible = false;
         cx.notify();
     }
 
     pub fn close_responsive_drawer(&mut self, cx: &mut Context<Self>) {
-        if self.layout.close_drawer() {
-            cx.notify();
+        if self.tree_overlay {
+            self.tree_overlay = false;
+        } else if !self.layout.close_drawer() {
+            self.layout.close_right_panel(self.last_viewport_width);
         }
+        cx.notify();
     }
 
     pub fn reset_right_panel_width(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vw = f32::from(window.viewport_size().width);
         self.layout
-            .set_right_panel_width(RIGHT_PANEL_DEFAULT_WIDTH, vw);
+            .set_right_panel_width(DRAWER_WIDTH, vw);
         cx.notify();
     }
 
@@ -467,13 +536,8 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.right_panel_tab == tab {
-            self.clear_active_unread_changes_if_viewing_in_window(window);
-            if tab == RightPanelViewTab::Files {
-                self.ensure_right_files_root_loaded(cx);
-            }
-            return;
-        }
+        self.pending_panel = false;
+        self.initial_panel_pending = false;
         self.right_panel_tab = tab;
         if let Some(core_tab) = tab.to_core_tab() {
             self.layout.set_right_panel_tab(core_tab);
@@ -524,6 +588,11 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
+            if self.inline_rename {
+                self.finish_inline_rename(false, window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.rename_thread_modal.take().is_some() {
                 cx.stop_propagation();
                 cx.notify();
@@ -531,9 +600,8 @@ impl WorkbenchShell {
             }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
-            let drawer_open = self.layout.metrics(vw, vh).is_drawer_mode
-                && (self.layout.sidebar_user_open
-                    || self.layout.right_panel_user_open.unwrap_or(false));
+            let frame = shell_metrics(&self.layout, vw, vh);
+            let drawer_open = self.tree_overlay || frame.sidebar_is_drawer || frame.right_panel_is_drawer;
             let has_clearable_selection = !self.is_any_text_input_focused(window, cx)
                 && TextSelection::has_selection(window, cx);
 
@@ -618,10 +686,8 @@ impl WorkbenchShell {
                     cx.notify();
                 }
                 MainWindowEscAction::CloseResponsiveDrawer => {
-                    if self.layout.close_drawer() {
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
+                    self.close_responsive_drawer(cx);
+                    cx.stop_propagation();
                 }
                 MainWindowEscAction::DismissToast => {
                     self.dismiss_toast(cx);
@@ -663,10 +729,8 @@ impl WorkbenchShell {
         }
         let vw = f32::from(window.viewport_size().width);
         let pointer_x = f32::from(event.position.x);
-        // Right sheet sits `OUTER_GAP` inside the right window edge.
-        // Clamp against `compute_layout`'s effective maximum right width to prevent retreat dead zones.
-        let desired_width = vw - OUTER_GAP - pointer_x;
-        self.layout.drag_right_panel_width(desired_width, vw);
+        self.layout.right_panel_desired_width = (vw - pointer_x)
+            .clamp(360., (vw - RAIL_WIDTH - MIN_CANVAS).max(360.)).round();
         cx.notify();
     }
 
@@ -730,6 +794,562 @@ impl WorkbenchShell {
     }
 }
 
+impl WorkbenchShell {
+    pub(super) fn finish_inline_rename(
+        &mut self,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Enter and Escape can both cause a subsequent Blur. Consume ownership first.
+        if !std::mem::take(&mut self.inline_rename) {
+            return;
+        }
+        if self
+            .rename_thread_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            window.blur(cx);
+        }
+        if save && !self.rename_thread_input.read(cx).value().trim().is_empty() {
+            self.confirm_rename_thread(cx);
+        } else {
+            self.dismiss_rename_thread_modal(cx);
+        }
+    }
+
+    fn show_signal(&mut self, tab: SignalTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.initial_panel_pending = false;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        self.tree_overlay = false;
+        let vw = f32::from(window.viewport_size().width);
+        self.layout.ensure_right_panel_visible(vw);
+        let target = match tab {
+            SignalTab::Pending | SignalTab::Children => RightPanelViewTab::Session,
+            SignalTab::Changes => RightPanelViewTab::Changes,
+        };
+        self.select_right_tab(target, window, cx);
+        self.pending_panel = tab == SignalTab::Pending;
+    }
+
+    fn render_topbar(
+        &self,
+        theme: &GpuiTheme,
+        metrics: &LayoutMetrics,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let store = &self.store;
+        let active = store.active_display_thread();
+        let remote = store.active_remote_thread();
+        let workspace = remote
+            .map(|r| r.shared_workspace_id.as_str())
+            .or_else(|| store.active_thread_workspace().map(|ws| ws.name.as_str()))
+            .unwrap_or("选择工作区");
+        let title = active.map_or("新建会话", |t| t.title.as_str());
+        let compact = self.last_viewport_width < 900.;
+        let can_rename =
+            active.is_some() && remote.is_none() && !store.is_viewing_archived_thread();
+        let collapsed =
+            metrics.sidebar_width == RAIL_WIDTH && !self.tree_overlay && !metrics.sidebar_is_drawer;
+        let children = active.filter(|_| remote.is_none()).map_or(0, |parent| {
+            store
+                .threads
+                .iter()
+                .filter(|t| t.parent_thread_id.as_deref() == Some(parent.id.as_str()))
+                .count()
+        });
+        let changes = active.map_or(0, confirmed_count);
+        let selected = if !metrics.right_panel_visible {
+            None
+        } else if self.pending_panel {
+            Some(SignalTab::Pending)
+        } else {
+            match self.right_panel_tab {
+                RightPanelViewTab::Session => Some(SignalTab::Children),
+                RightPanelViewTab::Changes => Some(SignalTab::Changes),
+                RightPanelViewTab::Files => None,
+            }
+        };
+        let mut signals = div()
+            .h(px(30.))
+            .p(px(2.))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(2.))
+            .rounded(theme.r_md)
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line);
+        for (tab, id, label, count) in [
+            (
+                SignalTab::Pending,
+                "shell-pending",
+                "待处理",
+                store.pending_interaction_count(),
+            ),
+            (SignalTab::Children, "shell-children", "子会话", children),
+            (SignalTab::Changes, "shell-changes", "改动", changes),
+        ] {
+            let on = selected == Some(tab);
+            let beacon = tab == SignalTab::Pending && count > 0;
+            let mark = if beacon { theme.caution } else { theme.brand };
+            if tab != SignalTab::Pending {
+                signals = signals.child(div().w(px(1.)).h(px(14.)).bg(theme.line));
+            }
+            let segment = div()
+                .id(id)
+                .relative()
+                .h(px(24.))
+                .px(px(if compact { 5. } else { 9. }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .text_size(px(theme.typo.caption_size))
+                .whitespace_nowrap()
+                .text_color(if on || beacon {
+                    theme.text
+                } else {
+                    theme.text_muted
+                })
+                .when(on, |el| el.bg(theme.raised).shadow(theme.sh_xs.clone()))
+                .when(tab == SignalTab::Pending, |el| {
+                    el.border_1()
+                        .border_color(mark.opacity(if beacon { 0.28 } else { 0. }))
+                })
+                .when(beacon, |el| el.bg(theme.beacon))
+                .when(!beacon, |el| el.hover(|s| s.bg(theme.hover)))
+                .when(tab == SignalTab::Pending, |el| {
+                    el.child(
+                        div()
+                            .w(px(12.))
+                            .h(px(12.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(beacon, |ring| {
+                                ring.bg(mark.opacity(0.18))
+                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(mark))
+                            }),
+                    )
+                })
+                .child(label)
+                .child(
+                    div()
+                        .min_w(px(9.))
+                        .font_features(theme.tabular_nums())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if beacon {
+                            mark
+                        } else if count == 0 {
+                            theme.text_faint
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(count.to_string()),
+                )
+                .when(on, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(0.))
+                            .w(px(16.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(mark),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if on {
+                        this.close_right_panel(window, cx);
+                    } else {
+                        this.show_signal(tab, window, cx);
+                    }
+                }));
+            signals = signals.child(crate::theme::with_neutral_focus(
+                segment,
+                &self.focus_rings.handle(id, cx),
+                theme,
+            ));
+        }
+
+        let title_element = if self.inline_rename {
+            div()
+                .id("shell-title-editor")
+                .w(px(240.))
+                .min_w(px(0.))
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .border_1()
+                .border_color(theme.brand)
+                .bg(theme.raised)
+                .capture_action(cx.listener(
+                    |this, _: &gpui_component::input::Escape, window, cx| {
+                        if !this.rename_thread_input.read(cx).is_composing() {
+                            this.finish_inline_rename(false, window, cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    if !this.rename_thread_input.read(cx).is_composing() {
+                        this.finish_inline_rename(true, window, cx);
+                    }
+                }))
+                .child(
+                    Input::new(&self.rename_thread_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .text_size(px(theme.typo.ui_size)),
+                )
+                .into_any_element()
+        } else {
+            let button = div()
+                .id("shell-title")
+                .min_w(px(0.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(theme.r_control)
+                .truncate()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(theme.typo.ui_size))
+                .child(title.to_owned())
+                .when(can_rename, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.store.active_remote_thread().is_none()
+                                && !this.store.is_viewing_archived_thread()
+                                && let Some(t) = this.store.active_thread()
+                            {
+                                let (id, title) = (t.id.clone(), t.title.clone());
+                                this.inline_rename = true;
+                                this.open_rename_thread_modal(id, title, window, cx);
+                            }
+                        }))
+                });
+            if can_rename {
+                crate::theme::with_neutral_focus(
+                    button,
+                    &self.focus_rings.handle("shell-title", cx),
+                    theme,
+                )
+                .into_any_element()
+            } else {
+                button.into_any_element()
+            }
+        };
+        let chrome = self.layout.chrome_mode;
+        div()
+            .id("shell-topbar")
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(TOPBAR_HEIGHT))
+            .pl(px(14.))
+            .flex()
+            .items_center()
+            .text_size(px(theme.typo.caption_size))
+            .when(!compact && !collapsed, |bar| {
+                bar.child(
+                    div()
+                        .w(px(28.))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(theme.typo.prose_size))
+                        .child("✧"),
+                )
+            })
+            .child(
+                div()
+                    .id("btn-collapse-sidebar")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .rounded(theme.r_control)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
+                    .child(
+                        svg().size(px(16.)).text_color(theme.text_muted).path(
+                            if collapsed {
+                                IconName::PanelLeftOpen
+                            } else {
+                                IconName::PanelLeftClose
+                            }
+                            .path(),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .gap(px(6.))
+                    .mx(px(10.))
+                    .when(!compact, |group| {
+                        group
+                            .child(
+                                div()
+                                    .id("btn-thread-header-workspace")
+                                    .max_w(px(180.))
+                                    .min_w(px(0.))
+                                    .flex_shrink(3.)
+                                    .truncate()
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_workspace_quick_menu(
+                                            WorkspaceQuickMenuTarget::Header,
+                                            cx,
+                                        )
+                                    }))
+                                    .child(workspace.to_owned()),
+                            )
+                            .child(div().text_color(theme.text_muted).child("/"))
+                    })
+                    .child(title_element)
+                    .when(!compact && !self.inline_rename, |group| {
+                        group.when_some(active, |group, t| {
+                            let status = remote.map_or_else(
+                                || t.state.label().to_owned(),
+                                |r| format!("{} · {}", r.host_display_name, t.state.label()),
+                            );
+                            group.child(
+                                div()
+                                    .max_w(px(140.))
+                                    .truncate()
+                                    .text_color(theme.text_muted)
+                                    .child(status),
+                            )
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("btn-thread-header-more")
+                            .w(px(26.))
+                            .h(px(26.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_header_more_menu(cx)),
+                            )
+                            .child(
+                                svg()
+                                    .path(IconName::Ellipsis.path())
+                                    .size(px(16.))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            )
+            .child(drag_spacer(chrome))
+            .child(signals)
+            .child(
+                div()
+                    .id("shell-search")
+                    .ml(px(8.))
+                    .px(px(9.))
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .rounded(theme.r_md)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .text_color(theme.text_muted)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_command_palette(window, cx)),
+                    )
+                    .child(
+                        svg()
+                            .path(IconName::Search.path())
+                            .size(px(16.))
+                            .text_color(theme.text_muted),
+                    )
+                    .when(!compact, |el| el.child("Ctrl K")),
+            )
+            .when(chrome == WindowChromeMode::Custom, |bar| {
+                bar.pr(px(3. * CAPTION_WIDTH + 16.)).child(
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .right(px(0.))
+                        .child(render_window_controls(theme, window)),
+                )
+            })
+            .when(chrome == WindowChromeMode::Native, |bar| bar.pr(px(16.)))
+            .into_any_element()
+    }
+}
+
+/// Match ThreadSummary::confirmed_file_changes without cloning diff hunks on every render.
+pub(super) fn confirmed_count(thread: &workbench_core::model::ThreadSummary) -> usize {
+    use workbench_core::model::{ToolPayload, TranscriptItem};
+    if !thread.turn_changes.is_empty() {
+        return thread
+            .turn_changes
+            .iter()
+            .filter(|file| file.confirmed)
+            .count();
+    }
+    let mut paths = std::collections::BTreeSet::<&str>::new();
+    for item in &thread.transcript {
+        if let TranscriptItem::ToolCall(tool) = item
+            && tool.status.is_succeeded()
+            && let ToolPayload::Diff { files } = &tool.payload
+        {
+            paths.extend(
+                files
+                    .iter()
+                    .filter(|f| f.confirmed)
+                    .map(|f| f.path.as_str()),
+            );
+        }
+    }
+    paths.len()
+}
+
+fn context_strip(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let thread = store
+        .active_thread()
+        .filter(|_| store.active_remote_thread().is_none());
+    let worktree = thread.and_then(|t| store.thread_worktree_for(&t.id));
+    let fork = thread.and_then(|t| store.thread_fork_for(&t.id));
+    let plan = thread
+        .filter(|t| t.harness == HarnessKind::Agy)
+        .and_then(|t| store.agy_plan_for(&t.id).map(|plan| (t.id.clone(), plan)));
+    if worktree.is_none() && fork.is_none() && plan.is_none() {
+        return div().into_any_element();
+    }
+    div()
+        .id("shell-context")
+        .h(px(28.))
+        .flex_shrink_0()
+        .px(px(16.))
+        .flex()
+        .justify_center()
+        .text_size(px(workbench_core::theme::METADATA_DIP))
+        .line_height(px(16.))
+        .text_color(theme.text_faint)
+        .border_b_1()
+        .border_color(theme.line_subtle)
+        .child(
+            div()
+                .w_full()
+                .max_w(theme.reading_width)
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .overflow_hidden()
+                .when_some(worktree, |row, wt| {
+                    let path = wt.path.clone();
+                    row.child(
+                        div()
+                            .id("shell-branch")
+                            .min_w(px(0.))
+                            .truncate()
+                            .font(theme.fonts.mono_font.clone())
+                            .text_color(theme.text_muted)
+                            .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+                            .child(wt.branch.clone()),
+                    )
+                })
+                .when_some(plan, |row, (id, plan)| {
+                    let done = plan.completed_count();
+                    let total = plan.total_count();
+                    let summary = plan.header_summary();
+                    row.child(
+                        div()
+                            .id("shell-plan")
+                            .flex_shrink_0()
+                            .flex()
+                            .gap(px(4.))
+                            .items_center()
+                            .cursor_pointer()
+                            .font_features(theme.tabular_nums())
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.text_color(theme.brand))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(summary.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_agy_plan_expanded(id.clone(), cx)
+                            }))
+                            .child(format!("计划 {done}/{total}"))
+                            .children((0..3).map(|i| {
+                                div().w(px(8.)).h(px(3.)).rounded_full().bg(
+                                    if done * 3 >= (i + 1) * total && total > 0 {
+                                        theme.brand
+                                    } else {
+                                        theme.line_strong
+                                    },
+                                )
+                            })),
+                    )
+                })
+                .when_some(fork, |row, fork| {
+                    let seq = fork.forked_from_item_seq;
+                    let origin = workbench_core::model::format_fork_origin_summary(fork);
+                    row.child(
+                        div()
+                            .id("shell-fork")
+                            .truncate()
+                            .min_w(px(0.))
+                            .text_color(theme.text_muted)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(origin.clone()).build(window, cx)
+                            })
+                            .when_some(fork.forked_from_thread_id.clone(), |el, id| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.text_color(theme.brand))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.jump_to_fork_origin(id.clone(), seq, window, cx)
+                                    }))
+                            })
+                            .child(format!(
+                                "{} · {FORK_DISK_DISCLAIMER}",
+                                fork.fork_mode.label()
+                            )),
+                    )
+                })
+                .when_some(
+                    worktree.and_then(|wt| wt.base_ref.as_deref()),
+                    |row, base| {
+                        row.child(div().min_w(px(0.)).truncate().child(format!("基准 {base}")))
+                    },
+                ),
+        )
+        .into_any_element()
+}
+
 impl Render for WorkbenchShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
@@ -740,8 +1360,34 @@ impl Render for WorkbenchShell {
         let is_empty_state = self.store.active_display_thread().is_none();
         self.layout.set_empty_state(is_empty_state);
         self.layout.sync_viewport_width(vw);
+        // v4 keeps an open inspector over the canvas below 1280 instead of hiding it.
+        self.layout.right_panel_narrow_suppressed = false;
         self.last_viewport_width = vw;
-        let metrics = self.layout.metrics(vw, vh);
+        if self.initial_panel_pending && (self.initial_state_loaded || self.core_handle.is_none()) {
+            self.initial_panel_pending = false;
+            if vw >= 1560.
+                && self.store.pending_interaction_count() > 0
+                && self.layout.right_panel_user_open == Some(false)
+            {
+                self.show_signal(SignalTab::Pending, window, cx);
+            }
+        }
+        let metrics = shell_metrics(&self.layout, vw, vh);
+        self.tree_overlay &= metrics.sidebar_auto_collapsed;
+        if metrics.sidebar_auto_collapsed
+            && self.inline_workspace_path_open
+            && self
+                .workspace_path_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            self.tree_overlay = true;
+        }
+        let tree_overlay = metrics.sidebar_is_drawer || self.tree_overlay;
+        if self.right_panel_tab != RightPanelViewTab::Session {
+            self.pending_panel = false;
+        }
         self.last_right_panel_visible = metrics.right_panel_visible;
 
         // Record real GPUI render cadence and delta-to-paint latency when automated bench is active.
@@ -770,7 +1416,7 @@ impl Render for WorkbenchShell {
 
         // Drive right-panel 3-tab slider via native `gpui_base::motion::spring`
         // (`response = 200ms`, `damping = 1.0`, zero overshoot, zero idle frames when settled).
-        let slider_pos = if metrics.right_panel_visible {
+        let slider_pos = if metrics.right_panel_visible && !self.pending_panel {
             gpui_base::motion::spring(
                 ("right-panel-tab-slider", "index"),
                 self.right_panel_tab.index() as f32,
@@ -796,6 +1442,12 @@ impl Render for WorkbenchShell {
         let approve_card_sweep = self.button_sweep.sample_active_approval(now, reduce_motion);
 
         let theme = cx.global::<GpuiTheme>().clone();
+        if self.backdrop_mode != theme.mode {
+            self.backdrop_mode = theme.mode;
+            if mica_enabled() {
+                window.set_background_appearance(backdrop(theme.mode, true));
+            }
+        }
         // Synchronize the local-`agy`-only execution mode snapshot for `render_composer_card` (`V3-09`).
         cx.set_global(self.build_composer_agy_mode_state());
         let active_harness = self.store.active_harness();
@@ -848,7 +1500,9 @@ impl Render for WorkbenchShell {
         // Sync persistent annotation & search jump range highlights for the active thread and
         // right-panel file/Artifact preview, and inspect whether a finalized selection should
         // surface the floating "添加批注" action (`V3-11`, `V3-16` & `V3-17`).
-        let draft_anns = self.store.draft_annotations_for(active_draft_key.as_deref());
+        let draft_anns = self
+            .store
+            .draft_annotations_for(active_draft_key.as_deref());
         let has_draft_annotations = !draft_anns.is_empty();
         let active_display_thread = self.store.active_display_thread();
         let active_remote_for_signal = self.store.active_remote_thread();
@@ -867,9 +1521,8 @@ impl Render for WorkbenchShell {
             t.state == workbench_core::model::ThreadRunState::NeedsAttention
                 || t.has_pending_interactions()
         });
-        let is_fg_running = active_display_thread.is_some_and(|t| {
-            t.state.is_running() && !is_agy_bg_listening_only
-        });
+        let is_fg_running = active_display_thread
+            .is_some_and(|t| t.state.is_running() && !is_agy_bg_listening_only);
         let foreground_signal = if has_disconnect_banner {
             crate::theme::motion::ForegroundSignalState::Error
         } else if has_pending_attention {
@@ -930,7 +1583,10 @@ impl Render for WorkbenchShell {
                 .as_ref()
                 .filter(|jump| jump.thread_id == thread.id)
                 .and_then(|jump| {
-                    let item = thread.transcript.iter().find(|it| it.id() == jump.item_id)?;
+                    let item = thread
+                        .transcript
+                        .iter()
+                        .find(|it| it.id() == jump.item_id)?;
                     let content = match item {
                         workbench_core::model::TranscriptItem::UserMessage { content, .. }
                         | workbench_core::model::TranscriptItem::AssistantMessage {
@@ -1057,7 +1713,6 @@ impl Render for WorkbenchShell {
         let new_thread_menu_open = self.new_thread_menu_open;
         let workspace_quick_menu = self.workspace_quick_menu;
         let header_more_menu_open = self.header_more_menu_open;
-        let needs_you_expanded = self.needs_you_expanded;
         let inline_workspace_path_open = self.inline_workspace_path_open;
         let stashed_empty_draft_workspaces = self.empty_drafts.stashed_workspace_ids();
         let store = &self.store;
@@ -1075,7 +1730,10 @@ impl Render for WorkbenchShell {
         let annotation_popover = self.annotation_popover.as_ref();
         let thread_context_menu = self.thread_context_menu.as_ref();
         let workspace_context_menu = self.workspace_context_menu.as_ref();
-        let rename_thread_modal = self.rename_thread_modal.as_ref();
+        let rename_thread_modal = self
+            .rename_thread_modal
+            .as_ref()
+            .filter(|_| !self.inline_rename);
         let rename_thread_input = &self.rename_thread_input;
         let archive_thread_confirm = self.archive_thread_confirm.as_ref();
         let slash_template_editing_original_name =
@@ -1113,12 +1771,67 @@ impl Render for WorkbenchShell {
             .map(|(_, item_id, _)| item_id.as_str());
         let prompt_rail_scroll = &self.prompt_rail_scroll;
 
+        let topbar = self.render_topbar(&theme, &metrics, window, cx);
+        let context = context_strip(&theme, store, cx);
+        let sidebar = |width| SidebarRenderProps {
+            width,
+            store,
+            default_new_thread_harness,
+            new_thread_menu_open,
+            inline_workspace_path_open,
+            collapsed_workspaces,
+            stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
+            collapsed_parent_threads,
+            peer_host_groups,
+            search_input,
+            workspace_path_input,
+            sidebar_scroll,
+            focus_rings,
+        };
+        let right_panel = metrics.right_panel_visible.then(|| {
+            let panel = if self.pending_panel {
+                crate::sidebar::render_pending_panel(&theme, store, self.needs_you_expanded, cx)
+            } else {
+                render_right_panel(
+                    &theme,
+                    RightPanelRenderProps {
+                        metrics: &metrics,
+                        chrome_mode: WindowChromeMode::Native,
+                        active_tab: right_panel_tab,
+                        slider_position: slider_pos,
+                        viewport_width: vw,
+                        viewport_height: vh,
+                        store,
+                        collapsed_diff_files,
+                        agy_background_expanded,
+                        files: right_files,
+                        copied_key: copied_feedback_key.as_deref(),
+                        focus_rings,
+                        shell: weak_shell.clone(),
+                    },
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            };
+            div()
+                .w(px(metrics.right_panel_width))
+                .h_full()
+                .flex_shrink_0()
+                .shadow(if metrics.right_panel_is_drawer {
+                    theme.sh_overlay.clone()
+                } else {
+                    theme.sh_drawer.clone()
+                })
+                .child(panel)
+        });
+
         div()
             .id("workbench-shell-root")
             .relative()
             .size_full()
-            .p(px(metrics.outer_gap))
-            .bg(theme.bg)
+            .pt(px(TOPBAR_HEIGHT))
+            .bg(theme.shell)
             .text_color(theme.text)
             .font(theme.fonts.ui_font.clone())
             .flex()
@@ -1151,36 +1864,19 @@ impl Render for WorkbenchShell {
             ))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
-            // Docked left sidebar sheet + 8 DIP gap (hidden in ultra-narrow drawer mode)
-            .when(metrics.sidebar_visible && !metrics.sidebar_is_drawer, |root| {
-                root.child(render_sidebar(
-                    &theme,
-                    SidebarRenderProps {
-                        width: metrics.sidebar_width,
-                        chrome_mode,
-                        store,
-                        default_new_thread_harness,
-                        new_thread_menu_open,
-                        needs_you_expanded,
-                        inline_workspace_path_open,
-                        collapsed_workspaces,
-                        stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
-                        collapsed_parent_threads,
-                        peer_host_groups,
-                        search_input,
-                        workspace_path_input,
-                        sidebar_scroll,
-                        focus_rings,
-                    },
-                    window,
-                    cx,
-                ))
-                .child(div().w(px(metrics.outer_gap)).h_full().flex_shrink_0())
+            .child(topbar)
+            .map(|root| {
+                if metrics.sidebar_width == RAIL_WIDTH {
+                    root.child(crate::sidebar::render_rail(&theme, store, focus_rings, cx))
+                } else {
+                    root.child(render_sidebar(&theme, sidebar(TREE_WIDTH), window, cx))
+                }
             })
             // Center conversation paper sheet (empty state or virtualized active thread)
             .child(render_thread_sheet(
                 &theme,
                 ThreadSheetProps {
+                    shell_context: Some(context),
                     metrics: &metrics,
                     viewport_width: vw,
                     viewport_height: vh,
@@ -1212,156 +1908,127 @@ impl Render for WorkbenchShell {
                 window,
                 cx,
             ))
-            // Docked 8 DIP left-edge drag resizer + Right paper sheet
             .when(
-                metrics.right_panel_visible && !metrics.right_panel_is_drawer,
+                active_agy_plan_expanded && store.active_remote_thread().is_none(),
                 |root| {
-                    let handle_color = if resizing {
-                        theme.brand
-                    } else {
-                        theme.line_strong.opacity(0.0)
+                    let Some(t) = store
+                        .active_thread()
+                        .filter(|t| t.harness == HarnessKind::Agy)
+                    else {
+                        return root;
                     };
-                    let hover_bar = theme.brand.opacity(0.75);
+                    let Some(plan) = store.agy_plan_for(&t.id) else {
+                        return root;
+                    };
+                    let tid = t.id.clone();
                     root.child(
                         div()
-                            .id("right-panel-resizer")
-                            .w(px(metrics.outer_gap))
-                            .h_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(metrics.right_panel_resizable, |el| {
-                                el.cursor(CursorStyle::ResizeLeftRight)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(Self::on_resizer_mouse_down),
-                                    )
-                                    .group("resizer")
-                            })
-                            .child(
-                                div()
-                                    .w(px(3.))
-                                    .h(px(48.))
-                                    .rounded_full()
-                                    .bg(handle_color)
-                                    .group_hover("resizer", move |s| s.bg(hover_bar)),
-                            ),
-                    )
-                    .child(render_right_panel(
-                        &theme,
-                        RightPanelRenderProps {
-                            metrics: &metrics,
-                            chrome_mode,
-                            active_tab: right_panel_tab,
-                            slider_position: slider_pos,
-                            viewport_width: vw,
-                            viewport_height: vh,
-                            store,
-                            collapsed_diff_files,
-                            agy_background_expanded,
-                            files: right_files,
-                            copied_key: copied_feedback_key.as_deref(),
-                            focus_rings,
-                            shell: weak_shell.clone(),
-                        },
-                        window,
-                        cx,
-                    ))
-                },
-            )
-            // Ultra-narrow (`< 760 DIP`, incl. 640x480) dimmed drawer backdrop below the 48 DIP header
-            // so window controls, drag_spacer, and opposite drawer toggle stay unblocked (`V4-15`).
-            .when(
-                metrics.is_drawer_mode
-                    && (metrics.sidebar_is_drawer || metrics.right_panel_is_drawer),
-                |root| {
-                    root.child(
-                        div()
-                            .id("responsive-drawer-backdrop")
+                            .id("shell-plan-details")
                             .absolute()
-                            .top(px(metrics.outer_gap + THREAD_HEADER_HEIGHT))
-                            .bottom(px(metrics.outer_gap))
-                            .left(px(metrics.outer_gap))
-                            .right(px(metrics.outer_gap))
-                            .rounded_b(theme.r_shell)
-                            .bg(gpui::Hsla::black().opacity(0.35))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.close_responsive_drawer(cx);
-                                }),
-                            ),
+                            .occlude()
+                            .top(px(TOPBAR_HEIGHT + 28.))
+                            .left(px(metrics.sidebar_width + 16.))
+                            .w(px(420_f32.min(metrics.main_width - 32.)))
+                            .max_h(px(vh * 0.45))
+                            .overflow_y_scroll()
+                            .p(px(12.))
+                            .rounded(theme.r_md)
+                            .bg(theme.floating)
+                            .border_1()
+                            .border_color(theme.line)
+                            .shadow(theme.sh_floating.clone())
+                            .text_size(px(theme.typo.caption_size))
+                            .children(plan.entries.iter().map(|entry| {
+                                div().py(px(4.)).child(format!(
+                                    "{}  {}",
+                                    entry.status.label(),
+                                    entry.content
+                                ))
+                            }))
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    if f32::from(event.position.y) >= TOPBAR_HEIGHT + 28. {
+                                        this.expanded_agy_plan_threads.remove(&tid);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
                     )
                 },
             )
-            // Ultra-narrow mutually exclusive left sidebar overlay drawer
-            .when(metrics.sidebar_is_drawer, |root| {
+            .when(metrics.right_panel_is_drawer || tree_overlay, |root| {
+                root.child(
+                    div()
+                        .id("responsive-drawer-backdrop")
+                        .absolute()
+                        .occlude()
+                        .top(px(TOPBAR_HEIGHT))
+                        .bottom(px(0.))
+                        .left(px(0.))
+                        .right(px(0.))
+                        .bg(theme.scrim)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.close_responsive_drawer(cx)),
+                        ),
+                )
+            })
+            .when_some(right_panel, |root, panel| {
+                if metrics.right_panel_is_drawer {
+                    root.child(
+                        div()
+                            .id("responsive-right-drawer-host")
+                            .absolute()
+                            .occlude()
+                            .top(px(TOPBAR_HEIGHT))
+                            .bottom(px(0.))
+                            .right(px(0.))
+                            .w(px(metrics.right_panel_width))
+                            .bg(theme.bg)
+                            .child(panel),
+                    )
+                } else {
+                    root.child(panel)
+                }
+            })
+            .when(metrics.right_panel_resizable && !tree_overlay, |root| {
+                root.child(
+                    div()
+                        .id("right-panel-resizer")
+                        .absolute()
+                        .right(px(metrics.right_panel_width - 4.))
+                        .w(px(8.))
+                        .top(px(TOPBAR_HEIGHT))
+                        .bottom(px(0.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .group("resizer")
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_resizer_mouse_down))
+                        .child(
+                            div()
+                                .w(px(2.))
+                                .h(px(48.))
+                                .rounded_full()
+                                .when(resizing, |el| el.bg(theme.brand))
+                                .group_hover("resizer", |s| s.bg(theme.brand.opacity(0.75))),
+                        ),
+                )
+            })
+            .when(tree_overlay, |root| {
                 root.child(
                     div()
                         .id("responsive-left-drawer-host")
                         .absolute()
-                        .top(px(metrics.outer_gap))
-                        .bottom(px(metrics.outer_gap))
-                        .left(px(metrics.outer_gap))
-                        .rounded(theme.r_shell)
-                        .shadow(theme.sh_floating.clone())
-                        .child(render_sidebar(
-                            &theme,
-                            SidebarRenderProps {
-                                width: metrics.sidebar_width,
-                                chrome_mode,
-                                store,
-                                default_new_thread_harness,
-                                new_thread_menu_open,
-                                needs_you_expanded,
-                                inline_workspace_path_open,
-                                collapsed_workspaces,
-                                stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
-                                collapsed_parent_threads,
-                                peer_host_groups,
-                                search_input,
-                                workspace_path_input,
-                                sidebar_scroll,
-                                focus_rings,
-                            },
-                            window,
-                            cx,
-                        )),
-                )
-            })
-            // Ultra-narrow mutually exclusive right inspector overlay drawer
-            .when(metrics.right_panel_is_drawer, |root| {
-                root.child(
-                    div()
-                        .id("responsive-right-drawer-host")
-                        .absolute()
-                        .top(px(metrics.outer_gap))
-                        .bottom(px(metrics.outer_gap))
-                        .right(px(metrics.outer_gap))
-                        .rounded(theme.r_shell)
-                        .shadow(theme.sh_floating.clone())
-                        .child(render_right_panel(
-                            &theme,
-                            RightPanelRenderProps {
-                                metrics: &metrics,
-                                chrome_mode,
-                                active_tab: right_panel_tab,
-                                slider_position: slider_pos,
-                                viewport_width: vw,
-                                viewport_height: vh,
-                                store,
-                                collapsed_diff_files,
-                                agy_background_expanded,
-                                files: right_files,
-                                copied_key: copied_feedback_key.as_deref(),
-                                focus_rings,
-                                shell: weak_shell.clone(),
-                            },
-                            window,
-                            cx,
-                        )),
+                        .occlude()
+                        .top(px(TOPBAR_HEIGHT))
+                        .bottom(px(0.))
+                        .left(px(0.))
+                        .w(px(TREE_WIDTH))
+                        .bg(theme.bg)
+                        .shadow(theme.sh_overlay.clone())
+                        .child(render_sidebar(&theme, sidebar(TREE_WIDTH), window, cx)),
                 )
             })
             // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
@@ -1388,8 +2055,8 @@ impl Render for WorkbenchShell {
             // Root-level floating split new-thread engine menu (`V4-16`)
             .when(new_thread_menu_open && metrics.sidebar_visible, |root| {
                 let menu_x = metrics.outer_gap + 10.0;
-                let menu_y = metrics.outer_gap + THREAD_HEADER_HEIGHT + 36.0;
-                let menu_w = (metrics.sidebar_width - 20.0).max(180.0);
+                let menu_y = TOPBAR_HEIGHT + 42.0;
+                let menu_w = TREE_WIDTH - 20.;
                 root.child(render_new_thread_harness_menu(
                     &theme,
                     menu_x,
@@ -1403,14 +2070,7 @@ impl Render for WorkbenchShell {
             // Root-level floating recent-workspaces quick switcher (`V4-19`)
             .when_some(workspace_quick_menu, |root, target| {
                 root.child(render_workspace_quick_menu(
-                    &theme,
-                    target,
-                    store,
-                    &metrics,
-                    vw,
-                    vh,
-                    window,
-                    cx,
+                    &theme, target, store, &metrics, vw, vh, window, cx,
                 ))
             })
             // Root-level floating header `[⋯]` session operations menu (`V4-19`)

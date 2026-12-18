@@ -1,11 +1,4 @@
-//! Left navigation sidebar sheet (`288 DIP` wide / `256 DIP` compact, `r-2xl = 25 DIP`).
-//!
-//! Implements M0-04:
-//! - Brand row with new-thread action (switches center sheet to empty state)
-//! - Live title-filtering search input + clear trigger
-//! - In-sidebar Inbox filter button with teal pending-interaction count badge
-//! - "需要你" quick-jump section + workspace-grouped thread tree with running summaries & pending dots
-//! - Bottom Oryn-style capsule navigation switching between "线程" and "项目"
+//! Mica navigation tree, compact family rail and cross-host pending requests.
 
 pub mod peer_panel;
 
@@ -21,7 +14,6 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::delegation::DelegationPhase;
-use workbench_core::layout::{THREAD_HEADER_HEIGHT, WindowChromeMode};
 use workbench_core::model::{
     DelegationBadge, HarnessKind, PeerConnectionStatus, PendingInteractionKind,
     SearchHighlightSpan, ThreadReference, ThreadRunState, ThreadSearchResult, ThreadSummary,
@@ -40,7 +32,6 @@ use crate::composer::{DraggedThreadRef, ThreadDragPreview};
 use crate::layout::WorkbenchShell;
 use crate::settings::SettingsSection;
 use crate::theme::GpuiTheme;
-use crate::window::drag_spacer;
 
 /// Maximum number of pinned pending items shown in the collapsed "需要你" section (`V4-18`).
 pub const NEEDS_YOU_PINNED_LIMIT: usize = 3;
@@ -473,11 +464,11 @@ pub fn build_needs_you_projection(store: &WorkbenchStore, expanded: bool) -> Nee
 /// `3=great-grandchild`). Deeper nodes (`depth >= 4`) keep a capped indent and render an explicit
 /// `L{depth}` badge so titles stay readable in compact sidebars (`WO-004`).
 pub const TREE_MAX_FULL_DEPTH: usize = 3;
-const TREE_LANE_START_X: f32 = 12.0;
-const TREE_LANE_STEP_PX: f32 = 12.0;
+const TREE_LANE_START_X: f32 = 8.0;
+const TREE_LANE_STEP_PX: f32 = 16.0;
 const TREE_BRANCH_ARM_PX: f32 = 8.0;
-const TREE_DEEP_BRANCH_X: f32 = 46.0;
-const TREE_DEEP_INDENT_PX: f32 = 54.0;
+const TREE_DEEP_BRANCH_X: f32 = 56.0;
+const TREE_DEEP_INDENT_PX: f32 = 64.0;
 const TREE_RAIL_THICKNESS_PX: f32 = 1.0;
 const TREE_BRANCH_Y_PX: f32 = 16.0;
 
@@ -625,10 +616,7 @@ pub struct SidebarTreeGuideLayout {
 
 /// Computes pixel-aligned guide rail positions for a node at `depth` (`WO-004`).
 ///
-/// Depths 1..=3 get full dedicated 12 DIP lanes (`indent = 20 / 32 / 44 DIP`).
-/// Depths 4+ cap indentation at `54 DIP`: ancestor lanes 1..=3 stay aligned at `x = 12 / 24 / 36 DIP`,
-/// and ancestor continuations at depth `>= 4` fold onto their true `x = 46 DIP` rail so deep
-/// hierarchies stay connected without crushing titles in 256 DIP sidebars.
+/// Depths 1..=3 use 16 DIP lanes. Deeper branches share the fourth lane.
 pub fn compute_tree_guide_layout(
     depth: usize,
     ancestor_continuations: &[bool],
@@ -689,77 +677,15 @@ pub fn compute_tree_guide_layout(
     }
 }
 
-/// Computes compact horizontal guide rail geometry for descendant rows (`depth >= 1`) rendered
-/// inside an AC-1 recessed nested well (`WO-020`).
-///
-/// - `depth == 1` aligns cleanly inside the recessed well without a redundant L0 rail.
-/// - `depth == 2..=3` gets dedicated 12 DIP nested guide lanes (`indent = 18 / 30 DIP`).
-/// - `depth >= 4` caps indentation at `42 DIP` (`compact_overflow = true`) so deep delegation
-///   titles remain readable even in 260 DIP narrow sidebars while keeping ancestor rails accurate.
+/// The v4 tree uses the same lanes for direct and nested children.
 pub fn compute_well_guide_layout(
     depth: usize,
     ancestor_continuations: &[bool],
 ) -> SidebarTreeGuideLayout {
-    const WELL_RAIL_START_X: f32 = 10.0;
-    const WELL_RAIL_STEP_PX: f32 = 12.0;
-    const WELL_BRANCH_ARM_PX: f32 = 8.0;
-    const WELL_DEEP_BRANCH_X: f32 = 34.0;
-    const WELL_DEEP_INDENT_PX: f32 = 42.0;
-
-    if depth <= 1 {
-        return SidebarTreeGuideLayout {
-            indent_px: if depth == 1 { 2.0 } else { 0.0 },
-            branch_rail_x: 0.0,
-            branch_arm_px: 0.0,
-            ancestor_rails: Vec::new(),
-            compact_overflow: false,
-        };
-    }
-
-    if depth <= TREE_MAX_FULL_DEPTH {
-        let mut ancestor_rails = Vec::with_capacity(depth.saturating_sub(2));
-        for anc_depth in 2..depth {
-            let continues = ancestor_continuations
-                .get(anc_depth - 1)
-                .copied()
-                .unwrap_or(false);
-            let rail_x = WELL_RAIL_START_X + ((anc_depth - 2) as f32) * WELL_RAIL_STEP_PX;
-            ancestor_rails.push((rail_x, anc_depth, continues));
-        }
-        let branch_rail_x = WELL_RAIL_START_X + ((depth - 2) as f32) * WELL_RAIL_STEP_PX;
-        SidebarTreeGuideLayout {
-            indent_px: branch_rail_x + WELL_BRANCH_ARM_PX,
-            branch_rail_x,
-            branch_arm_px: WELL_BRANCH_ARM_PX,
-            ancestor_rails,
-            compact_overflow: false,
-        }
-    } else {
-        let mut ancestor_rails = Vec::with_capacity(3);
-        let l2_continues = ancestor_continuations.get(1).copied().unwrap_or(false);
-        let l3_continues = ancestor_continuations.get(2).copied().unwrap_or(false);
-        ancestor_rails.push((WELL_RAIL_START_X, 2, l2_continues));
-        ancestor_rails.push((WELL_RAIL_START_X + WELL_RAIL_STEP_PX, 3, l3_continues));
-
-        let deep_ancestor_continues = ancestor_continuations
-            .get(3..)
-            .is_some_and(|tail| tail.iter().any(|&c| c));
-        if deep_ancestor_continues {
-            ancestor_rails.push((WELL_DEEP_BRANCH_X, 4, true));
-        }
-
-        SidebarTreeGuideLayout {
-            indent_px: WELL_DEEP_INDENT_PX,
-            branch_rail_x: WELL_DEEP_BRANCH_X,
-            branch_arm_px: WELL_BRANCH_ARM_PX,
-            ancestor_rails,
-            compact_overflow: true,
-        }
-    }
+    compute_tree_guide_layout(depth, ancestor_continuations)
 }
 
-/// Returns the branch rail `x` coordinate used by direct children of a node at `parent_depth`.
-#[cfg(test)]
+/// Child stems share their x coordinate with the next lane.
 fn child_branch_rail_x(parent_depth: usize) -> f32 {
     let child_depth = parent_depth + 1;
     if child_depth <= TREE_MAX_FULL_DEPTH {
@@ -767,19 +693,6 @@ fn child_branch_rail_x(parent_depth: usize) -> f32 {
     } else {
         TREE_DEEP_BRANCH_X
     }
-}
-
-/// Returns the branch rail `x` coordinate inside an AC-1 well for children of a node at `parent_depth`.
-fn well_child_branch_rail_x(parent_depth: usize) -> Option<f32> {
-    if parent_depth == 0 {
-        return None;
-    }
-    let child_depth = parent_depth + 1;
-    Some(if child_depth <= TREE_MAX_FULL_DEPTH {
-        10.0 + ((child_depth - 2) as f32) * 12.0
-    } else {
-        34.0
-    })
 }
 
 /// Organizes a workspace's threads into a deterministic parent-child hierarchy tree (`M4-07`, `WO-004`).
@@ -978,11 +891,9 @@ pub fn build_sidebar_thread_tree<'a>(
 
 pub struct SidebarRenderProps<'a> {
     pub width: f32,
-    pub chrome_mode: WindowChromeMode,
     pub store: &'a WorkbenchStore,
     pub default_new_thread_harness: HarnessKind,
     pub new_thread_menu_open: bool,
-    pub needs_you_expanded: bool,
     pub inline_workspace_path_open: bool,
     pub collapsed_workspaces: &'a BTreeSet<String>,
     pub stashed_empty_draft_workspaces: &'a BTreeSet<String>,
@@ -992,6 +903,241 @@ pub struct SidebarRenderProps<'a> {
     pub workspace_path_input: &'a Entity<InputState>,
     pub sidebar_scroll: &'a gpui::ScrollHandle,
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
+}
+
+/// Keep the active family reachable while the full tree is temporarily folded.
+pub(crate) fn render_rail(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    focus: &crate::theme::FocusRingRegistry,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let button = |id: &'static str, icon: IconName, label: &'static str| {
+        crate::theme::with_neutral_focus(
+            div()
+                .id(id)
+                .w(px(36.))
+                .h(px(36.))
+                .flex_shrink_0()
+                .rounded(theme.r_md)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                .child(
+                    svg()
+                        .path(icon.path())
+                        .size(px(16.))
+                        .text_color(theme.text_muted),
+                ),
+            &focus.handle(id, cx),
+            theme,
+        )
+    };
+    let active = store
+        .active_thread()
+        .filter(|_| store.active_remote_thread().is_none());
+    let parent = active
+        .and_then(|t| t.parent_thread_id.as_deref())
+        .and_then(|id| store.threads.iter().find(|t| t.id == id))
+        .or(active);
+    let mut family = div()
+        .id("rail-family")
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(4.));
+    if let Some(parent) = parent {
+        for (index, thread) in std::iter::once(parent)
+            .chain(store.threads.iter().filter(|t| {
+                t.id != parent.id && t.parent_thread_id.as_deref() == Some(parent.id.as_str())
+            }))
+            .enumerate()
+        {
+            let id = thread.id.clone();
+            let selected = active.is_some_and(|t| t.id == id);
+            let title = format!("{} · {}", thread.title, thread.state.label());
+            let label = if index == 0 {
+                "父".to_string()
+            } else {
+                format!("#{index}")
+            };
+            let key = format!("rail-thread-{index}");
+            let handle = focus.handle(&key, cx);
+            family = family.child(crate::theme::with_neutral_focus(
+                div()
+                    .id(SharedString::from(key))
+                    .relative()
+                    .w(px(36.))
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .rounded(theme.r_md)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(theme.typo.caption_size))
+                    .font_features(theme.tabular_nums())
+                    .text_color(if selected {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    })
+                    .when(selected, |el| {
+                        el.bg(theme.active).child(selection_mark(theme))
+                    })
+                    .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
+                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_thread(id.clone(), None, window, cx)
+                    }))
+                    .child(label)
+                    .child(div().absolute().top(px(1.)).right(px(1.)).child(
+                        render_child_state_indicator(
+                            theme,
+                            thread,
+                            thread.has_pending_interactions(),
+                        ),
+                    )),
+                &handle,
+                theme,
+            ));
+        }
+    }
+    div()
+        .id("workbench-rail")
+        .w(px(56.))
+        .h_full()
+        .py(px(8.))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            button("rail-new", IconName::Plus, "新建会话")
+                .bg(theme.raised)
+                .shadow(theme.sh_xs.clone())
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.start_new_thread(None, window, cx)),
+                ),
+        )
+        .child(
+            button("rail-search", IconName::Search, "搜索 · Ctrl K")
+                .on_click(cx.listener(|this, _, window, cx| this.open_command_palette(window, cx))),
+        )
+        .child(div().w(px(24.)).h(px(1.)).bg(theme.line))
+        .child(family)
+        .child(
+            button(
+                "rail-theme",
+                if theme.mode == ThemeMode::Dark {
+                    IconName::Sun
+                } else {
+                    IconName::Moon
+                },
+                "切换明暗",
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
+        )
+        .child(
+            button("rail-settings", IconName::Settings, "设置")
+                .on_click(cx.listener(|this, _, _, cx| this.open_settings(None, cx))),
+        )
+        .into_any_element()
+}
+
+fn selection_mark(theme: &GpuiTheme) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(0.))
+        .top(px(9.))
+        .w(px(2.))
+        .h(px(14.))
+        .rounded_full()
+        .bg(theme.brand)
+}
+
+pub(crate) fn render_pending_panel(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    expanded: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let projection = build_needs_you_projection(store, expanded);
+    div()
+        .id("shell-pending-panel")
+        .size_full()
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_color(theme.line)
+        .child(
+            div()
+                .h(px(48.))
+                .px(px(14.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(theme.line)
+                .text_size(px(theme.typo.ui_sm_size))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("待处理")
+                .child(
+                    div()
+                        .id("close-pending")
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded(theme.r_control)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_right_panel(window, cx)),
+                        )
+                        .child(
+                            svg()
+                                .path(IconName::X.path())
+                                .size(px(16.))
+                                .text_color(theme.text_muted),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("shell-pending-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .p(px(14.))
+                .when(projection.is_hidden(), |body| {
+                    let message = if projection.uncertain_remote_hosts.is_empty() {
+                        "暂无待处理事项"
+                    } else {
+                        "已同步的会话暂无待办，部分远端主机尚未同步"
+                    };
+                    body.child(
+                        div()
+                            .text_color(theme.text_muted)
+                            .text_size(px(theme.typo.caption_size))
+                            .child(message),
+                    )
+                })
+                .when(!projection.is_hidden(), |body| {
+                    body.child(render_needs_you_section(theme, store, &projection, cx))
+                }),
+        )
+        .into_any_element()
 }
 
 pub fn render_sidebar(
@@ -1009,16 +1155,13 @@ pub fn render_sidebar(
         ThemeMode::Dark => IconName::Sun,
         ThemeMode::Light => IconName::Moon,
     };
-    let needs_you_proj = build_needs_you_projection(store, props.needs_you_expanded);
     let new_thread_label = if is_remote_view {
         "新建本机会话"
     } else {
-        "新会话"
+        "新建会话"
     };
     let press_bg = theme.press_bg();
-    let press_ink_bg = theme.press_ink_bg();
     let fh_toggle_theme = props.focus_rings.handle("btn-toggle-theme", cx);
-    let fh_collapse_sidebar = props.focus_rings.handle("btn-collapse-sidebar", cx);
     let fh_new_thread = props.focus_rings.handle("btn-new-thread", cx);
     let fh_new_thread_menu = props.focus_rings.handle("btn-new-thread-harness-menu", cx);
     let fh_inbox_filter = props.focus_rings.handle("btn-sidebar-inbox-filter", cx);
@@ -1033,105 +1176,8 @@ pub fn render_sidebar(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .rounded(theme.r_shell)
-        .bg(theme.panel)
-        .border_1()
-        .border_color(theme.line)
+        .pt(px(8.))
         .overflow_hidden()
-        // Brand row (48 DIP)
-        .child(
-            div()
-                .h(px(THREAD_HEADER_HEIGHT))
-                .px(px(14.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .flex_shrink_0()
-                // Own geometric product mark
-                .child(
-                    div()
-                        .w(px(26.))
-                        .h(px(26.))
-                        .rounded(theme.r_control)
-                        .bg(theme.ink)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_size))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme.ink_fg)
-                                .child("✧"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.typo.prose_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("许愿机"),
-                )
-                .child(drag_spacer(props.chrome_mode))
-                // Runtime Dark / Light theme switch
-                .child(
-                    crate::theme::with_neutral_focus(
-                        div()
-                            .id("btn-toggle-theme")
-                            .w(px(28.))
-                            .h(px(28.))
-                            .rounded(theme.r_control)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(theme.text_muted)
-                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                            .active(move |s| s.bg(press_bg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_theme(window, cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(theme_icon.path())
-                                    .size(px(14.))
-                                    .text_color(theme.text_muted),
-                            ),
-                        &fh_toggle_theme,
-                        theme,
-                    ),
-                )
-                // Collapse sidebar button
-                .child(
-                    crate::theme::with_neutral_focus(
-                        div()
-                            .id("btn-collapse-sidebar")
-                            .w(px(28.))
-                            .h(px(28.))
-                            .rounded(theme.r_control)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(theme.text_muted)
-                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                            .active(move |s| s.bg(press_bg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_sidebar(window, cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::PanelLeftClose.path())
-                                    .size(px(14.))
-                                    .text_color(theme.text_muted),
-                            ),
-                        &fh_collapse_sidebar,
-                        theme,
-                    ),
-                ),
-        )
         // Top split new-thread button + search box (`V4-16`)
         .child(
             div()
@@ -1146,7 +1192,9 @@ pub fn render_sidebar(
                     div()
                         .h(px(32.))
                         .rounded(theme.r_control)
-                        .bg(theme.ink)
+                        .bg(theme.raised)
+                        .shadow(theme.sh_xs.clone())
+                        .border_1().border_color(theme.line)
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1166,7 +1214,7 @@ pub fn render_sidebar(
                                     .justify_between()
                                     .gap(px(6.))
                                     .hover(|s| s.opacity(0.9))
-                                    .active(move |s| s.bg(press_ink_bg))
+                                    .active(move |s| s.bg(press_bg))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_new_thread(None, window, cx);
                                     })),
@@ -1185,13 +1233,13 @@ pub fn render_sidebar(
                                                 .path(IconName::Plus.path())
                                                 .size(px(13.))
                                                 .flex_shrink_0()
-                                                .text_color(theme.ink_fg),
+                                                .text_color(theme.text),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(theme.typo.ui_sm_size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.ink_fg)
+                                                .text_color(theme.text)
                                                 .truncate()
                                                 .child(new_thread_label),
                                         ),
@@ -1201,7 +1249,7 @@ pub fn render_sidebar(
                                         .px(px(6.))
                                         .h(px(24.))
                                         .rounded(theme.r_chip)
-                                        .bg(theme.ink_fg.opacity(0.16))
+                                        .bg(theme.text.opacity(0.16))
                                         .flex()
                                         .items_center()
                                         .flex_shrink_0()
@@ -1209,7 +1257,7 @@ pub fn render_sidebar(
                                             div()
                                                 .text_size(px(theme.typo.caption_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.ink_fg)
+                                                .text_color(theme.text)
                                                 .child(props.default_new_thread_harness.label()),
                                         ),
                                 ),
@@ -1218,7 +1266,7 @@ pub fn render_sidebar(
                             div()
                                 .w(px(1.))
                                 .h(px(16.))
-                                .bg(theme.ink_fg.opacity(0.22))
+                                .bg(theme.text.opacity(0.22))
                                 .flex_shrink_0(),
                         )
                         .child(
@@ -1232,8 +1280,8 @@ pub fn render_sidebar(
                                     .items_center()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .hover(|s| s.bg(theme.ink_fg.opacity(0.12)))
-                                    .active(|s| s.bg(theme.ink_fg.opacity(0.22)))
+                                    .hover(|s| s.bg(theme.text.opacity(0.12)))
+                                    .active(|s| s.bg(theme.text.opacity(0.22)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_new_thread_harness_menu(cx);
                                     }))
@@ -1245,7 +1293,7 @@ pub fn render_sidebar(
                                                 IconName::ChevronDown.path()
                                             })
                                             .size(px(12.))
-                                            .text_color(theme.ink_fg),
+                                            .text_color(theme.text),
                                     ),
                                 &fh_new_thread_menu,
                                 theme,
@@ -1378,21 +1426,6 @@ pub fn render_sidebar(
                         ),
                 ),
         )
-        // Pinned global "需要你" section directly below search box (0 items => completely hidden, V4-18)
-        .when(!needs_you_proj.is_hidden(), |col| {
-            col.child(
-                div()
-                    .px(px(10.))
-                    .pb(px(6.))
-                    .flex_shrink_0()
-                    .child(render_needs_you_section(
-                        theme,
-                        store,
-                        &needs_you_proj,
-                        cx,
-                    )),
-            )
-        })
         // Scrollable permanent workspace + session tree (`V4-17`)
         .child(
             div()
@@ -1411,7 +1444,7 @@ pub fn render_sidebar(
         // Bottom single-line navigation directly to secondary Settings window (`V4-17`)
         .child(
             div()
-                .px(px(12.))
+                .px(px(6.))
                 .h(px(36.))
                 .border_t_1()
                 .border_color(theme.line)
@@ -1420,7 +1453,7 @@ pub fn render_sidebar(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(8.))
+                .gap(px(3.))
                 .child(sidebar_footer_settings_link(
                     "btn-sidebar-nav-workspaces",
                     "工作区",
@@ -1456,6 +1489,27 @@ pub fn render_sidebar(
                     &fh_nav_settings,
                     theme,
                     cx,
+                ))
+                .child(crate::theme::with_neutral_focus(
+                    div()
+                        .id("btn-toggle-theme")
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded(theme.r_control)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)))
+                        .child(
+                            svg()
+                                .path(theme_icon.path())
+                                .size(px(16.))
+                                .text_color(theme.text_muted),
+                        ),
+                    &fh_toggle_theme,
+                    theme,
                 )),
         )
 }
@@ -2569,7 +2623,6 @@ fn render_needs_you_section(
     projection: &NeedsYouProjection,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let pending_sig = theme.signal(SignalPriority::Pending);
     let uncertain_count = projection.uncertain_remote_hosts.len();
     let total = projection.total_count;
 
@@ -2577,12 +2630,14 @@ fn render_needs_you_section(
         .id("sidebar-needs-you-section")
         .p(px(6.))
         .rounded(theme.r_shell)
-        .bg(theme.inset)
+        .bg(theme.raised)
+        .shadow(theme.sh_floating.clone())
         .border_1()
-        .border_color(pending_sig.border)
+        .border_color(theme.line)
         .flex()
         .flex_col()
         .gap(px(4.))
+        .child(div().h(px(1.)).bg(theme.glass_edge))
         .child(
             div()
                 .px(px(4.))
@@ -2595,7 +2650,7 @@ fn render_needs_you_section(
                     svg()
                         .path(IconName::Hand.path())
                         .size(px(12.))
-                        .text_color(pending_sig.ink),
+                        .text_color(theme.text_muted),
                 )
                 .child(
                     div()
@@ -2723,9 +2778,9 @@ fn render_needs_you_section(
                                 .w(px(24.))
                                 .h(px(24.))
                                 .rounded(theme.r_chip)
-                                .bg(pending_sig.bg)
+                                .bg(theme.raised)
                                 .border_1()
-                                .border_color(pending_sig.border)
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2735,7 +2790,7 @@ fn render_needs_you_section(
                                         .font(theme.fonts.mono_font.clone())
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(pending_sig.ink)
+                                        .text_color(theme.text_muted)
                                         .child(kind_glyph),
                                 ),
                         )
@@ -2790,9 +2845,9 @@ fn render_needs_you_section(
                                 .px(px(6.))
                                 .h(px(24.))
                                 .rounded(theme.r_chip)
-                                .bg(pending_sig.bg)
+                                .bg(theme.raised)
                                 .border_1()
-                                .border_color(pending_sig.border)
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()
@@ -2800,7 +2855,7 @@ fn render_needs_you_section(
                                     div()
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(pending_sig.ink)
+                                        .text_color(theme.text_muted)
                                         .child(kind_label),
                                 ),
                         )
@@ -2832,7 +2887,7 @@ fn render_needs_you_section(
                         div()
                             .text_size(px(theme.typo.caption_size))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(pending_sig.ink)
+                            .text_color(theme.text_muted)
                             .child(if expanded {
                                 "收起（仅置顶 3 条）".to_string()
                             } else {
@@ -3061,22 +3116,8 @@ fn tree_depth_accent(theme: &GpuiTheme, depth: usize) -> gpui::Hsla {
     }
 }
 
-/// Returns a restrained guide rail stroke color calibrated for AC-1 recessed wells across
-/// both Zinc Dark and Zinc Light (`WO-004`, `WO-020`).
-fn tree_guide_rail_color(theme: &GpuiTheme, depth: usize) -> gpui::Hsla {
-    if depth <= 2 {
-        let alpha = match theme.mode {
-            ThemeMode::Dark => 0.78,
-            ThemeMode::Light => 0.85,
-        };
-        return theme.line_strong.opacity(alpha);
-    }
-    let base = tree_depth_accent(theme, depth);
-    let alpha = match theme.mode {
-        ThemeMode::Dark => 0.56,
-        ThemeMode::Light => 0.64,
-    };
-    base.opacity(alpha)
+fn tree_guide_rail_color(theme: &GpuiTheme, _depth: usize) -> gpui::Hsla {
+    theme.line_strong
 }
 
 /// Formats the compact AC-1 completion-ratio fold pill (`{completed}/{total}`) and its semantic
@@ -3187,13 +3228,7 @@ fn render_ac1_fold_pill(
     } else {
         IconName::ChevronDown
     };
-    let (bg, border, ink) = match priority {
-        Some(p) => {
-            let sig = theme.signal(p);
-            (sig.bg, sig.border, sig.ink)
-        }
-        None => (theme.accent_soft, theme.line, theme.text_muted),
-    };
+    let (bg, border, ink) = (theme.raised, theme.line, theme.text_muted);
 
     Some(
         div()
@@ -3291,8 +3326,7 @@ fn render_ac1_segmented_progress_bar(
         })
 }
 
-/// Renders one AC-1 delegation family: high-contrast root anchor card plus (when expanded) a
-/// flush recessed nested well containing all visible descendants (`WO-020`).
+/// Render the root and its visible descendants on the same shell surface.
 fn render_thread_family(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
@@ -3300,7 +3334,6 @@ fn render_thread_family(
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let has_open_well = family.has_open_well();
-    let is_collapsed_parent = family.is_collapsed_parent();
     let root_selected = store.active_remote_thread.is_none()
         && store.active_thread_id.as_deref() == Some(family.root.thread.id.as_str());
     let root_worktree = store.thread_worktree_for(&family.root.thread.id);
@@ -3308,23 +3341,14 @@ fn render_thread_family(
 
     div()
         .w_full()
-        .rounded(px(11.))
         .flex()
         .flex_col()
-        .when(has_open_well, |el| {
-            el.bg(theme.inset)
-                .border_1()
-                .border_color(theme.line)
-                .p(px(3.))
-        })
         .child(render_root_thread_card(
             theme,
             &family.root,
             root_worktree,
             root_search.as_ref(),
             root_selected,
-            has_open_well,
-            is_collapsed_parent,
             store.filter.inbox_only,
             cx,
         ))
@@ -3393,8 +3417,6 @@ fn render_root_thread_card(
     worktree: Option<&ThreadWorktreeInfo>,
     search_result: Option<&ThreadSearchResult>,
     is_selected: bool,
-    has_open_well: bool,
-    is_collapsed_parent: bool,
     inbox_only: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -3421,50 +3443,39 @@ fn render_root_thread_card(
             .map(|hit| (hit.clone(), res.body_match_count))
     });
     let has_pending = thread.has_pending_interactions();
-    let is_running = thread.state.is_running();
+    let alert = thread.delegation_badge().filter(|badge| {
+        matches!(
+            badge,
+            DelegationBadge::Failed | DelegationBadge::UnknownDispatch
+        )
+    });
     let has_children = node.child_count > 0;
-    let total_descendants = node.descendant_count.max(node.child_count);
-    let completed_descendants = node.completed_descendant_count.min(total_descendants);
-    let all_descendants_done = has_children
-        && total_descendants > 0
-        && node.running_descendant_count == 0
-        && node.pending_descendant_count == 0
-        && completed_descendants == total_descendants;
-    let delegation_badge = thread.delegation_badge();
-    let subtitle = thread.sidebar_subtitle();
-    let live_leaf_subtitle = (!has_children && subtitle != thread.updated_label.as_str())
-        .then(|| subtitle.to_string());
-    let has_live_leaf_subtitle = live_leaf_subtitle.is_some();
+    let mut tooltip = format!(
+        "{} · {}\n{}",
+        thread.title,
+        thread.harness.label(),
+        thread.sidebar_subtitle()
+    );
+    if let Some(wt) = worktree {
+        tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
+    }
     let thread_ref = thread.to_reference();
     let ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let weak_shell = cx.weak_entity();
     let fold_pill = render_ac1_fold_pill(theme, node, cx);
 
-    let card_bg = if is_selected {
-        Some(theme.active)
-    } else if has_open_well || is_collapsed_parent {
-        Some(theme.raised)
-    } else {
-        None
-    };
-    let card_border = if is_selected {
-        theme.line_strong
-    } else if has_open_well || is_collapsed_parent {
-        theme.line
-    } else {
-        theme.panel.opacity(0.0)
-    };
-
     div()
         .id(SharedString::from(format!("thread-row-{}", thread.id)))
+        .relative()
         .w_full()
-        .rounded(px(8.))
+        .rounded(theme.r_control)
         .overflow_hidden()
         .cursor_pointer()
-        .border_1()
-        .border_color(card_border)
-        .when_some(card_bg, |el, bg| el.bg(bg))
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .when(is_selected, |el| {
+            el.bg(theme.active).child(selection_mark(theme))
+        })
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
         .active(|s| s.bg(theme.active))
         .on_mouse_down(
@@ -3507,12 +3518,12 @@ fn render_root_thread_card(
         .flex_col()
         .child(
             div()
-                .px(px(10.))
-                .py(px(8.))
+                .px(px(8.))
+                .min_h(px(if has_children { 29. } else { 32. }))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
-                // Row 1: State dot + high-contrast root title + fold ratio pill / updated time
+                .justify_center()
+                // State, title and either a fold control or the engine label.
                 .child(
                     div()
                         .flex()
@@ -3525,7 +3536,7 @@ fn render_root_thread_card(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(theme.typo.ui_size))
+                                .text_size(px(theme.typo.caption_size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .truncate()
@@ -3535,170 +3546,37 @@ fn render_root_thread_card(
                                     &title_highlights,
                                 )),
                         )
-                        .when(has_pending && thread.pending_interactions.len() > 1, |row| {
-                            row.child(inbox_count_pill(
-                                theme,
-                                thread.pending_interactions.len(),
-                                false,
-                            ))
+                        .when(
+                            has_pending && thread.pending_interactions.len() > 1,
+                            |row| {
+                                row.child(inbox_count_pill(
+                                    theme,
+                                    thread.pending_interactions.len(),
+                                    false,
+                                ))
+                            },
+                        )
+                        .when_some(alert, |row, badge| {
+                            row.child(render_delegation_badge(theme, badge))
                         })
                         .when_some(fold_pill, |row, pill| row.child(pill))
                         .when(!has_children, |row| {
                             row.child(
                                 div()
-                                    .font_features(theme.tabular_nums())
                                     .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_muted)
                                     .flex_shrink_0()
-                                    .child(thread.updated_label.clone()),
-                            )
-                        }),
-                )
-                // Row 2: Minimal metadata (engine / short worktree branch with tooltip) + inline descendant status
-                .child(
-                    div()
-                        .pl(px(15.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.text_faint)
-                                        .flex_shrink_0()
-                                        .child(thread.harness.label()),
-                                )
-                                .when_some(worktree, |meta, wt| {
-                                    let wt_tip =
-                                        format!("Worktree 分支：{}\n路径：{}", wt.branch, wt.path);
-                                    let wt_id = SharedString::from(format!(
-                                        "thread-wt-branch-{}",
-                                        thread.id
-                                    ));
-                                    meta.child(
-                                        div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(theme.text_ghost)
-                                            .flex_shrink_0()
-                                            .child("·"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(wt_id)
-                                            .min_w(px(0.))
-                                            .when(has_live_leaf_subtitle, |el| {
-                                                el.max_w(px(124.))
-                                            })
-                                            .when(!has_live_leaf_subtitle, |el| el.flex_1())
-                                            .font(theme.fonts.mono_font.clone())
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(theme.text_faint)
-                                            .truncate()
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(wt_tip.clone()).build(window, cx)
-                                            })
-                                            .child(wt.branch.clone()),
-                                    )
-                                })
-                                .when_some(delegation_badge, |meta, badge| {
-                                    meta.child(render_delegation_badge(theme, badge))
-                                })
-                                .when_some(live_leaf_subtitle, |meta, summary| {
-                                    meta.child(
-                                        div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(theme.text_ghost)
-                                            .flex_shrink_0()
-                                            .child("·"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(if has_pending {
-                                                theme.signal_pending_ink
-                                            } else if is_running {
-                                                theme.signal_running_ink
-                                            } else {
-                                                theme.text_faint
-                                            })
-                                            .truncate()
-                                            .child(summary),
-                                    )
-                                }),
-                        )
-                        .when(has_children, |sub| {
-                            sub.child(
-                                div()
-                                    .font_features(theme.tabular_nums())
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .flex_shrink_0()
-                                    .when(node.running_descendant_count > 0, |st| {
-                                        st.child(
-                                            div()
-                                                .text_size(px(theme.typo.caption_size))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.signal_running_ink)
-                                                .child(format!(
-                                                    "{} 运行",
-                                                    node.running_descendant_count
-                                                )),
-                                        )
-                                    })
-                                    .when(node.pending_descendant_count > 0, |st| {
-                                        st.child(
-                                            div()
-                                                .text_size(px(theme.typo.caption_size))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.signal_pending_ink)
-                                                .child(format!(
-                                                    "{} 待审",
-                                                    node.pending_descendant_count
-                                                )),
-                                        )
-                                    })
-                                    .when(all_descendants_done, |st| {
-                                        st.child(
-                                            div()
-                                                .text_size(px(theme.typo.caption_size))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.signal_success_ink)
-                                                .child("已完成"),
-                                        )
-                                    })
-                                    .when(
-                                        node.running_descendant_count == 0
-                                            && node.pending_descendant_count == 0
-                                            && !all_descendants_done,
-                                        |st| {
-                                            st.child(
-                                                div()
-                                                    .text_size(px(theme.typo.caption_size))
-                                                    .text_color(theme.text_faint)
-                                                    .child(thread.updated_label.clone()),
-                                            )
-                                        },
-                                    ),
+                                    .child(thread.harness.label()),
                             )
                         }),
                 )
                 .when_some(body_hit_preview, |inner, (hit, match_count)| {
-                    inner.child(render_search_body_hit_preview(theme, &hit, match_count, 15.0))
+                    inner.child(render_search_body_hit_preview(
+                        theme,
+                        &hit,
+                        match_count,
+                        15.0,
+                    ))
                 }),
         )
         // AC-1 3px flush bottom-edge 3-color segmented progress bar (visible in both collapsed & expanded states)
@@ -3717,9 +3595,6 @@ fn render_nested_well(
 ) -> impl IntoElement {
     div()
         .w_full()
-        .px(px(3.))
-        .pt(px(4.))
-        .pb(px(2.))
         .flex()
         .flex_col()
         .children(descendants.iter().map(|node| {
@@ -3758,7 +3633,7 @@ fn render_child_state_indicator(
             .w(px(8.))
             .h(px(8.))
             .rounded_full()
-            .bg(theme.signal_running)
+            .border_1().border_color(theme.signal_running)
             .flex_shrink_0()
             .into_any_element();
     }
@@ -3767,7 +3642,7 @@ fn render_child_state_indicator(
             .path(IconName::Check.path())
             .size(px(12.))
             .flex_shrink_0()
-            .text_color(theme.signal_success_ink)
+            .text_color(theme.text_muted)
             .into_any_element();
     }
     div()
@@ -3844,7 +3719,7 @@ fn render_well_descendant_row(
     } else if node.running_descendant_count > 0 {
         theme.signal_running_ink
     } else {
-        theme.text_faint
+        theme.text_muted
     };
 
     let row_card = div()
@@ -3852,16 +3727,14 @@ fn render_well_descendant_row(
         .flex_1()
         .min_w(px(0.))
         .px(px(8.))
-        .py(px(5.5))
-        .rounded(px(7.))
+        .relative()
+        .min_h(px(32.))
+        .justify_center()
+        .rounded(theme.r_control)
         .cursor_pointer()
-        .border_1()
-        .border_color(if is_selected {
-            theme.line_strong
-        } else {
-            theme.panel.opacity(0.0)
+        .when(is_selected, |el| {
+            el.bg(theme.active).child(selection_mark(theme))
         })
-        .when(is_selected, |el| el.bg(theme.active))
         .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
         .active(|s| s.bg(theme.active))
         .tooltip(move |window, cx| Tooltip::new(row_tooltip.clone()).build(window, cx))
@@ -3948,7 +3821,7 @@ fn render_well_descendant_row(
                                 svg()
                                     .path(chevron.path())
                                     .size(px(11.))
-                                    .text_color(theme.text_faint),
+                                    .text_color(theme.text_muted),
                             ),
                     )
                 })
@@ -3968,7 +3841,7 @@ fn render_well_descendant_row(
                         .text_color(if is_selected {
                             theme.text
                         } else if is_completed {
-                            theme.text_faint
+                            theme.text_muted
                         } else if depth == 1 {
                             theme.text
                         } else {
@@ -3988,13 +3861,16 @@ fn render_well_descendant_row(
                 .when_some(alert_badge, |row, badge| {
                     row.child(render_delegation_badge(theme, badge))
                 })
-                .when(has_pending && thread.pending_interactions.len() > 1, |row| {
-                    row.child(inbox_count_pill(
-                        theme,
-                        thread.pending_interactions.len(),
-                        false,
-                    ))
-                })
+                .when(
+                    has_pending && thread.pending_interactions.len() > 1,
+                    |row| {
+                        row.child(inbox_count_pill(
+                            theme,
+                            thread.pending_interactions.len(),
+                            false,
+                        ))
+                    },
+                )
                 .child(
                     div()
                         .font_features(theme.tabular_nums())
@@ -4002,7 +3878,7 @@ fn render_well_descendant_row(
                         .text_color(if node.collapsed {
                             collapsed_ratio_color
                         } else {
-                            theme.text_faint
+                            theme.text_muted
                         })
                         .flex_shrink_0()
                         .child(if node.collapsed {
@@ -4010,46 +3886,22 @@ fn render_well_descendant_row(
                             let done = node.completed_descendant_count.min(total);
                             format!("{done}/{total}")
                         } else {
-                            thread.updated_label.clone()
+                            thread.harness.label().to_string()
                         }),
                 ),
         )
         .when_some(body_hit_preview, |card, (hit, match_count)| {
-            card.child(render_search_body_hit_preview(theme, &hit, match_count, 14.0))
+            card.child(render_search_body_hit_preview(
+                theme,
+                &hit,
+                match_count,
+                14.0,
+            ))
         });
 
-    if depth <= 1 {
-        let child_stem_x = well_child_branch_rail_x(depth);
-        let child_stem_color = tree_guide_rail_color(theme, depth + 1);
-        return div()
-            .relative()
-            .w_full()
-            .pl(px(guide.indent_px))
-            .py(px(1.))
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .when_some(
-                child_stem_x.filter(|_| is_expanded_parent),
-                |el, stem_x| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(stem_x))
-                            .bottom(px(0.))
-                            .w(px(TREE_RAIL_THICKNESS_PX))
-                            .h(px(3.0))
-                            .bg(child_stem_color),
-                    )
-                },
-            )
-            .child(row_card)
-            .into_any_element();
-    }
-
-    // Continuous nested tree guides inside the recessed well (L2 / L3 / L4+ capped).
+    // Draw continuous 1 DIP elbows from the first child through the capped deep lane.
     let branch_color = tree_guide_rail_color(theme, depth);
-    let child_stem_x = well_child_branch_rail_x(depth);
+    let child_stem_x = child_branch_rail_x(depth);
     let child_stem_color = tree_guide_rail_color(theme, depth + 1);
     let continue_own_branch_to_bottom =
         !node.is_last_sibling || (guide.compact_overflow && is_expanded_parent);
@@ -4058,7 +3910,6 @@ fn render_well_descendant_row(
         .relative()
         .w_full()
         .pl(px(guide.indent_px))
-        .py(px(1.))
         .flex()
         .flex_row()
         .items_stretch();
@@ -4100,14 +3951,11 @@ fn render_well_descendant_row(
             .bg(branch_color),
     );
 
-    if is_expanded_parent
-        && !guide.compact_overflow
-        && let Some(stem_x) = child_stem_x
-    {
+    if is_expanded_parent && !guide.compact_overflow {
         row = row.child(
             div()
                 .absolute()
-                .left(px(stem_x))
+                .left(px(child_stem_x))
                 .bottom(px(0.))
                 .w(px(TREE_RAIL_THICKNESS_PX))
                 .h(px(3.0))
@@ -4427,7 +4275,7 @@ pub fn render_rename_thread_modal(
         .id("rename-thread-modal-backdrop")
         .absolute()
         .inset_0()
-        .bg(gpui::Hsla::black().opacity(0.42))
+        .bg(theme.scrim)
         .flex()
         .items_center()
         .justify_center()
@@ -4638,7 +4486,7 @@ pub fn render_archive_thread_confirm_modal(
         .id("archive-thread-confirm-backdrop")
         .absolute()
         .inset_0()
-        .bg(gpui::Hsla::black().opacity(0.45))
+        .bg(theme.scrim)
         .flex()
         .items_center()
         .justify_center()
@@ -4867,7 +4715,7 @@ fn render_thread_state_dot(
             .w(px(8.))
             .h(px(8.))
             .rounded_full()
-            .bg(theme.signal_running)
+            .border_1().border_color(theme.signal_running)
             .flex_shrink_0()
             .into_any_element(),
         ThreadRunState::NeedsAttention => div()
@@ -4881,7 +4729,7 @@ fn render_thread_state_dot(
             .w(px(8.))
             .h(px(8.))
             .rounded_full()
-            .bg(theme.signal_success.opacity(0.9))
+            .bg(theme.text_muted)
             .flex_shrink_0()
             .into_any_element(),
         ThreadRunState::Idle => div()
@@ -5263,13 +5111,10 @@ fn neutral_count_pill(theme: &GpuiTheme, count: usize) -> impl IntoElement {
 
 fn inbox_count_pill(theme: &GpuiTheme, count: usize, emphasized: bool) -> impl IntoElement {
     let has_items = count > 0;
-    let pending_sig = theme.signal(SignalPriority::Pending);
     let (bg, fg, border) = if has_items && emphasized {
-        (theme.ink, theme.ink_fg, theme.ink)
-    } else if has_items {
-        (pending_sig.bg, pending_sig.ink, pending_sig.border)
+        (theme.active, theme.text, theme.line_strong)
     } else {
-        (theme.inset, theme.text_faint, theme.line)
+        (theme.raised, theme.text_muted, theme.line)
     };
 
     div()
@@ -5499,10 +5344,10 @@ mod tests {
         assert_eq!(
             l5_guide.ancestor_rails,
             vec![
-                (12.0, 1, true),
+                (8.0, 1, true),
                 (24.0, 2, true),
-                (36.0, 3, true),
-                (46.0, 4, true),
+                (40.0, 3, true),
+                (56.0, 4, true),
             ]
         );
     }
@@ -5658,14 +5503,14 @@ mod tests {
         let g1 = compute_tree_guide_layout(1, &[]);
         let g2 = compute_tree_guide_layout(2, &[true]);
         let g3 = compute_tree_guide_layout(3, &[true, false]);
-        assert_eq!(g1.indent_px, 20.0);
+        assert_eq!(g1.indent_px, 16.0);
         assert_eq!(g2.indent_px, 32.0);
-        assert_eq!(g3.indent_px, 44.0);
+        assert_eq!(g3.indent_px, 48.0);
         assert!(!g1.compact_overflow && !g2.compact_overflow && !g3.compact_overflow);
-        assert_eq!(g3.ancestor_rails, vec![(12.0, 1, true), (24.0, 2, false)]);
+        assert_eq!(g3.ancestor_rails, vec![(8.0, 1, true), (24.0, 2, false)]);
 
-        // Depths 4+ clamp indentation at 54 DIP: x=36 strictly reflects depth-3 ancestor,
-        // while depth >= 4 ancestor continuations fold onto their true x=46 rail without ghost lines.
+        // Depths 4+ clamp indentation at 64 DIP: x=40 strictly reflects depth-3 ancestor,
+        // while depth >= 4 ancestor continuations fold onto their true x=56 rail without ghost lines.
         let g4 = compute_tree_guide_layout(4, &[true, false, true]);
         let g5 = compute_tree_guide_layout(5, &[false, true, false, true]);
         let g5_no_deep = compute_tree_guide_layout(5, &[false, true, true, false]);
@@ -5676,28 +5521,28 @@ mod tests {
         assert_eq!(g6.indent_px, TREE_DEEP_INDENT_PX);
         assert_eq!(
             g4.ancestor_rails,
-            vec![(12.0, 1, true), (24.0, 2, false), (36.0, 3, true)]
+            vec![(8.0, 1, true), (24.0, 2, false), (40.0, 3, true)]
         );
         assert_eq!(
             g5.ancestor_rails,
             vec![
-                (12.0, 1, false),
+                (8.0, 1, false),
                 (24.0, 2, true),
-                (36.0, 3, false),
-                (46.0, 4, true),
+                (40.0, 3, false),
+                (56.0, 4, true),
             ]
         );
         assert_eq!(
             g5_no_deep.ancestor_rails,
-            vec![(12.0, 1, false), (24.0, 2, true), (36.0, 3, true)]
+            vec![(8.0, 1, false), (24.0, 2, true), (40.0, 3, true)]
         );
         assert_eq!(
             g6.ancestor_rails,
             vec![
-                (12.0, 1, true),
+                (8.0, 1, true),
                 (24.0, 2, false),
-                (36.0, 3, false),
-                (46.0, 4, true),
+                (40.0, 3, false),
+                (56.0, 4, true),
             ]
         );
 
@@ -5938,35 +5783,22 @@ mod tests {
         assert_eq!(families[3].descendants.len(), 1);
         assert_eq!(families[3].descendants[0].thread.id, "d-c1");
 
-        // Recessed well guide geometry: depth 1 sits flush, depth 2..=3 step cleanly,
-        // and depth >= 4 caps indentation at 42 DIP with compact_overflow enabled.
-        let w1 = compute_well_guide_layout(1, &[]);
-        let w2 = compute_well_guide_layout(2, &[true]);
-        let w3_cont = compute_well_guide_layout(3, &[true, true]);
-        let w3_stop = compute_well_guide_layout(3, &[true, false]);
-        let w4 = compute_well_guide_layout(4, &[true, false, true]);
-        let w5 = compute_well_guide_layout(5, &[false, true, false, true]);
-
-        assert_eq!(w1.indent_px, 2.0);
-        assert!(w1.ancestor_rails.is_empty());
-        assert!(!w1.compact_overflow);
-
-        assert_eq!(w2.branch_rail_x, 10.0);
-        assert_eq!(w2.indent_px, 18.0);
-        assert!(w2.ancestor_rails.is_empty());
-
-        assert_eq!(w3_cont.branch_rail_x, 22.0);
-        assert_eq!(w3_cont.indent_px, 30.0);
-        assert_eq!(w3_cont.ancestor_rails, vec![(10.0, 2, true)]);
-        assert_eq!(w3_stop.ancestor_rails, vec![(10.0, 2, false)]);
-
-        assert!(w4.compact_overflow && w5.compact_overflow);
-        assert_eq!(w4.indent_px, 42.0);
-        assert_eq!(w5.indent_px, 42.0);
-        assert_eq!(w4.ancestor_rails, vec![(10.0, 2, false), (22.0, 3, true)]);
+        assert_eq!(compute_well_guide_layout(1, &[]).indent_px, 16.);
         assert_eq!(
-            w5.ancestor_rails,
-            vec![(10.0, 2, true), (22.0, 3, false), (34.0, 4, true)]
+            compute_well_guide_layout(2, &[true]).ancestor_rails,
+            vec![(8., 1, true)]
+        );
+        let deep = compute_well_guide_layout(5, &[false, true, false, true]);
+        assert!(deep.compact_overflow);
+        assert_eq!(deep.indent_px, 64.);
+        assert_eq!(
+            deep.ancestor_rails,
+            vec![
+                (8., 1, false),
+                (24., 2, true),
+                (40., 3, false),
+                (56., 4, true)
+            ]
         );
     }
 

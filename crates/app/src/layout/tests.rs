@@ -4884,3 +4884,94 @@ fn wo034_resolve_known_model_id_for_harness_supports_pi_provider_prefix_compat()
 
 
 
+
+#[test]
+fn wo_036_shell_preserves_reading_width_and_sidebar_preference() {
+    use super::view::shell_metrics;
+    use workbench_core::layout::{LayoutState, WindowChromeMode, WindowControlsSlot};
+    let mut state = LayoutState::new(WindowChromeMode::Custom);
+    state.right_panel_desired_width = 440.;
+    state.right_panel_user_open = Some(false);
+    let closed = shell_metrics(&state, 1280., 680.);
+    assert_eq!((closed.sidebar_width, closed.main_width), (248., 1032.));
+    state.ensure_right_panel_visible(1280.);
+    for (width, left, center) in [
+        (1280., 56., 784.),
+        (1471., 56., 975.),
+        (1472., 248., 784.),
+        (1600., 248., 912.),
+    ] {
+        let frame = shell_metrics(&state, width, 680.);
+        assert_eq!((frame.sidebar_width, frame.main_width), (left, center));
+        assert_eq!(frame.right_panel_width, 440.);
+        assert_eq!(frame.controls_slot, WindowControlsSlot::SystemTitlebar);
+        assert!(!frame.right_panel_is_drawer);
+        assert!(frame.main_width >= 720. + 64.);
+    }
+    let overlay = shell_metrics(&state, 1279., 680.);
+    assert!(overlay.right_panel_is_drawer);
+    assert_eq!((overlay.sidebar_width, overlay.main_width), (248., 1031.));
+    state.close_right_panel(1280.);
+    assert_eq!(shell_metrics(&state, 1280., 680.).sidebar_width, 248.);
+    state.sidebar_user_open = false;
+    state.toggle_right_panel(1280.);
+    state.close_right_panel(1280.);
+    assert_eq!(shell_metrics(&state, 1280., 680.).sidebar_width, 56.);
+}
+
+#[test]
+fn wo_036_mica_has_an_opaque_fallback_and_fixed_caption_geometry() {
+    use crate::window::{CAPTION_WIDTH, TOPBAR_HEIGHT, backdrop};
+    use gpui::WindowBackgroundAppearance::*;
+    use workbench_core::theme::ThemeMode;
+    assert_eq!(backdrop(ThemeMode::Dark, true), MicaAltBackdrop);
+    assert_eq!(backdrop(ThemeMode::Light, true), MicaBackdrop);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        assert_eq!(backdrop(mode, false), Opaque);
+    }
+    assert_eq!((CAPTION_WIDTH * 3., TOPBAR_HEIGHT), (138., 44.));
+}
+
+#[test]
+fn wo_036_changes_counter_matches_confirmed_diffs_without_copying_hunks() {
+    use workbench_core::model::{
+        ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, UnifiedDiffFile,
+    };
+    use workbench_core::theme::ToolCategory;
+    let mut store = WorkbenchStore::with_demo_data();
+    let thread = &mut store.threads[0];
+    let file = |path: &str, confirmed| UnifiedDiffFile::from_unified_diff(path, "", confirmed);
+    let edit = |status, path: &str| {
+        TranscriptItem::ToolCall(ToolCallRecord {
+            id: path.to_owned(),
+            category: ToolCategory::Edit,
+            tool_name: "edit".into(),
+            summary: String::new(),
+            status,
+            line_count: None,
+            duration_ms: None,
+            payload: ToolPayload::Diff {
+                files: vec![file(path, true), file("preview", false)],
+            },
+            expanded: false,
+        })
+    };
+    thread.turn_changes.clear();
+    thread.transcript = vec![
+        edit(ToolStatus::Succeeded, "same"),
+        edit(ToolStatus::Succeeded, "same"),
+        edit(ToolStatus::Failed, "failed"),
+        edit(ToolStatus::Running, "running"),
+    ];
+    assert_eq!(super::view::confirmed_count(thread), 1);
+    assert_eq!(
+        super::view::confirmed_count(thread),
+        thread.confirmed_file_changes().len()
+    );
+    thread.turn_changes = vec![file("one", true), file("two", true), file("preview", false)];
+    assert_eq!(super::view::confirmed_count(thread), 2);
+    assert_eq!(
+        super::view::confirmed_count(thread),
+        thread.confirmed_file_changes().len()
+    );
+}

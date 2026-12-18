@@ -1785,6 +1785,8 @@ impl TranscriptController {
 }
 
 pub struct ThreadSheetProps<'a> {
+    /// A full-width shell supplies its own title bar and one compact context row.
+    pub shell_context: Option<AnyElement>,
     pub metrics: &'a LayoutMetrics,
     pub viewport_width: f32,
     pub viewport_height: f32,
@@ -1908,11 +1910,13 @@ pub fn render_thread_sheet(
         .h_full()
         .flex()
         .flex_col()
-        .rounded(theme.r_shell)
+        .rounded_tl(theme.r_canvas)
         .bg(theme.panel)
-        .border_1()
+        .border_t_1()
+        .border_l_1()
         .border_color(theme.line)
         .overflow_hidden()
+        .when_none(&props.shell_context, |sheet| sheet
         // Exact 48 DIP thread header: `项目名 / 会话名 [Harness] [⋯] [◨]`
         .child(render_thread_header(
             theme,
@@ -1946,6 +1950,8 @@ pub fn render_thread_sheet(
                 cx,
             ))
         })
+        )
+        .children(props.shell_context)
         // Either centered empty state (M0-05) or virtualized active thread transcript (M0-06/07)
         .when(active_thread.is_none(), |sheet| {
             sheet.child(render_empty_state(
@@ -2026,7 +2032,7 @@ pub fn render_thread_sheet(
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(760.))
+                                .max_w(theme.reading_width + px(32.))
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
@@ -2039,7 +2045,7 @@ pub fn render_thread_sheet(
                                     ))
                                 })
                                 .child(render_composer_card(
-                                    theme,
+                                    &theme.for_composer(),
                                     ComposerCardProps {
                                         placement: ComposerPlacement::BottomDock,
                                         textarea: props.composer,
@@ -3235,7 +3241,7 @@ fn render_empty_state(
                 )
                 // Centered composer card (same visual language as the bottom floating dock)
                 .child(render_composer_card(
-                    theme,
+                    &theme.for_composer(),
                     ComposerCardProps {
                         placement: ComposerPlacement::CenteredEmpty,
                         textarea: composer,
@@ -4524,7 +4530,7 @@ fn render_thread_transcript_body(
                             .flex()
                             .justify_center()
                             .child(
-                                div().w_full().max_w(px(760.)).child(
+                                div().w_full().max_w(theme.reading_width).child(
                                     render_turn_process_card(
                                         &theme,
                                         &thread_id,
@@ -4558,7 +4564,7 @@ fn render_thread_transcript_body(
                             .flex()
                             .justify_center()
                             .child(
-                                div().w_full().max_w(px(760.)).child(
+                                div().w_full().max_w(theme.reading_width).child(
                                     render_tool_call_group_card(
                                         &theme,
                                         &thread_id,
@@ -4692,7 +4698,7 @@ fn render_thread_transcript_body(
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(760.))
+                            .max_w(theme.reading_width)
                             .when_some(running_elapsed_secs, |strip, elapsed_secs| {
                                 strip.child(render_running_footer(theme, elapsed_secs))
                             })
@@ -4842,7 +4848,7 @@ fn render_virtual_transcript_row(
         .child(
             div()
                 .w_full()
-                .max_w(px(760.))
+                .max_w(theme.reading_width)
                 .child(render_transcript_item(
                     theme,
                     thread_id,

@@ -1,4 +1,4 @@
-//! GPUI visual tokens derived from `workbench_core::theme` (`shadcn/ui` Zinc Dark & Light).
+//! GPUI visual tokens derived from `workbench_core::theme` (`v4` Obsidian & Porcelain).
 
 pub mod motion;
 
@@ -26,8 +26,8 @@ use workbench_core::model::{
     HarnessKind, ThinkingLevel,
 };
 use workbench_core::theme::{
-    ArchitecturalRadii, ColorPalette, MIN_FONT_SIZE_DIP, MONO_FONT_STACK, SignalPriority,
-    ThemeMode, ToolCategory, TypographyScale, UI_FONT_STACK,
+    ArchitecturalRadii, ColorPalette, MIN_CARD_TITLE_DIP, MIN_CODE_DIP, MIN_FONT_SIZE_DIP,
+    MONO_FONT_STACK, SignalPriority, ThemeMode, ToolCategory, TypographyScale, UI_FONT_STACK,
 };
 
 pub const THEME_PREFERENCE_FILE: &str = "theme-preference.txt";
@@ -79,7 +79,7 @@ impl FontConfig {
             },
             mono_font: Font {
                 family: mono_family,
-                features: FontFeatures::default(),
+                features: FontFeatures(Arc::new(vec![("liga".into(), 0), ("calt".into(), 0)])),
                 fallbacks: Some(mono_fallbacks),
                 weight: FontWeight::NORMAL,
                 style: FontStyle::Normal,
@@ -145,7 +145,7 @@ impl ProseFontSize {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Small => "紧凑 15.0",
-            Self::Standard => "标准 16.0",
+            Self::Standard => "标准 15.0",
             Self::Large => "舒适 17.5",
             Self::ExtraLarge => "大号 19.0",
         }
@@ -153,8 +153,7 @@ impl ProseFontSize {
 
     pub const fn px_size(self) -> f32 {
         match self {
-            Self::Small => 15.0,
-            Self::Standard => 16.0,
+            Self::Small | Self::Standard => 15.0,
             Self::Large => 17.5,
             Self::ExtraLarge => 19.0,
         }
@@ -197,8 +196,8 @@ impl CodeFontSize {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Small => "15.0 px",
-            Self::Standard => "15.5 px",
+            Self::Small => "紧凑 13.0 px",
+            Self::Standard => "标准 13.0 px",
             Self::Large => "16.5 px",
             Self::ExtraLarge => "18.0 px",
         }
@@ -206,8 +205,7 @@ impl CodeFontSize {
 
     pub const fn px_size(self) -> f32 {
         match self {
-            Self::Small => 15.0,
-            Self::Standard => 15.5,
+            Self::Small | Self::Standard => 13.0,
             Self::Large => 16.5,
             Self::ExtraLarge => 18.0,
         }
@@ -215,8 +213,8 @@ impl CodeFontSize {
 
     pub const fn line_height(self) -> f32 {
         match self {
-            Self::Small => 22.5,
-            Self::Standard => 23.5,
+            Self::Small => 19.0,
+            Self::Standard => 20.0,
             Self::Large => 25.0,
             Self::ExtraLarge => 27.0,
         }
@@ -307,8 +305,8 @@ impl UiDensity {
     ) -> TypographyScale {
         let (caption_size, caption_line_height, ui_sm_size, ui_sm_line_height, ui_size, ui_line_height) =
             match self {
-                Self::Compact => (15.0, 20.5, 15.0, 21.0, 15.0, 22.0),
-                Self::Standard => (15.0, 21.0, 15.0, 22.0, 15.5, 23.0),
+                Self::Compact => (13.0, 18.0, 14.0, 19.0, 15.0, 20.0),
+                Self::Standard => (13.0, 20.0, 14.0, 20.0, 15.0, 22.0),
                 Self::Comfortable => (15.5, 22.0, 16.0, 23.5, 16.5, 24.5),
             };
         TypographyScale {
@@ -319,7 +317,10 @@ impl UiDensity {
             ui_size,
             ui_line_height,
             prose_size: prose.px_size(),
-            prose_line_height_ratio: TypographyScale::DEFAULT.prose_line_height_ratio,
+            prose_line_height_ratio: match prose {
+                ProseFontSize::Small => 24.0 / 15.0,
+                _ => TypographyScale::DEFAULT.prose_line_height_ratio,
+            },
             code_size: code.px_size(),
             code_line_height: code.line_height(),
         }
@@ -811,6 +812,22 @@ fn sanitize_new_session_mode(harness: HarnessKind, raw: &str) -> Option<String> 
 /// Ready-to-use GPUI color, shadow, radius, and typography tokens for the active theme mode.
 #[derive(Debug, Clone)]
 pub struct GpuiTheme {
+    tokens: Arc<ThemeTokens>,
+    // Most actions (including approvals) are neutral. Only the composer opts into indigo.
+    pub ink: Hsla,
+    pub ink_fg: Hsla,
+}
+
+impl std::ops::Deref for GpuiTheme {
+    type Target = ThemeTokens;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tokens
+    }
+}
+
+#[derive(Debug)]
+pub struct ThemeTokens {
     pub mode: ThemeMode,
     pub palette: ColorPalette,
 
@@ -829,8 +846,15 @@ pub struct GpuiTheme {
     pub text_faint: Hsla,
     pub text_ghost: Hsla,
 
-    pub ink: Hsla,
-    pub ink_fg: Hsla,
+    pub shell: Hsla,
+    pub beacon: Hsla,
+    pub line_subtle: Hsla,
+    pub glass_edge: Hsla,
+    pub scrim: Hsla,
+    pub r_canvas: Pixels,
+    pub reading_width: Pixels,
+    pub brand_hover: Hsla,
+    pub brand_press: Hsla,
 
     /// Low-contrast neutral accent surface (inline code / hover rows — never electric cyan).
     pub accent: Hsla,
@@ -862,7 +886,7 @@ pub struct GpuiTheme {
     pub signal_idle: Hsla,
     pub signal_idle_ink: Hsla,
 
-    /// Architectural precision radii (`12 / 10 / 6 / 4 DIP`, `V4-05`).
+    /// Architectural precision radii (`12 / 16 / 6 / 4 DIP`, `V4-05`).
     pub r_shell: Pixels,
     pub r_dock: Pixels,
     pub r_control: Pixels,
@@ -885,10 +909,11 @@ pub struct GpuiTheme {
     pub sh_sm: Vec<BoxShadow>,
     #[allow(dead_code)]
     pub sh_md: Vec<BoxShadow>,
-    /// Restrained drop shadow (+ Dark mode top 1px `white 7%` inner bevel) for floating popovers/menus.
+    /// e2 menus, e3 dock, e4 overlays. Highlights are separate 1 DIP edges.
     pub sh_floating: Vec<BoxShadow>,
-    /// Restrained drop shadow (+ Dark mode top 1px `white 7%` inner bevel) for composer dock & modals.
     pub sh_dock: Vec<BoxShadow>,
+    pub sh_overlay: Vec<BoxShadow>,
+    pub sh_drawer: Vec<BoxShadow>,
 
     pub typo: TypographyScale,
     pub fonts: FontConfig,
@@ -918,43 +943,33 @@ impl GpuiTheme {
         let p = ColorPalette::for_mode(mode);
         let r = ArchitecturalRadii::DEFAULT;
         let floating = Hsla::from(rgb(p.floating_surface(mode)));
-        let black = Hsla::from(rgb(0x000000));
-        let white = Hsla::from(rgb(0xffffff));
-
-        // Hierarchy noise reduction (`V4-05`): primary sheets & cards use 1px hairline borders
-        // (`sh_xs` / `sh_sm` cleared); only floating layers/popovers/composer keep restrained shadows
-        // plus a crisp top 1px `white 7%` inner highlight bevel in Dark mode.
-        let sh_floating = match mode {
-            ThemeMode::Light => vec![BoxShadow {
-                color: black.opacity(0.08),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(12.),
-                spread_radius: px(-2.),
-                inset: false,
-            }],
-            ThemeMode::Dark => vec![
-                BoxShadow {
-                    color: black.opacity(0.36),
-                    offset: point(px(0.), px(6.)),
-                    blur_radius: px(14.),
-                    spread_radius: px(-2.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: white.opacity(0.07),
-                    offset: point(px(0.), px(2.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(0.),
-                    inset: true,
-                },
-            ],
+        let dark = mode == ThemeMode::Dark;
+        let choose = |d, l| if dark { d } else { l };
+        let pigment = Hsla::from(rgb(if dark { 0 } else { 0x1f1a12 }));
+        let shadow = |x, y, blur, spread, alpha| BoxShadow {
+            color: pigment.opacity(alpha),
+            offset: point(px(x), px(y)),
+            blur_radius: px(blur),
+            spread_radius: px(spread),
+            inset: false,
         };
-        let sh_dock = sh_floating.clone();
+        let sh_xs = vec![shadow(0., 1., 2., 0., choose(0.28, 0.06))];
+        let sh_sm = sh_xs.clone();
+        let sh_floating = vec![
+            shadow(0., 1., 1., 0., choose(0.30, 0.05)),
+            shadow(0., 8., 24., choose(-6., -8.), choose(0.50, 0.14)),
+        ];
         let sh_md = sh_floating.clone();
-        let sh_xs = Vec::new();
-        let sh_sm = Vec::new();
-
-        Self {
+        let sh_dock = vec![
+            shadow(0., 2., 4., 0., choose(0.30, 0.05)),
+            shadow(0., 18., 40., choose(-10., -14.), choose(0.62, 0.20)),
+        ];
+        let sh_overlay = vec![
+            shadow(0., 2., 6., 0., choose(0.35, 0.06)),
+            shadow(0., 32., 80., choose(-16., -20.), choose(0.70, 0.26)),
+        ];
+        let sh_drawer = vec![shadow(-12., 0., 32., -16., choose(0.45, 0.12))];
+        let tokens = ThemeTokens {
             mode,
             palette: p,
             bg: Hsla::from(rgb(p.bg)),
@@ -964,14 +979,26 @@ impl GpuiTheme {
             inset: Hsla::from(rgb(p.inset)),
             hover: Hsla::from(rgb(p.hover)),
             active: Hsla::from(rgb(p.active)),
-            line: Hsla::from(rgb(p.line)),
-            line_strong: Hsla::from(rgb(p.line_strong)),
+            line: Hsla::from(rgb(p.line)).opacity(choose(0.07, 0.08)),
+            line_strong: Hsla::from(rgb(p.line_strong)).opacity(choose(0.12, 0.14)),
             text: Hsla::from(rgb(p.text)),
             text_muted: Hsla::from(rgb(p.text_muted)),
             text_faint: Hsla::from(rgb(p.text_faint)),
             text_ghost: Hsla::from(rgb(p.text_ghost)),
-            ink: Hsla::from(rgb(p.ink)),
-            ink_fg: Hsla::from(rgb(p.ink_fg)),
+            shell: if crate::window::mica_enabled() {
+                Hsla::from(rgb(p.shell_tint)).opacity(choose(0.62, 0.58))
+            } else {
+                Hsla::from(rgb(p.bg))
+            },
+            beacon: Hsla::from(rgb(p.beacon)),
+            line_subtle: Hsla::from(rgb(p.line)).opacity(choose(0.045, 0.06)),
+            glass_edge: Hsla::from(rgb(0xffffff)).opacity(choose(0.13, 0.95)),
+            scrim: Hsla::from(rgb(if dark { 0x040508 } else { 0x1c1812 }))
+                .opacity(choose(0.36, 0.14)),
+            r_canvas: px(10.),
+            reading_width: px(720.),
+            brand_hover: Hsla::from(rgb(p.brand_hover)),
+            brand_press: Hsla::from(rgb(p.brand_press)),
             accent: Hsla::from(rgb(p.accent)),
             accent_fg: Hsla::from(rgb(p.accent_fg)),
             brand: Hsla::from(rgb(p.brand)),
@@ -1000,7 +1027,7 @@ impl GpuiTheme {
             r_chip: px(r.chip),
             r_xs: px(r.chip),
             r_sm: px(r.control),
-            r_md: px(r.control),
+            r_md: px(8.),
             r_lg: px(r.shell),
             r_xl: px(r.shell),
             r_2xl: px(r.shell),
@@ -1009,21 +1036,11 @@ impl GpuiTheme {
             sh_md,
             sh_floating,
             sh_dock,
-            typo: {
-                let raw = prefs.density.typography_scale(prefs.prose_size, prefs.code_size);
-                TypographyScale {
-                    caption_size: raw.caption_size.max(MIN_FONT_SIZE_DIP),
-                    caption_line_height: raw.caption_line_height,
-                    ui_sm_size: raw.ui_sm_size.max(MIN_FONT_SIZE_DIP),
-                    ui_sm_line_height: raw.ui_sm_line_height,
-                    ui_size: raw.ui_size.max(MIN_FONT_SIZE_DIP),
-                    ui_line_height: raw.ui_line_height,
-                    prose_size: raw.prose_size.max(MIN_FONT_SIZE_DIP),
-                    prose_line_height_ratio: raw.prose_line_height_ratio,
-                    code_size: raw.code_size.max(MIN_FONT_SIZE_DIP),
-                    code_line_height: raw.code_line_height,
-                }
-            },
+            sh_overlay,
+            sh_drawer,
+            typo: prefs
+                .density
+                .typography_scale(prefs.prose_size, prefs.code_size),
             fonts,
             density: prefs.density,
             density_scale: prefs.density.scale(),
@@ -1031,6 +1048,19 @@ impl GpuiTheme {
             space_row_gap: px(prefs.density.row_gap()),
             space_control_h: px(prefs.density.control_height()),
             reduce_motion,
+        };
+        Self {
+            tokens: Arc::new(tokens),
+            ink: Hsla::from(rgb(p.ink)),
+            ink_fg: Hsla::from(rgb(p.ink_fg)),
+        }
+    }
+
+    pub fn for_composer(&self) -> Self {
+        Self {
+            tokens: self.tokens.clone(),
+            ink: self.brand,
+            ink_fg: self.brand_fg,
         }
     }
 
@@ -1131,21 +1161,16 @@ impl GpuiTheme {
         self.bad.opacity(0.14)
     }
 
-    /// Restrained neutral gray outer focus ring color (`V4-07`: 1px/2px neutral ring, never garish).
     pub fn focus_ring_color(&self) -> Hsla {
-        match self.mode {
-            ThemeMode::Light => self.text_faint.opacity(0.85),
-            ThemeMode::Dark => self.text_muted.opacity(0.75),
-        }
+        self.brand
     }
 
-    /// 1.5 DIP outer neutral focus ring shadow that draws without shifting layout borders (`V4-07`).
     pub fn focus_ring_shadow(&self) -> BoxShadow {
         BoxShadow {
             color: self.focus_ring_color(),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
-            spread_radius: px(1.5),
+            spread_radius: px(2.),
             inset: false,
         }
     }
@@ -1157,7 +1182,11 @@ impl GpuiTheme {
 
     /// Immediate next-frame press background for primary `theme.ink` buttons (`V4-08`).
     pub fn press_ink_bg(&self) -> Hsla {
-        self.ink.opacity(0.82)
+        if self.ink == self.brand {
+            self.brand_press
+        } else {
+            self.ink.opacity(0.82)
+        }
     }
 
     /// Immediate next-frame press background for danger/destructive buttons (`V4-08`).
@@ -1165,47 +1194,8 @@ impl GpuiTheme {
         self.signal_error.opacity(0.24)
     }
 
-    /// Top 1px metallic highlight bevel for primary Send / Approve core buttons (`V4-11`).
-    ///
-    /// Dark mode adds a crisp top 1px edge highlight + subtle depth; Light mode adds a subtle
-    /// top white specular highlight inside `#18181B` dark ink so pressing can cleanly retract it.
     pub fn primary_button_metallic_shadow(&self) -> Vec<BoxShadow> {
-        let white = Hsla::from(rgb(0xffffff));
-        let black = Hsla::from(rgb(0x000000));
-        match self.mode {
-            ThemeMode::Dark => vec![
-                BoxShadow {
-                    color: white.opacity(0.45),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(0.),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: black.opacity(0.32),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ],
-            ThemeMode::Light => vec![
-                BoxShadow {
-                    color: white.opacity(0.22),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(0.),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: black.opacity(0.14),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ],
-        }
+        self.sh_xs.clone()
     }
 
     /// Persistent soft highlight tint for unsent draft annotations (`V3-11`).
@@ -1255,16 +1245,16 @@ impl GpuiTheme {
     }
 
     /// Inline code typography refinement passed to `TextView::inline_code_style(...)` (`WO-003`),
-    /// overriding `gpui-base`'s `0.875x` body shrink so inline code stays `>= 15.0 DIP`.
+    /// overriding `gpui-base`'s `0.875x` body shrink to honor the code font floor.
     pub fn inline_code_text_view_style(&self) -> StyleRefinement {
-        StyleRefinement::default().text_size(px(self.typo.code_size.max(MIN_FONT_SIZE_DIP)))
+        StyleRefinement::default().text_size(px(self.typo.code_size.max(MIN_CODE_DIP)))
     }
 
-    /// Builds a consistent Zinc-themed [`TextViewStyle`] for transcript Markdown messages.
+    /// Builds a consistent workbench [`TextViewStyle`] for transcript Markdown messages.
     pub fn markdown_text_view_style(&self) -> TextViewStyle {
-        let code_px = self.typo.code_size.max(MIN_FONT_SIZE_DIP);
+        let code_px = self.typo.code_size.max(MIN_CODE_DIP);
         let heading_base_px = self.typo.prose_size.max(MIN_FONT_SIZE_DIP);
-        let table_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+        let table_px = self.typo.ui_sm_size.max(MIN_CARD_TITLE_DIP);
 
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
@@ -1312,12 +1302,12 @@ impl GpuiTheme {
         style
     }
 
-    /// Builds a compact Zinc-themed [`TextViewStyle`] for read-only right-panel code previews
+    /// Builds a compact workbench [`TextViewStyle`] for read-only right-panel code previews
     /// highlighted by `gpui-component`'s lightweight `syntect` backend (`V3-17`).
     pub fn code_preview_text_view_style(&self) -> TextViewStyle {
-        let code_px = self.typo.code_size.max(MIN_FONT_SIZE_DIP);
+        let code_px = self.typo.code_size.max(MIN_CODE_DIP);
         let heading_base_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
-        let table_px = self.typo.ui_sm_size.max(MIN_FONT_SIZE_DIP);
+        let table_px = self.typo.ui_sm_size.max(MIN_CARD_TITLE_DIP);
 
         let mut code_block = StyleRefinement::default()
             .bg(self.inset)
@@ -1871,10 +1861,7 @@ fn apply_theme_mode_with_persist(mode: ThemeMode, persist: bool, cx: &mut App) {
         ThemeMode::Light => gpui_theme.brand.opacity(0.22),
         ThemeMode::Dark => gpui_theme.brand.opacity(0.32),
     };
-    let overlay = Hsla::from(rgb(0x000000)).opacity(match mode {
-        ThemeMode::Light => 0.12,
-        ThemeMode::Dark => 0.45,
-    });
+    let overlay = gpui_theme.scrim;
     let highlight_theme = match mode {
         ThemeMode::Dark => HighlightTheme::default_dark(),
         ThemeMode::Light => HighlightTheme::default_light(),
@@ -1890,7 +1877,12 @@ fn apply_theme_mode_with_persist(mode: ThemeMode, persist: bool, cx: &mut App) {
     // `TextViewDefaults`, and all open windows stay synchronized without drift.
     gpui_component::Theme::change(component_mode, None, cx);
     gpui_component::Theme::update(cx, |comp| {
-        comp.colors.background = synced_theme.bg;
+        // Root paints this token behind the shell. A solid fill here masks DWM.
+        comp.colors.background = if crate::window::mica_enabled() {
+            Hsla::transparent_black()
+        } else {
+            synced_theme.bg
+        };
         comp.colors.foreground = synced_theme.text;
         comp.colors.popover = synced_theme.floating;
         comp.colors.popover_foreground = synced_theme.text;
@@ -1913,7 +1905,7 @@ fn apply_theme_mode_with_persist(mode: ThemeMode, persist: bool, cx: &mut App) {
         comp.colors.secondary_active = synced_theme.active;
 
         comp.colors.link = synced_theme.accent_ink;
-        comp.colors.link_hover = synced_theme.brand;
+        comp.colors.link_hover = synced_theme.brand_hover;
         comp.colors.link_active = synced_theme.accent_ink;
         comp.colors.caret = synced_theme.brand;
         comp.colors.ring = synced_theme.brand;
@@ -2221,6 +2213,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workbench_core::theme::MIN_CAPTION_DIP;
 
     #[test]
     fn resolve_stack_picks_first_available_and_falls_back_cleanly() {
@@ -2240,7 +2233,7 @@ mod tests {
     }
 
     #[test]
-    fn gpui_theme_exposes_zinc_tokens_neutral_inline_code_and_zero_stream_fade() {
+    fn gpui_theme_exposes_v4_tokens_neutral_inline_code_and_zero_stream_fade() {
         use std::time::Duration;
 
         let fonts = FontConfig {
@@ -2380,14 +2373,18 @@ mod tests {
         let dark = GpuiTheme::new(ThemeMode::Dark, fonts.clone());
         let light = GpuiTheme::new(ThemeMode::Light, fonts);
 
-        // 1. Architectural radius ladder 12 / 10 / 6 / 4 DIP
+        // 1. Architectural radius ladder 12 / 16 / 6 / 4 DIP
         for theme in [&dark, &light] {
             assert_eq!(theme.r_shell, px(12.0));
-            assert_eq!(theme.r_dock, px(10.0));
+            assert_eq!(theme.r_dock, px(16.0));
             assert_eq!(theme.r_control, px(6.0));
             assert_eq!(theme.r_chip, px(4.0));
-            assert!(theme.sh_xs.is_empty());
-            assert!(theme.sh_sm.is_empty());
+            assert_eq!(theme.sh_xs.len(), 1);
+            assert_eq!(theme.sh_floating.len(), 2);
+            assert_eq!(theme.sh_dock.len(), 2);
+            assert_eq!(theme.sh_overlay.len(), 2);
+            assert_eq!(theme.for_composer().ink, theme.brand);
+            assert!(Arc::ptr_eq(&theme.tokens, &theme.clone().tokens));
             assert_eq!(
                 theme.tabular_nums().tag_value_list(),
                 &[("tnum".to_string(), 1u32)]
@@ -2411,11 +2408,26 @@ mod tests {
             assert_eq!(theme.signal(SignalPriority::Idle).dot, theme.signal_idle);
         }
 
-        // 2. Dark floating & dock containers carry 1px top white 6-8% inset highlight; light does not.
-        assert!(dark.sh_dock.iter().any(|s| s.inset && (s.color.a - 0.07).abs() < 0.015));
-        assert!(dark.sh_floating.iter().any(|s| s.inset && (s.color.a - 0.07).abs() < 0.015));
-        assert!(light.sh_dock.iter().all(|s| !s.inset));
-        assert!(light.sh_floating.iter().all(|s| !s.inset));
+        assert_eq!(dark.sh_dock[1].spread_radius, px(-10.));
+        assert_eq!(light.sh_dock[1].spread_radius, px(-14.));
+        assert_eq!(light.sh_overlay[1].blur_radius, px(80.));
+        for shadows in [
+            &light.sh_xs,
+            &light.sh_sm,
+            &light.sh_md,
+            &light.sh_floating,
+            &light.sh_dock,
+            &light.sh_overlay,
+            &light.sh_drawer,
+        ] {
+            for shadow in shadows {
+                assert!(!shadow.inset);
+                assert_eq!(
+                    shadow.color,
+                    Hsla::from(rgb(0x1f1a12)).opacity(shadow.color.a)
+                );
+            }
+        }
 
         // 3. gpui_component semantic foregrounds meet WCAG AA (>= 4.5:1) in both Light & Dark.
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
@@ -3077,7 +3089,7 @@ mod tests {
     }
 
     #[test]
-    fn wo_003_all_typography_presets_and_density_combinations_meet_15px_floor() {
+    fn wo_003_all_typography_presets_and_density_combinations_meet_role_floors() {
         let fonts = FontConfig {
             ui_font: Font {
                 family: SharedString::from("Segoe UI"),
@@ -3096,11 +3108,16 @@ mod tests {
         };
 
         let default_typo = TypographyScale::DEFAULT;
-        assert!(default_typo.caption_size >= MIN_FONT_SIZE_DIP);
-        assert!(default_typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+        assert_eq!(
+            UiDensity::Standard.typography_scale(ProseFontSize::Standard, CodeFontSize::Standard),
+            default_typo
+        );
+        assert_eq!(workbench_core::theme::METADATA_DIP, 12.0);
+        assert!(default_typo.caption_size >= MIN_CAPTION_DIP);
+        assert!(default_typo.ui_sm_size >= MIN_CARD_TITLE_DIP);
         assert!(default_typo.ui_size >= MIN_FONT_SIZE_DIP);
         assert!(default_typo.prose_size >= MIN_FONT_SIZE_DIP);
-        assert!(default_typo.code_size >= MIN_FONT_SIZE_DIP);
+        assert!(default_typo.code_size >= MIN_CODE_DIP);
 
         for prose in ProseFontSize::ALL {
             assert!(
@@ -3110,25 +3127,19 @@ mod tests {
             );
             for code in CodeFontSize::ALL {
                 assert!(
-                    code.px_size() >= MIN_FONT_SIZE_DIP,
-                    "CodeFontSize::{code:?} px_size {} < {MIN_FONT_SIZE_DIP}",
+                    code.px_size() >= MIN_CODE_DIP,
+                    "CodeFontSize::{code:?} px_size {} < {MIN_CODE_DIP}",
                     code.px_size()
                 );
                 assert!(code.line_height() > code.px_size());
                 for density in UiDensity::ALL {
                     let scale = density.typography_scale(prose, code);
-                    for (field, val) in [
-                        ("caption_size", scale.caption_size),
-                        ("ui_sm_size", scale.ui_sm_size),
-                        ("ui_size", scale.ui_size),
-                        ("prose_size", scale.prose_size),
-                        ("code_size", scale.code_size),
-                    ] {
-                        assert!(
-                            val >= MIN_FONT_SIZE_DIP,
-                            "UiDensity::{density:?} x {prose:?} x {code:?} produced {field}={val} < {MIN_FONT_SIZE_DIP}"
-                        );
-                    }
+                    assert_eq!(scale, scale.clamped());
+                    assert!(scale.caption_size >= MIN_CAPTION_DIP);
+                    assert!(scale.ui_sm_size >= MIN_CARD_TITLE_DIP);
+                    assert!(scale.ui_size >= MIN_FONT_SIZE_DIP);
+                    assert!(scale.prose_size >= MIN_FONT_SIZE_DIP);
+                    assert!(scale.code_size >= MIN_CODE_DIP);
                     assert!(scale.caption_line_height > scale.caption_size);
                     assert!(scale.ui_sm_line_height > scale.ui_sm_size);
                     assert!(scale.ui_line_height > scale.ui_size);
@@ -3143,14 +3154,14 @@ mod tests {
                     };
                     let theme =
                         GpuiTheme::with_preferences(ThemeMode::Dark, fonts.clone(), &prefs, false);
-                    assert!(theme.typo.caption_size >= MIN_FONT_SIZE_DIP);
-                    assert!(theme.typo.ui_sm_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.caption_size >= MIN_CAPTION_DIP);
+                    assert!(theme.typo.ui_sm_size >= MIN_CARD_TITLE_DIP);
                     assert!(theme.typo.ui_size >= MIN_FONT_SIZE_DIP);
                     assert!(theme.typo.prose_size >= MIN_FONT_SIZE_DIP);
-                    assert!(theme.typo.code_size >= MIN_FONT_SIZE_DIP);
+                    assert!(theme.typo.code_size >= MIN_CODE_DIP);
 
                     // B3 guard: Markdown & code preview TextView styles pin headings (h1..h6),
-                    // tables, code blocks, and inline code to >= 15.0 DIP.
+                    // tables, code blocks, and inline code to their role floors.
                     let md_style = theme.markdown_text_view_style();
                     assert!(md_style.heading_base_font_size >= px(MIN_FONT_SIZE_DIP));
                     let md_heading = md_style
@@ -3428,7 +3439,7 @@ mod tests {
             let chain = extract_method_chain(source, abs_pos);
             if !chain.contains(".inline_code_style(") {
                 violations.push(format!(
-                    "{label}:{line_no}: `TextView::new(...)` must set `.inline_code_style(...)` >= {MIN_FONT_SIZE_DIP}px"
+                    "{label}:{line_no}: `TextView::new(...)` must set `.inline_code_style(...)` >= {MIN_CODE_DIP}px"
                 ));
             }
             tv_from = abs_pos + tv_ctor.len();
@@ -3439,6 +3450,7 @@ mod tests {
 
     #[test]
     fn wo_003_app_source_contains_no_sub_15px_font_sizes() {
+        // Smaller sizes must come from a role token. Raw literals still use the prose floor.
         // Self-check that the scanner catches real regressions and allows >= 15.0px.
         assert!(!find_sub_15px_font_violations("div().text_size(px(14.5))", "self").is_empty());
         assert!(!find_sub_15px_font_violations("div().text_size(px(10.))", "self").is_empty());
