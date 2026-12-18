@@ -209,7 +209,8 @@ const THREAD_SUMMARY_SELECT_COLUMNS: &str = "
             AND (dr.id = t.delegation_request_id OR dr.request_id = t.delegation_request_id))
         OR dr.child_thread_id = t.id
      ORDER BY dr.updated_at_ms DESC
-     LIMIT 1)
+     LIMIT 1),
+    t.permission_mode
 ";
 
 struct FuzzyBodyCandidate {

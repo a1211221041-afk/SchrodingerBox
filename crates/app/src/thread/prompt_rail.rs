@@ -591,6 +591,7 @@ mod tests {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         }
     }
 

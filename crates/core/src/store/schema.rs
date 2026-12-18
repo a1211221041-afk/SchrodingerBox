@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 13;
+pub const CURRENT_SCHEMA_VERSION: i64 = 14;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -493,6 +493,31 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 13;
+    }
+
+    if current < 14 {
+        let tx = conn.transaction()?;
+        let has_permission_mode: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(threads)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for name in rows {
+                if name?.eq_ignore_ascii_case("permission_mode") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_permission_mode {
+            tx.execute_batch("ALTER TABLE threads ADD COLUMN permission_mode TEXT;")?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![14_i64, "014_thread_permission_mode", now_ms],
+        )?;
+        tx.commit()?;
+        current = 14;
     }
 
     Ok(current)

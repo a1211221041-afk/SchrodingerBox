@@ -803,6 +803,11 @@ pub struct ThreadSummary {
     /// Latest persisted delegation lifecycle phase resolved from `delegation_requests` (`M4-07`).
     #[serde(default)]
     pub delegation_phase: Option<DelegationPhase>,
+    /// Persisted per-thread execution/permission mode (e.g. `agy` `dangerously-skip-permissions` /
+    /// `auto` / `accept-edits` / `plan` / `default`, or inherited skip-permissions for delegated
+    /// Codex sub-threads, `Schema v14`, `WO-026`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 impl ThreadSummary {
@@ -1043,6 +1048,13 @@ impl AgyModeOption {
             .map(|b| b.to_ascii_lowercase() as char)
             .collect();
         compact == "dangerouslyskippermissions"
+    }
+
+    /// Returns `true` when `mode_id` denotes a skip-permissions or auto-approval mode
+    /// (`dangerously-skip-permissions` or `auto`) that propagates skip-permissions to locally
+    /// delegated child sessions (`WO-026`).
+    pub fn is_skip_permissions_delegation_mode(mode_id: &str) -> bool {
+        Self::is_dangerously_skip_permissions_mode_id(mode_id) || Self::is_auto_mode_id(mode_id)
     }
 
     /// Normalizes known `agy` mode ID aliases (such as `--dangerously-skip-permissions`) to their canonical ID.
@@ -1508,6 +1520,7 @@ impl ActiveRemoteThreadState {
             parent_thread_id: summary.parent_thread_id.clone(),
             delegation_request_id: summary.delegation_request_id.clone(),
             delegation_phase: summary.delegation_phase,
+            permission_mode: None,
         };
         Self {
             host_id,
@@ -2347,6 +2360,7 @@ impl WorkbenchStore {
                 parent_thread_id: None,
                 delegation_request_id: None,
                 delegation_phase: None,
+                permission_mode: None,
             },
             ThreadSummary {
                 id: "thr-approval-exec".into(),
@@ -2435,6 +2449,7 @@ impl WorkbenchStore {
                 parent_thread_id: None,
                 delegation_request_id: None,
                 delegation_phase: None,
+                permission_mode: None,
             },
             ThreadSummary {
                 id: "thr-completed-tokens".into(),
@@ -2476,6 +2491,7 @@ impl WorkbenchStore {
                 parent_thread_id: None,
                 delegation_request_id: None,
                 delegation_phase: None,
+                permission_mode: None,
             },
             ThreadSummary {
                 id: "thr-codex-rpc".into(),
@@ -2519,6 +2535,7 @@ impl WorkbenchStore {
                 parent_thread_id: None,
                 delegation_request_id: None,
                 delegation_phase: None,
+                permission_mode: None,
             },
             ThreadSummary {
                 id: "thr-codex-job".into(),
@@ -2549,6 +2566,7 @@ impl WorkbenchStore {
                 parent_thread_id: None,
                 delegation_request_id: None,
                 delegation_phase: None,
+                permission_mode: None,
             },
             ThreadSummary {
                 id: "thr-ime-dpi".into(),
@@ -2622,6 +2640,7 @@ impl WorkbenchStore {
                 parent_thread_id: None,
                 delegation_request_id: None,
                 delegation_phase: None,
+                permission_mode: None,
             },
         ];
 
@@ -2829,6 +2848,7 @@ impl WorkbenchStore {
             self.thread_worktrees.insert(new_tid.clone(), wt);
         }
 
+        self.hydrate_agy_mode_from_summary(&thread);
         if let Some(existing) = self.threads.iter_mut().find(|t| t.id == new_tid) {
             *existing = thread;
         } else {
@@ -2958,6 +2978,7 @@ impl WorkbenchStore {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: source.permission_mode.clone(),
         };
         let inherited_wt = self.thread_worktrees.get(&source.id).cloned();
         self.apply_thread_forked(new_thread, fork_info.clone(), Some(excerpt_draft), inherited_wt);
@@ -4610,6 +4631,7 @@ impl WorkbenchStore {
 
         for summary in page.threads {
             let id = summary.id.clone();
+            self.hydrate_agy_mode_from_summary(&summary);
             if !next_ids.contains(&id) {
                 next_ids.push(id.clone());
             }
@@ -4632,6 +4654,9 @@ impl WorkbenchStore {
                 existing.parent_thread_id = summary.parent_thread_id;
                 existing.delegation_request_id = summary.delegation_request_id;
                 existing.delegation_phase = summary.delegation_phase;
+                if summary.permission_mode.is_some() {
+                    existing.permission_mode = summary.permission_mode;
+                }
                 if !keep_loaded {
                     existing.has_older_history = summary.has_older_history;
                 }
@@ -4709,6 +4734,13 @@ impl WorkbenchStore {
         let saved_model_id = thread_meta.model_id.clone();
         let saved_thinking = thread_meta.thinking_level;
         let workspace_id = thread_meta.workspace_id.clone();
+        self.hydrate_agy_mode_from_summary(&thread_meta);
+        if thread_meta.permission_mode.is_none()
+            && thread_harness == HarnessKind::Agy
+            && let Some(live_mode) = self.agy_session_modes.get(&thread_id)
+        {
+            thread_meta.permission_mode = Some(live_mode.clone());
+        }
 
         for meta in tail_page.payload_blobs {
             self.payload_blob_metas.insert(meta.item_id.clone(), meta);
@@ -4894,6 +4926,7 @@ impl WorkbenchStore {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         };
 
         if self.persistence_backed {
@@ -4965,6 +4998,7 @@ impl WorkbenchStore {
         let created_harness = thread_meta.harness;
         let created_model = thread_meta.model_id.clone();
         let created_thinking = thread_meta.thinking_level;
+        self.hydrate_agy_mode_from_summary(&thread_meta);
         if should_focus_real {
             self.active_thread_item_seqs.clear();
             self.active_thread_item_seqs
@@ -5093,6 +5127,7 @@ impl WorkbenchStore {
             self.workspaces.insert(0, ws);
         }
         self.disconnect_banners.remove(&thread_id);
+        self.hydrate_agy_mode_from_summary(&thread_meta);
 
         if !origin.is_user() {
             // Non-User background submission (Delegation / WatchWake):
@@ -5121,6 +5156,9 @@ impl WorkbenchStore {
                 existing.parent_thread_id = thread_meta.parent_thread_id;
                 existing.delegation_request_id = thread_meta.delegation_request_id;
                 existing.delegation_phase = thread_meta.delegation_phase;
+                if thread_meta.permission_mode.is_some() {
+                    existing.permission_mode = thread_meta.permission_mode;
+                }
                 let appended_index = if existing.transcript_loaded {
                     if existing
                         .transcript
@@ -5203,6 +5241,9 @@ impl WorkbenchStore {
             existing.parent_thread_id = thread_meta.parent_thread_id;
             existing.delegation_request_id = thread_meta.delegation_request_id;
             existing.delegation_phase = thread_meta.delegation_phase;
+            if thread_meta.permission_mode.is_some() {
+                existing.permission_mode = thread_meta.permission_mode;
+            }
             let record_active_seq = self.active_thread_id.as_deref() == Some(thread_id.as_str());
             let user_item_id = user_item.item.id().to_string();
             let user_item_seq = user_item.item_seq;
@@ -5640,6 +5681,7 @@ impl WorkbenchStore {
     ) {
         self.archived_threads = archived_threads;
         for restored in restored_threads {
+            self.hydrate_agy_mode_from_summary(&restored);
             if self
                 .viewing_archived_thread
                 .as_ref()
@@ -5649,6 +5691,9 @@ impl WorkbenchStore {
                 promoted.title = restored.title.clone();
                 promoted.updated_at_ms = restored.updated_at_ms;
                 promoted.updated_label = restored.updated_label.clone();
+                if restored.permission_mode.is_some() {
+                    promoted.permission_mode = restored.permission_mode.clone();
+                }
                 if let Some(existing) = self.threads.iter_mut().find(|t| t.id == promoted.id) {
                     *existing = promoted;
                 } else {
@@ -5903,6 +5948,24 @@ impl WorkbenchStore {
             .filter(|plan| !plan.is_empty())
     }
 
+    /// Hydrates `self.agy_session_modes` from a persisted `ThreadSummary.permission_mode`
+    /// without overwriting a fresher live confirmation already present in memory (`WO-026`).
+    fn hydrate_agy_mode_from_summary(&mut self, thread: &ThreadSummary) {
+        if thread.harness != HarnessKind::Agy {
+            return;
+        }
+        let Some(raw) = thread.permission_mode.as_deref() else {
+            return;
+        };
+        let normalized = AgyModeOption::normalize_mode_id(raw);
+        if normalized.is_empty() {
+            return;
+        }
+        self.agy_session_modes
+            .entry(thread.id.clone())
+            .or_insert(normalized);
+    }
+
     /// Applies an authoritative ACP session mode confirmation for `thread_id` (`V3-09`).
     ///
     /// Never leaks `auto` (or any thread-specific mode) into `agy_new_thread_mode_pref`.
@@ -5910,6 +5973,14 @@ impl WorkbenchStore {
         let normalized = AgyModeOption::normalize_mode_id(&mode_id);
         if normalized.is_empty() {
             return false;
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            thread.permission_mode = Some(normalized.clone());
+        }
+        if let Some(ref mut archived) = self.viewing_archived_thread
+            && archived.id == thread_id
+        {
+            archived.permission_mode = Some(normalized.clone());
         }
         if self.agy_session_modes.get(thread_id).map(String::as_str) == Some(normalized.as_str()) {
             return false;
@@ -5994,10 +6065,27 @@ impl WorkbenchStore {
             .as_deref()
             .filter(|tid| !Self::is_optimistic_thread_id(tid))
         {
-            let confirmed = self.agy_confirmed_mode_for(tid);
+            let persisted_fallback = self
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .or_else(|| {
+                    self.viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == tid)
+                })
+                .and_then(|t| t.permission_mode.as_deref())
+                .map(AgyModeOption::normalize_mode_id)
+                .filter(|s| !s.is_empty());
+            let confirmed = self
+                .agy_confirmed_mode_for(tid)
+                .map(str::to_string)
+                .or(persisted_fallback);
             Some(AgyActiveModeView {
                 thread_id: Some(tid.to_string()),
-                mode_id: confirmed.unwrap_or(AGY_MODE_DEFAULT).to_string(),
+                mode_id: confirmed
+                    .clone()
+                    .unwrap_or_else(|| AGY_MODE_DEFAULT.to_string()),
                 is_confirmed: confirmed.is_some(),
                 allow_auto: true,
                 available_modes,
@@ -7142,6 +7230,7 @@ impl WorkbenchStore {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         };
 
         self.threads.insert(0, new_thread);
@@ -8032,6 +8121,7 @@ mod tests {
             parent_thread_id: None,
             delegation_request_id: None,
             delegation_phase: None,
+            permission_mode: None,
         };
         let new_user_item = SequencedTranscriptItem {
             item_seq: 1,
@@ -8605,6 +8695,136 @@ mod tests {
         assert_eq!(
             anchors[1].reply_preview.as_deref(),
             Some("已新增 wo028 分页测试")
+        );
+    }
+
+    #[test]
+    fn wo026_store_hydrates_persisted_permission_mode_for_agy_threads() {
+        let mut store = WorkbenchStore::empty_for_persistence();
+        let ws = WorkspaceProject {
+            id: "ws-wo026".into(),
+            name: "wo026".into(),
+            path: r"D:\wo026".into(),
+            short_badge: "WO".into(),
+            last_active_label: "刚刚".into(),
+            worktree_policy: WorktreePolicy::Allow,
+            is_unity_project: false,
+        };
+        let make_agy_thread = |id: &str, mode: Option<&str>| ThreadSummary {
+            id: id.into(),
+            workspace_id: ws.id.clone(),
+            title: format!("agy thread {id}"),
+            harness: HarnessKind::Agy,
+            native_session_id: Some(format!("nat-{id}")),
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1_767_000_000_000,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: 1,
+            earliest_loaded_seq: Some(1),
+            has_older_history: false,
+            transcript_loaded: true,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: mode.map(str::to_string),
+        };
+
+        let snapshot = InitialStoreSnapshot {
+            projects: vec![ws.clone()],
+            threads_page: ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 20,
+                total_matches: 2,
+                has_more: false,
+                threads: vec![
+                    make_agy_thread("thr-agy-skip", Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)),
+                    make_agy_thread("thr-agy-auto", Some(AGY_MODE_AUTO)),
+                ],
+                results: Vec::new(),
+            },
+            drafts: BTreeMap::new(),
+            draft_payloads: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
+            background_host_mode: false,
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
+            peer_relay_url: None,
+            agy_workspace_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
+        };
+
+        store.apply_initial_snapshot(snapshot);
+        assert_eq!(
+            store.agy_confirmed_mode_for("thr-agy-skip"),
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert_eq!(store.agy_confirmed_mode_for("thr-agy-auto"), Some(AGY_MODE_AUTO));
+
+        assert!(store.select_thread("thr-agy-skip", None));
+        let view_skip = store
+            .active_agy_mode_view()
+            .expect("active agy mode view must exist for skip-permissions thread");
+        assert_eq!(view_skip.mode_id, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS);
+        assert!(view_skip.is_confirmed);
+
+        assert!(store.select_thread("thr-agy-auto", None));
+        let view_auto = store
+            .active_agy_mode_view()
+            .expect("active agy mode view must exist for auto thread");
+        assert_eq!(view_auto.mode_id, AGY_MODE_AUTO);
+        assert!(view_auto.is_confirmed);
+
+        // Refreshing thread list with an empty `permission_mode` must NOT clobber live confirmed mode.
+        store.apply_search_page(
+            ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 20,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![make_agy_thread("thr-agy-skip", None)],
+                results: Vec::new(),
+            },
+            false,
+        );
+        assert_eq!(
+            store.agy_confirmed_mode_for("thr-agy-skip"),
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-agy-skip")
+                .and_then(|t| t.permission_mode.as_deref()),
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+
+        // Explicit `apply_session_mode_updated` refreshes both `agy_session_modes` and `thread.permission_mode`.
+        assert!(store.apply_session_mode_updated("thr-agy-skip", AGY_MODE_PLAN.to_string()));
+        assert_eq!(store.agy_confirmed_mode_for("thr-agy-skip"), Some(AGY_MODE_PLAN));
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-agy-skip")
+                .and_then(|t| t.permission_mode.as_deref()),
+            Some(AGY_MODE_PLAN)
         );
     }
 }

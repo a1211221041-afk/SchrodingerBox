@@ -967,6 +967,7 @@ impl CoreWorker {
                             local_thread_id: "__agy-catalog-probe__".to_string(),
                             cwd,
                             env: Vec::new(),
+                            require_skip_permissions: false,
                         };
                         match factory(&req) {
                             Ok(mut probe) => {
@@ -1009,8 +1010,8 @@ impl CoreWorker {
                 return;
             }
             UiCommand::SetAgySessionMode { thread_id, mode_id } => {
-                let trimmed_mode = mode_id.trim().to_string();
-                if trimmed_mode.is_empty() {
+                let normalized_mode = crate::model::AgyModeOption::normalize_mode_id(&mode_id);
+                if normalized_mode.is_empty() {
                     self.emit(CoreEvent::Error {
                         operation: op.to_string(),
                         message: "agy 模式 ID 不能为空".to_string(),
@@ -1046,29 +1047,44 @@ impl CoreWorker {
                     });
                     return;
                 }
+                let wants_skip =
+                    crate::model::AgyModeOption::is_dangerously_skip_permissions_mode_id(
+                        &normalized_mode,
+                    );
                 let res = self
-                    .ensure_agy_client_for_thread(&thread.id, &thread.workspace_id, None, now)
+                    .ensure_agy_client_for_thread_with_launch_hint(
+                        &thread.id,
+                        &thread.workspace_id,
+                        None,
+                        wants_skip,
+                        now,
+                    )
                     .and_then(|ensure| {
                         let client = self
                             .agy_clients
                             .get(&thread.id)
                             .ok_or_else(|| HarnessError::new("agy ACP 会话进程未就绪"))?;
-                        client.session_set_mode(&ensure.session_id, &trimmed_mode)
+                        client.session_set_mode(&ensure.session_id, &normalized_mode)
                     });
                 match res {
                     Ok(()) => {
                         self.touch_agy_activity(&thread.id);
                         self.agy_current_modes
-                            .insert(thread.id.clone(), trimmed_mode.clone());
+                            .insert(thread.id.clone(), normalized_mode.clone());
+                        let _ = self.db.update_thread_permission_mode(
+                            &thread.id,
+                            Some(&normalized_mode),
+                            now,
+                        );
                         let _ = self.db.append_journal_event(
                             Some(&thread.id),
                             "agy.mode.set",
-                            &serde_json::json!({ "mode_id": trimmed_mode }).to_string(),
+                            &serde_json::json!({ "mode_id": normalized_mode }).to_string(),
                             now,
                         );
                         self.emit(CoreEvent::SessionModeUpdated {
                             thread_id: thread.id,
-                            mode_id: trimmed_mode,
+                            mode_id: normalized_mode,
                         });
                     }
                     Err(err) => self.emit(CoreEvent::Error {
@@ -1971,7 +1987,11 @@ impl CoreWorker {
                     });
                 }
                 if thread.harness == HarnessKind::Agy
-                    && let Some(confirmed_mode) = self.agy_current_modes.get(&thread_id).cloned()
+                    && let Some(confirmed_mode) = self
+                        .agy_current_modes
+                        .get(&thread_id)
+                        .cloned()
+                        .or_else(|| thread.permission_mode.clone())
                 {
                     self.emit(CoreEvent::SessionModeUpdated {
                         thread_id: thread_id.clone(),
