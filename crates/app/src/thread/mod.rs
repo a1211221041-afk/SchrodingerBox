@@ -5,6 +5,7 @@
 
 pub mod annotations;
 pub mod prompt_rail;
+pub mod watch_notice;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +50,9 @@ use crate::composer::{
 use crate::layout::{WorkbenchShell, WorkspaceQuickMenuTarget};
 use crate::theme::GpuiTheme;
 use crate::thread::annotations::{TranscriptTextViewCache, render_anchor_jump_pills};
+use crate::thread::watch_notice::{
+    WatchNoticeRenderState, parse_watch_wake_notice, render_watch_wake_notice,
+};
 use crate::window::{drag_spacer, render_window_controls};
 
 const LIST_OVERDRAW_PX: f32 = 360.0;
@@ -4031,6 +4035,7 @@ fn render_thread_transcript_body(
                         question_input: Option<Entity<InputState>>,
                         question_textarea: Option<Entity<TextareaState>>,
                         user_edit_state: UserMessageEditRenderState,
+                        watch_notice: Option<WatchNoticeRenderState>,
                         is_first: bool,
                         is_last: bool,
                     },
@@ -4141,6 +4146,35 @@ fn render_thread_transcript_body(
                                 }
                                 _ => UserMessageEditRenderState::Hidden,
                             };
+                            let watch_notice = match item {
+                                TranscriptItem::UserMessage { id, content, .. } => {
+                                    parse_watch_wake_notice(content).map(|notice| {
+                                        let entry_harnesses = notice
+                                            .entries
+                                            .iter()
+                                            .map(|entry| {
+                                                entry.target_thread_id.as_deref().and_then(|tid| {
+                                                    shell_ref
+                                                        .store()
+                                                        .threads
+                                                        .iter()
+                                                        .find(|t| t.id == tid)
+                                                        .map(|t| t.harness)
+                                                })
+                                            })
+                                            .collect();
+                                        WatchNoticeRenderState {
+                                            notice,
+                                            entry_harnesses,
+                                            raw_expanded: shell_ref
+                                                .is_watch_notice_raw_expanded(id),
+                                            entries_collapsed: shell_ref
+                                                .is_watch_notice_collapsed(id),
+                                        }
+                                    })
+                                }
+                                _ => None,
+                            };
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
                                 item: Box::new(item.clone()),
@@ -4157,6 +4191,7 @@ fn render_thread_transcript_body(
                                 question_input,
                                 question_textarea,
                                 user_edit_state,
+                                watch_notice,
                                 is_first,
                                 is_last,
                             }
@@ -4550,12 +4585,16 @@ fn render_thread_transcript_body(
                         question_input,
                         question_textarea,
                         user_edit_state,
+                        watch_notice,
                         is_first,
                         is_last,
                     } => {
                         // Lazily obtain / sync `Entity<TextViewState>` and bounded thumbnails for User messages.
                         let (text_view_state, referenced_anchor_indices, user_image_thumbs) =
                             match item.as_ref() {
+                                TranscriptItem::UserMessage { .. } if watch_notice.is_some() => {
+                                    (None, Vec::new(), Vec::new())
+                                }
                                 TranscriptItem::UserMessage {
                                     id,
                                     content,
@@ -4627,6 +4666,7 @@ fn render_thread_transcript_body(
                             question_input,
                             question_textarea,
                             user_edit_state,
+                            watch_notice,
                             approve_sweep,
                             is_first,
                             is_last,
@@ -4783,6 +4823,7 @@ fn render_virtual_transcript_row(
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
     user_edit_state: UserMessageEditRenderState,
+    watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
     is_first: bool,
     is_last: bool,
@@ -4819,6 +4860,7 @@ fn render_virtual_transcript_row(
                     question_input,
                     question_textarea,
                     user_edit_state,
+                    watch_notice,
                     approve_sweep,
                     shell,
                 )),
@@ -4844,6 +4886,7 @@ fn render_transcript_item(
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
     user_edit_state: UserMessageEditRenderState,
+    watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
@@ -4855,25 +4898,42 @@ fn render_transcript_item(
             references,
             annotations,
             images,
-        } => render_user_message(
-            theme,
-            thread_id,
-            id,
-            content,
-            timestamp,
-            references,
-            annotations,
-            images,
-            user_image_thumbs,
-            paired_peers,
-            text_view_state,
-            is_search_target,
-            is_anchor_jump_target,
-            copied_key,
-            user_edit_state,
-            shell,
-        )
-        .into_any_element(),
+        } => {
+            if let Some(watch_state) = watch_notice {
+                render_watch_wake_notice(
+                    theme,
+                    thread_id,
+                    id,
+                    content,
+                    timestamp,
+                    &watch_state,
+                    is_search_target,
+                    copied_key,
+                    shell,
+                )
+                .into_any_element()
+            } else {
+                render_user_message(
+                    theme,
+                    thread_id,
+                    id,
+                    content,
+                    timestamp,
+                    references,
+                    annotations,
+                    images,
+                    user_image_thumbs,
+                    paired_peers,
+                    text_view_state,
+                    is_search_target,
+                    is_anchor_jump_target,
+                    copied_key,
+                    user_edit_state,
+                    shell,
+                )
+                .into_any_element()
+            }
+        }
         TranscriptItem::AssistantMessage {
             id,
             content,

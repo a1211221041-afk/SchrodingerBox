@@ -16,7 +16,7 @@ mod tests;
 mod transcript;
 mod view;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -830,6 +830,8 @@ pub struct WorkbenchShell {
     user_message_edit_textarea: Entity<TextareaState>,
     collapsed_diff_files: BTreeSet<String>,
     expanded_agy_plan_threads: BTreeSet<String>,
+    expanded_watch_notice_raw_ids: HashSet<String>,
+    collapsed_watch_notice_ids: HashSet<String>,
     agy_background_card_expanded: bool,
     right_panel_tab: RightPanelViewTab,
     right_files: RightPanelFilesState,
@@ -1567,6 +1569,8 @@ impl WorkbenchShell {
             user_message_edit_textarea,
             collapsed_diff_files: BTreeSet::new(),
             expanded_agy_plan_threads: BTreeSet::new(),
+            expanded_watch_notice_raw_ids: HashSet::new(),
+            collapsed_watch_notice_ids: HashSet::new(),
             agy_background_card_expanded: false,
             right_panel_tab,
             right_files,
