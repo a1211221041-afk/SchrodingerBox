@@ -117,13 +117,14 @@ use crate::store::{
     InteractionResolveAction, StoreError, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms,
 };
 use crate::watch::{
-    InitialTerminalSnapshot, RegisterWatchRequest, TargetSettlementContext, WatchListFilter,
-    WatchState, WatchTerminalOutcome, can_settle_watch_for_target,
-    cancel_undelivered_watches_for_target, claim_pending_watches_for_parent,
-    expire_timed_out_watches, format_watch_wake_message, get_watch, has_active_or_pending_watches,
-    has_armed_watch_for_target, list_pending_notify_thread_ids, list_watches,
+    InitialTerminalSnapshot, MAX_WATCH_DELIVERY_FAILURES, RegisterWatchRequest,
+    TargetSettlementContext, WatchListFilter, WatchState, WatchTerminalOutcome,
+    can_settle_watch_for_target, cancel_undelivered_watches_for_target,
+    claim_pending_watches_for_parent, expire_timed_out_watches, format_watch_wake_message,
+    get_watch, get_watch_delivery_retry_state, has_active_or_pending_watches,
+    has_armed_watch_for_target, list_ready_pending_notify_thread_ids, list_watches,
     mark_watches_delivered, mark_watches_undeliverable, normalize_watch_timeout_ms,
-    reconcile_watches_on_startup, register_watch, revert_delivering_watches_to_pending,
+    reconcile_watches_on_startup, record_watch_delivery_failure, register_watch,
     settle_armed_watches_for_remote_target, settle_armed_watches_for_target,
 };
 
@@ -1349,6 +1350,18 @@ struct InFlightWatchWake {
     harness: HarnessKind,
     codex_launch_id: Option<u64>,
     dispatch_attempted: bool,
+    wake_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchWakeFailureAction {
+    /// Prompt was not an in-flight watch wake (regular user/delegation prompt).
+    NotAWatchWake,
+    /// Watch wake reverted to `PendingDelivery` with backoff; suppress duplicate failure notice.
+    RetryScheduled,
+    /// Watch wake hit max consecutive failures and tripped to terminal `Undeliverable`;
+    /// a single concise circuit-breaker notice was already persisted to the parent transcript.
+    CircuitBroken,
 }
 
 impl CoreWorker {

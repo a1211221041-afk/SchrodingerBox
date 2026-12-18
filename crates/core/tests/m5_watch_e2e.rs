@@ -2033,3 +2033,196 @@ fn m5_03_crash_restart_recovery_timeout_and_cancel_cleanup_e2e() {
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_021_watch_delivery_failure_backoff_circuit_breaker_and_no_transcript_spam_e2e() {
+    use workbench_core::harness::HarnessError;
+    use workbench_core::watch::{MAX_WATCH_DELIVERY_FAILURES, get_watch_delivery_retry_state};
+
+    let dir = temp_test_dir("wo-021-watch-circuit-breaker");
+    let db_path = dir.join("workbench.sqlite");
+    let now = unix_epoch_ms();
+
+    let (parent_tid, watch_id) = {
+        let mut db = WorkbenchDb::open(&db_path).expect("open db");
+        let ws = db
+            .open_or_create_project(r"D:\wo-021-watch-breaker", now)
+            .expect("create project");
+        let parent = db
+            .create_thread(
+                &ws.id,
+                "agy 父会话",
+                HarnessKind::Agy,
+                Some("gemini-4-neon"),
+                None,
+                None,
+                now,
+            )
+            .expect("create parent");
+        let child = db
+            .create_thread(&ws.id, "已完成子会话", HarnessKind::Agy, None, None, None, now)
+            .expect("create child");
+        let watch = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child.id,
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: Some(60_000),
+            },
+            Some(&InitialTerminalSnapshot {
+                outcome: WatchTerminalOutcome::Succeeded,
+                result_cursor_seq: Some(1),
+                failure_reason: None,
+            }),
+            now,
+        )
+        .expect("register pending watch")
+        .record()
+        .clone();
+        (parent.id, watch.id)
+    };
+
+    let attempt_times: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let make_failing_agy_factory = |log: Arc<Mutex<Vec<Instant>>>| -> AgyClientFactory {
+        Arc::new(move |_req: &AgySessionLaunchRequest| {
+            log.lock().unwrap().push(Instant::now());
+            Err(HarnessError::new(
+                "simulated persistent agy pre-dispatch failure",
+            ))
+        })
+    };
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        None,
+        None,
+        Some(make_failing_agy_factory(Arc::clone(&attempt_times))),
+    );
+
+    // Backoff schedule: attempt #1 (~0s) -> 2s -> attempt #2 (~2s) -> 8s -> attempt #3 (~10s) -> Undeliverable.
+    wait_until(Duration::from_secs(20), || {
+        handle
+            .control()
+            .get_watch(&watch_id)
+            .ok()
+            .flatten()
+            .is_some_and(|w| w.state == WatchState::Undeliverable)
+    });
+
+    // Wait several timer ticks after circuit break to prove retries completely stopped.
+    thread::sleep(Duration::from_millis(800));
+
+    let times = attempt_times.lock().unwrap().clone();
+    assert_eq!(
+        times.len(),
+        MAX_WATCH_DELIVERY_FAILURES as usize,
+        "watch delivery must trip circuit breaker after exactly {MAX_WATCH_DELIVERY_FAILURES} consecutive failures, got {} attempts",
+        times.len()
+    );
+    assert!(
+        times[1].duration_since(times[0]) >= Duration::from_millis(1_800),
+        "first retry must respect ~2s backoff, got {:?}",
+        times[1].duration_since(times[0])
+    );
+    assert!(
+        times[2].duration_since(times[1]) >= Duration::from_millis(7_500),
+        "second retry must respect ~8s backoff, got {:?}",
+        times[2].duration_since(times[1])
+    );
+
+    let tripped = handle
+        .control()
+        .get_watch(&watch_id)
+        .unwrap()
+        .expect("watch row exists");
+    assert_eq!(tripped.state, WatchState::Undeliverable);
+    assert!(
+        tripped.failure_reason.as_deref().is_some_and(|s| {
+            s.contains("熔断") && s.contains("simulated persistent agy pre-dispatch failure")
+        }),
+        "unexpected terminal failure_reason: {:?}",
+        tripped.failure_reason
+    );
+
+    // Inspect SQLite parent transcript: MUST contain at most 1 `[workbench thread watch]` message
+    // and 1 clear circuit-breaker failure notice (ZERO per-retry spam).
+    {
+        let db = WorkbenchDb::open(&db_path).expect("open db for transcript check");
+        assert!(
+            get_watch_delivery_retry_state(&db, &watch_id)
+                .unwrap()
+                .is_none(),
+            "retry metadata must be cleared after circuit break"
+        );
+        let tail = db.load_transcript_tail(&parent_tid, 100).unwrap();
+        let watch_user_msgs = tail
+            .items
+            .iter()
+            .filter(|it| match &it.item {
+                TranscriptItem::UserMessage { content, .. } => {
+                    content.contains("[workbench thread watch]")
+                }
+                _ => false,
+            })
+            .count();
+        let breaker_notices = tail
+            .items
+            .iter()
+            .filter(|it| match &it.item {
+                TranscriptItem::SystemNotice { content, .. } => content.contains("已熔断停止重试"),
+                _ => false,
+            })
+            .count();
+        let repeated_err_notices = tail
+            .items
+            .iter()
+            .filter(|it| match &it.item {
+                TranscriptItem::SystemNotice { content, .. } => {
+                    content.contains("agy 启动/派发失败")
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            watch_user_msgs, 1,
+            "parent transcript must contain exactly 1 [workbench thread watch] message, got {watch_user_msgs}"
+        );
+        assert_eq!(
+            breaker_notices, 1,
+            "parent transcript must contain exactly 1 circuit-breaker notice, got {breaker_notices}"
+        );
+        assert_eq!(
+            repeated_err_notices, 0,
+            "watch-wake retries must not spam per-attempt dispatch failure notices, got {repeated_err_notices}"
+        );
+    }
+
+    handle.shutdown();
+
+    // Cold restart on the same DB MUST NOT pick up the terminal circuit-broken watch again!
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        None,
+        None,
+        Some(make_failing_agy_factory(Arc::clone(&attempt_times))),
+    );
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        attempt_times.lock().unwrap().len(),
+        MAX_WATCH_DELIVERY_FAILURES as usize,
+        "process restart must NEVER re-pick up a circuit-broken watch"
+    );
+    let after_restart = handle2
+        .control()
+        .get_watch(&watch_id)
+        .unwrap()
+        .expect("watch row exists after restart");
+    assert_eq!(after_restart.state, WatchState::Undeliverable);
+
+    handle2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

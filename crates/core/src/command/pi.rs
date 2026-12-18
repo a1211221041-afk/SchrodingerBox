@@ -797,11 +797,12 @@ impl CoreWorker {
                     &thread.turn_metrics,
                     now,
                 );
-                if attempted && is_unknown_acceptance_transport_error(&err) {
+                let watch_failure_action = if attempted && is_unknown_acceptance_transport_error(&err) {
                     self.fail_in_flight_watch_wake_undeliverable(&thread.id, &err.message, now);
+                    WatchWakeFailureAction::NotAWatchWake
                 } else {
-                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now);
-                }
+                    self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
+                };
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
@@ -819,12 +820,14 @@ impl CoreWorker {
                     state: idle,
                     turn_metrics: thread.turn_metrics.clone(),
                 });
-                self.persist_and_emit_notice(
-                    &thread.id,
-                    "pi-err",
-                    format!("Pi 启动/派发失败：{}", err.message),
-                    now,
-                );
+                if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "pi-err",
+                        format!("Pi 启动/派发失败：{}", err.message),
+                        now,
+                    );
+                }
                 self.emit(CoreEvent::Error {
                     operation: "PiSubmitPrompt".into(),
                     message: err.message,
@@ -894,23 +897,7 @@ impl CoreWorker {
         self.pi_aborted_turn_tokens.remove(&local_tid);
         let turn_opt = self.active_pi_turns.remove(&local_tid);
         let had_active_pi_turn = turn_opt.is_some();
-        if let Some(in_flight) = self.in_flight_watch_wakes.remove(&local_tid) {
-            if in_flight.dispatch_attempted {
-                let _ = mark_watches_undeliverable(
-                    &mut self.db,
-                    &in_flight.watch_ids,
-                    &format!("Pi 唤醒派发途中连接断开，受理未知：{reason}"),
-                    now,
-                );
-            } else {
-                let _ = revert_delivering_watches_to_pending(
-                    &mut self.db,
-                    &in_flight.watch_ids,
-                    Some(&reason),
-                    now,
-                );
-            }
-        }
+        self.handle_in_flight_watch_wake_on_disconnect(&local_tid, "Pi", &reason, now);
         self.pending_pi_interactions
             .retain(|_, p| p.local_thread_id != local_tid);
 

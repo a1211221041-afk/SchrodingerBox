@@ -378,7 +378,7 @@ impl CoreWorker {
     }
 
     pub(super) fn drain_all_pending_watches(&mut self, now: i64) {
-        let Ok(parent_ids) = list_pending_notify_thread_ids(&self.db) else {
+        let Ok(parent_ids) = list_ready_pending_notify_thread_ids(&self.db, now) else {
             return;
         };
         for parent_tid in parent_ids {
@@ -446,30 +446,60 @@ impl CoreWorker {
             })
             .collect();
         let wake_message = format_watch_wake_message(&items);
+        let wake_digest = crate::peer::sha256_hex(wake_message.as_bytes());
+        let already_posted = !watch_ids.is_empty()
+            && watch_ids.iter().all(|wid| {
+                get_watch_delivery_retry_state(&self.db, wid)
+                    .ok()
+                    .flatten()
+                    .and_then(|st| st.last_posted_wake_digest)
+                    .as_deref()
+                    == Some(wake_digest.as_str())
+            });
         let origin = SubmitOrigin::WatchWake {
             watch_ids: watch_ids.clone(),
         };
 
-        let (submitted_thread, user_item, created_new_thread) = match self.db.submit_prompt(
-            &parent_meta.workspace_id,
-            Some(&parent_meta.id),
-            &wake_message,
-            parent_meta.harness,
-            parent_meta.model_id.as_deref(),
-            parent_meta.thinking_level,
-            &origin,
-            now,
-        ) {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = revert_delivering_watches_to_pending(
-                    &mut self.db,
-                    &watch_ids,
-                    Some(&err.to_string()),
-                    now,
-                );
-                return;
-            }
+        let submitted_thread = if already_posted {
+            parent_meta
+        } else {
+            let (submitted_thread, user_item, created_new_thread) = match self.db.submit_prompt(
+                &parent_meta.workspace_id,
+                Some(&parent_meta.id),
+                &wake_message,
+                parent_meta.harness,
+                parent_meta.model_id.as_deref(),
+                parent_meta.thinking_level,
+                &origin,
+                now,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    if let Ok(report) = record_watch_delivery_failure(
+                        &mut self.db,
+                        &watch_ids,
+                        Some(&err_msg),
+                        None,
+                        now,
+                    ) && !report.tripped_undeliverable.is_empty()
+                    {
+                        self.persist_watch_circuit_breaker_notice(
+                            notify_thread_id,
+                            &err_msg,
+                            now,
+                        );
+                    }
+                    return;
+                }
+            };
+            self.emit(CoreEvent::PromptSubmitted {
+                thread: submitted_thread.clone(),
+                user_item,
+                created_new_thread,
+                origin,
+            });
+            submitted_thread
         };
 
         self.in_flight_watch_wakes.insert(
@@ -479,15 +509,9 @@ impl CoreWorker {
                 harness: submitted_thread.harness,
                 codex_launch_id: None,
                 dispatch_attempted: false,
+                wake_digest: Some(wake_digest),
             },
         );
-
-        self.emit(CoreEvent::PromptSubmitted {
-            thread: submitted_thread.clone(),
-            user_item,
-            created_new_thread,
-            origin,
-        });
 
         let model_id = submitted_thread.model_id.clone();
         let thinking_level = submitted_thread.thinking_level;
@@ -525,21 +549,73 @@ impl CoreWorker {
         }
     }
 
+    pub(super) fn persist_watch_circuit_breaker_notice(
+        &mut self,
+        parent_thread_id: &str,
+        reason: &str,
+        now: i64,
+    ) {
+        self.persist_and_emit_notice(
+            parent_thread_id,
+            "watch-delivery-failed",
+            format!(
+                "Watch 唤醒投递连续失败 {MAX_WATCH_DELIVERY_FAILURES} 次，已熔断停止重试：{reason}"
+            ),
+            now,
+        );
+    }
+
     pub(super) fn revert_in_flight_watch_wake_to_pending(
         &mut self,
         parent_thread_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> WatchWakeFailureAction {
+        let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
+            return WatchWakeFailureAction::NotAWatchWake;
+        };
+        match record_watch_delivery_failure(
+            &mut self.db,
+            &in_flight.watch_ids,
+            Some(reason),
+            in_flight.wake_digest.as_deref(),
+            now,
+        ) {
+            Ok(report) if !report.tripped_undeliverable.is_empty() => {
+                self.persist_watch_circuit_breaker_notice(parent_thread_id, reason, now);
+                WatchWakeFailureAction::CircuitBroken
+            }
+            _ => WatchWakeFailureAction::RetryScheduled,
+        }
+    }
+
+    pub(super) fn handle_in_flight_watch_wake_on_disconnect(
+        &mut self,
+        parent_thread_id: &str,
+        harness_label: &str,
         reason: &str,
         now: i64,
     ) {
         let Some(in_flight) = self.in_flight_watch_wakes.remove(parent_thread_id) else {
             return;
         };
-        let _ = revert_delivering_watches_to_pending(
+        if in_flight.dispatch_attempted {
+            let _ = mark_watches_undeliverable(
+                &mut self.db,
+                &in_flight.watch_ids,
+                &format!("{harness_label} 唤醒派发途中连接断开，受理未知（未自动重发）：{reason}"),
+                now,
+            );
+        } else if let Ok(report) = record_watch_delivery_failure(
             &mut self.db,
             &in_flight.watch_ids,
             Some(reason),
+            in_flight.wake_digest.as_deref(),
             now,
-        );
+        ) && !report.tripped_undeliverable.is_empty()
+        {
+            self.persist_watch_circuit_breaker_notice(parent_thread_id, reason, now);
+        }
     }
 
     pub(super) fn fail_in_flight_watch_wake_undeliverable(

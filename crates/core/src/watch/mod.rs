@@ -36,6 +36,42 @@ pub const MIN_WATCH_TIMEOUT_MS: i64 = 100;
 pub const MAX_WATCH_TIMEOUT_MS: i64 = 24 * 60 * 60 * 1_000;
 /// Maximum UTF-8 characters retained for brief failure/cancel reasons embedded in wake notices.
 const MAX_WAKE_REASON_CHARS: usize = 160;
+/// Maximum consecutive pre-dispatch delivery failures before a watch trips the circuit breaker
+/// and transitions permanently to [`WatchState::Undeliverable`].
+pub const MAX_WATCH_DELIVERY_FAILURES: u32 = 3;
+/// Exponential backoff schedule (in milliseconds) after consecutive delivery failures:
+/// failure #1 -> 2s, failure #2 -> 8s, failure #3+ -> 30s.
+pub const WATCH_DELIVERY_RETRY_BACKOFF_MS: [i64; 3] = [2_000, 8_000, 30_000];
+/// Prefix in SQLite `app_preferences` storing per-watch delivery retry backoff & wake dedup state.
+const PREF_WATCH_DELIVERY_RETRY_PREFIX: &str = "watch_delivery_retry:";
+
+/// Persistent delivery retry state stored in SQLite `app_preferences` keyed by
+/// `watch_delivery_retry:<watch_id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WatchDeliveryRetryState {
+    pub failure_count: u32,
+    pub next_retry_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_posted_wake_digest: Option<String>,
+}
+
+/// Result returned by [`record_watch_delivery_failure`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WatchDeliveryFailureReport {
+    /// Watches reverted back to `PendingDelivery` with an exponential backoff deadline.
+    pub reverted_pending: Vec<WatchRecord>,
+    /// Watches that reached [`MAX_WATCH_DELIVERY_FAILURES`] and tripped to terminal `Undeliverable`.
+    pub tripped_undeliverable: Vec<WatchRecord>,
+}
+
+/// Computes the backoff delay (in milliseconds) after the `failure_count`-th consecutive delivery
+/// failure (`1`-indexed: failure 1 -> 2s, failure 2 -> 8s, failure 3+ -> 30s).
+pub fn watch_delivery_retry_backoff_ms(failure_count: u32) -> i64 {
+    let idx = failure_count
+        .saturating_sub(1)
+        .min((WATCH_DELIVERY_RETRY_BACKOFF_MS.len() - 1) as u32) as usize;
+    WATCH_DELIVERY_RETRY_BACKOFF_MS[idx]
+}
 
 /// Lifecycle state persisted in `delegation_watches.state` (Schema v5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -603,6 +639,41 @@ pub fn list_pending_notify_thread_ids(db: &WorkbenchDb) -> Result<Vec<String>, W
     Ok(out)
 }
 
+/// Lists distinct `notify_thread_id` values that currently have at least one `PendingDelivery`
+/// watch whose delivery retry backoff window has elapsed (`next_retry_at_ms <= now_ms`).
+pub fn list_ready_pending_notify_thread_ids(
+    db: &WorkbenchDb,
+    now_ms: i64,
+) -> Result<Vec<String>, WatchError> {
+    let mut stmt = db.conn().prepare(
+        "SELECT id, notify_thread_id
+         FROM delegation_watches
+         WHERE state = 'pending_delivery'
+         ORDER BY notify_thread_id ASC, created_at_ms ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut ready_parents = BTreeSet::new();
+    for row in rows {
+        let (watch_id, notify_thread_id) = row?;
+        let in_backoff = load_retry_state_conn(db.conn(), &watch_id)?
+            .is_some_and(|st| st.next_retry_at_ms > now_ms);
+        if !in_backoff {
+            ready_parents.insert(notify_thread_id);
+        }
+    }
+    Ok(ready_parents.into_iter().collect())
+}
+
+/// Reads the persisted delivery retry state for `watch_id`, if any.
+pub fn get_watch_delivery_retry_state(
+    db: &WorkbenchDb,
+    watch_id: &str,
+) -> Result<Option<WatchDeliveryRetryState>, WatchError> {
+    load_retry_state_conn(db.conn(), watch_id.trim())
+}
+
 /// Atomically transitions all `Armed` watches observing `target_thread_id` to `PendingDelivery`,
 /// persisting `terminal_outcome`, `result_cursor_seq`, and optional `failure_reason`.
 pub fn settle_armed_watches_for_target(
@@ -768,14 +839,21 @@ pub fn claim_pending_watches_for_parent(
 
     let mut claimed = Vec::with_capacity(ids.len());
     for id in ids {
-        tx.execute(
+        let in_backoff =
+            load_retry_state_conn(&tx, &id)?.is_some_and(|st| st.next_retry_at_ms > now_ms);
+        if in_backoff {
+            continue;
+        }
+        let rows = tx.execute(
             "UPDATE delegation_watches
              SET state = 'delivering',
                  updated_at_ms = ?1
              WHERE id = ?2 AND state = 'pending_delivery'",
             params![now_ms, id],
         )?;
-        if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
+        if rows > 0
+            && let Some(rec) = query_by_id_in_tx(&tx, &id)?
+        {
             claimed.push(rec);
         }
     }
@@ -824,6 +902,7 @@ pub fn mark_watches_delivered(
              WHERE id = ?3 AND state = 'delivering'",
             params![acceptance_json, now_ms, id],
         )?;
+        delete_retry_state_in_tx(&tx, id)?;
         if let Some(rec) = query_by_id_in_tx(&tx, id)? {
             append_watch_journal_in_tx(
                 &tx,
@@ -843,46 +922,124 @@ pub fn mark_watches_delivered(
     Ok(updated)
 }
 
-/// Reverts `Delivering` watches back to `PendingDelivery` when a definitive pre-dispatch failure
-/// proves no turn was started on the parent Harness (`M5-02`).
+/// Records a definitive pre-dispatch delivery failure for a batch of `Delivering` watches:
+/// - Increments the persisted consecutive failure counter and schedules exponential backoff
+///   (`2s -> 8s -> 30s`) while retaining `posted_wake_digest` so retries do not spam duplicate
+///   `[workbench thread watch]` messages into the parent transcript.
+/// - Once consecutive failures reach [`MAX_WATCH_DELIVERY_FAILURES`], trips the circuit breaker
+///   and transitions the watch permanently to [`WatchState::Undeliverable`], clearing retry state
+///   so neither timer ticks nor process restarts will ever retry it again.
+pub fn record_watch_delivery_failure(
+    db: &mut WorkbenchDb,
+    watch_ids: &[String],
+    reason: Option<&str>,
+    posted_wake_digest: Option<&str>,
+    now_ms: i64,
+) -> Result<WatchDeliveryFailureReport, WatchError> {
+    if watch_ids.is_empty() {
+        return Ok(WatchDeliveryFailureReport::default());
+    }
+    let normalized_reason = normalize_optional(reason);
+    let normalized_digest = normalize_optional(posted_wake_digest);
+    let tx = db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut report = WatchDeliveryFailureReport::default();
+
+    for id in watch_ids {
+        let Some(existing) = query_by_id_in_tx(&tx, id)? else {
+            continue;
+        };
+        if existing.state != WatchState::Delivering {
+            continue;
+        }
+        let prev = load_retry_state_conn(&tx, id)?.unwrap_or_default();
+        let next_failure_count = prev.failure_count.saturating_add(1);
+        let wake_digest = normalized_digest.clone().or(prev.last_posted_wake_digest);
+
+        if next_failure_count >= MAX_WATCH_DELIVERY_FAILURES {
+            let base_reason = normalized_reason.as_deref().unwrap_or("唤醒派发失败");
+            let terminal_reason = format!(
+                "Watch 唤醒连续投递失败 {next_failure_count} 次（已达上限 {MAX_WATCH_DELIVERY_FAILURES}），已熔断停止重试：{base_reason}"
+            );
+            tx.execute(
+                "UPDATE delegation_watches
+                 SET state = 'undeliverable',
+                     failure_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3 AND state = 'delivering'",
+                params![terminal_reason, now_ms, id],
+            )?;
+            delete_retry_state_in_tx(&tx, id)?;
+            if let Some(rec) = query_by_id_in_tx(&tx, id)? {
+                append_watch_journal_in_tx(
+                    &tx,
+                    Some(&rec.notify_thread_id),
+                    "watch.delivery_circuit_broken",
+                    serde_json::json!({
+                        "watch_id": rec.id,
+                        "target_thread_id": rec.target_thread_id,
+                        "failure_count": next_failure_count,
+                        "reason": terminal_reason,
+                    }),
+                    now_ms,
+                )?;
+                report.tripped_undeliverable.push(rec);
+            }
+        } else {
+            let backoff_ms = watch_delivery_retry_backoff_ms(next_failure_count);
+            let next_retry_at_ms = now_ms.saturating_add(backoff_ms);
+            tx.execute(
+                "UPDATE delegation_watches
+                 SET state = 'pending_delivery',
+                     updated_at_ms = ?1
+                 WHERE id = ?2 AND state = 'delivering'",
+                params![now_ms, id],
+            )?;
+            save_retry_state_in_tx(
+                &tx,
+                id,
+                &WatchDeliveryRetryState {
+                    failure_count: next_failure_count,
+                    next_retry_at_ms,
+                    last_posted_wake_digest: wake_digest,
+                },
+                now_ms,
+            )?;
+            if let Some(rec) = query_by_id_in_tx(&tx, id)? {
+                append_watch_journal_in_tx(
+                    &tx,
+                    Some(&rec.notify_thread_id),
+                    "watch.reverted_pending_delivery",
+                    serde_json::json!({
+                        "watch_id": rec.id,
+                        "reason": normalized_reason,
+                        "failure_count": next_failure_count,
+                        "backoff_ms": backoff_ms,
+                        "next_retry_at_ms": next_retry_at_ms,
+                    }),
+                    now_ms,
+                )?;
+                report.reverted_pending.push(rec);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+/// Reverts `Delivering` watches back to `PendingDelivery` (with exponential backoff and
+/// circuit-breaker protection after [`MAX_WATCH_DELIVERY_FAILURES`]) when a definitive
+/// pre-dispatch failure proves no turn was started on the parent Harness (`M5-02`).
 pub fn revert_delivering_watches_to_pending(
     db: &mut WorkbenchDb,
     watch_ids: &[String],
     reason: Option<&str>,
     now_ms: i64,
 ) -> Result<Vec<WatchRecord>, WatchError> {
-    if watch_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let normalized_reason = normalize_optional(reason);
-    let tx = db
-        .conn_mut()
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut updated = Vec::with_capacity(watch_ids.len());
-    for id in watch_ids {
-        tx.execute(
-            "UPDATE delegation_watches
-             SET state = 'pending_delivery',
-                 updated_at_ms = ?1
-             WHERE id = ?2 AND state = 'delivering'",
-            params![now_ms, id],
-        )?;
-        if let Some(rec) = query_by_id_in_tx(&tx, id)? {
-            append_watch_journal_in_tx(
-                &tx,
-                Some(&rec.notify_thread_id),
-                "watch.reverted_pending_delivery",
-                serde_json::json!({
-                    "watch_id": rec.id,
-                    "reason": normalized_reason,
-                }),
-                now_ms,
-            )?;
-            updated.push(rec);
-        }
-    }
-    tx.commit()?;
-    Ok(updated)
+    let mut report = record_watch_delivery_failure(db, watch_ids, reason, None, now_ms)?;
+    report.reverted_pending.extend(report.tripped_undeliverable);
+    Ok(report.reverted_pending)
 }
 
 /// Marks watches as `Undeliverable` when wake acceptance is unknown (disconnect/crash mid-dispatch)
@@ -918,6 +1075,7 @@ pub fn mark_watches_undeliverable(
         if rows > 0
             && let Some(rec) = query_by_id_in_tx(&tx, id)?
         {
+            delete_retry_state_in_tx(&tx, id)?;
             append_watch_journal_in_tx(
                 &tx,
                 Some(&rec.notify_thread_id),
@@ -973,6 +1131,7 @@ pub fn cancel_undelivered_watches_for_target(
              WHERE id = ?3 AND state IN ('armed', 'pending_delivery')",
             params![trimmed_reason, now_ms, id],
         )?;
+        delete_retry_state_in_tx(&tx, &id)?;
         if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
             append_watch_journal_in_tx(
                 &tx,
@@ -1030,6 +1189,7 @@ pub fn expire_timed_out_watches(
              WHERE id = ?3 AND state = 'armed'",
             params![reason, now_ms, id],
         )?;
+        delete_retry_state_in_tx(&tx, &id)?;
         if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
             append_watch_journal_in_tx(
                 &tx,
@@ -1085,6 +1245,7 @@ pub fn reconcile_watches_on_startup(
              WHERE id = ?3 AND state = 'delivering'",
             params![unknown_delivery_reason, now_ms, id],
         )?;
+        delete_retry_state_in_tx(&tx, &id)?;
         if let Some(rec) = query_by_id_in_tx(&tx, &id)? {
             append_watch_journal_in_tx(
                 &tx,
@@ -1295,6 +1456,50 @@ fn normalize_optional(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn watch_retry_pref_key(watch_id: &str) -> String {
+    format!("{PREF_WATCH_DELIVERY_RETRY_PREFIX}{watch_id}")
+}
+
+fn load_retry_state_conn(
+    conn: &Connection,
+    watch_id: &str,
+) -> Result<Option<WatchDeliveryRetryState>, WatchError> {
+    let key = watch_retry_pref_key(watch_id);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_preferences WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str::<WatchDeliveryRetryState>(&s).ok()))
+}
+
+fn save_retry_state_in_tx(
+    tx: &Transaction<'_>,
+    watch_id: &str,
+    state: &WatchDeliveryRetryState,
+    now_ms: i64,
+) -> Result<(), WatchError> {
+    let key = watch_retry_pref_key(watch_id);
+    let val = serde_json::to_string(state)?;
+    tx.execute(
+        "INSERT INTO app_preferences (key, value, updated_at_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             updated_at_ms = excluded.updated_at_ms",
+        params![key, val, now_ms],
+    )?;
+    Ok(())
+}
+
+fn delete_retry_state_in_tx(tx: &Transaction<'_>, watch_id: &str) -> Result<(), WatchError> {
+    let key = watch_retry_pref_key(watch_id);
+    tx.execute("DELETE FROM app_preferences WHERE key = ?1", params![key])?;
+    Ok(())
 }
 
 fn query_by_id(conn: &Connection, id: &str) -> Result<Option<WatchRecord>, WatchError> {
@@ -1706,8 +1911,18 @@ mod tests {
         .unwrap();
         assert_eq!(reverted[0].state, WatchState::PendingDelivery);
 
+        // During backoff window, claim returns empty; once backoff elapses, claim succeeds.
+        assert!(
+            claim_pending_watches_for_parent(&mut db, &parent.id, t0 + 300)
+                .unwrap()
+                .is_empty()
+        );
+        let retry_ready_ms = t0 + 250 + watch_delivery_retry_backoff_ms(1);
+
         // Claim again, reject invalid acceptance evidence, then accept valid Codex proof.
-        let claimed2 = claim_pending_watches_for_parent(&mut db, &parent.id, t0 + 300).unwrap();
+        let claimed2 =
+            claim_pending_watches_for_parent(&mut db, &parent.id, retry_ready_ms).unwrap();
+        assert_eq!(claimed2.len(), 1);
         let bad_proof = NativeAcceptanceEvidence::Codex {
             native_thread_id: String::new(),
             turn_id: String::new(),
@@ -1719,7 +1934,7 @@ mod tests {
                 std::slice::from_ref(&claimed2[0].id),
                 HarnessKind::Codex,
                 &bad_proof,
-                t0 + 350,
+                retry_ready_ms + 50,
             )
             .is_err()
         );
@@ -1734,12 +1949,17 @@ mod tests {
             std::slice::from_ref(&claimed2[0].id),
             HarnessKind::Codex,
             &good_proof,
-            t0 + 400,
+            retry_ready_ms + 100,
         )
         .unwrap();
         assert_eq!(delivered[0].state, WatchState::Delivered);
         assert_eq!(delivered[0].delivery_acceptance, Some(good_proof));
-        assert_eq!(delivered[0].delivered_at_ms, Some(t0 + 400));
+        assert_eq!(delivered[0].delivered_at_ms, Some(retry_ready_ms + 100));
+        assert!(
+            get_watch_delivery_retry_state(&db, &delivered[0].id)
+                .unwrap()
+                .is_none()
+        );
 
         // Wake notice formatting includes canonical thread:// URI, outcome, and settled cursor seq
         // without inlining transcript body (`M5-02` / `V3-05`).
@@ -1911,5 +2131,142 @@ mod tests {
         assert!(report2.armed_interrupted_cancelled.is_empty());
         assert!(report2.armed_timed_out.is_empty());
         assert_eq!(report2.pending_notify_thread_ids, vec![parent.id]);
+    }
+
+    #[test]
+    fn delivery_failure_backoff_circuit_breaker_and_restart_idempotency() {
+        let mut db = WorkbenchDb::open_in_memory().expect("open memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db.open_or_create_project(r"D:\watch-backoff", t0).unwrap();
+        let parent = db
+            .create_thread(&ws.id, "父会话", HarnessKind::Agy, None, None, None, t0)
+            .unwrap();
+        let child = db
+            .create_thread(&ws.id, "子会话", HarnessKind::Agy, None, None, None, t0)
+            .unwrap();
+
+        let watch = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: Some(60_000),
+            },
+            Some(&InitialTerminalSnapshot {
+                outcome: WatchTerminalOutcome::Succeeded,
+                result_cursor_seq: Some(7),
+                failure_reason: None,
+            }),
+            t0,
+        )
+        .unwrap()
+        .record()
+        .clone();
+
+        // Attempt #1 -> fails at t0 + 100 -> reverts to PendingDelivery with 2s backoff + digest.
+        let c1 = claim_pending_watches_for_parent(&mut db, &parent.id, t0 + 50).unwrap();
+        assert_eq!(c1.len(), 1);
+        let r1 = record_watch_delivery_failure(
+            &mut db,
+            std::slice::from_ref(&watch.id),
+            Some("err #1"),
+            Some("digest-wake-1"),
+            t0 + 100,
+        )
+        .unwrap();
+        assert_eq!(r1.reverted_pending.len(), 1);
+        assert!(r1.tripped_undeliverable.is_empty());
+        let st1 = get_watch_delivery_retry_state(&db, &watch.id)
+            .unwrap()
+            .expect("retry state after failure #1");
+        assert_eq!(st1.failure_count, 1);
+        assert_eq!(st1.next_retry_at_ms, t0 + 100 + watch_delivery_retry_backoff_ms(1));
+        assert_eq!(st1.last_posted_wake_digest.as_deref(), Some("digest-wake-1"));
+
+        // Backoff gate blocks both ready-parent listing and claiming before deadline.
+        assert!(
+            list_ready_pending_notify_thread_ids(&db, st1.next_retry_at_ms - 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            claim_pending_watches_for_parent(&mut db, &parent.id, st1.next_retry_at_ms - 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Attempt #2 -> allowed at deadline -> fails -> reverts with 8s backoff & preserved digest.
+        assert_eq!(
+            list_ready_pending_notify_thread_ids(&db, st1.next_retry_at_ms).unwrap(),
+            vec![parent.id.clone()]
+        );
+        let c2 =
+            claim_pending_watches_for_parent(&mut db, &parent.id, st1.next_retry_at_ms).unwrap();
+        assert_eq!(c2.len(), 1);
+        let t_fail2 = st1.next_retry_at_ms + 50;
+        let r2 = record_watch_delivery_failure(
+            &mut db,
+            std::slice::from_ref(&watch.id),
+            Some("err #2"),
+            None,
+            t_fail2,
+        )
+        .unwrap();
+        assert_eq!(r2.reverted_pending.len(), 1);
+        assert!(r2.tripped_undeliverable.is_empty());
+        let st2 = get_watch_delivery_retry_state(&db, &watch.id)
+            .unwrap()
+            .expect("retry state after failure #2");
+        assert_eq!(st2.failure_count, 2);
+        assert_eq!(st2.next_retry_at_ms, t_fail2 + watch_delivery_retry_backoff_ms(2));
+        assert_eq!(st2.last_posted_wake_digest.as_deref(), Some("digest-wake-1"));
+
+        assert!(
+            claim_pending_watches_for_parent(&mut db, &parent.id, st2.next_retry_at_ms - 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Attempt #3 (MAX_WATCH_DELIVERY_FAILURES) -> trips circuit breaker to Undeliverable.
+        let c3 =
+            claim_pending_watches_for_parent(&mut db, &parent.id, st2.next_retry_at_ms).unwrap();
+        assert_eq!(c3.len(), 1);
+        let r3 = record_watch_delivery_failure(
+            &mut db,
+            std::slice::from_ref(&watch.id),
+            Some("err #3"),
+            Some("digest-wake-1"),
+            st2.next_retry_at_ms + 50,
+        )
+        .unwrap();
+        assert!(r3.reverted_pending.is_empty());
+        assert_eq!(r3.tripped_undeliverable.len(), 1);
+        assert_eq!(r3.tripped_undeliverable[0].state, WatchState::Undeliverable);
+        assert!(
+            r3.tripped_undeliverable[0]
+                .failure_reason
+                .as_deref()
+                .is_some_and(|s| s.contains("熔断") && s.contains("err #3"))
+        );
+        assert!(
+            get_watch_delivery_retry_state(&db, &watch.id)
+                .unwrap()
+                .is_none(),
+            "retry state must be cleaned up once watch trips to terminal Undeliverable"
+        );
+        assert!(!has_active_or_pending_watches(&db));
+
+        // Restart reconciliation MUST NOT re-pick up the terminal circuit-broken watch.
+        let reconcile = reconcile_watches_on_startup(&mut db, st2.next_retry_at_ms + 60_000).unwrap();
+        assert!(reconcile.pending_notify_thread_ids.is_empty());
+        assert!(
+            claim_pending_watches_for_parent(&mut db, &parent.id, st2.next_retry_at_ms + 60_000)
+                .unwrap()
+                .is_empty()
+        );
+        let persisted = get_watch(&db, &watch.id).unwrap().unwrap();
+        assert_eq!(persisted.state, WatchState::Undeliverable);
     }
 }
