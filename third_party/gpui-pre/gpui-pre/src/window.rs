@@ -5287,6 +5287,10 @@ impl Window {
     /// During prepaint, expose the scene behind a named ancestor for a
     /// descendant's backdrop filter. Only its fill is skipped for this frame.
     pub fn expose_backdrop_through(&mut self, ancestor: impl Into<ElementId>) {
+        // Keep the host fill when there is no D3D11 blur pass to replace it.
+        if !cfg!(windows) {
+            return;
+        }
         self.invalidator.debug_assert_prepaint();
         let id = ancestor.into();
         if let Some(i) = self.element_id_stack.iter().rposition(|item| *item == id) {
