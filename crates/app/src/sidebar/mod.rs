@@ -3916,9 +3916,13 @@ pub fn render_workspace_context_menu(
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
                         .active(|s| s.bg(theme.active))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                             this.dismiss_workspace_context_menu(cx);
-                            this.open_workspace_in_explorer(ws_path_explorer.clone(), cx);
+                            this.open_workspace_location(
+                                &ws_path_explorer,
+                                cfg!(unix) && event.modifiers().shift,
+                                cx,
+                            );
                         }))
                         .flex()
                         .flex_row()

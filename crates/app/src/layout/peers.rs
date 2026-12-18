@@ -425,11 +425,7 @@ impl WorkbenchShell {
     }
 
     pub fn generate_pairing_code(&mut self, cx: &mut Context<Self>) {
-        let display_name = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Windows-Host".to_string());
+        let display_name = crate::local_host_label();
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::GeneratePairingCode {
                 display_name,

@@ -1,11 +1,6 @@
-//! Lightweight `console` subsystem CLI (`workbench-cli.exe`) for Pi / agy session control
-//! over the local Windows Named Pipe bridge (`M4-04` & `M4-05`).
-//!
-//! Strictly zero GPUI / GUI / SQLite dependencies: speaks newline-delimited JSON directly to
-//! `CoreRuntime`'s current-user-SID Named Pipe using the session bearer token injected via
-//! `WORKBENCH_CONTROL_PIPE` and `WORKBENCH_SESSION_TOKEN`, and arms a Windows kernel-handle
-//! `WaitForSingleObject` parent-exit watchdog whenever `--watch-parent-pid` or
-//! `WORKBENCH_PARENT_PID` is present.
+//! Lightweight Pi / agy control CLI. Exchanges newline-delimited JSON over a Windows Named
+//! Pipe or a Unix domain socket with the session bearer token. No GPUI or SQLite dependency.
+//! The optional parent watchdog is armed before connecting to the local endpoint.
 
 use std::fmt;
 use std::process::ExitCode;
@@ -132,7 +127,7 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
             request_id,
             args,
         } => {
-            // M4-05: Arm kernel-handle parent exit watchdog before any blocking Named Pipe I/O.
+            // M4-05: Arm parent exit watchdog before blocking control I/O.
             let watch_pid = parsed.watch_parent_pid.or_else(env_parent_pid);
             if let Some(pid) = watch_pid
                 && pid != 0
@@ -839,11 +834,11 @@ fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<S
 fn print_usage() {
     println!(
         concat!(
-            "workbench-cli — local Named Pipe control CLI for 许愿机 (GPUI Harness Workbench)\n\n",
+            "workbench-cli — local control CLI for 许愿机 (GPUI Harness Workbench)\n\n",
             "USAGE:\n",
             "  workbench-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
             "GLOBAL OPTIONS:\n",
-            "  --pipe <name>            Windows Named Pipe path (default: $WORKBENCH_CONTROL_PIPE)\n",
+            "  --pipe <name>            Named Pipe or Unix socket path (default: $WORKBENCH_CONTROL_PIPE)\n",
             "  --token <hex>            Session bearer token (default: $WORKBENCH_SESSION_TOKEN)\n",
             "  --format <json|compact>  Output format (default: json)\n",
             "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $WORKBENCH_PARENT_PID)\n",
@@ -870,9 +865,29 @@ fn arm_parent_exit_watchdog(parent_pid: u32) -> Result<(), CliError> {
     {
         windows_native::spawn_parent_exit_watchdog(parent_pid)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = parent_pid;
+        let pid =
+            libc::pid_t::try_from(parent_pid).map_err(|_| CliError::usage("invalid parent PID"))?;
+        let alive = move || {
+            // SAFETY: a positive PID and signal zero only probe process existence.
+            (unsafe { libc::kill(pid, 0) == 0 })
+                || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+        };
+        if !alive() {
+            std::process::exit(1);
+        }
+        std::thread::Builder::new()
+            .name("cli-parent-watchdog".into())
+            .spawn(move || {
+                while alive() {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                std::process::exit(1);
+            })
+            .map_err(|err| {
+                CliError::runtime(EXIT_ERROR, format!("spawn parent watchdog: {err}"))
+            })?;
         Ok(())
     }
 }
@@ -882,13 +897,22 @@ fn send_pipe_line(pipe_name: &str, line: &str, timeout: Duration) -> Result<Stri
     {
         windows_native::roundtrip_pipe_line(pipe_name, line, timeout)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (pipe_name, line, timeout);
-        Err(CliError::runtime(
-            EXIT_ERROR,
-            "workbench-cli Named Pipe transport is only supported on Windows",
-        ))
+        use std::io::{BufRead, BufReader, Write};
+        let roundtrip = || -> std::io::Result<String> {
+            let mut stream = std::os::unix::net::UnixStream::connect(pipe_name)?;
+            stream.set_write_timeout(Some(timeout))?;
+            // Leave room for the server's 10-second control call.
+            stream.set_read_timeout(Some(timeout + Duration::from_secs(10)))?;
+            writeln!(stream, "{line}")?;
+            let mut reply = String::new();
+            BufReader::new(stream).read_line(&mut reply)?;
+            Ok(reply)
+        };
+        roundtrip().map_err(|err| {
+            CliError::runtime(EXIT_ERROR, format!("control socket '{pipe_name}': {err}"))
+        })
     }
 }
 
@@ -1109,6 +1133,21 @@ mod tests {
 
     fn to_args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_cli_roundtrip_rejects_invalid_bearer() {
+        use workbench_core::command::{CoreRuntime, CoreRuntimeConfig};
+
+        let runtime = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+        let path = runtime.control_pipe_name().unwrap();
+        let line = r#"{"command":"thread_status","args":{},"token":"invalid"}"#;
+        let reply = send_pipe_line(path, line, Duration::from_secs(3)).unwrap();
+        let frame: PipeResponseFrame = serde_json::from_str(&reply).unwrap();
+        assert_eq!(exit_code_for_status(frame.status_code), EXIT_AUTH);
+        assert_eq!(frame.error.as_deref(), Some("invalid_token"));
+        runtime.shutdown_sync();
     }
 
     #[test]

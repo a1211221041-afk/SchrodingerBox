@@ -17,17 +17,22 @@ use std::fmt;
 pub const TRAY_COMMAND_CHANNEL_CAPACITY: usize = 16;
 
 /// Win32 context menu command ID: restore or reopen the main workbench window.
+#[cfg(any(windows, test))]
 pub const MENU_ID_OPEN_WORKBENCH: u32 = 1001;
 /// Win32 context menu command ID: toggle `background_host_mode`.
+#[cfg(any(windows, test))]
 pub const MENU_ID_TOGGLE_BACKGROUND_MODE: u32 = 1002;
 /// Win32 context menu command ID: remove tray icon, shut down `CoreRuntime`, and quit completely.
+#[cfg(any(windows, test))]
 pub const MENU_ID_QUIT_COMPLETELY: u32 = 1003;
 
 /// Fixed notification icon identifier owned by our hidden tray window.
+#[cfg(windows)]
 pub const TRAY_ICON_UID: u32 = 1;
 
 /// Logical commands emitted by the Windows system tray back to the GPUI app loop (`M5-05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // Only the native tray produces these commands.
 pub enum TrayCommand {
     OpenWorkbench,
     ToggleBackgroundHostMode,
@@ -35,6 +40,7 @@ pub enum TrayCommand {
 }
 
 /// Mouse interaction classified from the tray callback `lparam` message (`M5-05`).
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMouseAction {
     OpenWorkbench,
@@ -42,6 +48,7 @@ pub enum TrayMouseAction {
 }
 
 /// Declarative menu item entry rendered inside the Win32 popup context menu.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuItemSpec {
     pub id: u32,
@@ -124,6 +131,7 @@ impl TrayIconState {
 }
 
 /// Builds the fixed three-item system tray context menu specification (`M5-05`).
+#[cfg(any(windows, test))]
 pub fn build_tray_menu_items(background_host_mode: bool) -> [TrayMenuItemSpec; 3] {
     let toggle_label = if background_host_mode {
         "关闭后台被控模式"
@@ -150,6 +158,7 @@ pub fn build_tray_menu_items(background_host_mode: bool) -> [TrayMenuItemSpec; 3
 }
 
 /// Maps a Win32 popup menu command ID returned by `TrackPopupMenu` to a [`TrayCommand`].
+#[cfg(any(windows, test))]
 pub const fn map_menu_command_id(id: u32) -> Option<TrayCommand> {
     match id {
         MENU_ID_OPEN_WORKBENCH => Some(TrayCommand::OpenWorkbench),
@@ -160,6 +169,7 @@ pub const fn map_menu_command_id(id: u32) -> Option<TrayCommand> {
 }
 
 /// Maps a Win32 tray callback mouse message (`lparam`) to a [`TrayMouseAction`].
+#[cfg(any(windows, test))]
 pub const fn map_tray_mouse_message(msg: u32) -> Option<TrayMouseAction> {
     const WM_LBUTTONDBLCLK_CODE: u32 = 0x0203;
     const WM_RBUTTONUP_CODE: u32 = 0x0205;
@@ -185,6 +195,7 @@ pub fn build_tray_tooltip(background_host_mode: bool, window_hidden: bool) -> St
 
 /// Encodes `text` as a NUL-terminated UTF-16 fixed buffer, truncating safely at code-unit boundary
 /// without overflowing `N` (preserving the trailing NUL terminator when `N > 0`).
+#[cfg(any(windows, test))]
 pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     let mut buf = [0u16; N];
     if N <= 1 {
@@ -235,12 +246,12 @@ impl TrayController {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn is_registered(&self) -> bool {
         self.state.is_registered()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn state(&self) -> &TrayIconState {
         &self.state
     }

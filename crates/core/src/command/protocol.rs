@@ -136,7 +136,7 @@ pub struct CoreRuntimeConfig {
     pub agy_wake_poll_interval: Duration,
     /// Maximum wait window holding an agy session alive between background settlement and autonomous wake.
     pub agy_wake_expect_timeout: Duration,
-    /// Whether `CoreRuntime` starts the local Windows Named Pipe control server (`M4-04`).
+    /// Whether `CoreRuntime` starts the local pipe or Unix socket control server (`M4-04`).
     pub enable_control_pipe: bool,
     /// Optional directory storing the persisted Ed25519 host identity & self-signed X.509 cert (`M6-01`).
     /// When `None`, file-backed runtimes use `<db_parent>/peer_identity` and in-memory runtimes
@@ -168,7 +168,7 @@ impl Default for CoreRuntimeConfig {
             agy_native_home: None,
             agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
             agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
-            enable_control_pipe: cfg!(windows),
+            enable_control_pipe: cfg!(any(windows, unix)),
             peer_identity_dir: None,
             peer_listen_addr: None,
             allow_loopback_peer_for_test: false,

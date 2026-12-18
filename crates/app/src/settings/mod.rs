@@ -330,7 +330,11 @@ impl SettingsWindow {
         });
         let codex_path_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
-                .placeholder(r"留空自动探测（如 C:\...\codex.exe）")
+                .placeholder(if cfg!(windows) {
+                    r"留空自动探测（如 C:\...\codex.exe）"
+                } else {
+                    "留空自动探测（如 /usr/local/bin/codex）"
+                })
                 .clean_on_escape();
             if let Some(ref p) = prefs.codex_path {
                 state.set_value(p.clone(), window, cx);
@@ -339,7 +343,11 @@ impl SettingsWindow {
         });
         let pi_path_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
-                .placeholder(r"留空自动探测（如 C:\...\pi.cmd）")
+                .placeholder(if cfg!(windows) {
+                    r"留空自动探测（如 C:\...\pi.cmd）"
+                } else {
+                    "留空自动探测（如 /usr/local/bin/pi）"
+                })
                 .clean_on_escape();
             if let Some(ref p) = prefs.pi_path {
                 state.set_value(p.clone(), window, cx);
@@ -348,7 +356,11 @@ impl SettingsWindow {
         });
         let agy_path_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
-                .placeholder(r"留空自动探测（如 C:\...\agy.EXE）")
+                .placeholder(if cfg!(windows) {
+                    r"留空自动探测（如 C:\...\agy.EXE）"
+                } else {
+                    "留空自动探测（如 /usr/local/bin/agy）"
+                })
                 .clean_on_escape();
             if let Some(ref p) = prefs.agy_path {
                 state.set_value(p.clone(), window, cx);
@@ -1159,7 +1171,7 @@ impl SettingsWindow {
         );
     }
 
-    pub fn open_workspace_in_explorer(&mut self, path: String, cx: &mut Context<Self>) {
+    pub fn open_workspace_location(&mut self, path: &str, terminal: bool, cx: &mut Context<Self>) {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return;
@@ -1169,24 +1181,15 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
-        #[cfg(windows)]
-        {
-            match std::process::Command::new("explorer.exe")
-                .arg(trimmed)
-                .spawn()
-            {
-                Ok(_) => {
-                    self.feedback = Some((false, format!("已在资源管理器中打开：{trimmed}")));
-                }
-                Err(err) => {
-                    self.feedback = Some((true, format!("打开资源管理器失败：{err}")));
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            self.feedback = Some((true, format!("当前平台不支持 explorer.exe：{trimmed}")));
-        }
+        let target = if terminal {
+            "终端"
+        } else {
+            "资源管理器"
+        };
+        self.feedback = Some(match crate::open_workspace(trimmed, terminal) {
+            Ok(()) => (false, format!("已在{target}中打开：{trimmed}")),
+            Err(err) => (true, format!("打开{target}失败：{err}")),
+        });
         cx.notify();
     }
 
@@ -1203,11 +1206,7 @@ impl SettingsWindow {
 
     pub fn generate_pairing_code(&mut self, cx: &mut Context<Self>) {
         self.generate_pairing_expanded = true;
-        let display_name = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Windows-Host".to_string());
+        let display_name = crate::local_host_label();
         if !crate::dispatch_settings_command(
             UiCommand::GeneratePairingCode {
                 display_name,
@@ -2786,6 +2785,12 @@ mod tests {
         let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
         let fake_pi_path = temp_dir.join("custom-pi.cmd");
         std::fs::write(&fake_pi_path, "@echo off\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_pi_path, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
 
         let verified = Arc::new(Mutex::new(false));
         let verified_flag = Arc::clone(&verified);

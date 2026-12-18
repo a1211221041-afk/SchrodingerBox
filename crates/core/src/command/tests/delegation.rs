@@ -2089,7 +2089,7 @@ fn m5_04_background_host_mode_persists_across_restart_and_survives_subscriber_re
             CoreRuntimeConfig::default(),
         ));
         assert!(handle.is_running());
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         assert!(handle.is_control_pipe_running());
 
         let sub1 = handle.subscribe_events(64);
@@ -2132,7 +2132,7 @@ fn m5_04_background_host_mode_persists_across_restart_and_survives_subscriber_re
         // shared Arc<CoreHandle> remains alive (CoreRuntime + Named Pipe must stay running).
         drop(sub1);
         assert!(handle.is_running());
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         assert!(handle.is_control_pipe_running());
 
         // Simulate reopening the main window from system tray on the exact same Arc<CoreHandle>.

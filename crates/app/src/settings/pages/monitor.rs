@@ -180,7 +180,11 @@ pub fn render_page(
                             IconName::MemoryStick,
                             "许愿机私有工作集",
                             MemoryReadings::format_mib(readings.app_private_ws_kib),
-                            "app.exe Private Working Set",
+                            if cfg!(target_os = "linux") {
+                                "workbench · RssAnon"
+                            } else {
+                                "app.exe Private Working Set"
+                            },
                         ))
                         .child(render_tnum_metric_tile(
                             theme,

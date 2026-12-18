@@ -1,9 +1,10 @@
-//! Windows Named Pipe local control bridge & per-session bearer credential registry (`M4-04`).
+//! Named Pipe / Unix socket local control bridge & per-session bearer credential registry (`M4-04`).
 //!
 //! Security & protocol guarantees:
 //! - Named Pipe DACL is locked via SDDL `D:P(A;;GA;;;<CURRENT_USER_SID>)` (protected DACL granting
 //!   access exclusively to the current Windows user SID) combined with `PIPE_REJECT_REMOTE_CLIENTS`.
-//! - Per-session credentials use 256-bit OS CSPRNG (`BCryptGenRandom`) random bearer tokens bound
+//! - Unix sockets live in an owner-only directory (0700) under XDG_RUNTIME_DIR or /tmp.
+//! - Per-session credentials use 256-bit OS CSPRNG random bearer tokens bound
 //!   in memory to `(local_thread_id, harness, caller_principal, issued_at_ms, expires_at_ms, revoked)`.
 //! - Caller identity is resolved strictly from the verified token — any `caller_thread_id`,
 //!   `caller_principal`, or `parent_thread_id` smuggled inside CLI request arguments is ignored.
@@ -25,8 +26,9 @@ use crate::control::{
     SessionControlCommand,
 };
 use crate::model::HarnessKind;
+use crate::process::discovery::executable_file;
 
-/// Environment variable providing the local Windows Named Pipe path to Pi / agy / CLI processes.
+/// Environment variable providing the local control endpoint path to Pi / agy / CLI processes.
 pub const ENV_WORKBENCH_CONTROL_PIPE: &str = "WORKBENCH_CONTROL_PIPE";
 /// Environment variable providing the 256-bit single-session bearer token.
 pub const ENV_WORKBENCH_SESSION_TOKEN: &str = "WORKBENCH_SESSION_TOKEN";
@@ -325,7 +327,7 @@ impl SessionCredentialRegistry {
     }
 }
 
-/// Wire request frame sent by `workbench-cli.exe` over the local Windows Named Pipe.
+/// Wire request frame sent by `workbench-cli.exe` over the local control endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipeControlRequest {
     pub token: String,
@@ -427,7 +429,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
     if let Some(raw) = std::env::var_os(ENV_WORKBENCH_CLI_PATH) {
         let p = PathBuf::from(raw);
-        if p.is_file() {
+        if executable_file(&p) {
             return Some(p);
         }
     }
@@ -443,7 +445,7 @@ pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
                 break;
             };
             let candidate = dir.join(exe_name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(candidate);
             }
             ancestor = dir.parent();
@@ -452,7 +454,7 @@ pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe_name);
-            if candidate.is_file() {
+            if executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -460,14 +462,53 @@ pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
     None
 }
 
-/// Generates a unique Windows Named Pipe path for a `CoreRuntime` instance.
+/// Generates a unique local control endpoint for a `CoreRuntime` instance.
 pub fn next_control_pipe_name() -> Result<String, PipeControlError> {
     let mut rand_bytes = [0u8; 8];
     fill_os_csprng(&mut rand_bytes)?;
     let seq = PIPE_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let suffix = encode_hex_lower(&rand_bytes);
-    Ok(format!(r"\\.\pipe\gpui-workbench-ctrl-{pid}-{seq}-{suffix}"))
+    #[cfg(windows)]
+    {
+        Ok(format!(
+            r"\\.\pipe\gpui-workbench-ctrl-{pid}-{seq}-{suffix}"
+        ))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let filename = format!("{pid}-{seq}-{suffix}.sock");
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute() && root.is_dir())
+            .map(|root| root.join("gpui-harness-workbench"))
+            .filter(|dir| {
+                std::os::unix::net::SocketAddr::from_pathname(dir.join(&filename)).is_ok()
+            })
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/gpui-harness-workbench-{uid}")));
+        if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(PipeControlError::new(format!(
+                "create {}: {err}",
+                dir.display()
+            )));
+        }
+        let meta = dir.symlink_metadata().map_err(socket_error)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(PipeControlError::new(format!(
+                "unsafe socket directory: {}",
+                dir.display()
+            )));
+        }
+        dir.join(filename)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| PipeControlError::new("socket path must be UTF-8"))
+    }
 }
 
 /// Returns the current Windows user SID string (e.g. `S-1-5-21-...`) used to build the
@@ -484,11 +525,13 @@ pub fn current_user_exclusive_sddl() -> Result<String, PipeControlError> {
     Ok(format!("D:P(A;;GA;;;{sid})"))
 }
 
-/// Windows Named Pipe local control server hosted by `CoreRuntime` (`M4-04`).
+/// Named Pipe / Unix socket local control server hosted by `CoreRuntime` (`M4-04`).
 pub struct NamedPipeControlServer {
     pipe_name: String,
     shutdown: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    wake: std::os::unix::net::UnixStream,
 }
 
 impl fmt::Debug for NamedPipeControlServer {
@@ -500,7 +543,7 @@ impl fmt::Debug for NamedPipeControlServer {
 }
 
 impl NamedPipeControlServer {
-    /// Creates a current-user-SID-only Windows Named Pipe and starts accepting newline-delimited
+    /// Creates a private local endpoint and starts accepting newline-delimited
     /// JSON control requests, forwarding verified calls to `control` via `oneshot` channels.
     pub fn start(
         control: ControlClient,
@@ -550,12 +593,69 @@ impl NamedPipeControlServer {
                 listener: Some(listener),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            let _ = (pipe_name, control, credentials);
-            Err(PipeControlError::new(
-                "Windows Named Pipe control server is only supported on Windows",
-            ))
+            use std::os::fd::AsRawFd;
+            use std::os::unix::net::{UnixListener, UnixStream};
+            // An independent wakeup still works if the socket pathname is unlinked.
+            let (wake, cancel) = UnixStream::pair().map_err(socket_error)?;
+            let socket = UnixListener::bind(&pipe_name).map_err(socket_error)?;
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let stop = shutdown.clone();
+            let listener = thread::Builder::new()
+                .name("workbench-socket-ctrl".into())
+                .spawn(move || {
+                    let active = Arc::new(AtomicUsize::new(0));
+                    let mut fds = [socket.as_raw_fd(), cancel.as_raw_fd()].map(|fd| libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    while !stop.load(Ordering::Acquire) {
+                        // SAFETY: the two owned descriptors and both pollfd entries remain live.
+                        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if fds[1].revents != 0 || fds[0].revents & libc::POLLIN == 0 {
+                            break;
+                        }
+                        let Ok((stream, _)) = socket.accept() else {
+                            thread::sleep(Duration::from_millis(25));
+                            continue;
+                        };
+                        if active.load(Ordering::Acquire) >= MAX_CONCURRENT_PIPE_HANDLERS {
+                            continue;
+                        }
+                        let (creds, ctrl, count) =
+                            (credentials.clone(), control.clone(), active.clone());
+                        active.fetch_add(1, Ordering::AcqRel);
+                        if thread::Builder::new()
+                            .name("workbench-socket-conn".into())
+                            .spawn(move || {
+                                let _ = serve_unix_stream(stream, &creds, &ctrl);
+                                count.fetch_sub(1, Ordering::AcqRel);
+                            })
+                            .is_err()
+                        {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                })
+                .map_err(|err| {
+                    let _ = std::fs::remove_file(&pipe_name);
+                    socket_error(err)
+                })?;
+            Ok(Self {
+                pipe_name,
+                shutdown,
+                listener: Some(listener),
+                wake,
+            })
         }
     }
 
@@ -563,7 +663,7 @@ impl NamedPipeControlServer {
         &self.pipe_name
     }
 
-    /// Signals listener shutdown, wakes any blocking `ConnectNamedPipe`, and joins the listener.
+    /// Wake the platform listener and join it before releasing the endpoint.
     pub fn shutdown(&mut self) {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
@@ -571,6 +671,11 @@ impl NamedPipeControlServer {
         #[cfg(windows)]
         {
             windows_impl::wake_pipe_listener(&self.pipe_name);
+        }
+        #[cfg(unix)]
+        {
+            let _ = self.wake.shutdown(std::net::Shutdown::Both);
+            let _ = std::fs::remove_file(&self.pipe_name);
         }
         if let Some(handle) = self.listener.take()
             && handle.thread().id() != thread::current().id()
@@ -609,13 +714,58 @@ pub fn send_raw_pipe_line(
     {
         windows_impl::client_roundtrip_line(pipe_name, line, connect_timeout)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (pipe_name, line, connect_timeout);
-        Err(PipeControlError::new(
-            "Windows Named Pipe client is only supported on Windows",
-        ))
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(pipe_name).map_err(socket_error)?;
+        stream
+            .set_write_timeout(Some(connect_timeout))
+            .map_err(socket_error)?;
+        stream
+            .set_read_timeout(Some(
+                connect_timeout.saturating_add(DEFAULT_CONTROL_CALL_TIMEOUT),
+            ))
+            .map_err(socket_error)?;
+        writeln!(stream, "{line}").map_err(socket_error)?;
+        let mut reply = String::new();
+        BufReader::new(stream)
+            .take(1024 * 1024 + 1)
+            .read_line(&mut reply)
+            .map_err(socket_error)?;
+        if reply.len() > 1024 * 1024 && !reply.ends_with('\n') {
+            return Err(PipeControlError::new("control response exceeds 1 MiB"));
+        }
+        Ok(reply.trim_end_matches('\n').to_owned())
     }
+}
+
+#[cfg(unix)]
+fn socket_error(err: std::io::Error) -> PipeControlError {
+    PipeControlError::new(format!("control socket: {err}"))
+}
+
+#[cfg(unix)]
+fn serve_unix_stream(
+    mut stream: std::os::unix::net::UnixStream,
+    credentials: &SessionCredentialRegistry,
+    control: &ControlClient,
+) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    stream.set_read_timeout(Some(DEFAULT_CONTROL_CALL_TIMEOUT))?;
+    stream.set_write_timeout(Some(DEFAULT_CONTROL_CALL_TIMEOUT))?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(&stream).take(MAX_PIPE_REQUEST_BYTES as u64 + 1);
+    let reply = match reader.read_line(&mut line) {
+        Ok(n) if n > MAX_PIPE_REQUEST_BYTES && !line.ends_with('\n') => {
+            PipeControlResponse::err(413, "payload_too_large", "request frame too large", None)
+        }
+        Ok(_) => handle_pipe_request_line(&line, credentials, control),
+        Err(err) => PipeControlResponse::err(400, "read_error", err.to_string(), None),
+    };
+    let mut encoded = serde_json::to_vec(&reply)?;
+    encoded.push(b'\n');
+    stream.write_all(&encoded)
 }
 
 /// Processes a single JSON request line against `credentials` and `control` (used by both the
@@ -1449,6 +1599,59 @@ mod tests {
             Err(TokenAuthError::Revoked)
         );
         assert_eq!(registry.active_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_authenticates_and_removes_its_endpoint() {
+        use crate::control::SessionToolReply;
+        use std::os::unix::fs::MetadataExt;
+
+        let (tx, rx) = flume::bounded(1);
+        let credentials = SessionCredentialRegistry::new();
+        let token = credentials
+            .issue("owner", HarnessKind::Pi, None)
+            .unwrap()
+            .token;
+        let mut server = NamedPipeControlServer::start(ControlClient::new(tx), credentials.clone())
+            .expect("bind private socket");
+        let path = PathBuf::from(server.pipe_name());
+        assert_eq!(path.parent().unwrap().metadata().unwrap().mode() & 0o077, 0);
+        let request = PipeControlRequest {
+            token,
+            command: SessionControlCommand::ThreadStatus,
+            request_id: None,
+            args: json!({"caller_thread_id": "spoof"}),
+        };
+        let worker = thread::spawn(move || {
+            let call = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let ControlRequest::ExecuteSessionTool {
+                caller_thread_id,
+                arguments,
+                ..
+            } = &call.request
+            else {
+                panic!("expected session tool")
+            };
+            assert_eq!(caller_thread_id, "owner");
+            assert!(arguments.get("caller_thread_id").is_none());
+            call.respond(Ok(ControlResponse::SessionToolResult(
+                SessionToolReply::ok(json!({})),
+            )))
+            .unwrap();
+        });
+        let timeout = Duration::from_secs(3);
+        assert!(
+            send_pipe_control_request(server.pipe_name(), &request, timeout)
+                .unwrap()
+                .ok
+        );
+        worker.join().unwrap();
+        assert!(credentials.revoke_token(&request.token));
+        let reply = send_pipe_control_request(server.pipe_name(), &request, timeout).unwrap();
+        assert_eq!(reply.error.as_deref(), Some("revoked_token"));
+        server.shutdown();
+        assert!(!path.exists());
     }
 
     #[cfg(windows)]

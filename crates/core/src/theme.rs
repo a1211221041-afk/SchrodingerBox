@@ -475,7 +475,17 @@ impl TypographyScale {
     }
 }
 
-/// Preferred UI sans-serif font stack (Segoe UI first, Windows CJK system fallback).
+/// Preferred UI sans-serif font stack with platform-specific CJK fallback.
+#[cfg(target_os = "linux")]
+pub const UI_FONT_STACK: &[&str] = &[
+    "Inter",
+    "Noto Sans CJK SC",
+    "Ubuntu",
+    "DejaVu Sans",
+    "Noto Sans SC",
+];
+
+#[cfg(not(target_os = "linux"))]
 pub const UI_FONT_STACK: &[&str] = &[
     "Segoe UI Variable Text",
     "Segoe UI",
@@ -484,6 +494,15 @@ pub const UI_FONT_STACK: &[&str] = &[
 ];
 
 /// Preferred monospace font stack for code, commands, and diff wells.
+#[cfg(target_os = "linux")]
+pub const MONO_FONT_STACK: &[&str] = &[
+    "JetBrains Mono",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Noto Sans CJK SC",
+];
+
+#[cfg(not(target_os = "linux"))]
 pub const MONO_FONT_STACK: &[&str] = &[
     "Cascadia Mono",
     "Consolas",
@@ -664,9 +683,18 @@ mod tests {
         assert!(typo.ui_sm_line_height > typo.ui_sm_size);
         assert!(typo.ui_line_height > typo.ui_size);
         assert!(typo.code_line_height > typo.code_size);
-        assert_eq!(UI_FONT_STACK[0], "Segoe UI Variable Text");
-        assert!(UI_FONT_STACK.contains(&"Microsoft YaHei UI"));
-        assert!(MONO_FONT_STACK.contains(&"Consolas"));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(UI_FONT_STACK[0], "Inter");
+            assert!(UI_FONT_STACK.contains(&"Noto Sans CJK SC"));
+            assert!(MONO_FONT_STACK.contains(&"Noto Sans Mono"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(UI_FONT_STACK[0], "Segoe UI Variable Text");
+            assert!(UI_FONT_STACK.contains(&"Microsoft YaHei UI"));
+            assert!(MONO_FONT_STACK.contains(&"Consolas"));
+        }
     }
 
     #[test]

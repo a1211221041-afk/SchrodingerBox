@@ -1114,7 +1114,7 @@ impl WorkbenchShell {
         }
     }
 
-    pub fn open_workspace_in_explorer(&mut self, path: String, cx: &mut Context<Self>) {
+    pub fn open_workspace_location(&mut self, path: &str, terminal: bool, cx: &mut Context<Self>) {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return;
@@ -1124,16 +1124,8 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
-        #[cfg(windows)]
-        {
-            if let Err(err) = std::process::Command::new("explorer.exe").arg(trimmed).spawn() {
-                self.last_core_error = Some(format!("打开资源管理器失败：{err}"));
-                cx.notify();
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            self.last_core_error = Some(format!("当前平台不支持 explorer.exe：{trimmed}"));
+        if let Err(err) = crate::open_workspace(trimmed, terminal) {
+            self.last_core_error = Some(format!("打开本地目录失败：{err}"));
             cx.notify();
         }
     }

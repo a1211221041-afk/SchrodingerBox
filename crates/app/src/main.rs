@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cards;
 mod composer;
@@ -94,17 +94,55 @@ impl Default for AutomationConfig {
     }
 }
 
-/// Resolves the default Windows local SQLite database path:
-/// `%LOCALAPPDATA%\gpui-harness-workbench\workbench.db`.
+/// Keep the database and its sibling preferences in the platform's per-user data directory.
 pub fn default_sqlite_db_path() -> PathBuf {
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-        && !local_app_data.is_empty()
+    #[cfg(windows)]
+    let root = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    #[cfg(unix)]
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
+    root.map(|p| p.join("gpui-harness-workbench"))
+        .unwrap_or_default()
+        .join("workbench.db")
+}
+
+fn local_host_label() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{}-Host", if cfg!(windows) { "Windows" } else { "Linux" }))
+}
+
+/// Shift-click opens a terminal in the workspace on Linux. Never interpolate paths into a shell.
+fn open_workspace(path: &str, terminal: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
     {
-        return PathBuf::from(local_app_data)
-            .join("gpui-harness-workbench")
-            .join("workbench.db");
+        let _ = terminal;
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()?;
     }
-    PathBuf::from("workbench.db")
+    #[cfg(unix)]
+    {
+        let mut child = if terminal {
+            std::process::Command::new("x-terminal-emulator")
+                .current_dir(path)
+                .spawn()?
+        } else {
+            std::process::Command::new("xdg-open")
+                .arg(std::path::absolute(path)?)
+                .spawn()?
+        };
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(())
 }
 
 impl AutomationConfig {
@@ -376,6 +414,8 @@ pub fn sync_app_background_host_mode(cx: &mut App, enabled: bool) {
     if !cx.has_global::<AppHostState>() {
         return;
     }
+    // Without a native tray there is no way to restore a hidden window.
+    let enabled = enabled && cfg!(windows);
     cx.set_quit_mode(if enabled {
         QuitMode::Explicit
     } else {
@@ -1182,7 +1222,11 @@ fn main() {
         });
 
         let (tray_tx, tray_rx) = flume::bounded::<TrayCommand>(TRAY_COMMAND_CHANNEL_CAPACITY);
-        let close_policy = WindowClosePolicy::new(config.lifecycle_mode);
+        let close_policy = WindowClosePolicy::new(if cfg!(windows) {
+            config.lifecycle_mode
+        } else {
+            LifecycleMode::DesktopCoupled
+        });
         let initial_bg = close_policy.is_background_host_mode();
         let mut tray = TrayController::new(tray_tx);
         if initial_bg {
@@ -1382,8 +1426,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_db_path_defaults_to_localappdata_and_preserves_scenario_replay_mode() {
-        // Default launch (no --scenario, no --db-path) resolves to LOCALAPPDATA SQLite DB.
+    fn cli_db_path_defaults_to_user_data_and_preserves_scenario_replay_mode() {
+        // Default launch (no --scenario, no --db-path) resolves to the per-user SQLite DB.
         let default_cfg = AutomationConfig::parse_args(&[]);
         let resolved = default_cfg
             .resolved_db_path()

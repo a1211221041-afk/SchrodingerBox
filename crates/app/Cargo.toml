@@ -17,6 +17,9 @@ gpui-component.workspace = true
 gpui-kit-assets.workspace = true
 gpui-platform.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui-platform = { workspace = true, features = ["wayland", "x11"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
