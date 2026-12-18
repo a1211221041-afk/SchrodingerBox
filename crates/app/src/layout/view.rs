@@ -1142,7 +1142,7 @@ impl WorkbenchShell {
                     .overflow_hidden()
                     .gap(px(6.))
                     .mx(px(12.))
-                    .text_size(px(13.))
+                    .text_size(theme.fonts.caption())
                     .line_height(px(20.))
                     .when(!compact, |group| {
                         group
@@ -1229,7 +1229,7 @@ impl WorkbenchShell {
                             .text_color(theme.text_muted),
                     )
                     .when(!compact, |el| {
-                        el.text_size(px(13.))
+                        el.text_size(theme.fonts.caption())
                             .line_height(px(18.))
                             .child("搜索或命令")
                             .child(div().flex().items_center().gap(px(3.)).children(
@@ -1249,7 +1249,7 @@ impl WorkbenchShell {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(11.))
+                                        .text_size(theme.fonts.micro_label())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .child(key)
                                 }),

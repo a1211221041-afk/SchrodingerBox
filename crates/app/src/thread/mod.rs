@@ -3160,7 +3160,7 @@ fn render_empty_state(
                         )
                         .child(
                             div()
-                                .text_size(px(14.))
+                                .text_size(theme.fonts.ui_sm())
                                 .line_height(px(22.))
                                 .text_color(theme.text_muted)
                                 .child(if is_submitting {
@@ -3202,7 +3202,7 @@ fn render_empty_state(
                         .child(
                             div()
                                 .min_w(px(0.))
-                                .text_size(px(13.))
+                                .text_size(theme.fonts.caption())
                                 .line_height(px(20.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_muted)

@@ -64,6 +64,31 @@ pub struct FontConfig {
 }
 
 impl FontConfig {
+    // Fixed v4 chrome sizes keep the engine mark, group labels and keycaps
+    // aligned with their slots independently of the reading density.
+    const ENGINE_BADGE_DIP: f32 = 10.0;
+    const MICRO_LABEL_DIP: f32 = 11.0;
+
+    pub fn engine_badge(&self) -> Pixels {
+        px(Self::ENGINE_BADGE_DIP)
+    }
+
+    pub fn micro_label(&self) -> Pixels {
+        px(Self::MICRO_LABEL_DIP)
+    }
+
+    pub fn meta(&self) -> Pixels {
+        px(workbench_core::theme::METADATA_DIP)
+    }
+
+    pub fn caption(&self) -> Pixels {
+        px(TypographyScale::DEFAULT.caption_size)
+    }
+
+    pub fn ui_sm(&self) -> Pixels {
+        px(TypographyScale::DEFAULT.ui_sm_size)
+    }
+
     /// Picks the first installed font from each preferred stack and attaches the rest as fallbacks.
     pub fn detect(cx: &App) -> Self {
         let installed = cx.text_system().all_font_names();
