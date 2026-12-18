@@ -5972,13 +5972,15 @@ mod tests {
     #[test]
     fn sidebar_ac1_redesign_removes_raw_worktree_path_row() {
         let src = include_str!("mod.rs");
-        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
         assert!(
             !prod_src.contains(".child(wt.path.clone())"),
             "AC-1 sidebar must not render standalone raw disk worktree path rows"
         );
         assert!(
-            prod_src.contains("render_ac1_segmented_progress_bar"),
+            prod_src.contains("card.child(render_ac1_segmented_progress_bar(theme, node))"),
             "AC-1 3px 3-color segmented progress bar must be rendered on parent cards"
         );
         assert!(
