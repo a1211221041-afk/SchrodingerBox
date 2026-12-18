@@ -3901,7 +3901,10 @@ fn render_thread_transcript_body(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let list_shell = shell_weak.clone();
-    let running_summary = thread.state.running_summary().map(str::to_string);
+    let running_elapsed_secs = thread
+        .state
+        .is_running()
+        .then_some(thread.turn_metrics.elapsed_secs.unwrap_or(0));
     let completed_label = matches!(thread.state, ThreadRunState::Completed)
         .then(|| format!("回合已完成 · {}", thread.updated_label));
     let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
@@ -4637,7 +4640,7 @@ fn render_thread_transcript_body(
             .w_full(),
         )
         // Slim turn status strip above the composer dock (keeps ListState 1:1 with transcript items)
-        .when(running_summary.is_some() || completed_label.is_some(), |col| {
+        .when(running_elapsed_secs.is_some() || completed_label.is_some(), |col| {
             col.child(
                 div()
                     .px(px(26.))
@@ -4650,8 +4653,8 @@ fn render_thread_transcript_body(
                         div()
                             .w_full()
                             .max_w(px(760.))
-                            .when_some(running_summary.clone(), |strip, action| {
-                                strip.child(render_running_footer(theme, &action))
+                            .when_some(running_elapsed_secs, |strip, elapsed_secs| {
+                                strip.child(render_running_footer(theme, elapsed_secs))
                             })
                             .when_some(completed_label.clone(), |strip, label| {
                                 strip.child(render_completed_footer(theme, &label))
@@ -6049,95 +6052,27 @@ fn render_message_fork_button(
         )
 }
 
-const RUNNING_FOOTER_MAX_CHARS: usize = 32;
+/// Formats running elapsed seconds into `[hh时][mm分]ss秒` (`WO-030`), omitting hours/minutes
+/// whenever their respective component is zero.
+pub(crate) fn format_running_footer_elapsed(elapsed_secs: u64) -> String {
+    let hours = elapsed_secs / 3600;
+    let minutes = (elapsed_secs % 3600) / 60;
+    let seconds = elapsed_secs % 60;
 
-const RUNNING_FOOTER_SPACE_PREFIXES: &[(&str, &str)] = &[
-    ("执行命令 ", "执行命令"),
-    ("编辑文件 ", "编辑文件"),
-    ("写入文件 ", "写入文件"),
-    ("调用工具 ", "调用工具"),
-    ("调用 MCP ", "调用 MCP"),
-    ("编辑 ", "编辑文件"),
-    ("修改 ", "修改"),
-    ("删除 ", "删除"),
-    ("读取 ", "读取"),
-    ("查看 ", "查看"),
-    ("搜索 ", "搜索"),
-    ("检索 ", "检索"),
-    ("写入 ", "写入"),
-    ("执行 ", "执行"),
-    ("运行 ", "运行"),
-];
-
-fn truncate_running_footer_chars(input: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut chars = input.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        let kept: String = input.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{kept}…")
-    } else {
-        prefix
+    match (hours > 0, minutes > 0) {
+        (true, true) => format!("{hours}时{minutes}分{seconds}秒"),
+        (true, false) => format!("{hours}时{seconds}秒"),
+        (false, true) => format!("{minutes}分{seconds}秒"),
+        (false, false) => format!("{seconds}秒"),
     }
 }
 
-/// Condenses an arbitrary `running_summary` into a short single-line action label for the
-/// composer status strip (`WO-022`), stripping command bodies, file paths, parameters,
-/// reasoning text, and all line breaks.
-pub(crate) fn format_running_footer_action(action: &str) -> String {
-    let first_line = action
-        .trim()
-        .split(['\r', '\n'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if first_line.is_empty() {
-        return String::new();
-    }
-
-    let normalized = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return String::new();
-    }
-
-    // Match common space-delimited prefixes first so Windows drive colons (e.g. `编辑 C:\foo.rs`)
-    // or command arguments containing `:` (e.g. `执行命令 $env:FOO=1`) are never misread as labels.
-    for &(prefix, label) in RUNNING_FOOTER_SPACE_PREFIXES {
-        if normalized.starts_with(prefix) {
-            return label.to_string();
-        }
-    }
-
-    if let Some(colon_idx) = normalized.find(['：', ':']) {
-        let head = normalized[..colon_idx].trim();
-        let tail = &normalized[colon_idx..];
-        let last_head_token = head.rsplit_once(' ').map_or(head, |(_, last)| last);
-        let looks_like_drive_or_url = tail.strip_prefix(':').is_some_and(|after_colon| {
-            after_colon.starts_with("//")
-                || (after_colon.starts_with(['\\', '/'])
-                    && last_head_token.len() == 1
-                    && last_head_token.bytes().all(|b| b.is_ascii_alphabetic()))
-        });
-        if !head.is_empty() && !looks_like_drive_or_url {
-            return truncate_running_footer_chars(head, RUNNING_FOOTER_MAX_CHARS);
-        }
-    }
-
-    truncate_running_footer_chars(&normalized, RUNNING_FOOTER_MAX_CHARS)
+pub(crate) fn format_running_footer_text(elapsed_secs: u64) -> String {
+    let elapsed = format_running_footer_elapsed(elapsed_secs);
+    format!("工作中… {elapsed}")
 }
 
-pub(crate) fn format_running_footer_text(action: &str) -> String {
-    let label = format_running_footer_action(action);
-    if label.is_empty() {
-        "工作中…".to_string()
-    } else {
-        format!("工作中… {label}")
-    }
-}
-
-fn render_running_footer(theme: &GpuiTheme, action: &str) -> impl IntoElement {
+fn render_running_footer(theme: &GpuiTheme, elapsed_secs: u64) -> impl IntoElement {
     div()
         .w_full()
         .min_w(px(0.))
@@ -6161,9 +6096,10 @@ fn render_running_footer(theme: &GpuiTheme, action: &str) -> impl IntoElement {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .truncate()
+                .font_features(theme.tabular_nums())
                 .text_size(px(theme.typo.ui_sm_size))
                 .text_color(theme.text_muted)
-                .child(format_running_footer_text(action)),
+                .child(format_running_footer_text(elapsed_secs)),
         )
 }
 
@@ -7152,119 +7088,32 @@ mod tests {
     }
 
     #[test]
-    fn running_footer_action_strips_multiline_command_and_colon_details() {
-        let multiline_cmd = "执行命令：$env:CARGO_BUILD_JOBS = \"2\"\ncargo clean -p workbench-app\r\ncargo check --workspace";
-        assert_eq!(format_running_footer_action(multiline_cmd), "执行命令");
-        assert_eq!(
-            format_running_footer_text(multiline_cmd),
-            "工作中… 执行命令"
-        );
-
-        assert_eq!(format_running_footer_action("执行：Run build"), "执行");
-        assert_eq!(
-            format_running_footer_action("思考：Pending work order WO-011 targets..."),
-            "思考"
-        );
-        assert_eq!(
-            format_running_footer_action("思考: Pending work order WO-011 targets..."),
-            "思考"
-        );
-        assert_eq!(
-            format_running_footer_action("读取：crates/app/src/thread/mod.rs"),
-            "读取"
-        );
-        assert_eq!(
-            format_running_footer_action("编辑文件：edit_file"),
-            "编辑文件"
-        );
-        assert_eq!(
-            format_running_footer_action("调用工具：read_file"),
-            "调用工具"
-        );
-        assert_eq!(
-            format_running_footer_action("后台监听中：原生会话运行中 (RUNNING)"),
-            "后台监听中"
-        );
-    }
-
-    #[test]
-    fn running_footer_action_strips_space_delimited_paths_and_arguments() {
-        let win_edit = r"编辑 C:\Users\cyt4b\Documents\WorkSpace\foo.rs";
-        let edit_label = format_running_footer_action(win_edit);
-        assert_eq!(edit_label, "编辑文件");
-        assert!(!edit_label.contains("Users"));
-        assert!(!edit_label.contains("foo.rs"));
-        assert!(!edit_label.contains('\\'));
-
-        assert_eq!(
-            format_running_footer_action("编辑 crates/app/src/thread/mod.rs 等 3 个文件"),
-            "编辑文件"
-        );
-        assert_eq!(
-            format_running_footer_action("修改 crates/app/src/thread/mod.rs"),
-            "修改"
-        );
-        assert_eq!(format_running_footer_action("删除 temp/old.txt"), "删除");
-        assert_eq!(
-            format_running_footer_action("读取 crates/app/src/thread/mod.rs"),
-            "读取"
-        );
-        assert_eq!(format_running_footer_action("查看 README.md"), "查看");
-        assert_eq!(
-            format_running_footer_action("执行命令 $env:CARGO_BUILD_JOBS = \"2\"\ncargo test"),
-            "执行命令"
-        );
-        assert_eq!(
-            format_running_footer_action("搜索 render_running_footer"),
-            "搜索"
-        );
-        assert_eq!(
-            format_running_footer_action("调用 MCP github/search_code"),
-            "调用 MCP"
-        );
-    }
-
-    #[test]
-    fn running_footer_action_preserves_short_status_and_handles_blank_or_crlf_inputs() {
-        assert_eq!(format_running_footer_action("后台监听中"), "后台监听中");
-        assert_eq!(format_running_footer_action("正在回复"), "正在回复");
-        assert_eq!(format_running_footer_action("正在思考"), "正在思考");
-        assert_eq!(format_running_footer_action("准备中"), "准备中");
-        assert_eq!(format_running_footer_action("正在生成回复"), "正在生成回复");
-        assert_eq!(format_running_footer_text("正在回复"), "工作中… 正在回复");
-
-        for blank in ["", "   ", "\t\r\n  "] {
-            assert_eq!(format_running_footer_action(blank), "");
-            assert_eq!(format_running_footer_text(blank), "工作中…");
-            assert!(!format_running_footer_text(blank).ends_with(' '));
-        }
-
-        let crlf_cases = [
-            "正在   处理\t任务\r\n第二行详情\n第三行详情",
-            "执行命令：echo hi\r\necho bye",
-            "\r\n  思考：第一行\r\n第二行",
-            "  后台监听中\r\n附加行",
+    fn wo030_running_footer_elapsed_formats_optional_hours_and_minutes() {
+        let cases = [
+            (0, "0秒", "工作中… 0秒"),
+            (5, "5秒", "工作中… 5秒"),
+            (59, "59秒", "工作中… 59秒"),
+            (60, "1分0秒", "工作中… 1分0秒"),
+            (65, "1分5秒", "工作中… 1分5秒"),
+            (3599, "59分59秒", "工作中… 59分59秒"),
+            (3600, "1时0秒", "工作中… 1时0秒"),
+            (3605, "1时5秒", "工作中… 1时5秒"),
+            (3665, "1时1分5秒", "工作中… 1时1分5秒"),
+            (7325, "2时2分5秒", "工作中… 2时2分5秒"),
         ];
-        for input in crlf_cases {
-            let label = format_running_footer_action(input);
-            assert!(!label.contains('\r'), "label contained CR: {label:?}");
-            assert!(!label.contains('\n'), "label contained LF: {label:?}");
-        }
-        assert_eq!(
-            format_running_footer_action("正在   处理\t任务\r\n第二行详情"),
-            "正在 处理 任务"
-        );
-        assert_eq!(
-            format_running_footer_action("\r\n  思考：第一行\r\n第二行"),
-            "思考"
-        );
 
-        let long_plain = "这是一段非常长且没有任何冒号或者已知前缀的运行状态提示文案用于验证安全上限";
-        let truncated = format_running_footer_action(long_plain);
-        assert_eq!(truncated.chars().count(), RUNNING_FOOTER_MAX_CHARS);
-        assert!(truncated.ends_with('…'));
-        assert!(!truncated.contains('\r'));
-        assert!(!truncated.contains('\n'));
+        for (secs, expected_elapsed, expected_text) in cases {
+            assert_eq!(
+                format_running_footer_elapsed(secs),
+                expected_elapsed,
+                "elapsed_secs={secs}"
+            );
+            assert_eq!(
+                format_running_footer_text(secs),
+                expected_text,
+                "elapsed_secs={secs}"
+            );
+        }
     }
 
     #[test]
