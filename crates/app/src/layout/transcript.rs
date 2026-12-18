@@ -35,6 +35,64 @@ use super::{WorkbenchShell, question_input_key};
 const INITIAL_PAYLOAD_CHUNK_BYTES: usize = crate::cards::OUTPUT_PAGE_BYTES;
 const ANCHOR_JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(160);
 
+// WO-036 exposes only the two inspector modes. When WO-039 is linked,
+// Rust resolves the call to WorkbenchShell's inherent method instead. Keep
+// this fallback local so the two independent worktrees can be tested alone.
+#[allow(dead_code)]
+trait BaselineInspector: Sized + 'static {
+    fn focus_inspector_target(
+        &mut self,
+        host: Option<&str>,
+        workspace: Option<&str>,
+        thread: &str,
+        interaction: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool;
+}
+
+impl BaselineInspector for WorkbenchShell {
+    fn focus_inspector_target(
+        &mut self,
+        host: Option<&str>,
+        workspace: Option<&str>,
+        thread: &str,
+        interaction: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let valid = if let Some(host) = host {
+            interaction.is_some_and(|id| {
+                self.store
+                    .remote_host_states
+                    .get(host)
+                    .is_some_and(|state| {
+                        state.pending_interactions.iter().any(|p| {
+                            p.host_id == host
+                                && p.thread_id == thread
+                                && Some(p.shared_workspace_id.as_str()) == workspace
+                                && p.interaction_id == id
+                        })
+                    })
+            })
+        } else {
+            self.store.threads.iter().any(|t| {
+                t.id == thread
+                    && Some(t.workspace_id.as_str()) == workspace
+                    && interaction
+                        .is_none_or(|id| t.pending_interactions.iter().any(|p| p.id == id))
+            })
+        };
+        if !valid {
+            return false;
+        }
+        self.open_right_panel_session_tab(window, cx);
+        self.pending_panel = interaction.is_some();
+        self.needs_you_expanded |= self.pending_panel;
+        true
+    }
+}
+
 impl WorkbenchShell {
     pub(super) fn ensure_question_inputs_for_active_thread(
         &mut self,
@@ -752,12 +810,28 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.layout
-            .ensure_right_panel_visible(f32::from(window.viewport_size().width));
-        self.select_right_tab(RightPanelTab::Session, window, cx);
-        self.pending_panel = handle && target.interaction.is_some();
-        self.needs_you_expanded |= self.pending_panel;
-        cx.notify();
+        let request = if handle {
+            target.interaction.as_deref()
+        } else {
+            None
+        };
+        if !self.focus_inspector_target(
+            target.host.as_deref(),
+            target.workspace.as_deref(),
+            &target.thread,
+            request,
+            window,
+            cx,
+        ) {
+            let message = if handle {
+                "该请求已失效或正在处理，请核对待处理列表"
+            } else if target.host.is_some() {
+                "右侧暂不支持远端子会话对照"
+            } else {
+                "该子会话已不在当前对照范围内"
+            };
+            self.show_toast(crate::theme::ToastTone::Warning, message, cx);
+        }
     }
 
     pub fn is_watch_notice_raw_expanded(&self, item_id: &str) -> bool {
