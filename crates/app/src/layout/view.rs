@@ -16,6 +16,7 @@ use gpui_kit_assets::IconName;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{LayoutMetrics, LayoutState, WindowChromeMode, WindowControlsSlot};
 use workbench_core::model::{FORK_DISK_DISCLAIMER, HarnessKind, WorkbenchStore};
+use workbench_core::theme::ThemeMode;
 
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
 use crate::composer::{
@@ -1024,7 +1025,8 @@ impl WorkbenchShell {
                 .rounded(theme.r_control)
                 .truncate()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_size(px(theme.typo.ui_size))
+                .text_size(px(15.))
+                .line_height(px(22.))
                 .child(title.to_owned())
                 .when(can_rename, |el| {
                     el.cursor_pointer()
@@ -1059,18 +1061,53 @@ impl WorkbenchShell {
             .left(px(0.))
             .right(px(0.))
             .h(px(TOPBAR_HEIGHT))
-            .pl(px(14.))
+            .pl(px(12.))
             .flex()
             .items_center()
             .text_size(px(theme.typo.caption_size))
             .when(!compact && !collapsed, |bar| {
                 bar.child(
                     div()
-                        .w(px(28.))
+                        .size(px(28.))
+                        .mr(px(8.))
                         .flex()
+                        .items_center()
                         .justify_center()
-                        .text_size(px(theme.typo.prose_size))
-                        .child("✧"),
+                        .child(
+                            div()
+                                .relative()
+                                .size(px(15.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(theme.text)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(1.))
+                                        .bg(theme.text),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(7.))
+                                        .top(px(4.))
+                                        .w(px(4.))
+                                        .h(px(1.))
+                                        .bg(theme.text),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(7.))
+                                        .top(px(8.))
+                                        .w(px(2.))
+                                        .h(px(1.))
+                                        .bg(theme.text),
+                                ),
+                        ),
                 )
             })
             .child(
@@ -1104,7 +1141,9 @@ impl WorkbenchShell {
                     .items_center()
                     .overflow_hidden()
                     .gap(px(6.))
-                    .mx(px(10.))
+                    .mx(px(12.))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
                     .when(!compact, |group| {
                         group
                             .child(
@@ -1114,7 +1153,7 @@ impl WorkbenchShell {
                                     .min_w(px(0.))
                                     .flex_shrink(3.)
                                     .truncate()
-                                    .text_color(theme.text_muted)
+                                    .text_color(theme.text_faint)
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme.text))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1125,23 +1164,17 @@ impl WorkbenchShell {
                                     }))
                                     .child(workspace.to_owned()),
                             )
-                            .child(div().text_color(theme.text_muted).child("/"))
+                            .child(div().text_color(theme.text_faint.opacity(0.7)).child("/"))
                     })
                     .child(title_element)
-                    .when(!compact && !self.inline_rename, |group| {
-                        group.when_some(active, |group, t| {
-                            let status = remote.map_or_else(
-                                || t.state.label().to_owned(),
-                                |r| format!("{} · {}", r.host_display_name, t.state.label()),
-                            );
-                            group.child(
-                                div()
-                                    .max_w(px(140.))
-                                    .truncate()
-                                    .text_color(theme.text_muted)
-                                    .child(status),
-                            )
-                        })
+                    .when_some(remote, |group, remote| {
+                        group.child(
+                            div()
+                                .max_w(px(140.))
+                                .truncate()
+                                .text_color(theme.text_muted)
+                                .child(remote.host_display_name.clone()),
+                        )
                     })
                     .child(
                         div()
@@ -1172,7 +1205,9 @@ impl WorkbenchShell {
                 div()
                     .id("shell-search")
                     .ml(px(8.))
-                    .px(px(9.))
+                    .pl(px(10.))
+                    .pr(px(8.))
+                    .bg(theme.subtle_fill())
                     .h(px(30.))
                     .flex_shrink_0()
                     .rounded(theme.r_md)
@@ -1190,10 +1225,36 @@ impl WorkbenchShell {
                     .child(
                         svg()
                             .path(IconName::Search.path())
-                            .size(px(16.))
+                            .size(px(14.))
                             .text_color(theme.text_muted),
                     )
-                    .when(!compact, |el| el.child("Ctrl K")),
+                    .when(!compact, |el| {
+                        el.text_size(px(13.))
+                            .line_height(px(18.))
+                            .child("搜索或命令")
+                            .child(div().flex().items_center().gap(px(3.)).children(
+                                ["Ctrl", "K"].map(|key| {
+                                    div()
+                                        .min_w(px(20.))
+                                        .h(px(20.))
+                                        .px(px(5.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .bg(if theme.mode == ThemeMode::Dark {
+                                            theme.ghost_hover()
+                                        } else {
+                                            theme.raised
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(key)
+                                }),
+                            ))
+                    }),
             )
             .when(chrome == WindowChromeMode::Custom, |bar| {
                 bar.pr(px(3. * CAPTION_WIDTH + 16.)).child(
@@ -1712,7 +1773,6 @@ impl Render for WorkbenchShell {
         let collapsed_workspaces = &self.collapsed_workspaces;
         let collapsed_parent_threads = &self.collapsed_parent_threads;
         let peer_host_groups = &self.peer_host_groups;
-        let search_input = &self.search_input;
         let sidebar_scroll = &self.sidebar_scroll;
         let focus_rings = &self.focus_rings;
         let workspace_path_input = &self.workspace_path_input;
@@ -1767,14 +1827,15 @@ impl Render for WorkbenchShell {
         let sidebar = |width| SidebarRenderProps {
             width,
             store,
-            default_new_thread_harness,
-            new_thread_menu_open,
+            local_connected: self
+                .core_handle
+                .as_ref()
+                .is_some_and(|core| core.is_running()),
             inline_workspace_path_open,
             collapsed_workspaces,
             stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
             collapsed_parent_threads,
             peer_host_groups,
-            search_input,
             workspace_path_input,
             sidebar_scroll,
             focus_rings,
@@ -1815,7 +1876,12 @@ impl Render for WorkbenchShell {
             .relative()
             .size_full()
             .pt(px(TOPBAR_HEIGHT))
-            .bg(theme.shell)
+            // Mica Alt can be much lighter than the paper. Attenuate its luminance
+            // beneath the tint, once for the entire shell, including the canvas corner.
+            .when(mica_enabled() && theme.mode == ThemeMode::Dark, |root| {
+                root.bg(gpui::black().opacity(0.72))
+            })
+            .child(div().absolute().inset_0().bg(theme.shell))
             .text_color(theme.text)
             .font(theme.fonts.ui_font.clone())
             .flex()
@@ -2036,7 +2102,7 @@ impl Render for WorkbenchShell {
             .when_some(archive_thread_confirm, |root, confirm| {
                 root.child(render_archive_thread_confirm_modal(&theme, confirm, cx))
             })
-            // Root-level floating split new-thread engine menu (`V4-16`)
+            // Ctrl+Shift+N opens the engine picker without a permanent split button.
             .when(new_thread_menu_open && metrics.sidebar_visible, |root| {
                 let menu_x = metrics.outer_gap + 10.0;
                 let menu_y = TOPBAR_HEIGHT + 42.0;

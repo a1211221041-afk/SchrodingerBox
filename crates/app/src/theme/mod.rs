@@ -986,7 +986,7 @@ impl GpuiTheme {
             text_faint: Hsla::from(rgb(p.text_faint)),
             text_ghost: Hsla::from(rgb(p.text_ghost)),
             shell: if crate::window::mica_enabled() {
-                Hsla::from(rgb(p.shell_tint)).opacity(choose(0.62, 0.58))
+                Hsla::from(rgb(p.shell_tint)).opacity(choose(0.42, 0.45))
             } else {
                 Hsla::from(rgb(p.bg))
             },
@@ -1054,6 +1054,21 @@ impl GpuiTheme {
             ink: Hsla::from(rgb(p.ink)),
             ink_fg: Hsla::from(rgb(p.ink_fg)),
         }
+    }
+
+    pub fn subtle_fill(&self) -> Hsla {
+        self.line.alpha(if self.mode == ThemeMode::Dark {
+            0.045
+        } else {
+            0.04
+        })
+    }
+    pub fn ghost_hover(&self) -> Hsla {
+        self.line.alpha(if self.mode == ThemeMode::Dark {
+            0.06
+        } else {
+            0.05
+        })
     }
 
     pub fn for_composer(&self) -> Self {
@@ -2256,6 +2271,17 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let theme = GpuiTheme::new(mode, fonts.clone());
             assert_eq!(theme.mode, mode);
+            let tint = Hsla::from(rgb(theme.palette.shell_tint));
+            let alpha = if mode == ThemeMode::Dark { 0.42 } else { 0.45 };
+            assert_eq!(
+                theme.shell,
+                if crate::window::mica_enabled() {
+                    tint.opacity(alpha)
+                } else {
+                    theme.bg
+                }
+            );
+            assert_eq!(theme.r_canvas, px(10.));
             assert_ne!(theme.accent, theme.signal_running);
             assert_eq!(theme.bad_ink, Hsla::from(rgb(theme.palette.bad_ink)));
             assert_eq!(theme.signal_idle, Hsla::from(rgb(theme.palette.signal_idle)));

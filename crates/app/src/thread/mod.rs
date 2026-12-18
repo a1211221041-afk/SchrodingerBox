@@ -3039,15 +3039,17 @@ fn render_empty_state(
         1.0
     };
     let emblem_arm_px = (12.0 * emblem_expand).round();
-    let workspace_pill_label = if store.workspaces.is_empty() {
+    let workspace_label = if store.workspaces.is_empty() {
         "选择本地工作区…"
     } else {
         workspace_name
     };
-    let empty_enter_hint = if is_submitting {
-        "正在提交，请稍候…"
-    } else {
-        "Enter 发送 · Shift+Enter 换行"
+    let emblem_glow = gpui::BoxShadow {
+        color: theme.brand.opacity(0.12),
+        offset: gpui::point(px(0.), px(3.)),
+        blur_radius: px(18.),
+        spread_radius: px(-2.),
+        inset: false,
     };
 
     div()
@@ -3062,11 +3064,6 @@ fn render_empty_state(
         .items_center()
         .when(!is_short, |el| el.justify_center())
         .overflow_y_scroll()
-        // Empty-state-only 4-corner ultra-faint 1px `+` precision crosshairs (`V4-05`).
-        .child(render_empty_corner_crosshair(theme, true, true))
-        .child(render_empty_corner_crosshair(theme, true, false))
-        .child(render_empty_corner_crosshair(theme, false, true))
-        .child(render_empty_corner_crosshair(theme, false, false))
         .child(
             div()
                 .w_full()
@@ -3075,7 +3072,7 @@ fn render_empty_state(
                 .flex_col()
                 .items_center()
                 .gap(px(if is_short { 10. } else { 16. }))
-                // Centered product emblem + title (`✧` + `许愿机` + prompt)
+                // Keep the ignition animation on the same surface as the reading canvas.
                 .child(
                     div()
                         .flex()
@@ -3089,7 +3086,14 @@ fn render_empty_state(
                                 .w(px(44.))
                                 .h(px(44.))
                                 .rounded(theme.r_shell)
-                                .bg(theme.ink)
+                                .bg(gpui::linear_gradient(
+                                    155.,
+                                    gpui::linear_color_stop(theme.brand.opacity(0.16), 0.),
+                                    gpui::linear_color_stop(theme.raised.opacity(0.72), 1.),
+                                ))
+                                .border_1()
+                                .border_color(theme.glass_edge)
+                                .shadow(vec![emblem_glow])
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3120,11 +3124,10 @@ fn render_empty_state(
                                     },
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(20.))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme.ink_fg)
-                                        .child("✧"),
+                                    svg()
+                                        .path(IconName::Sparkles.path())
+                                        .size(px(22.))
+                                        .text_color(theme.brand),
                                 ),
                         )
                         .child(
@@ -3134,10 +3137,11 @@ fn render_empty_state(
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .text_size(px(22.))
+                                        .text_size(px(if is_short { 20. } else { 24. }))
+                                        .line_height(px(if is_short { 28. } else { 32. }))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
-                                        .child("许愿机"),
+                                        .child(crate::window::APP_DISPLAY_NAME),
                                 )
                                 // Crisp horizontal Block Wipe mask (80..230ms), removed once settled
                                 .when(motion_snap.ignition_active && title_wipe < 1.0, |el| {
@@ -3156,102 +3160,61 @@ fn render_empty_state(
                         )
                         .child(
                             div()
-                                .text_size(px(theme.typo.ui_size))
+                                .text_size(px(14.))
+                                .line_height(px(22.))
                                 .text_color(theme.text_muted)
-                                .child("选择工作区，告诉我你想完成什么。"),
+                                .child(if is_submitting {
+                                    "正在提交，请稍候…"
+                                } else {
+                                    "告诉我你想完成什么。"
+                                }),
                         ),
                 )
-                // Compact `[本机] [当前工作区 ▾]` quick selection capsules (`V4-19`)
                 .child(
                     div()
-                        .id("empty-workspace-target-row")
+                        .id("btn-empty-workspace-picker")
+                        .h(px(28.))
+                        .px(px(8.))
+                        .min_w(px(0.))
+                        .max_w(px(300.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .when(workspace_menu_open, |row| row.bg(theme.active))
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_workspace_quick_menu(
+                                WorkspaceQuickMenuTarget::EmptyState,
+                                cx,
+                            );
+                        }))
                         .flex()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
-                        .justify_center()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
-                            div()
-                                .id("empty-target-local-pill")
-                                .h(px(30.))
-                                .px(px(10.))
-                                .rounded(theme.r_control)
-                                .bg(theme.inset)
-                                .border_1()
-                                .border_color(theme.line)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(
-                                    svg()
-                                        .path(IconName::Laptop.path())
-                                        .size(px(12.5))
-                                        .text_color(theme.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text_muted)
-                                        .child("本机"),
-                                ),
+                            svg()
+                                .path(IconName::FolderOpen.path())
+                                .size(px(13.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
                         )
                         .child(
                             div()
-                                .id("btn-empty-workspace-picker")
-                                .h(px(30.))
-                                .px(px(11.))
-                                .max_w(px(300.))
-                                .rounded(theme.r_control)
-                                .cursor_pointer()
-                                .bg(if workspace_menu_open {
-                                    theme.active
-                                } else {
-                                    theme.raised
-                                })
-                                .border_1()
-                                .border_color(if workspace_menu_open {
-                                    theme.line_strong
-                                } else {
-                                    theme.line
-                                })
-                                .hover(|s| s.bg(theme.hover))
-                                .active(|s| s.bg(theme.active))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_workspace_quick_menu(
-                                        WorkspaceQuickMenuTarget::EmptyState,
-                                        cx,
-                                    );
-                                }))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    svg()
-                                        .path(IconName::FolderOpen.path())
-                                        .size(px(13.))
-                                        .flex_shrink_0()
-                                        .text_color(theme.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .truncate()
-                                        .child(workspace_pill_label.to_string()),
-                                )
-                                .child(
-                                    svg()
-                                        .path(IconName::ChevronDown.path())
-                                        .size(px(12.))
-                                        .flex_shrink_0()
-                                        .text_color(theme.text_faint),
-                                ),
+                                .min_w(px(0.))
+                                .text_size(px(13.))
+                                .line_height(px(20.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .child(workspace_label.to_owned()),
+                        )
+                        .child(
+                            svg()
+                                .path(IconName::ChevronDown.path())
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_faint),
                         ),
                 )
                 // Centered composer card (same visual language as the bottom floating dock)
@@ -3283,20 +3246,12 @@ fn render_empty_state(
                     },
                     window,
                     cx,
-                ))
-                // Bottom `Enter 发送` hint beneath empty-state composer (`V4-19`)
-                .child(
-                    div()
-                        .id("empty-enter-hint")
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .child(empty_enter_hint),
-                ),
+                )),
         )
 }
 
 /// Renders the lightweight floating recent-workspaces switcher triggered by clicking the header
-/// workspace name or the empty-state `[当前工作区 ▾]` capsule (`V4-19`).
+/// workspace name or the empty-state workspace selector.
 #[allow(clippy::too_many_arguments)]
 pub fn render_workspace_quick_menu(
     theme: &GpuiTheme,
@@ -3314,7 +3269,7 @@ pub fn render_workspace_quick_menu(
     let pulse =
         crate::theme::motion::sample_popover_pulse("popover-pulse-ws-quick", pulse_gen, window, cx);
     const MENU_W: f32 = 256.0;
-    let row_count = store.workspaces.len().clamp(1, 7) + 1;
+    let row_count = store.workspaces.len().clamp(1, 7) + 2;
     let menu_h = 46.0 + row_count as f32 * 34.0;
     let sidebar_offset = if metrics.sidebar_visible && !metrics.sidebar_is_drawer {
         metrics.sidebar_width + metrics.outer_gap
@@ -3532,32 +3487,30 @@ pub fn render_workspace_quick_menu(
                                 .child("打开本地目录…"),
                         ),
                 )
-                .when(store.workspaces.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .id("btn-quick-ws-manual-path")
-                            .h(px(28.))
-                            .px(px(8.))
-                            .rounded(theme.r_control)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dismiss_workspace_quick_menu(cx);
-                                this.open_projects_panel(window, cx);
-                            }))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.text_muted)
-                                    .child("或手动输入目录路径…"),
-                            ),
-                    )
-                }),
+                .child(
+                    div()
+                        .id("btn-quick-ws-manual-path")
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_workspace_quick_menu(cx);
+                            this.open_projects_panel(window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child("手动输入目录路径…"),
+                        ),
+                ),
         )
 }
 
@@ -5100,42 +5053,6 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
                 .text_color(theme.text_faint)
                 .flex_shrink_0()
                 .child(timestamp.to_string()),
-        )
-}
-
-/// Renders one ultra-faint 1px `+` precision crosshair mark strictly in a corner of the empty-state canvas (`V4-05`).
-fn render_empty_corner_crosshair(theme: &GpuiTheme, top: bool, left: bool) -> impl IntoElement {
-    let color = theme.line.opacity(0.85);
-    let mut anchor = div().absolute().w(px(9.)).h(px(9.));
-    anchor = if top {
-        anchor.top(px(14.))
-    } else {
-        anchor.bottom(px(14.))
-    };
-    anchor = if left {
-        anchor.left(px(14.))
-    } else {
-        anchor.right(px(14.))
-    };
-
-    anchor
-        .child(
-            div()
-                .absolute()
-                .left(px(0.))
-                .top(px(4.))
-                .w(px(9.))
-                .h(px(1.))
-                .bg(color),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(4.))
-                .top(px(0.))
-                .w(px(1.))
-                .h(px(9.))
-                .bg(color),
         )
 }
 

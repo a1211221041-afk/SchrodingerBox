@@ -2853,15 +2853,22 @@ fn v4_17_empty_projects_visible_in_permanent_tree_and_legacy_sidebar_toggles_rem
     // 2. R-068 N8 & V4-17 source invariants:
     //    - No `btn-project-share-*` anywhere in sidebar
     //    - No `btn-sidebar-new-*` 3-engine capsules or `nav-threads`/`nav-projects` tab switcher
-    //    - Footer settings links and workspace context menu route through `open_settings` (`cx.defer`)
+    //    - Compact footer keeps theme and settings, with management inside settings.
     //    - `open_projects_panel` stays in-place without switching to `SidebarNavTab::Projects` or opening settings
     let sidebar_src = include_str!("../sidebar/mod.rs");
     assert!(!sidebar_src.contains("btn-project-share-"));
     assert!(!sidebar_src.contains("btn-sidebar-new-"));
     assert!(!sidebar_src.contains("nav-threads"));
     assert!(!sidebar_src.contains("nav-projects"));
-    assert!(sidebar_src.contains("btn-sidebar-nav-workspaces"));
-    assert!(sidebar_src.contains("btn-sidebar-nav-peers"));
+    assert!(!sidebar_src.contains("btn-sidebar-nav-workspaces"));
+    assert!(!sidebar_src.contains("btn-sidebar-nav-peers"));
+    assert!(!sidebar_src.contains("btn-new-thread-harness-menu"));
+    assert!(!sidebar_src.contains("btn-sidebar-inbox-filter"));
+    assert!(!sidebar_src.contains("btn-host-group-local"));
+    assert!(!sidebar_src.contains("Input::new(props.search_input)"));
+    assert!(sidebar_src.contains("btn-sidebar-search"));
+    assert!(sidebar_src.contains("btn-toggle-theme"));
+    assert!(sidebar_src.contains("本机 · 已连接"));
     assert!(sidebar_src.contains("btn-sidebar-nav-settings"));
     assert!(sidebar_src.contains("btn-ws-ctx-manage-workspaces"));
     assert!(sidebar_src.contains("btn-ws-ctx-open-explorer"));
@@ -3296,10 +3303,10 @@ fn v4_19_header_composer_status_workspace_switch_and_review_followup_guards() {
     assert!(thread_src.contains("btn-toggle-right-panel"));
     assert!(thread_src.contains("thread-header-right-unread-dot"));
     assert!(thread_src.contains("thread-header-remote-host-badge"));
-    assert!(thread_src.contains("empty-target-local-pill"));
+    assert!(!thread_src.contains("empty-target-local-pill"));
     assert!(thread_src.contains("btn-empty-workspace-picker"));
-    assert!(thread_src.contains("empty-enter-hint"));
-    assert!(thread_src.contains("render_empty_corner_crosshair"));
+    assert!(!thread_src.contains("empty-enter-hint"));
+    assert!(thread_src.contains("empty-ignition-emblem"));
     assert!(thread_src.contains("render_agy_plan_strip"));
     assert!(thread_src.contains("render_thread_fork_strip"));
     assert!(!thread_src.contains("btn-fork-active-thread"));
@@ -4797,9 +4804,9 @@ fn wo_027_removes_ime_composing_hint_while_preserving_ime_guards() {
     assert!(!composer_src.contains("输入法组合中 · Enter 上屏"));
     assert!(!thread_src.contains("输入法组合中 · Enter 上屏"));
 
-    // Preserve empty-state Enter hint and submitting hint without composing flicker.
+    // Keep transient submission feedback without a persistent keyboard legend.
     assert!(thread_src.contains("正在提交，请稍候…"));
-    assert!(thread_src.contains("Enter 发送 · Shift+Enter 换行"));
+    assert!(!thread_src.contains("Enter 发送 · Shift+Enter 换行"));
 
     // Preserve IME anti-misfire guards across composer send button and keyboard handlers.
     assert!(
