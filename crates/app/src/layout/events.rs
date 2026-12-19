@@ -1364,8 +1364,10 @@ impl WorkbenchShell {
                     self.pending_agy_mode_switch = None;
                 }
                 if operation == "RefreshModels" {
+                    let failed_harness = super::infer_refresh_models_error_harness(&message)
+                        .unwrap_or_else(|| self.store.active_harness());
                     self.model_sync
-                        .on_refresh_models_error(Some(self.store.active_harness()));
+                        .on_refresh_models_error(Some(failed_harness));
                 }
                 if operation == "CountThreadDescendants" {
                     self.pending_archive_confirm = None;

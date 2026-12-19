@@ -3733,6 +3733,7 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
     let events_src = include_str!("events.rs");
     assert!(events_src.contains("auto_sync_new_session_harness_models"));
     assert!(events_src.contains("reconcile_new_session_model_after_models_loaded"));
+    assert!(events_src.contains("infer_refresh_models_error_harness"));
     let composer_src = include_str!("../composer/mod.rs");
     assert!(composer_src.contains("btn-refresh-harness-models"));
     let engines_src = include_str!("../settings/pages/engines.rs");
@@ -3740,6 +3741,33 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
     assert!(engines_src.contains("settings-default-model-policy"));
     assert!(engines_src.contains("settings-manual-model-none"));
     assert!(engines_src.contains("settings-save-manual-model"));
+
+    // 7. RefreshModels error harness inference prevents Codex/Pi errors from clearing Agy's sync state.
+    assert_eq!(
+        infer_refresh_models_error_harness("Codex 空闲回收正在进行中"),
+        Some(HarnessKind::Codex)
+    );
+    assert_eq!(
+        infer_refresh_models_error_harness("agy ACP 请求 'session/new' 超时（30000ms）"),
+        Some(HarnessKind::Agy)
+    );
+    assert_eq!(
+        infer_refresh_models_error_harness("未在本机找到 pi 可执行文件"),
+        Some(HarnessKind::Pi)
+    );
+    assert_eq!(infer_refresh_models_error_harness("API timeout"), None);
+
+    let mut cross_sync = HarnessModelSyncState::default();
+    assert!(cross_sync.try_begin_auto_sync(HarnessKind::Codex, t0));
+    assert!(cross_sync.try_begin_auto_sync(HarnessKind::Agy, t0));
+    let failed = infer_refresh_models_error_harness("Codex 进程启动失败")
+        .unwrap_or(HarnessKind::Agy);
+    cross_sync.on_refresh_models_error(Some(failed));
+    assert!(!cross_sync.is_syncing(HarnessKind::Codex, t0));
+    assert!(
+        cross_sync.is_syncing(HarnessKind::Agy, t0),
+        "Codex RefreshModels error must not clear Agy's in-flight sync state"
+    );
 }
 
 #[test]

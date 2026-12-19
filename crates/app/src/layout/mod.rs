@@ -534,6 +534,25 @@ impl HarnessModelSyncState {
     }
 }
 
+/// Infers which harness a `RefreshModels` error belongs to from its error message so an error from
+/// a previously queued harness never clears a different active harness's in-flight sync state.
+pub fn infer_refresh_models_error_harness(message: &str) -> Option<HarnessKind> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("agy") {
+        return Some(HarnessKind::Agy);
+    }
+    if lower.contains("codex") {
+        return Some(HarnessKind::Codex);
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == "pi")
+    {
+        return Some(HarnessKind::Pi);
+    }
+    None
+}
+
 /// Finds a matching model ID belonging to `harness` (exact match first, then ASCII case-insensitive,
 /// plus bidirectional `provider/id` <-> bare `id` compatibility for Pi).
 pub fn resolve_known_model_id_for_harness(
