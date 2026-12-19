@@ -1324,6 +1324,111 @@ pub fn build_sidebar_remote_thread_tree<'a>(
     out
 }
 
+/// One root remote session and its visible descendants inside an expanded remote host group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRemoteThreadFamily<'a> {
+    pub root: SidebarRemoteTreeNode<'a>,
+    pub descendants: Vec<SidebarRemoteTreeNode<'a>>,
+    pub latest_activity_ms: i64,
+}
+
+/// Partitions flattened remote tree nodes into `(root, descendants)` families without changing
+/// within-family display order.
+pub fn group_sidebar_remote_thread_families<'a>(
+    nodes: Vec<SidebarRemoteTreeNode<'a>>,
+) -> Vec<(SidebarRemoteTreeNode<'a>, Vec<SidebarRemoteTreeNode<'a>>)> {
+    let mut families: Vec<(SidebarRemoteTreeNode<'a>, Vec<SidebarRemoteTreeNode<'a>>)> = Vec::new();
+    for node in nodes {
+        if node.depth == 0 || families.is_empty() {
+            families.push((node, Vec::new()));
+        } else if let Some(current) = families.last_mut() {
+            current.1.push(node);
+        }
+    }
+    families
+}
+
+/// Organizes an expanded remote host's non-promoted threads into parent-child families sorted by
+/// subtree latest activity, matching local workspace family grouping & collapse behavior.
+pub fn build_sidebar_remote_host_families<'a>(
+    threads: &[&'a RemoteThreadSummary],
+    host_id: &str,
+    collapsed_parents: &BTreeSet<String>,
+) -> Vec<SidebarRemoteThreadFamily<'a>> {
+    if threads.is_empty() {
+        return Vec::new();
+    }
+    let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.thread_id.as_str()).collect();
+    let mut children_by_parent: BTreeMap<&str, Vec<&RemoteThreadSummary>> = BTreeMap::new();
+    for &rt in threads {
+        if let Some(pid) = rt
+            .parent_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|pid| {
+                !pid.is_empty() && *pid != rt.thread_id.as_str() && present_ids.contains(pid)
+            })
+        {
+            children_by_parent.entry(pid).or_default().push(rt);
+        }
+    }
+
+    let nodes = build_sidebar_remote_thread_tree(threads, host_id, collapsed_parents);
+    let mut families: Vec<SidebarRemoteThreadFamily<'a>> =
+        group_sidebar_remote_thread_families(nodes)
+            .into_iter()
+            .map(|(root, descendants)| {
+                let (_, latest_activity_ms, _) =
+                    collect_remote_subtree_activity(root.remote, &children_by_parent);
+                SidebarRemoteThreadFamily {
+                    root,
+                    descendants,
+                    latest_activity_ms,
+                }
+            })
+            .collect();
+    families.sort_by(|a, b| {
+        b.latest_activity_ms
+            .cmp(&a.latest_activity_ms)
+            .then_with(|| a.root.remote.thread_id.cmp(&b.root.remote.thread_id))
+    });
+    families
+}
+
+/// Resolves the active remote thread's parent + sibling/child family for the collapsed sidebar rail.
+pub fn build_rail_remote_family<'a>(store: &'a WorkbenchStore) -> Vec<&'a RemoteThreadSummary> {
+    let Some(active_remote) = store.active_remote_thread() else {
+        return Vec::new();
+    };
+    let active_summary = &active_remote.summary;
+    let host_threads: &[RemoteThreadSummary] = store
+        .remote_host_states
+        .get(&active_remote.host_id)
+        .map_or(&[], |s| s.threads.as_slice());
+    let parent = active_summary
+        .parent_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty() && *pid != active_summary.thread_id.as_str())
+        .and_then(|pid| host_threads.iter().find(|t| t.thread_id == pid))
+        .unwrap_or(active_summary);
+
+    let mut items: Vec<&RemoteThreadSummary> = vec![parent];
+    for child in host_threads.iter().filter(|t| {
+        t.thread_id != parent.thread_id
+            && t.parent_thread_id.as_deref().map(str::trim) == Some(parent.thread_id.as_str())
+    }) {
+        items.push(child);
+    }
+    if !items
+        .iter()
+        .any(|t| t.thread_id == active_summary.thread_id)
+    {
+        items.push(active_summary);
+    }
+    items
+}
+
 /// One local root family classified into either「进行中」or「最近」(`WO-049` AC-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarLocalFamilyEntry<'a> {
@@ -1581,17 +1686,7 @@ pub fn build_sidebar_sections_projection<'a>(
                     &peer.host_id,
                     collapsed_parents,
                 );
-                let mut remote_families: Vec<(
-                    SidebarRemoteTreeNode<'a>,
-                    Vec<SidebarRemoteTreeNode<'a>>,
-                )> = Vec::new();
-                for node in remote_nodes {
-                    if node.depth == 0 || remote_families.is_empty() {
-                        remote_families.push((node, Vec::new()));
-                    } else if let Some(current) = remote_families.last_mut() {
-                        current.1.push(node);
-                    }
-                }
+                let remote_families = group_sidebar_remote_thread_families(remote_nodes);
 
                 for (root, descendants) in remote_families {
                     let (mut activity, latest_activity_ms, subtree_ids) =
@@ -1815,7 +1910,84 @@ pub(crate) fn render_rail(
         .flex_col()
         .items_center()
         .gap(px(4.));
-    if let Some(parent) = parent {
+    if let Some(active_remote) = store.active_remote_thread() {
+        let host_display = store.peer_display_name(&active_remote.host_id);
+        for (index, remote) in build_rail_remote_family(store).into_iter().enumerate() {
+            let host_id = remote.host_id.clone();
+            let thread_id = remote.thread_id.clone();
+            let sw_id = remote.shared_workspace_id.clone();
+            let selected = active_remote.host_id == remote.host_id
+                && active_remote.summary.thread_id == remote.thread_id;
+            let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
+            let title = format!(
+                "{} · {} · {} · {}",
+                remote.title,
+                harness_icon.label(),
+                host_display,
+                remote.state.label()
+            );
+            let cell: AnyElement = if index == 0 {
+                render_harness_icon(theme, harness_icon, 16.0).into_any_element()
+            } else {
+                format!("#{index}").into_any_element()
+            };
+            let key = format!("rail-remote-thread-{index}");
+            let handle = focus.handle(&key, cx);
+            family = family.child(crate::theme::with_neutral_focus(
+                div()
+                    .id(SharedString::from(key))
+                    .relative()
+                    .size(px(34.))
+                    .flex_shrink_0()
+                    .rounded(theme.r_md)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(theme.typo.caption_size))
+                    .font_features(theme.tabular_nums())
+                    .text_color(if selected {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    })
+                    .when(selected, |el| {
+                        el.bg(theme.active).child(selection_mark(theme))
+                    })
+                    .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
+                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_remote_thread(
+                            host_id.clone(),
+                            thread_id.clone(),
+                            Some(sw_id.clone()),
+                            window,
+                            cx,
+                        )
+                    }))
+                    .child(cell)
+                    .when_some(
+                        tree_status(
+                            &remote.state,
+                            remote.pending_interaction_count > 0,
+                            remote.delegation_phase,
+                        )
+                        .filter(|s| matches!(s, TreeStatus::Running | TreeStatus::Pending)),
+                        |el, status| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(4.))
+                                    .right(px(4.))
+                                    .child(render_tree_status(theme, status)),
+                            )
+                        },
+                    ),
+                &handle,
+                theme,
+            ));
+        }
+    } else if let Some(parent) = parent {
         for (index, thread) in std::iter::once(parent)
             .chain(store.threads.iter().filter(|t| {
                 t.id != parent.id && t.parent_thread_id.as_deref() == Some(parent.id.as_str())
@@ -2629,6 +2801,7 @@ fn render_threads_body(
                     peer,
                     idx,
                     peer_host_groups,
+                    collapsed_parents,
                     &promoted_remote_keys,
                     cx,
                 )
@@ -2636,12 +2809,14 @@ fn render_threads_body(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_remote_host_group(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     peer: &workbench_core::peer::PairedPeerRecord,
     idx: usize,
     peer_host_groups: &PeerHostGroupState,
+    collapsed_parents: &BTreeSet<String>,
     promoted_remote_keys: &BTreeSet<(String, String)>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -2681,6 +2856,8 @@ fn render_remote_host_group(
                 .any(|(h, t)| h == &host_id && t == &rt.thread_id)
         })
         .collect();
+    let remote_families =
+        build_sidebar_remote_host_families(&filtered_threads, &host_id, collapsed_parents);
     let truth_pending_label = remote_host_pending_truth_label(store, peer);
 
     div()
@@ -2863,17 +3040,16 @@ fn render_remote_host_group(
                             )
                         },
                     )
-                    .children(filtered_threads.into_iter().enumerate().map(|(row_idx, rt)| {
-                        let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
-                            v.host_id == rt.host_id && v.summary.thread_id == rt.thread_id
-                        });
-                        render_remote_thread_row(
+                    .children(remote_families.into_iter().enumerate().map(|(family_idx, family)| {
+                        render_remote_host_family(
                             theme,
-                            rt,
+                            store,
+                            &host_id,
                             &peer.display_name,
+                            status,
                             idx,
-                            row_idx,
-                            is_selected,
+                            family_idx,
+                            family,
                             cx,
                         )
                     }))
@@ -2921,15 +3097,62 @@ fn render_remote_host_group(
         .into_any_element()
 }
 
-fn render_remote_thread_row(
+#[allow(clippy::too_many_arguments)]
+fn render_remote_host_family(
     theme: &GpuiTheme,
-    remote: &RemoteThreadSummary,
+    store: &WorkbenchStore,
+    host_id: &str,
     host_display_name: &str,
+    peer_status: PeerConnectionStatus,
     host_idx: usize,
-    row_idx: usize,
-    is_selected: bool,
+    family_idx: usize,
+    family: SidebarRemoteThreadFamily<'_>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
+    let child_id_prefix = format!("remote-host-child-{host_idx}-{family_idx}");
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(render_remote_host_root_row(
+            theme,
+            store,
+            host_id,
+            host_display_name,
+            host_idx,
+            family_idx,
+            &family.root,
+            cx,
+        ))
+        .children(family.descendants.iter().enumerate().map(|(cidx, child)| {
+            render_remote_child_row(
+                theme,
+                store,
+                &child_id_prefix,
+                host_id,
+                host_display_name,
+                peer_status,
+                child,
+                cidx,
+                cx,
+            )
+        }))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_remote_host_root_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    host_id_str: &str,
+    host_display_name: &str,
+    host_idx: usize,
+    family_idx: usize,
+    node: &SidebarRemoteTreeNode<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let remote = node.remote;
     let host_id = remote.host_id.clone();
     let thread_id = remote.thread_id.clone();
     let sw_id = remote.shared_workspace_id.clone();
@@ -2939,25 +3162,86 @@ fn render_remote_thread_row(
     let host_click = host_id.clone();
     let tid_click = thread_id.clone();
     let sw_click = sw_id.clone();
+    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
+        v.host_id == remote.host_id && v.summary.thread_id == remote.thread_id
+    });
 
     let thread_ref = remote.to_reference();
     let ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
+    let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
     let has_pending = remote.pending_interaction_count > 0;
-    let tooltip = format!(
+    let mut tooltip = format!(
         "{} · {}\n{} · {}",
         remote.title,
-        remote.harness.label(),
+        harness_icon.label(),
         remote.shared_workspace_id,
         remote.updated_label
     );
+    if node.descendant_count > 0 {
+        tooltip.push_str(&format!(
+            "\n子会话：{}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        ));
+    }
     let status = tree_status(&remote.state, has_pending, remote.delegation_phase);
+
+    let lead_icon: AnyElement = if node.child_count > 0 {
+        let collapse_key = remote_parent_collapse_key(host_id_str, &remote.thread_id);
+        let action = if node.collapsed { "展开" } else { "折叠" };
+        let tip = format!(
+            "{action}远端子会话 · {}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        );
+        let chevron = if node.collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "btn-toggle-remote-host-children-{host_idx}-{family_idx}-{}",
+                        remote.thread_id
+                    )))
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        svg()
+                            .path(chevron.path())
+                            .size(px(12.))
+                            .text_color(theme.text_faint),
+                    ),
+            )
+            .child(render_harness_icon(theme, harness_icon, 15.0))
+            .into_any_element()
+    } else {
+        render_harness_icon(theme, harness_icon, 15.0).into_any_element()
+    };
 
     div()
         .id(SharedString::from(format!(
-            "remote-thread-row-{host_idx}-{row_idx}"
+            "remote-thread-row-{host_idx}-{family_idx}-{}",
+            remote.thread_id
         )))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
@@ -3037,7 +3321,7 @@ fn render_remote_thread_row(
                 .when(!is_selected, |row| {
                     row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
                 })
-                .child(render_engine_badge(theme, remote.harness))
+                .child(lead_icon)
                 .child(
                     div()
                         .flex_1()
@@ -4413,6 +4697,7 @@ fn render_active_remote_family(
     active_idx: usize,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
+    let child_id_prefix = format!("active-remote-child-{active_idx}");
     div()
         .w_full()
         .flex_shrink_0()
@@ -4422,12 +4707,14 @@ fn render_active_remote_family(
             theme, store, &entry, active_idx, cx,
         ))
         .children(entry.descendants.iter().enumerate().map(|(cidx, child)| {
-            render_active_remote_child_row(
+            render_remote_child_row(
                 theme,
                 store,
-                &entry,
+                &child_id_prefix,
+                entry.host_id,
+                &entry.host_display_name,
+                entry.peer_status,
                 child,
-                active_idx,
                 cidx,
                 cx,
             )
@@ -4458,7 +4745,13 @@ fn render_active_remote_root_row(
     });
     let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
     let total_pending = remote.pending_interaction_count + node.pending_descendant_count;
-    let tooltip = format!(
+    let show_progress = entry.activity == ActiveSessionBadge::Running && node.descendant_count > 0;
+    let progress_ratio = if node.descendant_count > 0 {
+        (node.completed_descendant_count as f32 / node.descendant_count as f32).clamp(0.08, 1.0)
+    } else {
+        0.0
+    };
+    let mut tooltip = format!(
         "{} · {}\n远端主机：{} ({} · {})\n{} · {}",
         remote.title,
         harness_icon.label(),
@@ -4468,6 +4761,12 @@ fn render_active_remote_root_row(
         remote.shared_workspace_id,
         remote.updated_label
     );
+    if node.descendant_count > 0 {
+        tooltip.push_str(&format!(
+            "\n子会话：{}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        ));
+    }
 
     let thread_ref = remote.to_reference();
     let ctx_ref = thread_ref.clone();
@@ -4684,15 +4983,37 @@ fn render_active_remote_root_row(
                     entry.transport,
                 ))),
         )
+        .when(show_progress, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(44.))
+                    .right(px(8.))
+                    .bottom(px(1.))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(theme.line)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(progress_ratio))
+                            .bg(theme.good),
+                    ),
+            )
+        })
         .into_any_element()
 }
 
-fn render_active_remote_child_row(
+#[allow(clippy::too_many_arguments)]
+fn render_remote_child_row(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
-    entry: &SidebarRemoteFamilyEntry<'_>,
+    id_prefix: &str,
+    host_id_str: &str,
+    host_display_name: &str,
+    peer_status: PeerConnectionStatus,
     node: &SidebarRemoteTreeNode<'_>,
-    active_idx: usize,
     child_idx: usize,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -4716,23 +5037,29 @@ fn render_active_remote_child_row(
         remote.delegation_phase,
     );
     let ordinal = node.sibling_ordinal.max(1);
-    let tooltip = format!(
+    let mut tooltip = format!(
         "#{ordinal} {} · {}\n远端主机：{} ({})",
         remote.title,
         harness_icon.label(),
-        entry.host_display_name,
-        entry.peer_status.label()
+        host_display_name,
+        peer_status.label()
     );
+    if node.descendant_count > 0 {
+        tooltip.push_str(&format!(
+            "\n子会话：{}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        ));
+    }
 
     let thread_ref = remote.to_reference();
     let ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
-    let drag_host_label = entry.host_display_name.clone();
+    let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
 
     let row_card = div()
         .id(SharedString::from(format!(
-            "active-remote-child-row-{active_idx}-{child_idx}-{}",
+            "{id_prefix}-row-{child_idx}-{}",
             remote.thread_id
         )))
         .relative()
@@ -4816,7 +5143,7 @@ fn render_active_remote_child_row(
             }
         }))
         .when(node.child_count > 0, |row| {
-            let collapse_key = remote_parent_collapse_key(entry.host_id, &remote.thread_id);
+            let collapse_key = remote_parent_collapse_key(host_id_str, &remote.thread_id);
             let chevron = if node.collapsed {
                 IconName::ChevronRight
             } else {
@@ -4825,7 +5152,7 @@ fn render_active_remote_child_row(
             row.child(
                 div()
                     .id(SharedString::from(format!(
-                        "btn-toggle-remote-child-{active_idx}-{child_idx}-{}",
+                        "btn-toggle-{id_prefix}-{child_idx}-{}",
                         remote.thread_id
                     )))
                     .size(px(14.))
@@ -4848,7 +5175,7 @@ fn render_active_remote_child_row(
                     ),
             )
         })
-        .child(render_engine_badge(theme, remote.harness))
+        .child(render_harness_icon(theme, harness_icon, 15.0))
         .child(
             div()
                 .flex_shrink_0()
@@ -7433,5 +7760,243 @@ mod tests {
                 "sidebar/mod.rs production code must not use {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn wo_002_remote_host_group_builds_multilevel_parent_child_tree_collapse_and_ordering() {
+        use workbench_core::delegation::DelegationPhase;
+        use workbench_core::peer::RemoteThreadSummary;
+
+        let make_remote = |id: &str,
+                           parent: Option<&str>,
+                           updated_at_ms: i64,
+                           state: ThreadRunState,
+                           phase: Option<DelegationPhase>| RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-demo".into(),
+            thread_id: id.into(),
+            title: format!("Title {id}"),
+            harness: HarnessKind::Codex,
+            state,
+            updated_label: "刚刚".into(),
+            updated_at_ms,
+            total_transcript_items: 4,
+            parent_thread_id: parent.map(str::to_string),
+            delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
+            delegation_phase: phase,
+            pending_interaction_count: 0,
+        };
+
+        // Non-active (completed/idle) remote threads stay inside the expanded remote host group.
+        // Note: `r-grandchild` (t=5000) is newer than unrelated root `r-other` (t=4000) and its
+        // ancestor `r-root` (t=1000). Tree grouping must keep the whole family together and bubble
+        // `r-root` ahead of `r-other` by subtree latest activity (5000 > 4000), matching local.
+        let r_grandchild = make_remote(
+            "r-grandchild",
+            Some("r-child-1"),
+            5_000,
+            ThreadRunState::Completed,
+            Some(DelegationPhase::Succeeded),
+        );
+        let r_other = make_remote("r-other", None, 4_000, ThreadRunState::Completed, None);
+        let r_great_grandchild = make_remote(
+            "r-great-grandchild",
+            Some("r-grandchild"),
+            3_500,
+            ThreadRunState::Idle,
+            None,
+        );
+        let r_child_1 = make_remote(
+            "r-child-1",
+            Some("r-root"),
+            3_000,
+            ThreadRunState::Completed,
+            Some(DelegationPhase::Succeeded),
+        );
+        let r_child_2 = make_remote(
+            "r-child-2",
+            Some("r-root"),
+            2_000,
+            ThreadRunState::Idle,
+            None,
+        );
+        let r_root = make_remote("r-root", None, 1_000, ThreadRunState::Completed, None);
+        let r_orphan = make_remote(
+            "r-orphan",
+            Some("r-missing-archived-parent"),
+            500,
+            ThreadRunState::Completed,
+            None,
+        );
+
+        let all = vec![
+            &r_grandchild,
+            &r_other,
+            &r_great_grandchild,
+            &r_child_1,
+            &r_child_2,
+            &r_root,
+            &r_orphan,
+        ];
+
+        // 1. Expanded: 3 root families sorted by subtree latest activity: r-root (5000), r-other (4000), r-orphan (500).
+        let families = build_sidebar_remote_host_families(&all, "ubuntu-lab", &BTreeSet::new());
+        assert_eq!(families.len(), 3);
+        assert_eq!(families[0].root.remote.thread_id, "r-root");
+        assert_eq!(families[0].latest_activity_ms, 5_000);
+        assert_eq!(families[0].root.child_count, 2);
+        assert_eq!(families[0].root.descendant_count, 4);
+        assert_eq!(families[0].root.completed_descendant_count, 2);
+        assert!(!families[0].root.collapsed);
+
+        let desc_summary: Vec<(&str, usize, usize, bool, Vec<bool>)> = families[0]
+            .descendants
+            .iter()
+            .map(|n| {
+                (
+                    n.remote.thread_id.as_str(),
+                    n.depth,
+                    n.sibling_ordinal,
+                    n.is_last_sibling,
+                    n.ancestor_continuations.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            desc_summary,
+            vec![
+                ("r-child-1", 1, 1, false, vec![]),
+                ("r-grandchild", 2, 1, true, vec![true]),
+                ("r-great-grandchild", 3, 1, true, vec![true, false]),
+                ("r-child-2", 1, 2, true, vec![]),
+            ]
+        );
+        assert_eq!(families[1].root.remote.thread_id, "r-other");
+        assert!(families[1].descendants.is_empty());
+        // Orphan whose parent is absent remains visible as a depth-0 root rather than disappearing.
+        assert_eq!(families[2].root.remote.thread_id, "r-orphan");
+        assert_eq!(families[2].root.depth, 0);
+
+        // 2. Collapsing a mid-level remote child hides only its subtree while sibling stays visible.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(remote_parent_collapse_key("ubuntu-lab", "r-child-1"));
+        let mid_collapsed = build_sidebar_remote_host_families(&all, "ubuntu-lab", &collapsed);
+        let mid_ids: Vec<&str> = mid_collapsed[0]
+            .descendants
+            .iter()
+            .map(|n| n.remote.thread_id.as_str())
+            .collect();
+        assert_eq!(mid_ids, vec!["r-child-1", "r-child-2"]);
+        assert!(mid_collapsed[0].descendants[0].collapsed);
+        assert_eq!(mid_collapsed[0].descendants[0].descendant_count, 2);
+        assert_eq!(mid_collapsed[0].root.descendant_count, 4);
+
+        // 3. Collapsing the remote root hides all descendants while preserving accurate counts.
+        collapsed.insert(remote_parent_collapse_key("ubuntu-lab", "r-root"));
+        let root_collapsed = build_sidebar_remote_host_families(&all, "ubuntu-lab", &collapsed);
+        assert!(root_collapsed[0].root.collapsed);
+        assert!(root_collapsed[0].descendants.is_empty());
+        assert_eq!(root_collapsed[0].root.descendant_count, 4);
+        assert_eq!(root_collapsed[0].latest_activity_ms, 5_000);
+
+        // 4. Verify `render_remote_host_group` production code renders tree families (never flat).
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(prod_src.contains("build_sidebar_remote_host_families("));
+        assert!(prod_src.contains("render_remote_host_family("));
+        assert!(prod_src.contains("render_remote_child_row("));
+        assert!(!prod_src.contains("fn render_remote_thread_row("));
+    }
+
+    #[test]
+    fn wo_002_rail_remote_family_resolves_parent_and_children_for_active_remote_thread() {
+        use workbench_core::model::{RemoteHostSidebarState, TranscriptPage};
+        use workbench_core::peer::RemoteThreadSummary;
+
+        let mut store = WorkbenchStore::empty_state();
+        assert!(build_rail_remote_family(&store).is_empty());
+
+        let root = RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-demo".into(),
+            thread_id: "r-root".into(),
+            title: "远端主会话".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1000,
+            total_transcript_items: 2,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let child1 = RemoteThreadSummary {
+            thread_id: "r-child-1".into(),
+            title: "远端子会话 1".into(),
+            parent_thread_id: Some("r-root".into()),
+            updated_at_ms: 1100,
+            ..root.clone()
+        };
+        let child2 = RemoteThreadSummary {
+            thread_id: "r-child-2".into(),
+            title: "远端子会话 2".into(),
+            parent_thread_id: Some("r-root".into()),
+            updated_at_ms: 1200,
+            ..root.clone()
+        };
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                threads: vec![root.clone(), child1.clone(), child2.clone()],
+                ..Default::default()
+            },
+        );
+
+        let empty_page = |tid: &str| TranscriptPage {
+            thread_id: tid.to_string(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            payload_blobs: Vec::new(),
+        };
+
+        // Opening child1 -> rail resolves [r-root, r-child-1, r-child-2].
+        store.apply_remote_thread_opened(
+            "ubuntu-lab".into(),
+            child1.clone(),
+            empty_page("r-child-1"),
+            1,
+        );
+        let ids: Vec<&str> = build_rail_remote_family(&store)
+            .into_iter()
+            .map(|t| t.thread_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["r-root", "r-child-1", "r-child-2"]);
+
+        // Opening root -> rail resolves the same family [r-root, r-child-1, r-child-2].
+        store.apply_remote_thread_opened(
+            "ubuntu-lab".into(),
+            root.clone(),
+            empty_page("r-root"),
+            2,
+        );
+        let ids_root: Vec<&str> = build_rail_remote_family(&store)
+            .into_iter()
+            .map(|t| t.thread_id.as_str())
+            .collect();
+        assert_eq!(ids_root, vec!["r-root", "r-child-1", "r-child-2"]);
+
+        // If host threads aren't cached yet, rail still returns the active remote thread itself.
+        store.remote_host_states.clear();
+        let ids_fallback: Vec<&str> = build_rail_remote_family(&store)
+            .into_iter()
+            .map(|t| t.thread_id.as_str())
+            .collect();
+        assert_eq!(ids_fallback, vec!["r-root"]);
     }
 }
