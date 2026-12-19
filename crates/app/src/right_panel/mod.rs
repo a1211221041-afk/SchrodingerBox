@@ -1736,7 +1736,7 @@ fn render_context_tab(
                                         cx.notify();
                                     });
                                     this.show_toast(
-                                        ToastTone::Neutral,
+                                        ToastTone::Info,
                                         format!("已移除上下文：{label_rm}"),
                                         cx,
                                     );

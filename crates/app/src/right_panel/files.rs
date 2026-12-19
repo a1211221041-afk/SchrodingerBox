@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Hsla, Image, ImageFormat,
     InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, img, point,
-    prelude::FluentBuilder as _, px, svg,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window, div,
+    img, point, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::TextSelection;
 use gpui_component::text::{CaretAffinity, RangeHighlight, TextView, TextViewState};
@@ -1149,15 +1149,16 @@ fn normalize_asset_path_and_resolve(
             .strip_prefix(root_trim)
             .and_then(|s| s.strip_prefix('/'))
         {
-            normalize_workspace_relative_path(rel).unwrap_or_else(|| rel.to_string())
+            normalize_workspace_relative_path(Path::new(rel)).unwrap_or_else(|| rel.to_string())
         } else if !path_obj.is_absolute() {
-            normalize_workspace_relative_path(trimmed)
+            normalize_workspace_relative_path(Path::new(trimmed))
                 .unwrap_or_else(|| trimmed.replace('\\', "/"))
         } else {
             abs_norm
         }
     } else if !path_obj.is_absolute() {
-        normalize_workspace_relative_path(trimmed).unwrap_or_else(|| trimmed.replace('\\', "/"))
+        normalize_workspace_relative_path(Path::new(trimmed))
+            .unwrap_or_else(|| trimmed.replace('\\', "/"))
     } else {
         trimmed.replace('\\', "/")
     };
@@ -3089,7 +3090,7 @@ fn render_grid_asset_card(
     is_remote: bool,
     shell: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let origin = asset.display_origin(active_filter);
 
     let preview_surface = render_tile_preview_surface(
@@ -3195,7 +3196,7 @@ fn render_list_asset_row(
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
     cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let origin = asset.display_origin(active_filter);
     let icon_color = match asset.kind {
         AssetKind::Image => theme.brand,
@@ -3668,7 +3669,7 @@ fn render_asset_quick_actions(
     scope: &'static str,
     is_remote: bool,
     cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let open_path = asset.resolved_path.clone();
     let reveal_path = asset.resolved_path.clone();
     let open_rel = asset
@@ -3699,7 +3700,7 @@ fn render_asset_quick_actions(
                     cx.stop_propagation();
                     if is_remote {
                         this.show_toast(
-                            ToastTone::Neutral,
+                            ToastTone::Info,
                             format!("远端文件 {name_open} 无法在本机直接打开"),
                             cx,
                         );
@@ -3724,7 +3725,7 @@ fn render_asset_quick_actions(
                         this.open_workspace_file_preview(rel.clone(), cx);
                     } else {
                         this.show_toast(
-                            ToastTone::Neutral,
+                            ToastTone::Info,
                             format!("暂无本机路径可打开 {name_open}"),
                             cx,
                         );
@@ -3754,7 +3755,7 @@ fn render_asset_quick_actions(
                     cx.stop_propagation();
                     if is_remote {
                         this.show_toast(
-                            ToastTone::Neutral,
+                            ToastTone::Info,
                             format!("远端文件 {name_reveal} 无法在本机定位"),
                             cx,
                         );
@@ -3771,7 +3772,7 @@ fn render_asset_quick_actions(
                         }
                     } else {
                         this.show_toast(
-                            ToastTone::Neutral,
+                            ToastTone::Info,
                             format!("暂无本机路径可定位 {name_reveal}"),
                             cx,
                         );
@@ -3801,7 +3802,7 @@ fn open_library_asset_preview(
     match asset.kind {
         AssetKind::Image => {
             if is_remote && cached_image.is_none() {
-                shell_this.show_toast(ToastTone::Neutral, "远端媒体暂不支持本机灯箱解码", cx);
+                shell_this.show_toast(ToastTone::Info, "远端媒体暂不支持本机灯箱解码", cx);
                 return;
             }
             let title = asset.name.clone();
@@ -3830,7 +3831,7 @@ fn open_library_asset_preview(
         AssetKind::Code | AssetKind::Document | AssetKind::Other => {
             if is_remote {
                 shell_this.show_toast(
-                    ToastTone::Neutral,
+                    ToastTone::Info,
                     REMOTE_FILE_BROWSE_BLOCKED_MESSAGE,
                     cx,
                 );
