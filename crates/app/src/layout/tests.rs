@@ -4986,3 +4986,141 @@ fn wo_036_changes_counter_matches_confirmed_diffs_without_copying_hunks() {
         thread.confirmed_file_changes().len()
     );
 }
+
+#[test]
+fn wo_048_memory_history_ring_storage_summary_and_runtime_monitor_diagnostics() {
+    use workbench_core::model::{
+        PeerConnectionStatus, PeerTransportKind, RemoteHostSidebarState,
+    };
+    use workbench_core::peer::PairedPeerRecord;
+
+    // 1. MemoryHistoryRing bounds, formatting, and NaN-free sparkline normalization.
+    let mut ring = MemoryHistoryRing::new();
+    assert!(ring.normalized_points().is_empty());
+    assert_eq!(MemoryHistoryRing::format_compact_mb(None), "待采样");
+    assert_eq!(
+        MemoryHistoryRing::format_compact_mb(Some(78 * 1024 + 410)),
+        "78.4 MB"
+    );
+
+    ring.push(76 * 1024);
+    assert_eq!(ring.normalized_points(), vec![0.5, 0.5]);
+
+    for i in 0..(MemoryHistoryRing::MAX_SAMPLES + 5) {
+        ring.push((70 + (i as u64) * 2) * 1024);
+    }
+    assert_eq!(ring.samples().len(), MemoryHistoryRing::MAX_SAMPLES);
+    assert_eq!(ring.latest_kib(), Some((70 + 24 * 2) * 1024));
+    let pts = ring.normalized_points();
+    assert_eq!(pts.len(), MemoryHistoryRing::MAX_SAMPLES);
+    assert!(pts.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p)));
+    assert!((pts[0] - 0.0).abs() < 1e-5);
+    assert!((*pts.last().unwrap() - 1.0).abs() < 1e-5);
+
+    // 2. Pipeline & Dual Kawase diagnostic labels are platform-accurate and non-empty.
+    let pipeline = super::view::render_pipeline_label();
+    #[cfg(windows)]
+    assert!(pipeline.contains("D3D11"));
+    #[cfg(target_os = "linux")]
+    assert!(pipeline.contains("wgpu"));
+    assert!(super::view::dual_kawase_status_label(true).contains("GPUI_FILTERS=1"));
+    assert!(super::view::dual_kawase_status_label(false).contains("GPUI_FILTERS=0"));
+
+    // 3. Local storage summary handles missing paths and real temp files safely.
+    let unique = format!(
+        "wo048-storage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    let attachments = temp_dir.join("attachments");
+    std::fs::create_dir_all(&attachments).expect("create temp attachments dir");
+    let db_file = temp_dir.join("workbench.db");
+    std::fs::write(&db_file, vec![0u8; 4096]).expect("write temp db");
+    std::fs::write(attachments.join("clip.bin"), vec![1u8; 2048]).expect("write temp clip");
+
+    let replay_summary = compute_local_storage_summary(None, &attachments);
+    assert!(replay_summary.contains("回放模式"));
+    let db_summary = compute_local_storage_summary(Some(&db_file), &attachments);
+    assert!(db_summary.contains("SQLite 4.0 KB"));
+    assert!(db_summary.contains("附件缓存 2.0 KB"));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // 4. Remote peer summary reflects empty, online, and revoked peers cleanly.
+    let mut store = WorkbenchStore::empty_state();
+    let (online, summary) = super::view::summarize_remote_peers(&store);
+    assert!(!online);
+    assert!(summary.contains("未配对"));
+
+    store.paired_peers.push(PairedPeerRecord {
+        host_id: "peer-lab".into(),
+        display_name: "Ubuntu-Lab".into(),
+        cert_sha256: "abc".into(),
+        endpoints: vec!["100.64.0.10:4433".into()],
+        relay_url: None,
+        paired_at_ms: 0,
+        revoked: false,
+        updated_at_ms: 0,
+    });
+    store.remote_host_states.insert(
+        "peer-lab".into(),
+        RemoteHostSidebarState {
+            status: PeerConnectionStatus::Online,
+            active_transport: Some(PeerTransportKind::TailscaleDirect),
+            loading: false,
+            last_error: None,
+            threads: Vec::new(),
+            pending_interactions: Vec::new(),
+            search: String::new(),
+            next_cursor: None,
+            has_more: false,
+            has_appended_pages: false,
+        },
+    );
+    let (online, summary) = super::view::summarize_remote_peers(&store);
+    assert!(online);
+    assert!(summary.contains("Ubuntu-Lab"));
+    assert!(summary.contains("Tailscale"));
+}
+
+#[test]
+fn wo_048_cross_platform_terminal_and_folder_launch_candidates() {
+    use super::navigation::{
+        folder_command_candidates, resolve_existing_dir, terminal_command_candidates,
+    };
+
+    assert!(resolve_existing_dir("").is_err());
+    assert!(resolve_existing_dir("   ").is_err());
+    assert!(resolve_existing_dir("Z:/definitely/missing/wo048/path").is_err());
+
+    let temp_dir = std::env::temp_dir();
+    let resolved = resolve_existing_dir(&temp_dir.to_string_lossy()).expect("temp dir exists");
+    assert_eq!(resolved, temp_dir);
+
+    let term_candidates = terminal_command_candidates(&resolved);
+    let folder_candidates = folder_command_candidates(&resolved);
+
+    #[cfg(windows)]
+    {
+        let progs: Vec<&str> = term_candidates.iter().map(|(p, _)| *p).collect();
+        assert_eq!(progs, vec!["wt.exe", "powershell.exe", "cmd.exe"]);
+        assert_eq!(folder_candidates[0].0, "explorer.exe");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let progs: Vec<&str> = term_candidates.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            progs,
+            vec![
+                "x-terminal-emulator",
+                "gnome-terminal",
+                "konsole",
+                "xfce4-terminal"
+            ]
+        );
+        assert_eq!(folder_candidates[0].0, "xdg-open");
+    }
+}

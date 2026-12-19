@@ -1025,8 +1025,8 @@ impl GpuiTheme {
             inset: Hsla::from(rgb(p.inset)),
             hover: Hsla::from(rgb(p.hover)),
             active: Hsla::from(rgb(p.active)),
-            line: Hsla::from(rgb(p.line)).opacity(choose(0.07, 0.08)),
-            line_strong: Hsla::from(rgb(p.line_strong)).opacity(choose(0.12, 0.14)),
+            line: Hsla::from(rgb(p.line)).opacity(choose(0.08, 0.11)),
+            line_strong: Hsla::from(rgb(p.line_strong)).opacity(choose(0.14, 0.20)),
             text: Hsla::from(rgb(p.text)),
             text_muted: Hsla::from(rgb(p.text_muted)),
             text_faint: Hsla::from(rgb(p.text_faint)),
@@ -1039,10 +1039,12 @@ impl GpuiTheme {
                 Hsla::from(rgb(p.bg))
             },
             beacon: Hsla::from(rgb(p.beacon)),
-            line_subtle: Hsla::from(rgb(p.line)).opacity(choose(0.045, 0.06)),
-            glass_edge: Hsla::from(rgb(0xffffff)).opacity(choose(0.13, 0.95)),
-            scrim: Hsla::from(rgb(if dark { 0x040508 } else { 0x1c1812 }))
-                .opacity(choose(0.36, 0.14)),
+            line_subtle: Hsla::from(rgb(p.line)).opacity(choose(0.05, 0.08)),
+            // v7.2 1px top highlight line (`--shine`: subtle white in graphite dark, warm plaster highlight in light).
+            glass_edge: Hsla::from(rgb(if dark { 0xffffff } else { 0xfcf9ef }))
+                .opacity(choose(0.09, 0.72)),
+            scrim: Hsla::from(rgb(if dark { 0x090a0c } else { 0x292722 }))
+                .opacity(choose(0.45, 0.25)),
             r_canvas: px(10.),
             reading_width: px(720.),
             brand_hover: Hsla::from(rgb(p.brand_hover)),
@@ -1106,16 +1108,25 @@ impl GpuiTheme {
 
     pub fn subtle_fill(&self) -> Hsla {
         self.line.alpha(if self.mode == ThemeMode::Dark {
-            0.045
+            0.05
         } else {
-            0.04
+            0.045
         })
     }
     pub fn ghost_hover(&self) -> Hsla {
         self.line.alpha(if self.mode == ThemeMode::Dark {
-            0.06
+            0.07
         } else {
-            0.05
+            0.06
+        })
+    }
+
+    /// Translucent backdrop-blur surface for floating modals & runtime monitor overlays (`WO-048`),
+    /// using warm matte plaster (`#F5F3EE`) in Light and matte graphite (`#242529`) in Dark.
+    pub fn glass_overlay_bg(&self) -> Hsla {
+        self.floating.opacity(match self.mode {
+            ThemeMode::Dark => 0.88,
+            ThemeMode::Light => 0.90,
         })
     }
 

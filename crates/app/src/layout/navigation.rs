@@ -1119,14 +1119,89 @@ impl WorkbenchShell {
         if trimmed.is_empty() {
             return;
         }
-        if !std::path::Path::new(trimmed).exists() {
-            self.last_core_error = Some(format!("本地目录不存在：{trimmed}"));
-            cx.notify();
-            return;
+        let result = if terminal {
+            launch_system_terminal(trimmed)
+        } else {
+            launch_system_folder(trimmed)
+        };
+        if let Err(err) = result {
+            self.last_core_error = Some(err.clone());
+            self.show_toast(crate::theme::ToastTone::Error, err, cx);
         }
-        if let Err(err) = crate::open_workspace(trimmed, terminal) {
-            self.last_core_error = Some(format!("打开本地目录失败：{err}"));
-            cx.notify();
+    }
+
+    /// Resolves the active local session directory (preferring managed Worktree over Workspace root).
+    /// Returns `None` for remote peer threads so local shell actions never target an unrelated folder.
+    pub fn active_session_local_path(&self) -> Option<String> {
+        if self.store.active_remote_thread.is_some() {
+            return None;
+        }
+        self.store
+            .active_thread()
+            .and_then(|t| self.store.thread_worktree_for(&t.id))
+            .map(|wt| wt.path.clone())
+            .or_else(|| {
+                self.store
+                    .active_thread_workspace()
+                    .map(|ws| ws.path.clone())
+            })
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+    }
+
+    /// Opens an interactive system terminal rooted at the active local worktree or workspace (`WO-048 AC-3`).
+    pub fn open_active_session_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_session_local_path() else {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "当前会话没有可打开的本地工作区目录",
+                cx,
+            );
+            return;
+        };
+        match launch_system_terminal(&path) {
+            Ok(_) => {
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    "已在当前工作区打开终端",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(
+                    crate::theme::ToastTone::Error,
+                    format!("打开终端失败：{err}"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Opens the OS file manager at the active local worktree or workspace (`WO-048 AC-3`).
+    pub fn open_active_session_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_session_local_path() else {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "当前会话没有可打开的本地工作区目录",
+                cx,
+            );
+            return;
+        };
+        match launch_system_folder(&path) {
+            Ok(_) => {
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    "已打开工作区文件夹",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(
+                    crate::theme::ToastTone::Error,
+                    format!("打开文件夹失败：{err}"),
+                    cx,
+                );
+            }
         }
     }
 
@@ -2158,4 +2233,150 @@ impl WorkbenchShell {
             }
         }
     }
+}
+
+/// Resolves `raw_path` to an existing local directory (falling back to parent if `raw_path` is a file).
+pub(crate) fn resolve_existing_dir(raw_path: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("当前会话没有可用的本地工作区路径".to_string());
+    }
+    let candidate = std::path::Path::new(trimmed);
+    if !candidate.exists() {
+        return Err(format!("本地目录不存在：{trimmed}"));
+    }
+    if candidate.is_dir() {
+        return Ok(candidate.to_path_buf());
+    }
+    if let Some(parent) = candidate.parent()
+        && parent.is_dir()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    Err(format!("路径不是有效目录：{trimmed}"))
+}
+
+/// Builds platform-ordered system terminal launch candidates (`WO-048 AC-3`).
+pub(crate) fn terminal_command_candidates(
+    dir: &std::path::Path,
+) -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+    #[cfg(windows)]
+    {
+        vec![
+            ("wt.exe", vec!["-d".into(), dir.as_os_str().to_os_string()]),
+            ("powershell.exe", vec!["-NoExit".into()]),
+            ("cmd.exe", vec!["/K".into()]),
+        ]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        vec![
+            ("x-terminal-emulator", Vec::new()),
+            (
+                "gnome-terminal",
+                vec!["--working-directory".into(), dir.as_os_str().to_os_string()],
+            ),
+            (
+                "konsole",
+                vec!["--workdir".into(), dir.as_os_str().to_os_string()],
+            ),
+            (
+                "xfce4-terminal",
+                vec!["--working-directory".into(), dir.as_os_str().to_os_string()],
+            ),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![(
+            "open",
+            vec![
+                "-a".into(),
+                "Terminal".into(),
+                dir.as_os_str().to_os_string(),
+            ],
+        )]
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        Vec::new()
+    }
+}
+
+/// Builds platform-ordered OS file manager launch candidates (`WO-048 AC-3`).
+pub(crate) fn folder_command_candidates(
+    dir: &std::path::Path,
+) -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+    #[cfg(windows)]
+    {
+        vec![("explorer.exe", vec![dir.as_os_str().to_os_string()])]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        vec![("xdg-open", vec![target.into_os_string()])]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![("open", vec![dir.as_os_str().to_os_string()])]
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        Vec::new()
+    }
+}
+
+fn spawn_first_available_command(
+    dir: &std::path::Path,
+    candidates: Vec<(&'static str, Vec<std::ffi::OsString>)>,
+    needs_console_fallback: bool,
+) -> Result<&'static str, String> {
+    let mut last_error: Option<(&'static str, std::io::Error)> = None;
+    for (program, args) in candidates {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(&args).current_dir(dir);
+        #[cfg(windows)]
+        if needs_console_fallback && program != "wt.exe" {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            cmd.creation_flags(CREATE_NEW_CONSOLE);
+        }
+        #[cfg(not(windows))]
+        let _ = needs_console_fallback;
+        match cmd.spawn() {
+            Ok(child) => {
+                #[cfg(unix)]
+                {
+                    let mut child = child;
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    drop(child);
+                }
+                return Ok(program);
+            }
+            Err(err) => {
+                last_error = Some((program, err));
+            }
+        }
+    }
+    match last_error {
+        Some((program, err)) => Err(format!("无法启动 {program}：{err}")),
+        None => Err("当前平台暂不支持该快捷操作".to_string()),
+    }
+}
+
+pub(crate) fn launch_system_terminal(raw_path: &str) -> Result<&'static str, String> {
+    let dir = resolve_existing_dir(raw_path)?;
+    spawn_first_available_command(&dir, terminal_command_candidates(&dir), true)
+}
+
+pub(crate) fn launch_system_folder(raw_path: &str) -> Result<&'static str, String> {
+    let dir = resolve_existing_dir(raw_path)?;
+    spawn_first_available_command(&dir, folder_command_candidates(&dir), false)
 }

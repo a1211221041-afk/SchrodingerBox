@@ -696,8 +696,9 @@ impl WorkbenchShell {
             CoreEvent::MemoryTelemetryUpdated(telemetry) => {
                 let prev = self.store.memory_readings.clone();
                 self.store.apply_memory_telemetry(&telemetry);
+                self.record_memory_telemetry_snapshot(telemetry);
                 self.memory_reports_seen = self.memory_reports_seen.saturating_add(1);
-                self.store.memory_readings != prev
+                self.store.memory_readings != prev || self.runtime_monitor_open
             }
             CoreEvent::ProcessReclaimUpdated(report) => {
                 self.store.apply_process_reclaim_updated(report);

@@ -4,10 +4,11 @@ use crate::window::{
     CAPTION_WIDTH, TOPBAR_HEIGHT, backdrop, drag_spacer, mica_enabled, render_window_controls,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, DragMoveEvent, Focusable as _,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px, svg,
+    AnyElement, BackdropBlur, Bounds, ClipboardItem, Context, Corners, CursorStyle, DragMoveEvent,
+    Focusable as _, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
+    prelude::FluentBuilder as _, px, size, svg,
 };
 use gpui_base::TextSelection;
 use gpui_component::input::Input;
@@ -15,7 +16,10 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{LayoutMetrics, LayoutState, WindowChromeMode, WindowControlsSlot};
-use workbench_core::model::{FORK_DISK_DISCLAIMER, HarnessKind, WorkbenchStore};
+use workbench_core::lifecycle::ReclaimPhase;
+use workbench_core::model::{
+    FORK_DISK_DISCLAIMER, HarnessKind, PeerConnectionStatus, WorkbenchStore,
+};
 use workbench_core::theme::ThemeMode;
 
 use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_modal};
@@ -35,7 +39,7 @@ use crate::thread::{
 };
 
 use super::palette::render_command_palette_modal;
-use super::{WorkbenchShell, WorkspaceQuickMenuTarget};
+use super::{MemoryHistoryRing, WorkbenchShell, WorkspaceQuickMenuTarget};
 
 pub(super) const DRAWER_WIDTH: f32 = 440.;
 const TREE_WIDTH: f32 = 248.;
@@ -599,6 +603,11 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
+            if self.runtime_monitor_open {
+                self.close_runtime_monitor(cx);
+                cx.stop_propagation();
+                return;
+            }
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let frame = shell_metrics(&self.layout, vw, vh);
@@ -1053,6 +1062,73 @@ impl WorkbenchShell {
                 button.into_any_element()
             }
         };
+        let mem_kib = store.memory_readings.app_private_ws_kib;
+        let mem_label = MemoryHistoryRing::format_compact_mb(mem_kib);
+        let mem_dot_color = match mem_kib {
+            Some(kib) if kib >= 1024 * 1024 => theme.bad,
+            Some(kib) if kib >= 512 * 1024 => theme.caution,
+            Some(_) => theme.signal_success,
+            None => theme.text_faint,
+        };
+        let mem_pill_fh = self.focus_rings.handle("shell-memory-pill", cx);
+        let mem_pill = crate::theme::with_neutral_focus(
+            div()
+                .id("shell-memory-pill")
+                .ml(px(8.))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .bg(if self.runtime_monitor_open {
+                    theme.accent_soft
+                } else {
+                    theme.subtle_fill()
+                })
+                .border_1()
+                .border_color(if self.runtime_monitor_open {
+                    theme.brand
+                } else {
+                    theme.line
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                .active(|s| s.bg(theme.active))
+                .tooltip(|window, cx| {
+                    Tooltip::new("运行监控 · 查看主进程内存趋势、子进程与渲染管线")
+                        .build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_runtime_monitor(window, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(mem_dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(theme.fonts.meta())
+                        .line_height(px(16.))
+                        .whitespace_nowrap()
+                        .text_color(if self.runtime_monitor_open {
+                            theme.brand
+                        } else {
+                            theme.text
+                        })
+                        .child(mem_label),
+                ),
+            &mem_pill_fh,
+            theme,
+        );
+
         let chrome = self.layout.chrome_mode;
         div()
             .id("shell-topbar")
@@ -1256,6 +1332,7 @@ impl WorkbenchShell {
                             ))
                     }),
             )
+            .child(mem_pill)
             .when(chrome == WindowChromeMode::Custom, |bar| {
                 bar.pr(px(3. * CAPTION_WIDTH + 16.)).child(
                     div()
@@ -1300,38 +1377,148 @@ pub(super) fn confirmed_count(thread: &workbench_core::model::ThreadSummary) -> 
 fn context_strip(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
+    local_action_path: Option<&str>,
+    compact: bool,
+    focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
-    let thread = store
-        .active_thread()
-        .filter(|_| store.active_remote_thread().is_none());
+    let remote = store.active_remote_thread();
+    let thread = store.active_thread().filter(|_| remote.is_none());
     let worktree = thread.and_then(|t| store.thread_worktree_for(&t.id));
     let fork = thread.and_then(|t| store.thread_fork_for(&t.id));
     let plan = thread
         .filter(|t| t.harness == HarnessKind::Agy)
         .and_then(|t| store.agy_plan_for(&t.id).map(|plan| (t.id.clone(), plan)));
-    if worktree.is_none() && fork.is_none() && plan.is_none() {
+    let workspace = store.active_thread_workspace().filter(|_| remote.is_none());
+
+    if worktree.is_none()
+        && fork.is_none()
+        && plan.is_none()
+        && remote.is_none()
+        && local_action_path.is_none()
+    {
         return div().into_any_element();
     }
+
+    let quick_actions = local_action_path.map(|path| {
+        let term_tip = format!("在当前工作区打开终端 · {path}");
+        let folder_tip = format!("打开工作区文件夹 · {path}");
+        let btn_term_fh = focus_rings.handle("btn-session-open-terminal", cx);
+        let btn_folder_fh = focus_rings.handle("btn-session-open-folder", cx);
+        let btn_terminal = crate::theme::with_neutral_focus(
+            div()
+                .id("btn-session-open-terminal")
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .bg(theme.subtle_fill())
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .cursor_pointer()
+                .text_color(theme.text_muted)
+                .hover(|s| {
+                    s.bg(theme.hover)
+                        .border_color(theme.line_strong)
+                        .text_color(theme.text)
+                })
+                .active(|s| s.bg(theme.active))
+                .tooltip(move |window, cx| Tooltip::new(term_tip.clone()).build(window, cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_active_session_terminal(cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Terminal.path())
+                        .size(px(13.))
+                        .flex_shrink_0(),
+                )
+                .when(!compact, |el| {
+                    el.child(
+                        div()
+                            .text_size(theme.fonts.meta())
+                            .line_height(px(16.))
+                            .whitespace_nowrap()
+                            .child("终端"),
+                    )
+                }),
+            &btn_term_fh,
+            theme,
+        );
+        let btn_folder = crate::theme::with_neutral_focus(
+            div()
+                .id("btn-session-open-folder")
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .bg(theme.subtle_fill())
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .cursor_pointer()
+                .text_color(theme.text_muted)
+                .hover(|s| {
+                    s.bg(theme.hover)
+                        .border_color(theme.line_strong)
+                        .text_color(theme.text)
+                })
+                .active(|s| s.bg(theme.active))
+                .tooltip(move |window, cx| Tooltip::new(folder_tip.clone()).build(window, cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_active_session_folder(cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Folder.path())
+                        .size(px(13.))
+                        .flex_shrink_0(),
+                )
+                .when(!compact, |el| {
+                    el.child(
+                        div()
+                            .text_size(theme.fonts.meta())
+                            .line_height(px(16.))
+                            .whitespace_nowrap()
+                            .child("文件夹"),
+                    )
+                }),
+            &btn_folder_fh,
+            theme,
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .child(btn_terminal)
+            .child(btn_folder)
+    });
+
     div()
         .id("shell-context")
-        .h(px(28.))
+        .h(px(34.))
         .flex_shrink_0()
         .px(px(16.))
         .flex()
-        .justify_center()
-        .text_size(px(workbench_core::theme::METADATA_DIP))
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .text_size(theme.fonts.meta())
         .line_height(px(16.))
         .text_color(theme.text_faint)
         .border_b_1()
         .border_color(theme.line_subtle)
         .child(
             div()
-                .w_full()
-                .max_w(theme.reading_width)
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .items_center()
-                .gap(px(14.))
+                .gap(px(12.))
                 .overflow_hidden()
                 .when_some(worktree, |row, wt| {
                     let path = wt.path.clone();
@@ -1339,12 +1526,69 @@ fn context_strip(
                         div()
                             .id("shell-branch")
                             .min_w(px(0.))
-                            .truncate()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
                             .font(theme.fonts.mono_font.clone())
                             .text_color(theme.text_muted)
                             .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
-                            .child(wt.branch.clone()),
+                            .child(
+                                svg()
+                                    .path(IconName::GitBranch.path())
+                                    .size(px(13.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_faint),
+                            )
+                            .child(div().min_w(px(0.)).truncate().child(wt.branch.clone())),
                     )
+                })
+                .when(worktree.is_none(), |row| {
+                    row.when_some(remote, |row, r| {
+                        row.child(
+                            div()
+                                .id("shell-remote-meta")
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_color(theme.signal_running_ink)
+                                .child(
+                                    svg()
+                                        .path(IconName::Server.path())
+                                        .size(px(13.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(div().min_w(px(0.)).truncate().child(format!(
+                                    "{} · {}",
+                                    r.host_display_name, r.shared_workspace_id
+                                ))),
+                        )
+                    })
+                    .when(remote.is_none(), |row| {
+                        row.when_some(workspace, |row, ws| {
+                            let ws_path = ws.path.clone();
+                            row.child(
+                                div()
+                                    .id("shell-workspace-meta")
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_color(theme.text_muted)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(ws_path.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        svg()
+                                            .path(IconName::Folder.path())
+                                            .size(px(13.))
+                                            .flex_shrink_0()
+                                            .text_color(theme.text_faint),
+                                    )
+                                    .child(div().min_w(px(0.)).truncate().child(ws.name.clone())),
+                            )
+                        })
+                    })
                 })
                 .when_some(plan, |row, (id, plan)| {
                     let done = plan.completed_count();
@@ -1411,7 +1655,792 @@ fn context_strip(
                     },
                 ),
         )
+        .children(quick_actions)
         .into_any_element()
+}
+
+pub(crate) fn render_pipeline_label() -> &'static str {
+    #[cfg(windows)]
+    {
+        if mica_enabled() {
+            "D3D11 / DirectWrite · Acrylic"
+        } else {
+            "D3D11 / DirectWrite · Opaque"
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if mica_enabled() {
+            "wgpu / Vulkan · Blurred"
+        } else {
+            "wgpu / Vulkan · Opaque"
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        "GPUI Native"
+    }
+}
+
+pub(crate) fn dual_kawase_status_label(enabled: bool) -> &'static str {
+    if enabled {
+        "已启用 · 3 槽金字塔 (GPUI_FILTERS=1)"
+    } else {
+        "0 / 3 槽 · 已关闭 (GPUI_FILTERS=0)"
+    }
+}
+
+pub(crate) fn summarize_remote_peers(store: &WorkbenchStore) -> (bool, String) {
+    let active_peers: Vec<_> = store.paired_peers.iter().filter(|p| !p.revoked).collect();
+    if active_peers.is_empty() {
+        return (false, "本地模式 · 未配对远端节点".to_string());
+    }
+    let mut online_labels = Vec::new();
+    let mut reconnecting = 0usize;
+    for peer in &active_peers {
+        if let Some(st) = store.remote_host_states.get(&peer.host_id) {
+            match st.status {
+                PeerConnectionStatus::Online => {
+                    let transport = st
+                        .active_transport
+                        .map(|t| t.label())
+                        .unwrap_or("mTLS");
+                    online_labels.push(format!("{} ({transport})", peer.display_name));
+                }
+                PeerConnectionStatus::Reconnecting => {
+                    reconnecting += 1;
+                }
+                PeerConnectionStatus::Idle
+                | PeerConnectionStatus::Offline
+                | PeerConnectionStatus::Revoked => {}
+            }
+        }
+    }
+    if online_labels.len() == 1 && active_peers.len() == 1 {
+        return (true, format!("在线 · {}", online_labels[0]));
+    }
+    if !online_labels.is_empty() {
+        let relay = if store.peer_relay_connected {
+            " · Relay 已连接"
+        } else {
+            ""
+        };
+        return (
+            true,
+            format!(
+                "在线 {}/{}{relay}",
+                online_labels.len(),
+                active_peers.len()
+            ),
+        );
+    }
+    if reconnecting > 0 {
+        return (
+            false,
+            format!("重连中 ({reconnecting}/{})", active_peers.len()),
+        );
+    }
+    let relay_hint = if store.peer_relay_connected {
+        " · Relay 已就绪"
+    } else {
+        ""
+    };
+    (
+        false,
+        format!("已配对 {} 节点 · 按需连接{relay_hint}", active_peers.len()),
+    )
+}
+
+fn render_memory_sparkline(theme: &GpuiTheme, points: Vec<f32>) -> impl IntoElement {
+    let grid_color = theme.line_strong;
+    let line_color = theme.signal_success;
+    let fill_color = theme.signal_success.opacity(0.10);
+
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let x0 = f32::from(bounds.origin.x);
+            let y0 = f32::from(bounds.origin.y);
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 8.0 || h <= 8.0 {
+                return;
+            }
+            let pad_x = 4.0_f32;
+            let pad_y = 6.0_f32;
+            let inner_w = (w - pad_x * 2.0).max(1.0);
+            let inner_h = (h - pad_y * 2.0).max(1.0);
+
+            for frac in [0.0_f32, 0.5, 1.0] {
+                let gy = y0 + pad_y + inner_h * frac;
+                let mut guide = PathBuilder::stroke(px(1.0)).dash_array(&[px(3.0), px(4.0)]);
+                guide.move_to(point(px(x0 + pad_x), px(gy)));
+                guide.line_to(point(px(x0 + pad_x + inner_w), px(gy)));
+                if let Ok(path) = guide.build() {
+                    window.paint_path(path, grid_color);
+                }
+            }
+
+            if points.len() < 2 {
+                return;
+            }
+            let denom = (points.len() - 1) as f32;
+            let coords: Vec<(f32, f32)> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &norm)| {
+                    let px_x = x0 + pad_x + (i as f32 / denom) * inner_w;
+                    let px_y = y0 + pad_y + (1.0 - norm.clamp(0.0, 1.0)) * inner_h;
+                    (px_x, px_y)
+                })
+                .collect();
+
+            let mut area = PathBuilder::fill();
+            let base_y = y0 + h - 2.0;
+            area.move_to(point(px(coords[0].0), px(base_y)));
+            for &(cx_pos, cy_pos) in &coords {
+                area.line_to(point(px(cx_pos), px(cy_pos)));
+            }
+            if let Some(&(last_x, _)) = coords.last() {
+                area.line_to(point(px(last_x), px(base_y)));
+            }
+            area.close();
+            if let Ok(path) = area.build() {
+                window.paint_path(path, fill_color);
+            }
+
+            let mut stroke = PathBuilder::stroke(px(1.8));
+            stroke.move_to(point(px(coords[0].0), px(coords[0].1)));
+            for &(cx_pos, cy_pos) in &coords[1..] {
+                stroke.line_to(point(px(cx_pos), px(cy_pos)));
+            }
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, line_color);
+            }
+
+            if let Some(&(last_x, last_y)) = coords.last() {
+                let mut dot = fill(
+                    Bounds::new(
+                        point(px(last_x - 3.5), px(last_y - 3.5)),
+                        size(px(7.0), px(7.0)),
+                    ),
+                    line_color,
+                );
+                dot.corner_radii = Corners::all(px(3.5));
+                window.paint_quad(dot);
+            }
+        },
+    )
+    .w_full()
+    .h(px(68.))
+}
+
+impl WorkbenchShell {
+    fn render_runtime_monitor_modal(
+        &self,
+        theme: &GpuiTheme,
+        vh: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let readings = &self.store.memory_readings;
+        let app_pid = self
+            .last_process_tree_telemetry
+            .as_ref()
+            .map_or(std::process::id(), |t| t.app_pid);
+        let mem_value = readings
+            .app_private_ws_kib
+            .map(|kib| format!("{:.1}", (kib as f64) / 1024.0))
+            .unwrap_or_else(|| "—".to_string());
+        let peak_label = MemoryHistoryRing::format_compact_mb(readings.tree_peak_kib);
+        let sparkline_points = self.memory_history.normalized_points();
+        let sample_count = self.memory_history.samples().len();
+
+        let kawase_enabled = BackdropBlur::enabled();
+        let kawase_label = dual_kawase_status_label(kawase_enabled);
+        let pipeline_label = render_pipeline_label();
+        let storage_label = self
+            .runtime_monitor_storage_summary
+            .clone()
+            .unwrap_or_else(|| "正在统计本地存储…".to_string());
+        let (peer_online, peer_label) = summarize_remote_peers(&self.store);
+
+        let mut proc_rows: Vec<(String, String, String, gpui::Hsla, String)> = Vec::new();
+        let mut active_proc_count = 0usize;
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            let rep = self.store.process_reclaim_for(harness);
+            let is_codex = harness == HarnessKind::Codex;
+            let codex_pid = if is_codex {
+                self.last_process_tree_telemetry
+                    .as_ref()
+                    .and_then(|t| t.codex_pid)
+            } else {
+                None
+            };
+            let is_alive = rep.process_running || codex_pid.is_some();
+            if is_alive {
+                active_proc_count += 1;
+            }
+            let pid_text = if let Some(pid) = codex_pid {
+                pid.to_string()
+            } else if rep.alive_child_processes > 0 {
+                format!("{} 进程", rep.alive_child_processes)
+            } else {
+                "—".to_string()
+            };
+            let (status_text, status_color) = match rep.phase {
+                ReclaimPhase::Reclaiming => ("回收中".to_string(), theme.signal_pending),
+                ReclaimPhase::Blocked => ("受阻/活跃".to_string(), theme.signal_pending),
+                ReclaimPhase::Failed => ("异常".to_string(), theme.signal_error),
+                ReclaimPhase::Reclaimed => ("已回收".to_string(), theme.signal_success),
+                ReclaimPhase::Idle if is_alive => ("运行中".to_string(), theme.signal_success),
+                ReclaimPhase::Idle => ("空闲待命".to_string(), theme.text_muted),
+            };
+            let mem_text = if is_codex {
+                readings
+                    .codex_private_ws_kib
+                    .map(|k| MemoryHistoryRing::format_compact_mb(Some(k)))
+                    .unwrap_or_else(|| "0.0 MB".to_string())
+            } else if is_alive {
+                readings
+                    .other_children_private_ws_kib
+                    .map(|k| MemoryHistoryRing::format_compact_mb(Some(k)))
+                    .unwrap_or_else(|| "0.0 MB".to_string())
+            } else {
+                "0.0 MB".to_string()
+            };
+            proc_rows.push((
+                harness.code().to_string(),
+                pid_text,
+                status_text,
+                status_color,
+                mem_text,
+            ));
+        }
+
+        if let Some(ref telemetry) = self.last_process_tree_telemetry {
+            let extra_pids: Vec<u32> = telemetry
+                .alive_child_pids
+                .iter()
+                .copied()
+                .filter(|&pid| Some(pid) != telemetry.codex_pid)
+                .collect();
+            if !extra_pids.is_empty() {
+                active_proc_count += extra_pids.len();
+                let pid_label = if extra_pids.len() == 1 {
+                    extra_pids[0].to_string()
+                } else {
+                    format!("{} (+{})", extra_pids[0], extra_pids.len() - 1)
+                };
+                proc_rows.push((
+                    "child / MCP".to_string(),
+                    pid_label,
+                    "存活".to_string(),
+                    theme.signal_running,
+                    MemoryHistoryRing::format_compact_mb(Some(
+                        telemetry.other_children_private_ws_kib(),
+                    )),
+                ));
+            }
+        }
+
+        let live_badge_count = readings.active_harness_processes.max(active_proc_count);
+        let max_modal_h = (vh * 0.86).clamp(320.0, 680.0);
+
+        let stat_row = |icon: IconName,
+                        label: &'static str,
+                        value: String,
+                        dot_color: Option<gpui::Hsla>| {
+            div()
+                .py(px(5.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .child(
+                            svg()
+                                .path(icon.path())
+                                .size(px(15.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when_some(dot_color, |row, color| {
+                            row.child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(color)
+                                    .flex_shrink_0(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(value),
+                        ),
+                )
+        };
+
+        div()
+            .id("runtime-monitor-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme.scrim)
+            .track_focus(&self.runtime_monitor_focus)
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px((vh * 0.10).clamp(48.0, 110.0)))
+            .px(px(16.))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    this.close_runtime_monitor(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_runtime_monitor(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.close_runtime_monitor(cx)),
+            )
+            .child(
+                div()
+                    .id("runtime-monitor-card")
+                    .relative()
+                    .w(px(604.))
+                    .max_w_full()
+                    .max_h(px(max_modal_h))
+                    .rounded(px(14.))
+                    .backdrop_blur(px(24.))
+                    .bg(theme.glass_overlay_bg())
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .shadow(theme.sh_overlay.clone())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // 1px specular top highlight line
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(12.))
+                            .right(px(12.))
+                            .h(px(1.))
+                            .bg(theme.glass_edge),
+                    )
+                    // Modal header
+                    .child(
+                        div()
+                            .px(px(20.))
+                            .py(px(14.))
+                            .border_b_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .flex_shrink_0()
+                            .child(
+                                svg()
+                                    .path(IconName::Activity.path())
+                                    .size(px(17.))
+                                    .text_color(theme.brand)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(17.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child("运行监控"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .h(px(22.))
+                                    .rounded(theme.r_chip)
+                                    .bg(theme.subtle_fill())
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .child(format!("实时采样 · 2s ({sample_count})")),
+                            )
+                            .child(
+                                div()
+                                    .id("monitor-btn-refresh")
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(theme.r_control)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(theme.text_muted)
+                                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                    .active(|s| s.bg(theme.active))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("立即采样").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_memory_sample(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::RotateCcw.path())
+                                            .size(px(14.)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("monitor-btn-close")
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(theme.r_control)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(theme.text_muted)
+                                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                    .active(|s| s.bg(theme.active))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("关闭 (Esc)").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_runtime_monitor(cx);
+                                    }))
+                                    .child(svg().path(IconName::X.path()).size(px(15.))),
+                            ),
+                    )
+                    // Scrollable body
+                    .child(
+                        div()
+                            .id("runtime-monitor-body")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .px(px(20.))
+                            .py(px(18.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.))
+                            // 1. Primary process memory readout + live sparkline
+                            .child(
+                                div()
+                                    .p(px(16.))
+                                    .rounded(px(10.))
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(20.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(theme.fonts.meta())
+                                                    .text_color(theme.text_muted)
+                                                    .child("主进程私有内存"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_baseline()
+                                                    .gap(px(5.))
+                                                    .child(
+                                                        div()
+                                                            .font(theme.fonts.mono_font.clone())
+                                                            .font_features(theme.tabular_nums())
+                                                            .text_size(px(28.))
+                                                            .line_height(px(34.))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.text)
+                                                            .child(mem_value),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font(theme.fonts.mono_font.clone())
+                                                            .text_size(px(15.))
+                                                            .text_color(theme.text_muted)
+                                                            .child("MB"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.))
+                                                            .h(px(6.))
+                                                            .rounded_full()
+                                                            .bg(theme.signal_success)
+                                                            .flex_shrink_0(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font(theme.fonts.mono_font.clone())
+                                                            .font_features(theme.tabular_nums())
+                                                            .text_size(theme.fonts.meta())
+                                                            .text_color(theme.text_faint)
+                                                            .child(format!(
+                                                                "Workbench · PID {app_pid} · 峰值 {peak_label}"
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.))
+                                            .child(render_memory_sparkline(theme, sparkline_points)),
+                                    ),
+                            )
+                            // 2. Managed subprocess table + one-click reclaim idle
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.ui_sm_size))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.text)
+                                                            .child("子进程"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .h(px(20.))
+                                                            .rounded(theme.r_chip)
+                                                            .bg(theme.subtle_fill())
+                                                            .flex()
+                                                            .items_center()
+                                                            .font(theme.fonts.mono_font.clone())
+                                                            .font_features(theme.tabular_nums())
+                                                            .text_size(theme.fonts.meta())
+                                                            .text_color(theme.text_muted)
+                                                            .child(live_badge_count.to_string()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("monitor-btn-reclaim-idle")
+                                                    .h(px(28.))
+                                                    .px(px(10.))
+                                                    .rounded(theme.r_control)
+                                                    .bg(theme.raised)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .shadow(theme.sh_xs.clone())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .cursor_pointer()
+                                                    .text_color(theme.text)
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .active(|s| s.bg(theme.active))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.reclaim_all_idle_processes(cx);
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::RotateCcw.path())
+                                                            .size(px(13.))
+                                                            .text_color(theme.text_muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.caption_size))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .child("回收闲置"),
+                                                    ),
+                                            ),
+                                    )
+                                    // Table header
+                                    .child(
+                                        div()
+                                            .py(px(6.))
+                                            .border_b_1()
+                                            .border_color(theme.line)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.text_faint)
+                                            .child(div().w(px(160.)).child("进程"))
+                                            .child(div().w(px(96.)).child("PID"))
+                                            .child(div().flex_1().child("状态"))
+                                            .child(
+                                                div()
+                                                    .w(px(96.))
+                                                    .flex()
+                                                    .justify_end()
+                                                    .child("内存占用"),
+                                            ),
+                                    )
+                                    // Subprocess rows
+                                    .children(proc_rows.into_iter().enumerate().map(
+                                        |(idx, (name, pid, status, dot_color, mem))| {
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "monitor-proc-row-{idx}"
+                                                )))
+                                                .py(px(8.))
+                                                .border_b_1()
+                                                .border_color(theme.line_subtle)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .child(
+                                                    div()
+                                                        .w(px(160.))
+                                                        .font(theme.fonts.mono_font.clone())
+                                                        .text_color(theme.text)
+                                                        .truncate()
+                                                        .child(name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(96.))
+                                                        .font(theme.fonts.mono_font.clone())
+                                                        .font_features(theme.tabular_nums())
+                                                        .text_color(theme.text_faint)
+                                                        .child(pid),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.))
+                                                                .h(px(6.))
+                                                                .rounded_full()
+                                                                .bg(dot_color)
+                                                                .flex_shrink_0(),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(theme.text_muted)
+                                                                .child(status),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(96.))
+                                                        .flex()
+                                                        .justify_end()
+                                                        .font(theme.fonts.mono_font.clone())
+                                                        .font_features(theme.tabular_nums())
+                                                        .text_color(theme.text)
+                                                        .child(mem),
+                                                )
+                                        },
+                                    )),
+                            )
+                            // 3. Renderer pipeline, Dual Kawase, storage & remote peers diagnostics
+                            .child(
+                                div()
+                                    .p(px(12.))
+                                    .rounded(px(10.))
+                                    .bg(theme.subtle_fill())
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(stat_row(
+                                        IconName::Cpu,
+                                        "GPUI 渲染管线",
+                                        pipeline_label.to_string(),
+                                        Some(theme.signal_running),
+                                    ))
+                                    .child(stat_row(
+                                        IconName::Layers,
+                                        "Dual Kawase",
+                                        kawase_label.to_string(),
+                                        Some(if kawase_enabled {
+                                            theme.signal_success
+                                        } else {
+                                            theme.text_faint
+                                        }),
+                                    ))
+                                    .child(stat_row(
+                                        IconName::MemoryStick,
+                                        "本地存储与缓存",
+                                        storage_label,
+                                        None,
+                                    ))
+                                    .child(stat_row(
+                                        IconName::Server,
+                                        "远端 Peer",
+                                        peer_label,
+                                        Some(if peer_online {
+                                            theme.signal_success
+                                        } else {
+                                            theme.text_faint
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for WorkbenchShell {
@@ -1520,6 +2549,7 @@ impl Render for WorkbenchShell {
         let active_scope = if self.peer_manager_open
             || self.slash_template_modal_open
             || self.palette.open
+            || self.runtime_monitor_open
             || self.rename_thread_modal.is_some()
             || self.archive_thread_confirm.is_some()
         {
@@ -1621,6 +2651,7 @@ impl Render for WorkbenchShell {
         }
         let can_show_floating_annotate = self.annotation_popover.is_none()
             && !self.palette.open
+            && !self.runtime_monitor_open
             && !self.peer_manager_open
             && !self.slash_template_modal_open
             && self.rename_thread_modal.is_none()
@@ -1822,8 +2853,19 @@ impl Render for WorkbenchShell {
             .map(|(_, item_id, _)| item_id.as_str());
         let prompt_rail_scroll = &self.prompt_rail_scroll;
 
+        let local_action_path = self.active_session_local_path();
+        let runtime_monitor_modal = self
+            .runtime_monitor_open
+            .then(|| self.render_runtime_monitor_modal(&theme, vh, cx));
         let topbar = self.render_topbar(&theme, &metrics, window, cx);
-        let context = context_strip(&theme, store, cx);
+        let context = context_strip(
+            &theme,
+            store,
+            local_action_path.as_deref(),
+            vw < 960.,
+            focus_rings,
+            cx,
+        );
         let sidebar = |width| SidebarRenderProps {
             width,
             store,
@@ -1976,7 +3018,7 @@ impl Render for WorkbenchShell {
                             .id("shell-plan-details")
                             .absolute()
                             .occlude()
-                            .top(px(TOPBAR_HEIGHT + 28.))
+                            .top(px(TOPBAR_HEIGHT + 34.))
                             .left(px(metrics.sidebar_width + 16.))
                             .w(px(420_f32.min(metrics.main_width - 32.)))
                             .max_h(px(vh * 0.45))
@@ -1997,7 +3039,7 @@ impl Render for WorkbenchShell {
                             }))
                             .on_mouse_down_out(cx.listener(
                                 move |this, event: &MouseDownEvent, _, cx| {
-                                    if f32::from(event.position.y) >= TOPBAR_HEIGHT + 28. {
+                                    if f32::from(event.position.y) >= TOPBAR_HEIGHT + 34. {
                                         this.expanded_agy_plan_threads.remove(&tid);
                                         cx.notify();
                                     }
@@ -2174,6 +3216,8 @@ impl Render for WorkbenchShell {
             })
             // Independent centered `Ctrl+K` quick-search & `>` application command palette (`V4-07`)
             .when_some(palette_modal, |root, modal| root.child(modal))
+            // Frosted-glass Runtime Monitor modal opened from topbar memory pill (`WO-048 AC-2`)
+            .when_some(runtime_monitor_modal, |root, modal| root.child(modal))
             // Unified non-blocking Toast notification (at most 1, auto-dismiss + Esc, `V4-08`)
             .when_some(toast_item, |root, item| {
                 root.child(render_toast_overlay(
