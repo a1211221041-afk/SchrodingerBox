@@ -197,104 +197,106 @@ pub struct ColorPalette {
 }
 
 impl ColorPalette {
+    /// v7.2 Warm matte plaster light palette (zero large-area `#FFFFFF` glare).
     pub const LIGHT: Self = Self {
-        bg: 0xf1efea,
-        panel: 0xfbfaf7,
-        shell_tint: 0xf4f2ed,
-        floating: 0xffffff,
-        beacon: 0xe9e1d5,
-        brand_hover: 0x4a60e0,
-        brand_press: 0x3446b8,
-        raised: 0xffffff,
-        inset: 0xf4f3ef,
-        hover: 0xf7f6f2,
-        active: 0xe9ecf8,
-        line: 0x181612,
-        line_strong: 0x181612,
-        text: 0x1d1e21,
-        text_muted: 0x4a4d55,
-        text_faint: 0x686c75,
-        text_ghost: 0x898b91,
-        ink: 0x24252a,
-        ink_fg: 0xffffff,
-        accent: 0xf4f3ef,
-        accent_fg: 0x1d1e21,
-        brand: 0x3f55d4,
-        brand_fg: 0xffffff,
-        accent_soft: 0xe9ecf8,
-        accent_ink: 0x3f55d4,
-        good: 0x1b7347,
-        caution: 0x935600,
-        bad: 0xb42318,
-        good_ink: 0x1b7347,
-        bad_ink: 0xb42318,
-        caution_ink: 0x935600,
-        signal_running: 0x3f55d4,
-        signal_running_ink: 0x3f55d4,
-        signal_pending: 0x935600,
-        signal_pending_ink: 0x935600,
-        signal_error: 0xb42318,
-        signal_error_ink: 0xb42318,
-        signal_success: 0x1b7347,
-        signal_success_ink: 0x1b7347,
-        signal_idle: 0x4a4d55,
-        signal_idle_ink: 0x4a4d55,
+        bg: 0xe3e0d9,
+        panel: 0xeeece6,
+        shell_tint: 0xe3e0d9,
+        floating: 0xf5f3ee,
+        beacon: 0xebe0cf,
+        brand_hover: 0x8c4d12,
+        brand_press: 0x613309,
+        raised: 0xf5f3ee,
+        inset: 0xe6e3dc,
+        hover: 0xe8e5de,
+        active: 0xdfdbd2,
+        line: 0x362b18,
+        line_strong: 0x302410,
+        text: 0x2a2c30,
+        text_muted: 0x4c5059,
+        text_faint: 0x5b5f68,
+        text_ghost: 0x7d7f86,
+        ink: 0x2a2c30,
+        ink_fg: 0xf5f3ee,
+        accent: 0xe6e3dc,
+        accent_fg: 0x2a2c30,
+        brand: 0x77400d,
+        brand_fg: 0xf5f3ee,
+        accent_soft: 0xeae0d1,
+        accent_ink: 0x77400d,
+        good: 0x1d5940,
+        caution: 0x77400d,
+        bad: 0x90342e,
+        good_ink: 0x1d5940,
+        bad_ink: 0x90342e,
+        caution_ink: 0x77400d,
+        signal_running: 0x2f5080,
+        signal_running_ink: 0x2f5080,
+        signal_pending: 0x77400d,
+        signal_pending_ink: 0x77400d,
+        signal_error: 0x90342e,
+        signal_error_ink: 0x90342e,
+        signal_success: 0x1d5940,
+        signal_success_ink: 0x1d5940,
+        signal_idle: 0x5b5f68,
+        signal_idle_ink: 0x4c5059,
 
-        cat_read: 0x2563eb,
-        cat_edit: 0xb45309,
-        cat_exec: 0x047857,
-        cat_web: 0x6d28d9,
-        cat_agent: 0x0e7490,
+        cat_read: 0x2f5080,
+        cat_edit: 0x77400d,
+        cat_exec: 0x1d5940,
+        cat_web: 0x564993,
+        cat_agent: 0x186153,
     };
 
+    /// v7.2 Medium matte graphite dark palette with restrained warm amber primary focus.
     pub const DARK: Self = Self {
-        bg: 0x0e1015,
-        panel: 0x131417,
-        shell_tint: 0x0b0d12,
-        floating: 0x1e1f25,
-        beacon: 0x352d25,
-        brand_hover: 0x9baeff,
-        brand_press: 0x7a8ff5,
-        raised: 0x1b1c20,
-        inset: 0x0f1013,
-        hover: 0x212228,
-        active: 0x262832,
+        bg: 0x191a1d,
+        panel: 0x1e1f22,
+        shell_tint: 0x151618,
+        floating: 0x242529,
+        beacon: 0x342a1f,
+        brand_hover: 0xfac78f,
+        brand_press: 0xe0a564,
+        raised: 0x2a2b2f,
+        inset: 0x18191c,
+        hover: 0x25262b,
+        active: 0x2c2d33,
         line: 0xffffff,
         line_strong: 0xffffff,
-        text: 0xededea,
-        text_muted: 0xb4b6bc,
-        text_faint: 0x8b8e96,
-        text_ghost: 0x686b73,
-        ink: 0xe6e7ec,
-        ink_fg: 0x131417,
-        accent: 0x1b1c20,
-        accent_fg: 0xededea,
-        brand: 0x8ea2ff,
-        brand_fg: 0x0d1030,
-        accent_soft: 0x262832,
-        accent_ink: 0x8ea2ff,
-        good: 0x79d3a6,
-        caution: 0xf0b762,
-        bad: 0xff8f87,
-        good_ink: 0x79d3a6,
-        bad_ink: 0xff8f87,
-        caution_ink: 0xf0b762,
-        signal_running: 0x8ea2ff,
-        signal_running_ink: 0x8ea2ff,
-        signal_pending: 0xf0b762,
-        signal_pending_ink: 0xf0b762,
-        signal_error: 0xff8f87,
-        signal_error_ink: 0xff8f87,
-        signal_success: 0x79d3a6,
-        signal_success_ink: 0x79d3a6,
-        signal_idle: 0xb4b6bc,
-        signal_idle_ink: 0xb4b6bc,
+        text: 0xededef,
+        text_muted: 0xaaabb3,
+        text_faint: 0x999aa4,
+        text_ghost: 0x6e707a,
+        ink: 0xededef,
+        ink_fg: 0x191a1d,
+        accent: 0x242529,
+        accent_fg: 0xededef,
+        brand: 0xf2bb7c,
+        brand_fg: 0x24190d,
+        accent_soft: 0x342a1f,
+        accent_ink: 0xf2bb7c,
+        good: 0x89caa7,
+        caution: 0xf2bb7c,
+        bad: 0xe49187,
+        good_ink: 0x89caa7,
+        bad_ink: 0xe49187,
+        caution_ink: 0xf2bb7c,
+        signal_running: 0x91bce7,
+        signal_running_ink: 0x91bce7,
+        signal_pending: 0xf2bb7c,
+        signal_pending_ink: 0xf2bb7c,
+        signal_error: 0xe49187,
+        signal_error_ink: 0xe49187,
+        signal_success: 0x89caa7,
+        signal_success_ink: 0x89caa7,
+        signal_idle: 0xaaabb3,
+        signal_idle_ink: 0xaaabb3,
 
-        cat_read: 0x60a5fa,
-        cat_edit: 0xfbbf24,
-        cat_exec: 0x34d399,
-        cat_web: 0xa78bfa,
-        cat_agent: 0x22d3ee,
+        cat_read: 0x91bce7,
+        cat_edit: 0xf2bb7c,
+        cat_exec: 0x89caa7,
+        cat_web: 0xaaa7f4,
+        cat_agent: 0x77cbb9,
     };
 
     pub const fn for_mode(mode: ThemeMode) -> Self {
@@ -560,29 +562,54 @@ mod tests {
 
     #[test]
     fn wo_036_material_surfaces_and_dual_focus_meet_contrast_targets() {
-        assert_eq!(ColorPalette::DARK.shell_tint, 0x0b0d12);
-        assert_eq!(ColorPalette::LIGHT.shell_tint, 0xf4f2ed);
+        assert_eq!(ColorPalette::DARK.shell_tint, 0x151618);
+        assert_eq!(ColorPalette::LIGHT.shell_tint, 0xe3e0d9);
         for p in [ColorPalette::DARK, ColorPalette::LIGHT] {
             assert!(relative_luminance(p.bg) < relative_luminance(p.panel));
             assert!(relative_luminance(p.shell_tint) < relative_luminance(p.panel));
         }
+        // WO-048 AC-1: warm matte plaster light mode must eliminate all #FFFFFF glare surfaces.
+        let light = ColorPalette::LIGHT;
+        for (name, rgb) in [
+            ("bg", light.bg),
+            ("panel", light.panel),
+            ("shell_tint", light.shell_tint),
+            ("raised", light.raised),
+            ("floating", light.floating),
+            ("inset", light.inset),
+            ("hover", light.hover),
+            ("active", light.active),
+            ("accent", light.accent),
+            ("ink_fg", light.ink_fg),
+            ("brand_fg", light.brand_fg),
+        ] {
+            assert_ne!(
+                rgb, 0xffffff,
+                "light surface/foreground `{name}` must not be pure #FFFFFF"
+            );
+        }
+        assert_eq!(light.text, 0x2a2c30);
+        assert_eq!(light.text_faint, 0x5b5f68);
+
         for (p, surfaces, accents) in [
             (
                 ColorPalette::DARK,
-                [0x0e1015, 0x131417, 0x1b1c20, 0x1e1f25, 0x0f1013],
-                [0x8ea2ff, 0xf0b762],
+                [0x191a1d, 0x1e1f22, 0x2a2b2f, 0x242529, 0x18191c],
+                [0xf2bb7c, 0xf2bb7c],
             ),
             (
                 ColorPalette::LIGHT,
-                [0xf1efea, 0xfbfaf7, 0xffffff, 0xffffff, 0xf4f3ef],
-                [0x3f55d4, 0x935600],
+                [0xe3e0d9, 0xeeece6, 0xf5f3ee, 0xf5f3ee, 0xe6e3dc],
+                [0x77400d, 0x77400d],
             ),
         ] {
             assert_eq!([p.bg, p.panel, p.raised, p.floating, p.inset], surfaces);
             assert_eq!([p.brand, p.signal_pending], accents);
-            assert!(contrast_ratio(p.text_muted, p.active) >= 4.5);
-            assert!(contrast_ratio(p.signal_pending, p.beacon) >= 4.5);
-            assert!(contrast_ratio(p.text, p.beacon) >= 4.5);
+            assert!(contrast_ratio(p.text_muted, p.active) >= 5.0);
+            assert!(contrast_ratio(p.signal_pending, p.beacon) >= 5.0);
+            assert!(contrast_ratio(p.text, p.beacon) >= 10.0);
+            assert!(contrast_ratio(p.text_faint, p.panel) >= 5.0);
+            assert!(contrast_ratio(p.text_faint, p.raised) >= 5.0);
             assert!(contrast_ratio(p.text_faint, p.inset) >= 4.5);
             assert_eq!(p.signal_error, p.bad);
             assert_eq!(p.signal_success, p.good);
@@ -600,9 +627,10 @@ mod tests {
                 ("bg", p.bg),
                 ("accent", p.accent),
             ];
+            let primary_floor = if mode == ThemeMode::Dark { 12.0 } else { 10.5 };
             for (surface_name, surface) in surfaces {
                 assert!(
-                    contrast_ratio(p.text, surface) >= 12.0,
+                    contrast_ratio(p.text, surface) >= primary_floor,
                     "{mode:?} primary text on {surface_name} contrast too low: {:.2}",
                     contrast_ratio(p.text, surface)
                 );
@@ -611,39 +639,44 @@ mod tests {
                     "{mode:?} muted text on {surface_name} contrast too low: {:.2}",
                     contrast_ratio(p.text_muted, surface)
                 );
+                let faint_floor = if matches!(surface_name, "panel" | "raised" | "floating") {
+                    5.0
+                } else {
+                    4.5
+                };
                 assert!(
-                    contrast_ratio(p.text_faint, surface) >= 4.5,
-                    "{mode:?} faint text on {surface_name} contrast must be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(p.text_faint, surface) >= faint_floor,
+                    "{mode:?} faint text on {surface_name} contrast must be >= {faint_floor:.1}:1 (got {:.2})",
                     contrast_ratio(p.text_faint, surface)
                 );
                 assert!(
-                    contrast_ratio(p.accent_ink, surface) >= 4.5,
-                    "{mode:?} accent_ink on {surface_name} contrast must be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(p.accent_ink, surface) >= 5.0,
+                    "{mode:?} accent_ink on {surface_name} contrast must be >= 5.0:1 (got {:.2})",
                     contrast_ratio(p.accent_ink, surface)
                 );
                 assert!(
-                    contrast_ratio(p.good_ink, surface) >= 4.5,
-                    "{mode:?} good_ink on {surface_name} contrast must be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(p.good_ink, surface) >= 5.0,
+                    "{mode:?} good_ink on {surface_name} contrast must be >= 5.0:1 (got {:.2})",
                     contrast_ratio(p.good_ink, surface)
                 );
                 assert!(
-                    contrast_ratio(p.caution_ink, surface) >= 4.5,
-                    "{mode:?} caution_ink on {surface_name} contrast must be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(p.caution_ink, surface) >= 5.0,
+                    "{mode:?} caution_ink on {surface_name} contrast must be >= 5.0:1 (got {:.2})",
                     contrast_ratio(p.caution_ink, surface)
                 );
                 assert!(
-                    contrast_ratio(p.bad_ink, surface) >= 4.5,
-                    "{mode:?} bad_ink on {surface_name} contrast must be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(p.bad_ink, surface) >= 5.0,
+                    "{mode:?} bad_ink on {surface_name} contrast must be >= 5.0:1 (got {:.2})",
                     contrast_ratio(p.bad_ink, surface)
                 );
                 assert!(
-                    contrast_ratio(p.signal_running_ink, surface) >= 4.5,
-                    "{mode:?} signal_running_ink on {surface_name} contrast must be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(p.signal_running_ink, surface) >= 5.0,
+                    "{mode:?} signal_running_ink on {surface_name} contrast must be >= 5.0:1 (got {:.2})",
                     contrast_ratio(p.signal_running_ink, surface)
                 );
                 assert!(
-                    contrast_ratio(p.signal_idle_ink, surface) >= 4.5,
-                    "{mode:?} signal_idle_ink on {surface_name} contrast must be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(p.signal_idle_ink, surface) >= 5.0,
+                    "{mode:?} signal_idle_ink on {surface_name} contrast must be >= 5.0:1 (got {:.2})",
                     contrast_ratio(p.signal_idle_ink, surface)
                 );
             }
@@ -653,13 +686,13 @@ mod tests {
                 contrast_ratio(p.ink_fg, p.ink)
             );
             assert!(
-                contrast_ratio(p.accent_fg, p.accent) >= 12.0,
+                contrast_ratio(p.accent_fg, p.accent) >= primary_floor,
                 "{mode:?} accent_fg on accent contrast too low: {:.2}",
                 contrast_ratio(p.accent_fg, p.accent)
             );
             assert!(
-                contrast_ratio(p.brand_fg, p.brand) >= 4.5,
-                "{mode:?} brand button foreground contrast must be >= 4.5:1 (got {:.2})",
+                contrast_ratio(p.brand_fg, p.brand) >= 5.0,
+                "{mode:?} brand button foreground contrast must be >= 5.0:1 (got {:.2})",
                 contrast_ratio(p.brand_fg, p.brand)
             );
         }

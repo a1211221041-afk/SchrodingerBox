@@ -58,7 +58,9 @@ use workbench_core::model::{
     attachments_dir_for_db_path, decide_composer_enter_action, find_model_option_for_harness,
 };
 use workbench_core::peer::IssuedPairingCode;
-use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
+use workbench_core::process::{
+    ProcessMemorySample, ProcessTreeTelemetry, sample_current_process_memory,
+};
 use workbench_core::replay::ReplayBenchStats;
 use workbench_core::theme::ThemeMode;
 
@@ -79,8 +81,139 @@ use crate::window::LaunchConfig;
 
 #[allow(dead_code)]
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const TOPBAR_MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const RUNTIME_MONITOR_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const REMOTE_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 pub(crate) const CURSOR_BLINK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded ring buffer storing recent main-process private working set samples (in KiB)
+/// for the topbar memory pill and runtime monitor sparkline (`WO-048`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MemoryHistoryRing {
+    samples_kib: Vec<u64>,
+}
+
+impl MemoryHistoryRing {
+    pub(crate) const MAX_SAMPLES: usize = 20;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            samples_kib: Vec::with_capacity(Self::MAX_SAMPLES),
+        }
+    }
+
+    pub(crate) fn push(&mut self, kib: u64) {
+        if self.samples_kib.len() >= Self::MAX_SAMPLES {
+            let overflow = self.samples_kib.len() + 1 - Self::MAX_SAMPLES;
+            self.samples_kib.drain(0..overflow);
+        }
+        self.samples_kib.push(kib);
+    }
+
+    pub(crate) fn samples(&self) -> &[u64] {
+        &self.samples_kib
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latest_kib(&self) -> Option<u64> {
+        self.samples_kib.last().copied()
+    }
+
+    /// Formats a memory reading in KiB as compact `XX.X MB` for the topbar pill and monitor readout.
+    pub(crate) fn format_compact_mb(kib: Option<u64>) -> String {
+        match kib {
+            Some(v) => format!("{:.1} MB", (v as f64) / 1024.0),
+            None => "待采样".to_string(),
+        }
+    }
+
+    /// Normalizes recorded history samples into `[0.0, 1.0]` Y-coordinates (`0.0` = bottom, `1.0` = top)
+    /// for rendering the trend sparkline without division-by-zero or `NaN`.
+    pub(crate) fn normalized_points(&self) -> Vec<f32> {
+        match self.samples_kib.as_slice() {
+            [] => Vec::new(),
+            [_single] => vec![0.5, 0.5],
+            samples => {
+                let min_kib = samples.iter().copied().min().unwrap_or(0);
+                let max_kib = samples.iter().copied().max().unwrap_or(min_kib);
+                let span = max_kib.saturating_sub(min_kib);
+                if span < 64 {
+                    let mid = (min_kib as f32 + max_kib as f32) * 0.5;
+                    samples
+                        .iter()
+                        .map(|&v| (((v as f32 - mid) / 64.0).clamp(-0.35, 0.35) + 0.5))
+                        .collect()
+                } else {
+                    let span_f = span as f32;
+                    samples
+                        .iter()
+                        .map(|&v| ((v.saturating_sub(min_kib)) as f32 / span_f).clamp(0.0, 1.0))
+                        .collect()
+                }
+            }
+        }
+    }
+}
+
+/// Computes a safe, non-panicking summary of local SQLite DB + attachment cache sizes on a background thread.
+pub(crate) fn compute_local_storage_summary(
+    db_path: Option<&std::path::Path>,
+    attachments_dir: &std::path::Path,
+) -> String {
+    fn format_bytes(bytes: u64) -> String {
+        if bytes >= 1024 * 1024 {
+            format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
+        } else if bytes >= 1024 {
+            format!("{:.1} KB", (bytes as f64) / 1024.0)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    fn dir_bytes_bounded(root: &std::path::Path, max_entries: usize) -> u64 {
+        let mut total = 0u64;
+        let mut seen = 0usize;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                seen += 1;
+                if seen > max_entries {
+                    return total;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                } else if meta.is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        total
+    }
+
+    let db_part = match db_path {
+        Some(path) => {
+            let mut db_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                if let Ok(meta) = std::fs::metadata(std::path::PathBuf::from(sidecar)) {
+                    db_bytes = db_bytes.saturating_add(meta.len());
+                }
+            }
+            format!("SQLite {}", format_bytes(db_bytes))
+        }
+        None => "回放模式（无本地库）".to_string(),
+    };
+
+    let cache_bytes = dir_bytes_bounded(attachments_dir, 4096);
+    format!("{db_part} · 附件缓存 {}", format_bytes(cache_bytes))
+}
 
 /// Configures the global GPUI cursor blink policy to stop blinking after 5 seconds of input idle
 /// so focused inputs never cause infinite background repaints (`V4-01`).
@@ -710,7 +843,16 @@ pub struct WorkbenchShell {
     layout: LayoutState,
     store: WorkbenchStore,
     transcript: TranscriptController,
+    db_path: Option<PathBuf>,
     attachments_dir: PathBuf,
+    runtime_monitor_open: bool,
+    runtime_monitor_focus: gpui::FocusHandle,
+    memory_history: MemoryHistoryRing,
+    last_process_tree_telemetry: Option<ProcessTreeTelemetry>,
+    runtime_monitor_storage_summary: Option<String>,
+    runtime_monitor_storage_task: Option<Task<()>>,
+    runtime_monitor_poll_task: Option<Task<()>>,
+    _topbar_memory_poll_task: Option<Task<()>>,
     thread_thumb_cache: BTreeMap<String, Arc<gpui::Image>>,
     draft_thumb_cache: BTreeMap<String, Arc<gpui::Image>>,
     core_handle: Option<Arc<CoreHandle>>,
@@ -916,11 +1058,12 @@ impl WorkbenchShell {
             st.set_background_host_mode(initial_background_host_mode);
             (st, None)
         };
-        // Sample real Windows Private Working Set on startup (zero subprocesses).
+        // Sample real Windows/Linux Private Working Set on startup (zero subprocesses).
+        let mut memory_history = MemoryHistoryRing::new();
         if let Ok(sample) = sample_current_process_memory() {
-            store
-                .memory_readings
-                .update_app_private_ws_kib(sample.private_working_set_kib());
+            let kib = sample.private_working_set_kib();
+            store.memory_readings.update_app_private_ws_kib(kib);
+            memory_history.push(kib);
         }
         if cx.has_global::<crate::theme::UiPreferencesState>() {
             let prefs = crate::theme::current_ui_preferences(cx);
@@ -1369,6 +1512,41 @@ impl WorkbenchShell {
         let memory_telemetry_live_enabled = false;
         let memory_poll_task = None;
 
+        // WO-048 AC-2: Low-frequency (5s) topbar private-memory sampler paused when window is
+        // unfocused or monitor modal is active (which uses its own 2s loop), notifying UI only
+        // when the displayed 0.1 MB value actually changes.
+        let topbar_memory_poll_task = if is_one_shot_automation {
+            None
+        } else {
+            Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(TOPBAR_MEMORY_POLL_INTERVAL)
+                        .await;
+                    let sample = cx
+                        .background_executor()
+                        .spawn(async move { sample_current_process_memory().ok() })
+                        .await;
+                    let alive = weak.update(cx, |this, cx| {
+                        if !this.window_is_active || this.runtime_monitor_open {
+                            return;
+                        }
+                        if let Some(sample) = sample {
+                            this.apply_local_memory_sample(
+                                sample.private_working_set_kib(),
+                                false,
+                                cx,
+                            );
+                        }
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }))
+        };
+        let runtime_monitor_focus = cx.focus_handle();
+
         let remote_sync_poll_task = if core_handle.is_none() || is_one_shot_automation {
             None
         } else {
@@ -1461,7 +1639,16 @@ impl WorkbenchShell {
             layout,
             store,
             transcript,
+            db_path: resolved_db_path.clone(),
             attachments_dir,
+            runtime_monitor_open: false,
+            runtime_monitor_focus,
+            memory_history,
+            last_process_tree_telemetry: None,
+            runtime_monitor_storage_summary: None,
+            runtime_monitor_storage_task: None,
+            runtime_monitor_poll_task: None,
+            _topbar_memory_poll_task: topbar_memory_poll_task,
             thread_thumb_cache: BTreeMap::new(),
             draft_thumb_cache: BTreeMap::new(),
             core_handle,
@@ -1889,6 +2076,122 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    pub(super) fn apply_local_memory_sample(
+        &mut self,
+        kib: u64,
+        force_notify: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_label =
+            MemoryHistoryRing::format_compact_mb(self.store.memory_readings.app_private_ws_kib);
+        let next_label = MemoryHistoryRing::format_compact_mb(Some(kib));
+        self.memory_history.push(kib);
+        self.store.memory_readings.update_app_private_ws_kib(kib);
+        if force_notify || prev_label != next_label || self.runtime_monitor_open {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn record_memory_telemetry_snapshot(&mut self, telemetry: ProcessTreeTelemetry) {
+        self.memory_history.push(telemetry.app_private_ws_kib());
+        self.last_process_tree_telemetry = Some(telemetry);
+    }
+
+    pub fn open_runtime_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cold_start_ignition.interrupt();
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        self.new_thread_menu_open = false;
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.annotation_popover = None;
+        self.runtime_monitor_open = true;
+        self.runtime_monitor_focus.focus(window, cx);
+        self.refresh_memory_sample(cx);
+        self.refresh_runtime_monitor_storage_summary(cx);
+
+        if !self.is_one_shot_automation {
+            self.runtime_monitor_poll_task = Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(RUNTIME_MONITOR_POLL_INTERVAL)
+                        .await;
+                    let local_sample = cx
+                        .background_executor()
+                        .spawn(async move { sample_current_process_memory().ok() })
+                        .await;
+                    let alive = weak.update(cx, |this, cx| {
+                        if !this.runtime_monitor_open {
+                            this.runtime_monitor_poll_task = None;
+                            return;
+                        }
+                        if this.core_handle.is_some() {
+                            this.dispatch_core_command(UiCommand::SampleMemoryTelemetry);
+                        } else if let Some(sample) = local_sample {
+                            this.apply_local_memory_sample(
+                                sample.private_working_set_kib(),
+                                true,
+                                cx,
+                            );
+                        }
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    pub fn close_runtime_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_monitor_open {
+            self.runtime_monitor_open = false;
+            self.runtime_monitor_poll_task = None;
+            self.runtime_monitor_storage_task = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_runtime_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runtime_monitor_open {
+            self.close_runtime_monitor(cx);
+        } else {
+            self.open_runtime_monitor(window, cx);
+        }
+    }
+
+    fn refresh_runtime_monitor_storage_summary(&mut self, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let attachments_dir = self.attachments_dir.clone();
+        self.runtime_monitor_storage_task = Some(cx.spawn(async move |weak, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move {
+                    compute_local_storage_summary(db_path.as_deref(), &attachments_dir)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.runtime_monitor_storage_summary = Some(summary);
+                this.runtime_monitor_storage_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn reclaim_all_idle_processes(&mut self, cx: &mut Context<Self>) {
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            self.reclaim_idle_process(harness, cx);
+        }
+        self.refresh_memory_sample(cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已触发闲置子进程回收",
+            cx,
+        );
+    }
+
     pub fn refresh_memory_sample(&mut self, cx: &mut Context<Self>) {
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::SampleMemoryTelemetry);
@@ -1896,10 +2199,7 @@ impl WorkbenchShell {
         }
         if let Ok(sample) = sample_current_process_memory() {
             let kib = sample.private_working_set_kib();
-            if self.store.memory_readings.app_private_ws_kib != Some(kib) {
-                self.store.memory_readings.update_app_private_ws_kib(kib);
-                cx.notify();
-            }
+            self.apply_local_memory_sample(kib, self.runtime_monitor_open, cx);
             crate::push_settings_event(
                 crate::settings::SettingsEvent::MemoryTelemetryUpdated(
                     self.store.memory_readings.clone(),
