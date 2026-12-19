@@ -193,42 +193,43 @@ fn has_explicit_no_proxy_env(extra_env: &[(String, String)]) -> bool {
 const LINUX_DESKTOP_PROXY_DETECT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(1500);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+fn kill_process_group(pgid: libc::pid_t) {
+    if pgid > 1 {
+        // SAFETY: child was spawned with `process_group(0)` so `-pgid` targets only its group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_command_stdout_with_timeout(
     cmd: &mut Command,
     timeout: std::time::Duration,
 ) -> Option<Vec<u8>> {
     use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
+        .stderr(Stdio::null())
+        .process_group(0);
     let mut child = cmd.spawn().ok()?;
+    let pgid = child.id() as libc::pid_t;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
 
     let kill_and_reap = |child: &mut std::process::Child| {
-        #[cfg(unix)]
-        {
-            let pid = child.id() as libc::pid_t;
-            if pid > 1 {
-                // SAFETY: child was spawned with `process_group(0)` so `-pid` targets only its group.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-        }
+        kill_process_group(pgid);
         let _ = child.kill();
         let _ = child.wait();
     };
@@ -253,9 +254,17 @@ fn run_command_stdout_with_timeout(
 
     let exit_status = status?;
     if !exit_status.success() {
+        kill_process_group(pgid);
         return None;
     }
-    reader.join().ok()
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            kill_process_group(pgid);
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1265,7 +1274,7 @@ org.gnome.system.proxy.https port 8443
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn wo001_run_command_stdout_with_timeout_kills_hanging_child_and_returns_stdout_when_fast() {
         use std::time::{Duration, Instant};
@@ -1284,6 +1293,22 @@ org.gnome.system.proxy.https port 8443
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "timed out command must be killed & reaped promptly, took {:?}",
+            started.elapsed()
+        );
+
+        // Root exits immediately with status 0 while a background descendant keeps stdout open.
+        let mut leaky_descendant = Command::new("sh");
+        leaky_descendant.args(["-c", "printf ok; sleep 10 & exit 0"]);
+        let started = Instant::now();
+        let leaked =
+            run_command_stdout_with_timeout(&mut leaky_descendant, Duration::from_millis(150));
+        assert!(
+            leaked.is_none(),
+            "descendant holding stdout past deadline must time out and return None"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stdout read must honor the same deadline instead of blocking on descendant, took {:?}",
             started.elapsed()
         );
     }
