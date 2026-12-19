@@ -29,9 +29,11 @@ enum Backdrop {
 
 fn select_backdrop(setting: &str, legacy_mica: &str) -> Backdrop {
     match setting.trim().to_ascii_lowercase().as_str() {
-        "acrylic" => Backdrop::Acrylic,
+        "blurred" | "acrylic" => Backdrop::Acrylic,
         "mica" => Backdrop::Mica,
         "opaque" => Backdrop::Opaque,
+        // Mutter without a blur extension exposes readable windows behind us.
+        _ if cfg!(target_os = "linux") => Backdrop::Opaque,
         _ => match legacy_mica.trim().to_ascii_lowercase().as_str() {
             "0" | "false" | "off" | "no" => Backdrop::Opaque,
             _ => Backdrop::Acrylic,
@@ -75,8 +77,15 @@ fn appearance_for(setting: Backdrop, mode: ThemeMode, enabled: bool) -> WindowBa
 }
 
 #[test]
-fn backdrop_defaults_to_acrylic_and_explicit_selection_overrides_legacy_switch() {
-    assert_eq!(select_backdrop("", ""), Backdrop::Acrylic);
+fn backdrop_uses_platform_default_and_explicit_selection_overrides_legacy_switch() {
+    let default = if cfg!(target_os = "linux") {
+        Backdrop::Opaque
+    } else {
+        Backdrop::Acrylic
+    };
+    assert_eq!(select_backdrop("", ""), default);
+    assert_eq!(select_backdrop("unknown", "1"), default);
+    assert_eq!(select_backdrop(" Blurred ", "off"), Backdrop::Acrylic);
     assert_eq!(select_backdrop("", "0"), Backdrop::Opaque);
     assert_eq!(select_backdrop("mica", "0"), Backdrop::Mica);
     assert_eq!(select_backdrop(" Acrylic ", "off"), Backdrop::Acrylic);
@@ -84,6 +93,12 @@ fn backdrop_defaults_to_acrylic_and_explicit_selection_overrides_legacy_switch()
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         use WindowBackgroundAppearance::*;
         assert_eq!(appearance_for(Backdrop::Opaque, mode, true), Opaque);
+        for value in ["blurred", "acrylic"] {
+            assert_eq!(
+                appearance_for(select_backdrop(value, "0"), mode, true),
+                Blurred
+            );
+        }
         let mica = match (cfg!(windows), mode) {
             (true, ThemeMode::Dark) => MicaAltBackdrop,
             (true, ThemeMode::Light) => MicaBackdrop,

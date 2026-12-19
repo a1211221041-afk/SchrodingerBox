@@ -5287,8 +5287,8 @@ impl Window {
     /// During prepaint, expose the scene behind a named ancestor for a
     /// descendant's backdrop filter. Only its fill is skipped for this frame.
     pub fn expose_backdrop_through(&mut self, ancestor: impl Into<ElementId>) {
-        // Keep the host fill when there is no D3D11 blur pass to replace it.
-        if !cfg!(windows) {
+        // On Linux keep the host fill when the wgpu filter is disabled.
+        if !cfg!(windows) && !crate::BackdropBlur::enabled() {
             return;
         }
         self.invalidator.debug_assert_prepaint();
@@ -5302,17 +5302,15 @@ impl Window {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn paint_backdrop_blur(
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
         radius: Pixels,
     ) {
-        static ENABLED: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("GPUI_FILTERS").as_deref() != Ok("0"));
         let opacity = self.element_opacity();
-        if !*ENABLED || opacity <= 0. {
+        if !crate::BackdropBlur::enabled() || opacity <= 0. {
             return;
         }
         let scale = self.scale_factor();

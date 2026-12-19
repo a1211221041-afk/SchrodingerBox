@@ -711,8 +711,9 @@ impl Style {
             .to_pixels(rem_size)
             .clamp_radii_for_quad_size(bounds.size);
 
-        let glass = cfg!(windows) && self.backdrop_blur > px(0.);
-        #[cfg(windows)]
+        let glass =
+            self.backdrop_blur > px(0.) && (cfg!(windows) || crate::BackdropBlur::enabled());
+        #[cfg(any(windows, target_os = "linux"))]
         if glass {
             window.paint_backdrop_blur(bounds, corner_radii, self.backdrop_blur);
         }
