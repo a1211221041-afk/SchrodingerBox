@@ -499,6 +499,10 @@ impl WorkbenchShell {
             self.dispatch_core_command(UiCommand::RemovePairedPeer { host_id });
         } else {
             self.peer_host_groups.remove_remote_host(&host_id);
+            let collapse_prefix =
+                format!("{}{host_id}:", crate::sidebar::REMOTE_COLLAPSE_KEY_PREFIX);
+            self.collapsed_parent_threads
+                .retain(|k| !k.starts_with(&collapse_prefix));
             let remaining = self
                 .store
                 .paired_peers
@@ -526,6 +530,10 @@ impl WorkbenchShell {
             .is_some_and(|v| v.host_id == peer_id);
         self.remote_sync.mark_finished(peer_id);
         self.peer_host_groups.remove_remote_host(peer_id);
+        let collapse_prefix =
+            format!("{}{peer_id}:", crate::sidebar::REMOTE_COLLAPSE_KEY_PREFIX);
+        self.collapsed_parent_threads
+            .retain(|k| !k.starts_with(&collapse_prefix));
         let remaining = self
             .store
             .paired_peers

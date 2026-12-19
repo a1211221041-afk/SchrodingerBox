@@ -4329,10 +4329,13 @@ impl WorkbenchStore {
                     entry.threads.push(thread);
                 }
             }
-        } else if same_search && page.has_more && !entry.threads.is_empty() {
-            // Head refresh (cursor = None) while more pages exist: place fresh head items first
-            // so newly created remote threads appear immediately at the top and existing items'
-            // state/title/timestamp update in place, while preserving already-expanded tail rows.
+        } else if same_search && entry.has_appended_pages && page.has_more && !entry.threads.is_empty()
+        {
+            // Head refresh (cursor = None) after the user has explicitly paginated deeper: place
+            // fresh head items first so newly created remote threads appear immediately at the top
+            // and existing items update in place, while preserving already-expanded tail rows.
+            // When the user has NOT loaded additional pages (`!has_appended_pages`), replace the
+            // head slice directly so stale or archived hydrated ancestors are evicted cleanly.
             let fresh_ids: BTreeSet<String> = page
                 .threads
                 .iter()
@@ -4347,10 +4350,6 @@ impl WorkbenchStore {
             let mut merged = page.threads;
             merged.extend(preserved_tail);
             entry.threads = merged;
-            if !entry.has_appended_pages {
-                entry.next_cursor = page.next_cursor;
-                entry.has_more = page.has_more;
-            }
         } else {
             entry.threads = page.threads;
             entry.next_cursor = page.next_cursor;
@@ -4371,10 +4370,16 @@ impl WorkbenchStore {
             view.summary.updated_label = fresh.updated_label.clone();
             view.summary.updated_at_ms = fresh.updated_at_ms;
             view.summary.pending_interaction_count = fresh.pending_interaction_count;
+            view.summary.parent_thread_id = fresh.parent_thread_id.clone();
+            view.summary.delegation_request_id = fresh.delegation_request_id.clone();
+            view.summary.delegation_phase = fresh.delegation_phase;
             view.thread.title = fresh.title.clone();
             view.thread.state = fresh.state.clone();
             view.thread.updated_label = fresh.updated_label.clone();
             view.thread.updated_at_ms = fresh.updated_at_ms;
+            view.thread.parent_thread_id = fresh.parent_thread_id.clone();
+            view.thread.delegation_request_id = fresh.delegation_request_id.clone();
+            view.thread.delegation_phase = fresh.delegation_phase;
         }
     }
 
@@ -8505,6 +8510,133 @@ mod tests {
         store.apply_paired_peer_removed("wb-home", Vec::new());
         assert!(store.active_remote_thread.is_none());
         assert!(!store.remote_host_states.contains_key("wb-home"));
+    }
+
+    #[test]
+    fn wo_002_remote_host_refresh_syncs_active_remote_lineage_and_delegation_phase() {
+        let mut store = WorkbenchStore::empty_state();
+        let initial = RemoteThreadSummary {
+            host_id: "wb-lab".into(),
+            shared_workspace_id: "sws-demo".into(),
+            thread_id: "r-child".into(),
+            title: "远端子任务".into(),
+            harness: HarnessKind::Codex,
+            state: ThreadRunState::Running {
+                action_summary: "运行中".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1000,
+            total_transcript_items: 1,
+            parent_thread_id: None,
+            delegation_request_id: Some("dlg-1".into()),
+            delegation_phase: Some(DelegationPhase::Accepted),
+            pending_interaction_count: 0,
+        };
+        store.apply_remote_thread_opened(
+            "wb-lab".into(),
+            initial.clone(),
+            TranscriptPage {
+                thread_id: "r-child".into(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 1,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            },
+            1,
+        );
+
+        let refreshed = RemoteThreadSummary {
+            state: ThreadRunState::Completed,
+            updated_at_ms: 2000,
+            parent_thread_id: Some("r-parent".into()),
+            delegation_request_id: Some("dlg-1".into()),
+            delegation_phase: Some(DelegationPhase::Succeeded),
+            ..initial.clone()
+        };
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-lab".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![refreshed],
+            next_cursor: None,
+            has_more: false,
+            is_append: false,
+        });
+
+        let active = store.active_remote_thread().expect("active remote thread");
+        assert_eq!(active.summary.parent_thread_id.as_deref(), Some("r-parent"));
+        assert_eq!(active.thread.parent_thread_id.as_deref(), Some("r-parent"));
+        assert_eq!(
+            active.summary.delegation_phase,
+            Some(DelegationPhase::Succeeded)
+        );
+        assert_eq!(
+            active.thread.delegation_phase,
+            Some(DelegationPhase::Succeeded)
+        );
+
+        // Head refresh WITHOUT prior `is_append` pagination must evict stale hydrated ancestors
+        // even when `has_more = true`, while refreshing AFTER `is_append = true` preserves tail.
+        let parent_p = RemoteThreadSummary {
+            thread_id: "r-parent".into(),
+            title: "远端父会话".into(),
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            updated_at_ms: 500,
+            ..initial.clone()
+        };
+        let child_c = RemoteThreadSummary {
+            thread_id: "r-child".into(),
+            title: "远端子会话".into(),
+            parent_thread_id: Some("r-parent".into()),
+            updated_at_ms: 3000,
+            ..initial.clone()
+        };
+        let filler_f = RemoteThreadSummary {
+            thread_id: "r-filler".into(),
+            title: "其他会话".into(),
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            updated_at_ms: 2500,
+            ..initial.clone()
+        };
+        // Initial head page includes hydrated ancestor `r-parent` (`has_more = true`, never paginated).
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-lab".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![child_c.clone(), filler_f.clone(), parent_p],
+            next_cursor: Some("2500:r-filler".into()),
+            has_more: true,
+            is_append: false,
+        });
+        assert!(
+            store.remote_host_states["wb-lab"]
+                .threads
+                .iter()
+                .any(|t| t.thread_id == "r-parent")
+        );
+
+        // Remote archives `r-parent`, restores `r-child`; head refresh excludes `r-parent` (`has_more = true`).
+        store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
+            host_id: "wb-lab".into(),
+            shared_workspace_id: None,
+            search: String::new(),
+            threads: vec![child_c.clone(), filler_f.clone()],
+            next_cursor: Some("2500:r-filler".into()),
+            has_more: true,
+            is_append: false,
+        });
+        let ids_after_refresh: Vec<&str> = store.remote_host_states["wb-lab"]
+            .threads
+            .iter()
+            .map(|t| t.thread_id.as_str())
+            .collect();
+        assert_eq!(ids_after_refresh, vec!["r-child", "r-filler"]);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Symmetric Peer RPC server/client routing, transport selection, and cross-host watch callbacks.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::model::InteractionPayload;
 use crate::peer::{
@@ -164,6 +166,23 @@ impl CoreWorker {
                 )));
             }
         };
+        match self.db.get_thread_archived_at_ms(&tid) {
+            Ok(Some(_)) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    404,
+                    "thread_archived",
+                    format!("thread '{tid}' is archived"),
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        }
         let auth_ws = match self
             .db
             .resolve_authorized_shared_workspace_for_project(&meta.workspace_id)
@@ -271,6 +290,11 @@ impl CoreWorker {
                     }
                 }
                 let limit = req.limit.unwrap_or(20).clamp(1, 100);
+                let hydrate_ancestors = req
+                    .search
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty);
                 match self.db.list_shared_workspace_threads(
                     req.shared_workspace_id.as_deref(),
                     req.search.as_deref(),
@@ -279,9 +303,22 @@ impl CoreWorker {
                     now,
                 ) {
                     Ok(page) => {
+                        const MAX_HYDRATED_ANCESTORS: usize = 64;
                         let mut pending_interactions = Vec::new();
                         let mut threads = Vec::with_capacity(page.threads.len());
+                        let mut seen_ids = BTreeSet::new();
+                        let mut pending_parent_ids = VecDeque::new();
                         for (sw_id, summary) in page.threads {
+                            seen_ids.insert(summary.id.clone());
+                            if hydrate_ancestors
+                                && let Some(pid) = summary
+                                    .parent_thread_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                pending_parent_ids.push_back(pid.to_string());
+                            }
                             for pending in &summary.pending_interactions {
                                 pending_interactions.push(RemotePendingInteraction {
                                     host_id: local_host_id.clone(),
@@ -300,6 +337,48 @@ impl CoreWorker {
                                 &sw_id,
                                 &summary,
                             ));
+                        }
+                        let mut hydrated_ancestors = 0usize;
+                        while hydrated_ancestors < MAX_HYDRATED_ANCESTORS
+                            && let Some(pid) = pending_parent_ids.pop_front()
+                        {
+                            if !seen_ids.insert(pid.clone()) {
+                                continue;
+                            }
+                            let Ok((meta, auth_ws)) = self.authorize_shared_thread(
+                                &pid,
+                                req.shared_workspace_id.as_deref(),
+                                now,
+                            ) else {
+                                continue;
+                            };
+                            if let Some(grandparent_id) = meta
+                                .parent_thread_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                pending_parent_ids.push_back(grandparent_id.to_string());
+                            }
+                            for pending in &meta.pending_interactions {
+                                pending_interactions.push(RemotePendingInteraction {
+                                    host_id: local_host_id.clone(),
+                                    shared_workspace_id: auth_ws.shared_workspace_id.clone(),
+                                    thread_id: meta.id.clone(),
+                                    thread_title: meta.title.clone(),
+                                    harness: meta.harness,
+                                    interaction_id: pending.id.clone(),
+                                    kind: pending.kind,
+                                    summary: pending.summary.clone(),
+                                    updated_at_ms: meta.updated_at_ms,
+                                });
+                            }
+                            threads.push(RemoteThreadSummary::from_local_summary(
+                                &local_host_id,
+                                &auth_ws.shared_workspace_id,
+                                &meta,
+                            ));
+                            hydrated_ancestors += 1;
                         }
                         PeerRpcControlReply::ok(
                             serde_json::to_value(ListRemoteThreadsResponse {
