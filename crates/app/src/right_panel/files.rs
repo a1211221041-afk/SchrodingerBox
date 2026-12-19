@@ -1747,6 +1747,7 @@ fn extract_preview_snippet(text: &str, is_doc: bool) -> (Option<String>, Vec<Str
 #[derive(Default)]
 pub struct LibraryLightbox {
     open: bool,
+    source_attachment_id: Option<String>,
     title: String,
     display_path: String,
     resolved_path: Option<PathBuf>,
@@ -1761,6 +1762,27 @@ pub struct LibraryLightbox {
 }
 
 impl LibraryLightbox {
+    pub fn open_draft_attachment(
+        &mut self,
+        attachment_id: String,
+        title: String,
+        display_path: String,
+        resolved_path: Option<PathBuf>,
+        fallback_image: Option<Arc<Image>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path(title, display_path, resolved_path, fallback_image, window, cx);
+        self.source_attachment_id = Some(attachment_id);
+        cx.notify();
+    }
+
+    pub fn close_if_attachment_id(&mut self, attachment_id: &str, cx: &mut Context<Self>) {
+        if self.open && self.source_attachment_id.as_deref() == Some(attachment_id) {
+            self.close(cx);
+        }
+    }
+
     pub fn open_path(
         &mut self,
         title: String,
@@ -1778,6 +1800,7 @@ impl LibraryLightbox {
         self.image = None;
         self.owns_image_asset = false;
         self.open = true;
+        self.source_attachment_id = None;
         self.title = title;
         self.display_path = display_path;
         self.resolved_path = resolved_path.clone();
@@ -1835,6 +1858,7 @@ impl LibraryLightbox {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.source_attachment_id = None;
         self.loading = false;
         self.load_task = None;
         self.drag = None;

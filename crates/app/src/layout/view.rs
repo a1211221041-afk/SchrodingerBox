@@ -359,6 +359,38 @@ pub fn decide_main_window_esc_action(
     MainWindowEscAction::None
 }
 
+/// Pure landmark selection for `F6` / `Shift+F6` shell region cycling (`005` / F1):
+/// excludes `Transcript` when viewing the empty-state draft because `thread/mod.rs`
+/// does not mount or bind `transcript.focus_handle` in empty state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellFocusRegion {
+    Topbar,
+    Sidebar,
+    Transcript,
+    Composer,
+    RightPanel,
+}
+
+pub(super) fn collect_visible_f6_regions(
+    sidebar_visible: bool,
+    has_active_thread: bool,
+    right_panel_visible: bool,
+) -> Vec<ShellFocusRegion> {
+    let mut regions = Vec::with_capacity(5);
+    regions.push(ShellFocusRegion::Topbar);
+    if sidebar_visible {
+        regions.push(ShellFocusRegion::Sidebar);
+    }
+    if has_active_thread {
+        regions.push(ShellFocusRegion::Transcript);
+    }
+    regions.push(ShellFocusRegion::Composer);
+    if right_panel_visible {
+        regions.push(ShellFocusRegion::RightPanel);
+    }
+    regions
+}
+
 impl WorkbenchShell {
     pub(super) fn build_composer_agy_mode_state(&self) -> ComposerAgyModeState {
         let view = self.store.active_agy_mode_view();
@@ -614,16 +646,32 @@ impl WorkbenchShell {
             return;
         }
 
-        let mut handles: Vec<gpui::FocusHandle> = Vec::with_capacity(5);
-        handles.push(self.focus_rings.handle("btn-collapse-sidebar", cx));
-        if frame.sidebar_visible {
-            let is_rail = (frame.sidebar_width - RAIL_WIDTH).abs() < 1.0;
-            handles.push(self.sidebar_region_focus_handle(is_rail, cx));
-        }
-        handles.push(self.transcript.focus_handle.clone());
-        handles.push(self.composer_textarea.read(cx).focus_handle(cx));
-        if frame.right_panel_visible {
-            handles.push(self.right_panel_region_focus_handle(cx));
+        let has_active_thread = self.store.active_display_thread().is_some();
+        let is_rail = (frame.sidebar_width - RAIL_WIDTH).abs() < 1.0;
+        let regions = collect_visible_f6_regions(
+            frame.sidebar_visible,
+            has_active_thread,
+            frame.right_panel_visible,
+        );
+        let mut handles: Vec<gpui::FocusHandle> = Vec::with_capacity(regions.len());
+        for region in regions {
+            match region {
+                ShellFocusRegion::Topbar => {
+                    handles.push(self.focus_rings.handle("btn-collapse-sidebar", cx));
+                }
+                ShellFocusRegion::Sidebar => {
+                    handles.push(self.sidebar_region_focus_handle(is_rail, cx));
+                }
+                ShellFocusRegion::Transcript => {
+                    handles.push(self.transcript.focus_handle.clone());
+                }
+                ShellFocusRegion::Composer => {
+                    handles.push(self.composer_textarea.read(cx).focus_handle(cx));
+                }
+                ShellFocusRegion::RightPanel => {
+                    handles.push(self.right_panel_region_focus_handle(cx));
+                }
+            }
         }
         if handles.is_empty() {
             return;
@@ -3165,9 +3213,7 @@ impl Render for WorkbenchShell {
         let slash_template_harness = self.slash_template_harness;
         let slash_template_thinking = self.slash_template_thinking;
         let toast_item = self.toast.current().cloned();
-        let active_scope_for_err = self
-            .current_inspector_scope_id()
-            .unwrap_or_else(|| "__draft__".to_string());
+        let active_scope_for_err = self.current_contextual_error_scope();
         let contextual_error_banner = self
             .contextual_error
             .as_ref()
@@ -3689,6 +3735,9 @@ impl Render for WorkbenchShell {
             })
             // Independent centered `Ctrl+K` quick-search & `>` application command palette (`V4-07`)
             .when_some(palette_modal, |root, modal| root.child(modal))
+            // Root-level full-window darkroom image Lightbox (`005` / D5):
+            // Mounted at shell root so composer attachment previews work even when the right panel is closed.
+            .child(self.right_files.lightbox.clone())
             // Frosted-glass Runtime Monitor modal opened from topbar memory pill (`WO-048 AC-2`)
             .when_some(runtime_monitor_modal, |root, modal| root.child(modal))
             // F3: Persistent contextual error banner (never overwritten by ordinary copy Toasts)

@@ -483,6 +483,34 @@ pub(super) struct OptimisticRollbackPayload {
     pub saved_confirmed_slash: Option<ConfirmedSlashCommand>,
 }
 
+/// Computes the canonical `ContextualError::scope` key for a thread or workspace empty draft
+/// (`005` / F3) so errors stay attached strictly to their originating session/workspace.
+pub(super) fn contextual_error_scope_for(thread_id: Option<&str>, workspace_id: &str) -> String {
+    match thread_id {
+        Some(tid) if !tid.is_empty() => tid.to_string(),
+        _ if !workspace_id.is_empty() => format!("__draft__:{workspace_id}"),
+        _ => "__draft__".to_string(),
+    }
+}
+
+impl PendingSubmitKind {
+    pub(super) fn origin_scope(&self) -> String {
+        match self {
+            Self::OptimisticNewLocal {
+                saved_workspace_id, ..
+            } => contextual_error_scope_for(None, saved_workspace_id),
+            Self::ExistingLocal { thread_id } => thread_id.clone(),
+            Self::Remote { thread_id, .. } => thread_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SubmitCoreErrorMatch {
+    pub origin_scope: String,
+    pub rollback: Option<OptimisticRollbackPayload>,
+}
+
 /// Active submission kind protected by [`SubmitGuardState`] (`WO-033`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PendingSubmitKind {
@@ -611,31 +639,20 @@ impl SubmitGuardState {
         matches
     }
 
-    /// Handles a `CoreEvent::Error` receipt.
-    ///
-    /// Returns `Some(OptimisticRollbackPayload)` when an optimistic new-thread submission failed
-    /// and must be rolled back.
-    pub(super) fn on_core_error(&mut self, operation: &str) -> Option<OptimisticRollbackPayload> {
+    /// Handles a `CoreEvent::Error` receipt and returns both the originating submission scope
+    /// (for scoped `ContextualError` attribution) and any optimistic rollback payload (`005` / F3).
+    pub(super) fn on_core_error_with_scope(
+        &mut self,
+        operation: &str,
+    ) -> Option<SubmitCoreErrorMatch> {
         let guard = self.active.as_ref()?;
         match (&guard.kind, operation) {
-            (PendingSubmitKind::OptimisticNewLocal { .. }, "SubmitPrompt") => {
-                let Some(PendingSubmitGuard {
-                    kind:
-                        PendingSubmitKind::OptimisticNewLocal {
-                            temp_thread_id,
-                            saved_workspace_id,
-                            saved_draft_text,
-                            saved_draft_references,
-                            saved_draft_annotations,
-                            saved_draft_images,
-                            saved_confirmed_slash,
-                        },
-                    ..
-                }) = self.active.take()
-                else {
+            (PendingSubmitKind::OptimisticNewLocal { .. }, "SubmitPrompt" | "SubmitMediaPrompt") => {
+                let Some(PendingSubmitGuard { kind, .. }) = self.active.take() else {
                     return None;
                 };
-                Some(OptimisticRollbackPayload {
+                let origin_scope = kind.origin_scope();
+                let PendingSubmitKind::OptimisticNewLocal {
                     temp_thread_id,
                     saved_workspace_id,
                     saved_draft_text,
@@ -643,18 +660,52 @@ impl SubmitGuardState {
                     saved_draft_annotations,
                     saved_draft_images,
                     saved_confirmed_slash,
+                } = kind
+                else {
+                    return None;
+                };
+                Some(SubmitCoreErrorMatch {
+                    origin_scope,
+                    rollback: Some(OptimisticRollbackPayload {
+                        temp_thread_id,
+                        saved_workspace_id,
+                        saved_draft_text,
+                        saved_draft_references,
+                        saved_draft_annotations,
+                        saved_draft_images,
+                        saved_confirmed_slash,
+                    }),
                 })
             }
-            (PendingSubmitKind::ExistingLocal { .. }, "SubmitPrompt") => {
-                self.active = None;
-                None
+            (PendingSubmitKind::ExistingLocal { .. }, "SubmitPrompt" | "SubmitMediaPrompt") => {
+                let origin_scope = self.active.take()?.kind.origin_scope();
+                Some(SubmitCoreErrorMatch {
+                    origin_scope,
+                    rollback: None,
+                })
             }
-            (PendingSubmitKind::Remote { .. }, op) if op.starts_with("SendRemoteThreadPrompt(") => {
-                self.active = None;
-                None
+            (PendingSubmitKind::Remote { .. }, op)
+                if op.starts_with("SendRemoteThreadPrompt")
+                    || op.starts_with("SendRemoteAnnotatedPrompt") =>
+            {
+                let origin_scope = self.active.take()?.kind.origin_scope();
+                Some(SubmitCoreErrorMatch {
+                    origin_scope,
+                    rollback: None,
+                })
             }
             _ => None,
         }
+    }
+
+    /// Handles a `CoreEvent::Error` receipt.
+    ///
+    /// Returns `Some(OptimisticRollbackPayload)` when an optimistic new-thread submission failed
+    /// and must be rolled back.
+    #[allow(dead_code)]
+    pub(super) fn on_core_error(&mut self, operation: &str) -> Option<OptimisticRollbackPayload> {
+        self.on_core_error_with_scope(operation)
+            .and_then(|m| m.rollback)
     }
 
     pub(super) fn expire_if_timed_out(
@@ -728,10 +779,12 @@ pub(super) fn apply_optimistic_rollback_scoped(
         && !confirmed_slash_commands.contains_key(&None);
     let same_workspace = !payload.saved_workspace_id.is_empty()
         && store.active_workspace_id == payload.saved_workspace_id;
-    let owner_matches = empty_drafts.owner_workspace_id.is_none()
-        || empty_drafts.owner_workspace_id.as_deref() == Some(payload.saved_workspace_id.as_str());
+    let owner_is_saved_ws = !payload.saved_workspace_id.is_empty()
+        && empty_drafts.owner_workspace_id.as_deref()
+            == Some(payload.saved_workspace_id.as_str());
+    let owner_matches = empty_drafts.owner_workspace_id.is_none() || owner_is_saved_ws;
 
-    if same_workspace && owner_matches && current_none_empty {
+    if ((same_workspace && owner_matches) || owner_is_saved_ws) && current_none_empty {
         store.hydrate_draft_from_db(None, Some(recovered));
         if let Some(chip) = payload.saved_confirmed_slash {
             confirmed_slash_commands.insert(None, chip);
@@ -758,21 +811,75 @@ pub(super) fn apply_optimistic_rollback_scoped(
     }
 }
 
+/// Pure decision for closing an invisible empty `ComposerPopupMenu::Tray` (`005` / F1+D5).
+/// Note that non-stale annotations render on the dock shelf rather than inside `tray_labels`,
+/// so only stale annotations, confirmed slash, images, and references keep `Tray` open.
+pub(super) fn should_close_empty_tray_menu(
+    menu: Option<ComposerPopupMenu>,
+    has_stale_annotations: bool,
+    has_confirmed_slash: bool,
+    has_images: bool,
+    has_references: bool,
+) -> bool {
+    menu == Some(ComposerPopupMenu::Tray)
+        && !(has_stale_annotations || has_confirmed_slash || has_images || has_references)
+}
+
 impl WorkbenchShell {
-    pub(super) fn set_submit_contextual_error(
+    pub(super) fn current_contextual_error_scope(&self) -> String {
+        let tid = self.current_inspector_scope_id();
+        contextual_error_scope_for(tid.as_deref(), &self.store.active_workspace_id)
+    }
+
+    pub(super) fn set_submit_contextual_error_for_scope(
         &mut self,
+        scope: String,
         operation: impl Into<String>,
         message: impl Into<String>,
     ) {
         self.contextual_error = Some(crate::theme::ContextualError {
-            scope: self
-                .current_inspector_scope_id()
-                .unwrap_or_else(|| "__draft__".to_string()),
+            scope,
             operation: operation.into(),
             message: message.into(),
             preserved_note: Some("草稿与附件已保留，可直接重试".into()),
             retry_kind: None,
         });
+    }
+
+    pub(super) fn clear_contextual_error_if_scope_matches(&mut self, scope: &str) {
+        if self
+            .contextual_error
+            .as_ref()
+            .is_some_and(|e| e.scope == scope)
+        {
+            self.contextual_error = None;
+        }
+    }
+
+    /// Closes `composer_menu = Some(ComposerPopupMenu::Tray)` immediately when no tray chips remain
+    /// so an invisible empty tray can never intercept `Enter` (`005` / F1+D5).
+    pub(super) fn close_empty_tray_menu_if_needed(&mut self) -> bool {
+        let key = self.store.active_composer_draft_key();
+        let has_stale = self
+            .store
+            .draft_annotations_for(key.as_deref())
+            .iter()
+            .any(|ann| self.annotation_is_stale(key.as_deref(), ann));
+        let has_slash = self.active_confirmed_slash_command().is_some();
+        let has_images = !self.store.draft_images_for(key.as_deref()).is_empty();
+        let has_refs = !self.store.draft_references_for(key.as_deref()).is_empty();
+        if should_close_empty_tray_menu(
+            self.composer_menu,
+            has_stale,
+            has_slash,
+            has_images,
+            has_refs,
+        ) {
+            self.composer_menu = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn preview_draft_image(
@@ -794,7 +901,15 @@ impl WorkbenchShell {
             att.format_size()
         );
         self.right_files.lightbox.update(cx, |lb, cx| {
-            lb.open_path(title, display_path, disk_path, fallback_img, window, cx);
+            lb.open_draft_attachment(
+                att.id.clone(),
+                title,
+                display_path,
+                disk_path,
+                fallback_img,
+                window,
+                cx,
+            );
         });
         cx.notify();
     }
@@ -812,6 +927,7 @@ impl WorkbenchShell {
                     return;
                 };
                 this.submit_guard_timeout_task = None;
+                let origin_scope = expired.kind.origin_scope();
                 if let PendingSubmitKind::OptimisticNewLocal {
                     temp_thread_id,
                     saved_workspace_id,
@@ -836,7 +952,8 @@ impl WorkbenchShell {
                         cx,
                     );
                 }
-                this.set_submit_contextual_error(
+                this.set_submit_contextual_error_for_scope(
+                    origin_scope,
                     "SubmitPrompt",
                     "提交响应超时，已解除发送锁定，请重试",
                 );
@@ -883,6 +1000,7 @@ impl WorkbenchShell {
     ) {
         let active_key = self.store.active_composer_draft_key();
         if self.confirmed_slash_commands.remove(&active_key).is_some() {
+            self.close_empty_tray_menu_if_needed();
             self.composer_textarea
                 .update(cx, |textarea, cx| textarea.focus(window, cx));
             cx.notify();
@@ -1053,6 +1171,7 @@ impl WorkbenchShell {
         {
             self.schedule_draft_save(payload, cx);
         }
+        self.close_empty_tray_menu_if_needed();
         cx.notify();
     }
 
@@ -1067,6 +1186,10 @@ impl WorkbenchShell {
         {
             self.schedule_draft_save(payload, cx);
         }
+        self.right_files
+            .lightbox
+            .update(cx, |lb, cx| lb.close_if_attachment_id(&attachment_id, cx));
+        self.close_empty_tray_menu_if_needed();
         self.prune_unused_draft_thumbnails(cx);
         cx.notify();
     }
@@ -1683,6 +1806,7 @@ impl WorkbenchShell {
                 ) else {
                     return;
                 };
+                let origin_scope = remote.summary.thread_id.clone();
                 let cmd = if draft_payload.annotations.is_empty() {
                     UiCommand::SendRemoteThreadPrompt {
                         host_id: remote.host_id,
@@ -1707,7 +1831,7 @@ impl WorkbenchShell {
                 };
                 match self.try_dispatch_core_command(cmd) {
                     Ok(()) => {
-                        self.contextual_error = None;
+                        self.clear_contextual_error_if_scope_matches(&origin_scope);
                         self.button_sweep.trigger(
                             crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
                             Instant::now(),
@@ -1717,7 +1841,11 @@ impl WorkbenchShell {
                     }
                     Err(err) => {
                         self.submit_guard.cancel_active();
-                        self.set_submit_contextual_error("SendRemoteThreadPrompt", err);
+                        self.set_submit_contextual_error_for_scope(
+                            origin_scope,
+                            "SendRemoteThreadPrompt",
+                            err,
+                        );
                     }
                 }
             }
@@ -1802,6 +1930,7 @@ impl WorkbenchShell {
                 self.composer_textarea
                     .update(cx, |textarea, cx| textarea.set_value("", window, cx));
 
+                let origin_scope = contextual_error_scope_for(None, &workspace_id);
                 let new_thread_cmd = if images.is_empty() && annotations.is_empty() {
                     UiCommand::SubmitPrompt {
                         workspace_id,
@@ -1829,7 +1958,7 @@ impl WorkbenchShell {
                 };
                 match self.try_dispatch_core_command(new_thread_cmd) {
                     Ok(()) => {
-                        self.contextual_error = None;
+                        self.clear_contextual_error_if_scope_matches(&origin_scope);
                         if let Some(mode_id) = new_session_mode {
                             crate::theme::record_last_new_session_mode_preference(
                                 harness, mode_id, cx,
@@ -1874,7 +2003,11 @@ impl WorkbenchShell {
                                 cx,
                             );
                         }
-                        self.set_submit_contextual_error("SubmitPrompt", err);
+                        self.set_submit_contextual_error_for_scope(
+                            origin_scope,
+                            "SubmitPrompt",
+                            err,
+                        );
                     }
                 }
                 cx.notify();
@@ -1882,6 +2015,7 @@ impl WorkbenchShell {
             }
 
             let existing_tid = thread_id.clone().expect("checked Some above");
+            let existing_scope = existing_tid.clone();
             let Some(guard_id) = self.submit_guard.try_begin(
                 PendingSubmitKind::ExistingLocal {
                     thread_id: existing_tid,
@@ -1929,7 +2063,7 @@ impl WorkbenchShell {
             };
             match self.try_dispatch_core_command(cmd) {
                 Ok(()) => {
-                    self.contextual_error = None;
+                    self.clear_contextual_error_if_scope_matches(&existing_scope);
                     self.button_sweep.trigger(
                         crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
                         Instant::now(),
@@ -1939,7 +2073,7 @@ impl WorkbenchShell {
                 }
                 Err(err) => {
                     self.submit_guard.cancel_active();
-                    self.set_submit_contextual_error("SubmitPrompt", err);
+                    self.set_submit_contextual_error_for_scope(existing_scope, "SubmitPrompt", err);
                 }
             }
             cx.notify();
@@ -2084,10 +2218,11 @@ impl WorkbenchShell {
         let stop_pending = !is_remote
             && self.store.active_thread_id.is_some()
             && self.stop_pending_for == self.store.active_thread_id;
-        let has_pending_interaction = self
-            .store
-            .active_display_thread()
-            .is_some_and(|t| t.has_pending_interactions());
+        // D1: `NeedsAttention` itself blocks send/queue even before `pending_interactions`
+        // list catches up, while local threads keep Stop enabled via `is_local_stoppable`.
+        let has_pending_interaction = self.store.active_display_thread().is_some_and(|t| {
+            t.has_pending_interactions() || matches!(t.state, ThreadRunState::NeedsAttention)
+        });
         crate::composer::resolve_composer_actions(
             is_archived,
             is_remote,
@@ -3336,8 +3471,9 @@ impl WorkbenchShell {
             }
             return;
         }
-        // F1/D3: While any Composer picker popover (Model/Thinking/Mode/Harness/Plus/Tray) is open,
-        // Enter must never accidentally submit the composer draft.
+        // F1/D3/D5: Self-clear an empty Tray menu first so deleting the last chip never traps Enter;
+        // while any visible Composer picker popover is open, Enter must never submit the draft.
+        self.close_empty_tray_menu_if_needed();
         if self.composer_menu.is_some() && !self.is_any_input_composing(cx) {
             cx.stop_propagation();
             return;
@@ -3550,8 +3686,9 @@ impl WorkbenchShell {
         if is_composing {
             return;
         }
-        // F1/D3: While any Composer picker popover is open, block Enter from submitting the draft
-        // and let Escape close the popover while restoring focus to the composer textarea.
+        // F1/D3/D5: Self-clear an empty Tray popover before checking `composer_menu`, so an empty
+        // tray never swallows Enter; while any visible picker is open, block Enter and let Esc close.
+        self.close_empty_tray_menu_if_needed();
         if self.composer_menu.is_some() {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
                 self.composer_menu = None;

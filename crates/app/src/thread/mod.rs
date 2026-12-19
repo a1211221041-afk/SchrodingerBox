@@ -4844,10 +4844,15 @@ fn render_thread_transcript_body(
                                         } else {
                                             None
                                         };
-                                        let thumbs: Vec<Option<Arc<Image>>> = images
-                                            .iter()
-                                            .map(|att| this.ensure_thread_thumbnail(att))
-                                            .collect();
+                                        let thumbs: Vec<Option<Arc<Image>>> =
+                                            if remote_host_label.is_some() {
+                                                vec![None; images.len()]
+                                            } else {
+                                                images
+                                                    .iter()
+                                                    .map(|att| this.ensure_thread_thumbnail(att))
+                                                    .collect()
+                                            };
                                         (tv, thumbs)
                                     });
                                     (tv, Vec::new(), thumbs)

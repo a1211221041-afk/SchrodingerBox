@@ -439,6 +439,7 @@ impl WorkbenchShell {
             } => {
                 self.mention_pinned_loaded_key = None;
                 let target_thread_id = thread.id.clone();
+                let target_workspace_id = thread.workspace_id.clone();
                 let is_real_user_prompt = matches!(
                     &user_item.item,
                     TranscriptItem::UserMessage { content, .. }
@@ -491,7 +492,14 @@ impl WorkbenchShell {
                 }
 
                 if origin.is_user() {
-                    self.contextual_error = None;
+                    self.clear_contextual_error_if_scope_matches(&target_thread_id);
+                    if created_new_thread {
+                        let draft_scope = super::compose::contextual_error_scope_for(
+                            None,
+                            &target_workspace_id,
+                        );
+                        self.clear_contextual_error_if_scope_matches(&draft_scope);
+                    }
                     let is_active_target = outcome.switched_active_thread
                         || self.store.active_thread_id.as_deref()
                             == Some(target_thread_id.as_str());
@@ -1149,30 +1157,42 @@ impl WorkbenchShell {
                         | RemoteThreadViewUpdate::TranscriptItemAppended { .. }
                         | RemoteThreadViewUpdate::TranscriptItemUpserted { .. }
                 );
-                let remote_detached_event = match &update {
-                    RemoteThreadViewUpdate::TranscriptItemAppended { item }
-                    | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => match &item.item {
-                        TranscriptItem::UserMessage { id, .. }
-                        | TranscriptItem::AssistantMessage { id, .. } => Some(Some(id.clone())),
-                        _ => Some(None),
-                    },
-                    RemoteThreadViewUpdate::StreamTextDelta { item_id, .. } => {
-                        Some(Some(item_id.clone()))
-                    }
-                    RemoteThreadViewUpdate::ReasoningDelta { .. }
-                    | RemoteThreadViewUpdate::ToolOutputDelta { .. } => Some(None),
-                    _ => None,
-                };
                 if let Some(res) =
                     self.store
                         .apply_remote_thread_updated(&host_id, &thread_id, &update)
                 {
-                    if let Some(opt_id) = remote_detached_event {
-                        if let Some(ref id) = opt_id {
-                            self.transcript.record_detached_message_appended(id);
-                        } else {
+                    let is_new_append = matches!(
+                        res,
+                        workbench_core::model::StreamApplyResult::AppendedNew { .. }
+                    );
+                    match &update {
+                        RemoteThreadViewUpdate::TranscriptItemAppended { item }
+                        | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
+                            if is_new_append
+                                && matches!(
+                                    item.item,
+                                    TranscriptItem::UserMessage { .. }
+                                        | TranscriptItem::AssistantMessage { .. }
+                                )
+                            {
+                                self.transcript
+                                    .record_detached_message_appended(item.item.id());
+                            } else {
+                                self.transcript.record_detached_tail_changed(false);
+                            }
+                        }
+                        RemoteThreadViewUpdate::StreamTextDelta { item_id, .. } => {
+                            if is_new_append {
+                                self.transcript.record_detached_message_appended(item_id);
+                            } else {
+                                self.transcript.record_detached_tail_changed(false);
+                            }
+                        }
+                        RemoteThreadViewUpdate::ReasoningDelta { .. }
+                        | RemoteThreadViewUpdate::ToolOutputDelta { .. } => {
                             self.transcript.record_detached_tail_changed(false);
                         }
+                        _ => {}
                     }
                     self.transcript.apply_tail_stream_update(res);
                     if let Some(display_thread) = self.store.active_display_thread() {
@@ -1301,7 +1321,7 @@ impl WorkbenchShell {
                 let is_queued_origin =
                     draft_key.starts_with(super::compose::QUEUED_SUBMIT_ORIGIN_PREFIX);
                 if !is_queued_origin {
-                    self.contextual_error = None;
+                    self.clear_contextual_error_if_scope_matches(&thread_id);
                     let cleared = self
                         .store
                         .clear_draft_if_version_matches(Some(&draft_key), draft_version);
@@ -1460,7 +1480,9 @@ impl WorkbenchShell {
                     state.submitting = None;
                     self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
                 }
-                if let Some(payload) = self.submit_guard.on_core_error(&operation) {
+                let submit_error_match = self.submit_guard.on_core_error_with_scope(&operation);
+                let submit_error_scope = submit_error_match.as_ref().map(|m| m.origin_scope.clone());
+                if let Some(payload) = submit_error_match.and_then(|m| m.rollback) {
                     self.rollback_optimistic_new_thread_ui(payload, window, cx);
                 }
                 self.clear_submit_guard_timeout();
@@ -1486,9 +1508,7 @@ impl WorkbenchShell {
                     self.model_sync.on_refresh_models_error(failed_harness);
                     if let Some(h) = failed_harness {
                         self.contextual_error = Some(crate::theme::ContextualError {
-                            scope: self
-                                .current_inspector_scope_id()
-                                .unwrap_or_else(|| "__draft__".to_string()),
+                            scope: self.current_contextual_error_scope(),
                             operation: operation.clone(),
                             message: message.clone(),
                             preserved_note: Some("草稿与当前配置已保留".into()),
@@ -1514,7 +1534,13 @@ impl WorkbenchShell {
                     || operation.starts_with("SendRemoteThreadPrompt")
                     || operation.starts_with("SendRemoteAnnotatedPrompt")
                 {
-                    self.set_submit_contextual_error(operation.clone(), message.clone());
+                    let err_scope = submit_error_scope
+                        .unwrap_or_else(|| self.current_contextual_error_scope());
+                    self.set_submit_contextual_error_for_scope(
+                        err_scope,
+                        operation.clone(),
+                        message.clone(),
+                    );
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true

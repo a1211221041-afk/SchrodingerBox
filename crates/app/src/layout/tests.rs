@@ -5808,11 +5808,322 @@ fn wo_005_r005_p1_wiring_e4_c5_e6_f3_d5_d6() {
     let composer_src = include_str!("../composer/mod.rs");
     assert!(composer_src.contains("this.preview_draft_image("));
 
-    // F3: Submit failure writes contextual_error.
+    // F3: Submit failure writes scoped contextual_error.
     let events_src = include_str!("events.rs");
-    assert!(events_src.contains("self.set_submit_contextual_error("));
+    assert!(events_src.contains("self.set_submit_contextual_error_for_scope("));
 
     // D6: Empty state passes real `has_core_error` instead of hardcoded `false`.
     let thread_src = include_str!("../thread/mod.rs");
     assert!(thread_src.contains("derive_quick_start_mode(\n                        !store.workspaces.is_empty(),\n                        has_any_draft,\n                        has_core_error,"));
+}
+
+#[test]
+fn wo_005_r005_round2_f6_empty_state_skips_unmounted_transcript() {
+    use super::view::{ShellFocusRegion, collect_visible_f6_regions};
+
+    // Empty draft state: transcript is NOT mounted, so F6 must skip Transcript.
+    let empty_regions = collect_visible_f6_regions(true, false, true);
+    assert_eq!(
+        empty_regions,
+        vec![
+            ShellFocusRegion::Topbar,
+            ShellFocusRegion::Sidebar,
+            ShellFocusRegion::Composer,
+            ShellFocusRegion::RightPanel,
+        ]
+    );
+
+    // Active thread state: transcript IS mounted, so F6 visits Transcript between Sidebar and Composer.
+    let active_regions = collect_visible_f6_regions(true, true, false);
+    assert_eq!(
+        active_regions,
+        vec![
+            ShellFocusRegion::Topbar,
+            ShellFocusRegion::Sidebar,
+            ShellFocusRegion::Transcript,
+            ShellFocusRegion::Composer,
+        ]
+    );
+}
+
+#[test]
+fn wo_005_r005_round2_needs_attention_blocks_send_even_with_empty_interactions_and_keeps_stop() {
+    use crate::composer::{ComposerPrimaryAction, resolve_composer_actions};
+    use workbench_core::model::{ThreadRunState, WorkbenchStore};
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store
+        .active_thread_id
+        .clone()
+        .expect("demo active thread id");
+    let thread = store
+        .threads
+        .iter_mut()
+        .find(|t| t.id == tid)
+        .expect("active thread");
+    // Simulate NeedsAttention arriving before pending_interactions list is populated.
+    thread.state = ThreadRunState::NeedsAttention;
+    thread.transcript.clear();
+    assert!(!thread.has_pending_interactions());
+
+    let is_local_stoppable = matches!(thread.state, ThreadRunState::NeedsAttention);
+    let has_pending_interaction =
+        thread.has_pending_interactions() || matches!(thread.state, ThreadRunState::NeedsAttention);
+
+    let local_actions = resolve_composer_actions(
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        is_local_stoppable,
+        false,
+        false,
+        has_pending_interaction,
+        0,
+    );
+    assert_eq!(local_actions.primary, ComposerPrimaryAction::GoPending);
+    assert!(!local_actions.can_send_or_queue);
+    assert!(local_actions.can_stop);
+
+    // Remote thread in NeedsAttention also blocks send/queue without exposing local stop.
+    let remote_actions = resolve_composer_actions(
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        has_pending_interaction,
+        0,
+    );
+    assert_eq!(remote_actions.primary, ComposerPrimaryAction::GoPending);
+    assert!(!remote_actions.can_send_or_queue);
+    assert!(!remote_actions.can_stop);
+}
+
+#[test]
+fn wo_005_r005_round2_cross_workspace_optimistic_rollback_preserves_draft_on_return() {
+    use super::compose::{OptimisticRollbackPayload, apply_optimistic_rollback_scoped};
+    use super::navigation::{StashedEmptyDraft, WorkspaceEmptyDraftCache};
+    use workbench_core::model::{DraftAnnotation, DraftPayload, WorkbenchStore};
+
+    let mut store = WorkbenchStore::with_demo_data();
+    assert!(store.workspaces.len() >= 2, "demo data has >=2 workspaces");
+    let ws_a = store.workspaces[0].id.clone();
+    let ws_b = store.workspaces[1].id.clone();
+    let thread_b = store
+        .threads
+        .iter()
+        .find(|t| t.workspace_id == ws_b)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| store.threads[0].id.clone());
+
+    // 1. User is in Workspace A empty draft and submits -> optimistic placeholder created.
+    store.active_workspace_id = ws_a.clone();
+    store.active_thread_id = None;
+    let mut cache = WorkspaceEmptyDraftCache {
+        owner_workspace_id: Some(ws_a.clone()),
+        stashed: BTreeMap::new(),
+    };
+    let mut slashes = BTreeMap::new();
+    let ann = DraftAnnotation {
+        id: "ann-a".into(),
+        target_item_id: "file-a".into(),
+        source_start: 0,
+        source_end: 3,
+        extra_ranges: Vec::new(),
+        quote: "foo".into(),
+        note: "keep across ws switch".into(),
+    };
+    let temp_id = store
+        .begin_optimistic_new_thread_with_images("draft from A", Vec::new(), Vec::new())
+        .expect("temp thread");
+
+    // 2. Before receipt, user clicks an existing thread in Workspace B (`owner_workspace_id` stays A).
+    store.active_workspace_id = ws_b.clone();
+    store.active_thread_id = Some(thread_b.clone());
+    assert_eq!(cache.owner_workspace_id.as_deref(), Some(ws_a.as_str()));
+
+    // 3. Workspace A submit fails and rolls back while user is viewing thread B.
+    let switched = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut cache,
+        &mut slashes,
+        OptimisticRollbackPayload {
+            temp_thread_id: temp_id.clone(),
+            saved_workspace_id: ws_a.clone(),
+            saved_draft_text: "draft from A".into(),
+            saved_draft_references: Vec::new(),
+            saved_draft_annotations: vec![ann.clone()],
+            saved_draft_images: Vec::new(),
+            saved_confirmed_slash: None,
+        },
+    );
+    assert!(!switched);
+    assert_eq!(store.active_thread_id.as_deref(), Some(thread_b.as_str()));
+    assert!(!store.threads.iter().any(|t| t.id == temp_id));
+
+    // 4. User returns to Workspace A new session -> draft + annotation MUST be present!
+    store.active_workspace_id = ws_a.clone();
+    store.active_thread_id = None;
+    let _ = cache.switch_empty_workspace(&mut store, &mut slashes, &ws_b, &ws_a);
+    assert_eq!(store.draft_for(None), "draft from A");
+    assert_eq!(store.draft_annotations_for(None), std::slice::from_ref(&ann));
+
+    // 5. Defensive secondary check: if a draft was stashed under `ws_a` while `owner_workspace_id`
+    //    already equals `ws_a` and live `None` slot is empty, `switch_empty_workspace` pops it.
+    let ver = store.draft_version_for(None);
+    let _ = store.clear_draft_if_version_matches(None, ver);
+    let mut stashed_payload = DraftPayload::default();
+    stashed_payload.text = "stashed A draft".into();
+    cache.stashed.insert(
+        ws_a.clone(),
+        StashedEmptyDraft {
+            payload: stashed_payload,
+            confirmed_slash: None,
+        },
+    );
+    let popped = cache.switch_empty_workspace(&mut store, &mut slashes, &ws_a, &ws_a);
+    assert!(popped);
+    assert_eq!(store.draft_for(None), "stashed A draft");
+    assert!(!cache.stashed.contains_key(&ws_a));
+}
+
+#[test]
+fn wo_005_r005_round2_empty_tray_self_clears_and_scoped_submit_errors_isolate_threads() {
+    use super::compose::{
+        PendingSubmitKind, SubmitGuardState, contextual_error_scope_for,
+        should_close_empty_tray_menu,
+    };
+    use crate::composer::ComposerPopupMenu;
+    use std::time::Instant;
+
+    // P0-4: Removing the last image closes Tray even if unrelated non-stale annotations exist.
+    assert!(should_close_empty_tray_menu(
+        Some(ComposerPopupMenu::Tray),
+        false,
+        false,
+        false,
+        false,
+    ));
+    // Non-empty tray stays open.
+    assert!(!should_close_empty_tray_menu(
+        Some(ComposerPopupMenu::Tray),
+        false,
+        false,
+        true,
+        false,
+    ));
+    // Other composer menus (Model/Thinking) are never auto-closed by tray emptiness.
+    assert!(!should_close_empty_tray_menu(
+        Some(ComposerPopupMenu::Model),
+        false,
+        false,
+        false,
+        false,
+    ));
+
+    // P1-2: Submit error carries originating scope even if user switched to another thread/workspace.
+    let mut guard = SubmitGuardState::default();
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::ExistingLocal {
+                    thread_id: "thread-a".into(),
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    let matched = guard
+        .on_core_error_with_scope("SubmitPrompt")
+        .expect("existing local submit error match");
+    assert_eq!(matched.origin_scope, "thread-a");
+    assert!(matched.rollback.is_none());
+
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::OptimisticNewLocal {
+                    temp_thread_id: "temp-1".into(),
+                    saved_workspace_id: "ws-alpha".into(),
+                    saved_draft_text: "hello".into(),
+                    saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
+                    saved_draft_images: Vec::new(),
+                    saved_confirmed_slash: None,
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    let matched_opt = guard
+        .on_core_error_with_scope("SubmitPrompt")
+        .expect("optimistic submit error match");
+    assert_eq!(
+        matched_opt.origin_scope,
+        contextual_error_scope_for(None, "ws-alpha")
+    );
+    assert_ne!(
+        matched_opt.origin_scope,
+        contextual_error_scope_for(None, "ws-beta")
+    );
+    assert!(matched_opt.rollback.is_some());
+
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::Remote {
+                    host_id: "host-1".into(),
+                    thread_id: "remote-t1".into(),
+                    draft_key: "remote::host-1::remote-t1".into(),
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    let matched_remote = guard
+        .on_core_error_with_scope("SendRemoteThreadPrompt(host-1/remote-t1)")
+        .expect("remote submit error match");
+    assert_eq!(matched_remote.origin_scope, "remote-t1");
+}
+
+#[test]
+fn wo_005_r005_round2_remote_stream_delta_does_not_inflate_new_message_count() {
+    use crate::thread::DetachedUpdates;
+    use workbench_core::model::StreamApplyResult;
+
+    let mut updates = DetachedUpdates::default();
+    // 1. Existing remote message receives 20 streaming deltas (`UpdatedExisting`):
+    //    must mark `tail_changed` WITHOUT inflating `new_message_count`.
+    for _ in 0..20 {
+        let res = StreamApplyResult::UpdatedExisting { index: 3 };
+        if matches!(res, StreamApplyResult::AppendedNew { .. }) {
+            updates.record_message_appended("remote-msg-existing");
+        } else {
+            updates.record_tail_changed(false);
+        }
+    }
+    assert_eq!(updates.new_message_count, 0);
+    assert!(updates.tail_changed);
+    assert_eq!(updates.format_jump_label(true), "有新输出 · 运行中");
+
+    // 2. A brand-new remote message arrives (`AppendedNew`): increments count to 1.
+    let res_new = StreamApplyResult::AppendedNew { index: 4 };
+    if matches!(res_new, StreamApplyResult::AppendedNew { .. }) {
+        updates.record_message_appended("remote-msg-new");
+    }
+    assert_eq!(updates.new_message_count, 1);
+    assert_eq!(updates.format_jump_label(false), "1 条新消息");
 }

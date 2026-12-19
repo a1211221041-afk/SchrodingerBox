@@ -947,6 +947,24 @@ impl WorkspaceEmptyDraftCache {
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| prev_workspace_id.to_string());
         if self.owner_workspace_id.is_some() && current_owner == next_workspace_id {
+            // D1: If an optimistic rollback stashed a draft under `next_workspace_id` while
+            // `owner_workspace_id` remained unchanged and the live `None` slot is empty, restore it.
+            let live_empty = !Self::has_non_empty_content(
+                &store.draft_payload_for(None),
+                confirmed_slash_commands.get(&None),
+            );
+            if live_empty && let Some(mut saved) = self.stashed.remove(next_workspace_id) {
+                let next_ver = store
+                    .draft_version_for(None)
+                    .max(saved.payload.version)
+                    .saturating_add(1);
+                saved.payload.version = next_ver;
+                store.hydrate_draft_from_db(None, Some(saved.payload));
+                if let Some(chip) = saved.confirmed_slash {
+                    confirmed_slash_commands.insert(None, chip);
+                }
+                return true;
+            }
             return false;
         }
 

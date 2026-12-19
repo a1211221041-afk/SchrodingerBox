@@ -1392,7 +1392,6 @@ pub fn render_right_panel(
     let store = props.store;
     let remote = store.active_remote_thread();
     let library_entity = props.files.library.clone();
-    let lightbox_entity = props.files.lightbox.clone();
 
     let mut panel = div()
         .when(props.metrics.right_panel_is_drawer, |drawer| {
@@ -1413,8 +1412,7 @@ pub fn render_right_panel(
         .line_height(px(20.))
         .when(props.metrics.right_panel_is_drawer, |el| {
             drawer_glass(el, theme)
-        })
-        .child(lightbox_entity);
+        });
 
     // Unified single-writer routing on `props.inspector_page` (`005` / E1).
     let back_fh = props.focus_rings.handle("btn-inspector-subpage-back", cx);

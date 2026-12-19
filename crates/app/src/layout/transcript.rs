@@ -313,7 +313,6 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.annotation_popover = None;
-        self.contextual_error = None;
         self.editing_user_message = None;
         self.editing_user_message_submitting = false;
         self.hovered_prompt_anchor_index = None;
@@ -327,6 +326,7 @@ impl WorkbenchShell {
         self.transcript
             .reset_for_thread(self.store.active_display_thread(), focused_interaction_id);
         self.right_files.evict_preview_on_thread_switch();
+        self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
         self.right_files.panel.focus_change_path = None;
         self.right_files.panel.presented_changes = None;
         self.right_files.panel.changes_revision =
@@ -374,10 +374,14 @@ impl WorkbenchShell {
     }
 
     /// Lazily loads a bounded (`<= 240px`) PNG thumbnail for one active-thread user message image.
+    /// Remote sessions strictly skip local disk reads (`005` / E4).
     pub fn ensure_thread_thumbnail(
         &mut self,
         attachment: &workbench_core::model::ImageAttachment,
     ) -> Option<std::sync::Arc<gpui::Image>> {
+        if self.store.active_remote_thread.is_some() {
+            return None;
+        }
         if let Some(cached) = self.thread_thumb_cache.get(&attachment.sha256) {
             return Some(cached.clone());
         }
@@ -584,6 +588,7 @@ impl WorkbenchShell {
         {
             self.schedule_draft_save(payload, cx);
         }
+        self.close_empty_tray_menu_if_needed();
         cx.notify();
     }
 

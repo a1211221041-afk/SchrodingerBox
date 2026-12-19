@@ -1328,8 +1328,9 @@ impl WorkbenchShell {
                         if is_composing {
                             return;
                         }
-                        // F1/D3: Never submit/queue the composer draft while a Composer picker
-                        // popover (Model/Thinking/Mode/Harness/Plus/Tray) is open.
+                        // F1/D3/D5: Self-clear an empty Tray menu first; never submit/queue the
+                        // composer draft while any visible Composer picker popover is open.
+                        this.close_empty_tray_menu_if_needed();
                         if this.composer_menu.is_some() {
                             return;
                         }
