@@ -25,8 +25,9 @@ use crate::composer::slash::{
     ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState, strip_slash_trigger_for_chip,
 };
 use crate::composer::{
-    ComposerPopupMenu, ComposerQueuedMessagesState, QueuedMessagePreview,
-    build_composer_placeholder, format_queued_message_preview,
+    ComposerExecutionPlanState, ComposerPlanExpansionState, ComposerPopupMenu,
+    ComposerQueuedMessagesState, QueuedMessagePreview, build_composer_placeholder,
+    format_queued_message_preview,
 };
 use crate::thread::annotations::{blocked_diff_target, has_stale_annotations};
 
@@ -1822,6 +1823,19 @@ impl WorkbenchShell {
             .active_display_thread()
             .map(|thread| thread.title.clone())
             .unwrap_or_default();
+        let execution_plan = if self.store.active_remote_thread().is_none() {
+            self.store.active_thread().and_then(|thread| {
+                self.store
+                    .agy_plan_for(&thread.id)
+                    .filter(|plan| !plan.is_empty())
+                    .map(|plan| ComposerExecutionPlanState {
+                        thread_id: thread.id.clone(),
+                        plan: plan.clone(),
+                    })
+            })
+        } else {
+            None
+        };
         ComposerQueuedMessagesState {
             is_running,
             items,
@@ -1831,7 +1845,21 @@ impl WorkbenchShell {
                 .store
                 .active_display_thread()
                 .and_then(|thread| thread.permission_mode.clone()),
+            execution_plan,
         }
+    }
+
+    /// Toggles the collapsible execution plan checklist above the main composer (`WO-050` AC-3).
+    pub fn toggle_composer_plan_expanded(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let mut state = cx
+            .try_global::<ComposerPlanExpansionState>()
+            .cloned()
+            .unwrap_or_default();
+        if !state.expanded_threads.remove(&thread_id) {
+            state.expanded_threads.insert(thread_id);
+        }
+        cx.set_global(state);
+        cx.notify();
     }
 
     pub(super) fn sync_composer_placeholder(

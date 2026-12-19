@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, FollowMode, Image,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, FollowMode, Hsla, Image,
     InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState, MouseButton, ObjectFit,
     ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     StyledImage as _, Task, WeakEntity, Window, div, img, list, prelude::FluentBuilder as _, px,
@@ -37,7 +37,7 @@ use workbench_core::model::{
     parse_workbench_anchor_url, resolve_assistant_annotation_context,
 };
 use workbench_core::peer::PairedPeerRecord;
-use workbench_core::theme::SignalPriority;
+use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::cards::{
     TurnProcessSummary, render_interaction_card, render_tool_call_card,
@@ -4016,6 +4016,8 @@ fn render_thread_transcript_body(
                 enum RowRenderSnapshot {
                     Single {
                         thread_id: String,
+                        harness: HarnessKind,
+                        model_label: String,
                         item: Box<TranscriptItem>,
                         paired_peers: Vec<PairedPeerRecord>,
                         focused_interaction_id: Option<String>,
@@ -4166,8 +4168,40 @@ fn render_thread_transcript_body(
                                 }
                                 _ => None,
                             };
+                            let model_label = active_thread
+                                .model_id
+                                .as_deref()
+                                .and_then(|mid| {
+                                    shell_ref
+                                        .store()
+                                        .available_models
+                                        .iter()
+                                        .find(|m| m.harness == active_thread.harness && m.id == mid)
+                                        .or_else(|| {
+                                            shell_ref
+                                                .store()
+                                                .available_models
+                                                .iter()
+                                                .find(|m| m.id == mid)
+                                        })
+                                        .map(|m| m.label.clone())
+                                        .or_else(|| {
+                                            let trimmed = mid.trim();
+                                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                                        })
+                                })
+                                .or_else(|| {
+                                    shell_ref
+                                        .store()
+                                        .selected_model()
+                                        .filter(|m| m.harness == active_thread.harness)
+                                        .map(|m| m.label.clone())
+                                })
+                                .unwrap_or_else(|| active_thread.harness.label().to_string());
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
+                                harness: active_thread.harness,
+                                model_label,
                                 item: snapshot(item),
                                 paired_peers: shell_ref.store().paired_peers.clone(),
                                 focused_interaction_id: shell_ref
@@ -4565,6 +4599,8 @@ fn render_thread_transcript_body(
                     }
                     RowRenderSnapshot::Single {
                         thread_id,
+                        harness,
+                        model_label,
                         item,
                         paired_peers,
                         focused_interaction_id,
@@ -4643,6 +4679,8 @@ fn render_thread_transcript_body(
                         render_virtual_transcript_row(
                             &theme,
                             &thread_id,
+                            harness,
+                            &model_label,
                             &item,
                             &paired_peers,
                             focused_interaction_id.as_deref(),
@@ -4824,6 +4862,8 @@ fn reading_lane(theme: &GpuiTheme, leading: f32, body: impl IntoElement) -> gpui
 fn render_virtual_transcript_row(
     theme: &GpuiTheme,
     thread_id: &str,
+    harness: HarnessKind,
+    model_label: &str,
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
@@ -4848,13 +4888,13 @@ fn render_virtual_transcript_row(
     let leading = match item {
         TranscriptItem::ToolCall(_) => 32.,
         TranscriptItem::UserMessage { .. } if watch_notice.is_some() => 32.,
-        TranscriptItem::UserMessage { .. } => 17.,
+        TranscriptItem::UserMessage { .. } => 0.,
         _ => 0.,
     };
     let top_pad = if is_first {
         px(16.)
     } else if matches!(item, TranscriptItem::UserMessage { .. }) && watch_notice.is_none() {
-        px(16.)
+        px(20.)
     } else {
         px(0.)
     };
@@ -4873,6 +4913,8 @@ fn render_virtual_transcript_row(
             render_transcript_item(
                 theme,
                 thread_id,
+                harness,
+                model_label,
                 item,
                 paired_peers,
                 focused_interaction_id,
@@ -4900,6 +4942,8 @@ fn render_virtual_transcript_row(
 fn render_transcript_item(
     theme: &GpuiTheme,
     thread_id: &str,
+    harness: HarnessKind,
+    model_label: &str,
     item: &TranscriptItem,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
@@ -4973,6 +5017,9 @@ fn render_transcript_item(
         } => render_assistant_message(
             theme,
             thread_id,
+            harness,
+            model_label,
+            remote_host_label,
             id,
             content,
             timestamp,
@@ -5087,6 +5134,55 @@ pub(crate) fn can_show_user_message_edit_button(
         && !is_watch_wake_user_message(content)
 }
 
+/// Computes the v7.2 misty blue-gray user bubble palette directly from `theme.mode`
+/// so WO-050 stays zero-dependency with parallel theme work (`WO-048`).
+fn user_bubble_colors(theme: &GpuiTheme) -> (Hsla, Hsla, Hsla) {
+    match theme.mode {
+        ThemeMode::Dark => (
+            gpui::Hsla::from(gpui::rgb(0x202634)),
+            gpui::Hsla::from(gpui::rgb(0x8aa5e8)).opacity(0.24),
+            gpui::Hsla::from(gpui::rgb(0x91bce7)),
+        ),
+        ThemeMode::Light => (
+            gpui::Hsla::from(gpui::rgb(0xe0e6f0)),
+            gpui::Hsla::from(gpui::rgb(0x4a669c)).opacity(0.22),
+            gpui::Hsla::from(gpui::rgb(0x2f5080)),
+        ),
+    }
+}
+
+/// Computes the v7.2 harness signature accent color for the left-aligned AI byline.
+fn assistant_harness_accent(theme: &GpuiTheme, harness: HarnessKind) -> Hsla {
+    match (theme.mode, harness) {
+        (ThemeMode::Dark, HarnessKind::Codex) => gpui::Hsla::from(gpui::rgb(0x90b5ff)),
+        (ThemeMode::Dark, HarnessKind::Agy) => gpui::Hsla::from(gpui::rgb(0xaaa7f4)),
+        (ThemeMode::Dark, HarnessKind::Pi) => gpui::Hsla::from(gpui::rgb(0x77cbb9)),
+        (ThemeMode::Light, HarnessKind::Codex) => gpui::Hsla::from(gpui::rgb(0x33598d)),
+        (ThemeMode::Light, HarnessKind::Agy) => gpui::Hsla::from(gpui::rgb(0x564993)),
+        (ThemeMode::Light, HarnessKind::Pi) => gpui::Hsla::from(gpui::rgb(0x186153)),
+    }
+}
+
+fn render_assistant_harness_icon(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
+    let accent = assistant_harness_accent(theme, harness);
+    let icon = match harness {
+        HarnessKind::Codex => IconName::Terminal,
+        HarnessKind::Agy => IconName::Sparkles,
+        HarnessKind::Pi => IconName::Cpu,
+    };
+    div()
+        .size(px(22.))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .bg(accent.opacity(0.14))
+        .border_1()
+        .border_color(accent.opacity(0.28))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(svg().path(icon.path()).size(px(14.)).text_color(accent))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_user_message(
     theme: &GpuiTheme,
@@ -5109,6 +5205,7 @@ fn render_user_message(
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
     let copied = copied_key == Some(feedback_key.as_str());
+    let (bubble_bg, bubble_border, user_accent) = user_bubble_colors(theme);
 
     let show_edit_btn = match edit_state {
         UserMessageEditRenderState::InlineEditing {
@@ -5124,15 +5221,22 @@ fn render_user_message(
                 .w_full()
                 .flex()
                 .flex_row()
+                .justify_end()
                 .child(
                     div()
-                        .w_full()
-                        .px(px(14.))
+                        .w(gpui::relative(0.74))
+                        .min_w(px(280.))
+                        .max_w_full()
+                        .px(px(15.))
                         .py(px(12.))
-                        .rounded(theme.r_shell)
-                        .bg(theme.raised)
+                        .rounded_tl(px(13.))
+                        .rounded_tr(px(13.))
+                        .rounded_br(px(4.))
+                        .rounded_bl(px(13.))
+                        .bg(bubble_bg)
                         .border_1()
-                        .border_color(theme.line_strong)
+                        .border_color(theme.brand.opacity(0.48))
+                        .shadow(theme.sh_xs.clone())
                         .flex()
                         .flex_col()
                         .gap(px(10.))
@@ -5166,7 +5270,7 @@ fn render_user_message(
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(theme.fonts.caption())
                                         .text_color(theme.text_faint)
                                         .child("Esc 取消 · Ctrl+Enter 回退并重跑"),
                                 )
@@ -5200,7 +5304,7 @@ fn render_user_message(
                                                 })
                                                 .child(
                                                     div()
-                                                        .text_size(px(theme.typo.caption_size))
+                                                        .text_size(theme.fonts.caption())
                                                         .text_color(theme.text_muted)
                                                         .child("取消"),
                                                 ),
@@ -5242,7 +5346,7 @@ fn render_user_message(
                                                 .items_center()
                                                 .child(
                                                     div()
-                                                        .text_size(px(theme.typo.caption_size))
+                                                        .text_size(theme.fonts.caption())
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(if submit_enabled {
                                                             theme.ink_fg
@@ -5264,118 +5368,137 @@ fn render_user_message(
         UserMessageEditRenderState::Hidden => false,
     };
 
-    div().w_full().flex().flex_row().child(
-        div()
-            .group("message")
-            .relative()
-            .w_full()
-            .px(px(16.))
-            .py(px(12.))
-            .rounded(px(12.))
-            .shadow(theme.sh_xs.clone())
-            .bg(if is_anchor_jump_target || is_search_target {
-                theme.hover
-            } else {
-                theme.raised
-            })
-            .border_1()
-            .border_color(if is_anchor_jump_target {
-                theme.brand.opacity(0.75)
-            } else if is_search_target {
-                theme.search_match_border()
-            } else {
-                theme.line_subtle
-            })
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .when(!references.is_empty(), |bubble| {
-                bubble.child(render_readonly_reference_chips(
-                    theme,
-                    item_id,
-                    references,
-                    paired_peers,
-                ))
-            })
-            .when(!annotations.is_empty(), |bubble| {
-                bubble.child(render_readonly_user_annotations(
-                    theme,
-                    item_id,
-                    annotations,
-                    shell.clone(),
-                ))
-            })
-            .when(!images.is_empty(), |bubble| {
-                bubble.child(render_user_message_images(
-                    theme,
-                    item_id,
-                    images,
-                    image_thumbs,
-                    viewer,
-                    shell.clone(),
-                ))
-            })
-            .when_some(text_view_state, |bubble, tv_state| {
-                bubble.child(
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .child(
+            div()
+                .group("message")
+                .relative()
+                .max_w(gpui::relative(0.74))
+                .min_w(px(0.))
+                .px(px(15.))
+                .pt(px(10.))
+                .pb(px(14.))
+                .rounded_tl(px(13.))
+                .rounded_tr(px(13.))
+                .rounded_br(px(4.))
+                .rounded_bl(px(13.))
+                .shadow(theme.sh_xs.clone())
+                .bg(bubble_bg)
+                .border_1()
+                .border_color(if is_anchor_jump_target {
+                    theme.brand.opacity(0.82)
+                } else if is_search_target {
+                    theme.search_match_border()
+                } else {
+                    bubble_border
+                })
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                // Right-aligned user byline: hover actions (edit/copy) + timestamp + 「你」
+                .child(
                     div()
                         .w_full()
-                        .text_size(px(theme.typo.prose_size))
-                        .line_height(px(theme.typo.prose_size * 1.6))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
                         .child(
-                            TextView::new(&tv_state)
-                                .selectable(true)
-                                .scrollable(false)
-                                .style(theme.markdown_text_view_style())
-                                .inline_code_style(theme.inline_code_text_view_style()),
+                            message_actions(item_id)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .when(show_edit_btn, |row| {
+                                    row.child(render_user_message_edit_button(
+                                        theme,
+                                        thread_id,
+                                        item_id,
+                                        content.to_string(),
+                                        shell.clone(),
+                                    ))
+                                })
+                                .child(render_message_copy_button(
+                                    theme,
+                                    item_id,
+                                    feedback_key,
+                                    content.to_string(),
+                                    copied,
+                                    shell.clone(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0()
+                                .child(timestamp.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.ui_sm())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(user_accent)
+                                .flex_shrink_0()
+                                .child("你"),
                         ),
                 )
-            })
-            .child(
-                message_actions(theme, item_id)
-                    .top(px(6.))
-                    .right(px(6.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .font_features(theme.tabular_nums())
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_faint)
-                            .child(timestamp.to_string()),
-                    )
-                    .when(show_edit_btn, |row| {
-                        row.child(render_user_message_edit_button(
-                            theme,
-                            thread_id,
-                            item_id,
-                            content.to_string(),
-                            shell.clone(),
-                        ))
-                    })
-                    .child(render_message_copy_button(
+                .when(!references.is_empty(), |bubble| {
+                    bubble.child(render_readonly_reference_chips(
                         theme,
                         item_id,
-                        feedback_key,
-                        content.to_string(),
-                        copied,
-                        shell,
-                    )),
-            ),
-    )
+                        references,
+                        paired_peers,
+                    ))
+                })
+                .when(!annotations.is_empty(), |bubble| {
+                    bubble.child(render_readonly_user_annotations(
+                        theme,
+                        item_id,
+                        annotations,
+                        shell.clone(),
+                    ))
+                })
+                .when(!images.is_empty(), |bubble| {
+                    bubble.child(render_user_message_images(
+                        theme,
+                        item_id,
+                        images,
+                        image_thumbs,
+                        viewer,
+                        shell.clone(),
+                    ))
+                })
+                .when_some(text_view_state, |bubble, tv_state| {
+                    bubble.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .text_size(px(theme.typo.prose_size))
+                            .line_height(px(theme.typo.prose_size * 1.65))
+                            .text_color(theme.text)
+                            .child(
+                                TextView::new(&tv_state)
+                                    .selectable(true)
+                                    .scrollable(false)
+                                    .style(theme.markdown_text_view_style())
+                                    .inline_code_style(theme.inline_code_text_view_style()),
+                            ),
+                    )
+                }),
+        )
 }
 
-fn message_actions(theme: &GpuiTheme, id: &str) -> gpui::Stateful<gpui::Div> {
+fn message_actions(id: &str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(format!("message-actions-{id}")))
-        .absolute()
-        .rounded(px(6.))
-        .bg(theme.raised)
-        .px(px(4.))
         .focusable()
         .tab_stop(false)
         .opacity(0.)
@@ -5682,6 +5805,7 @@ fn render_user_message_images(
         .flex()
         .flex_row()
         .flex_wrap()
+        .justify_end()
         .gap(px(8.))
         .children(images.iter().enumerate().map(|(idx, att)| {
             let thumb = image_thumbs.get(idx).and_then(|o| o.clone());
@@ -5861,6 +5985,7 @@ fn render_readonly_reference_chips(
         .flex_row()
         .flex_wrap()
         .items_center()
+        .justify_end()
         .gap(px(5.))
         .children(references.iter().enumerate().map(|(idx, reference)| {
             let short_title = format_reference_chip_title(&reference.title);
@@ -5938,6 +6063,9 @@ fn render_readonly_reference_chips(
 fn render_assistant_message(
     theme: &GpuiTheme,
     thread_id: &str,
+    harness: HarnessKind,
+    model_label: &str,
+    remote_host_label: Option<&str>,
     item_id: &str,
     raw_content: &str,
     timestamp: &str,
@@ -5961,7 +6089,8 @@ fn render_assistant_message(
         .relative()
         .w_full()
         .when(is_search_target, |el| {
-            el.py(px(8.))
+            el.px(px(10.))
+                .py(px(8.))
                 .rounded(theme.r_md)
                 .bg(theme.caution.opacity(0.08))
                 .border_1()
@@ -5969,7 +6098,109 @@ fn render_assistant_message(
         })
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(10.))
+        // Left-aligned AI agent header: Harness icon + Model name + Timestamp + right-side actions
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(render_assistant_harness_icon(theme, harness))
+                        .child(
+                            div()
+                                .text_size(theme.fonts.ui_sm())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(model_label.to_string()),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_faint)
+                                .flex_shrink_0()
+                                .child(timestamp.to_string()),
+                        )
+                        .when_some(remote_host_label, |row, host| {
+                            row.child(
+                                div()
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .rounded(theme.r_chip)
+                                    .bg(theme.accent_soft)
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.accent_ink)
+                                            .child(host.to_string()),
+                                    ),
+                            )
+                        })
+                        .when(is_streaming, |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(theme.signal_running),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.signal_running_ink)
+                                            .child("流式输出中"),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    message_actions(item_id)
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(render_message_copy_button(
+                            theme,
+                            item_id,
+                            feedback_key,
+                            raw_content.to_string(),
+                            copied,
+                            shell.clone(),
+                        ))
+                        .when(!is_streaming && allow_fork, |row| {
+                            row.child(render_message_fork_button(
+                                theme,
+                                thread_id,
+                                item_id,
+                                shell.clone(),
+                            ))
+                        }),
+                ),
+        )
         // Continuous frameless Markdown rendered via `gpui-component` `TextView` (`V3-11`):
         // supports arbitrary cross-paragraph, cross-list, cross-code-block, and cross-message selection.
         .when_some(text_view_state, |col, tv_state| {
@@ -6046,7 +6277,7 @@ fn render_assistant_message(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(theme.typo.caption_size))
+                                            .text_size(theme.fonts.caption())
                                             .text_color(if is_copied {
                                                 theme.good_ink
                                             } else {
@@ -6076,75 +6307,19 @@ fn render_assistant_message(
                     ),
             )
         })
-        // Subtle action strip under the message: timestamp + streaming indicator + copy + anchor jump pills
-        .child(
-            message_actions(theme, item_id)
-                .right(px(0.))
-                .bottom(px(-12.))
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .font_features(theme.tabular_nums())
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .child(timestamp.to_string()),
-                )
-                .when(is_streaming, |row| {
-                    row.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(theme.signal_running),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.signal_running_ink)
-                                    .child("流式输出中"),
-                            ),
-                    )
-                })
-                .child(render_message_copy_button(
+        .when(
+            !is_streaming
+                && !referenced_anchor_indices.is_empty()
+                && !anchor_annotations.is_empty(),
+            |col| {
+                col.child(render_anchor_jump_pills(
                     theme,
                     item_id,
-                    feedback_key,
-                    raw_content.to_string(),
-                    copied,
-                    shell.clone(),
+                    referenced_anchor_indices,
+                    anchor_annotations,
+                    shell,
                 ))
-                .when(!is_streaming && allow_fork, |row| {
-                    row.child(render_message_fork_button(
-                        theme,
-                        thread_id,
-                        item_id,
-                        shell.clone(),
-                    ))
-                })
-                .when(
-                    !is_streaming
-                        && !referenced_anchor_indices.is_empty()
-                        && !anchor_annotations.is_empty(),
-                    |row| {
-                        row.child(render_anchor_jump_pills(
-                            theme,
-                            item_id,
-                            referenced_anchor_indices,
-                            anchor_annotations,
-                            shell,
-                        ))
-                    },
-                ),
+            },
         )
 }
 

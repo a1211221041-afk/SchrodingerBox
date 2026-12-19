@@ -5,20 +5,21 @@
 pub mod mention;
 pub mod slash;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, Focusable as _, Global, Image, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
-    Window, div, img, prelude::FluentBuilder as _, px, svg,
+    ClickEvent, Context, Entity, Focusable as _, Global, Image, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    AgyActiveModeView, AgyModeOption, DraftAnnotation, HarnessKind, ImageAttachment, ModelOption,
-    ThinkingLevel, ThreadReference, TurnMetrics, agy_mode_label, format_compact_tokens,
+    AgyActiveModeView, AgyModeOption, AgyPlanSnapshot, AgyPlanStepStatus, DraftAnnotation,
+    HarnessKind, ImageAttachment, ModelOption, ThinkingLevel, ThreadReference, TurnMetrics,
+    agy_mode_label, format_compact_tokens,
 };
 
 use crate::layout::WorkbenchShell;
@@ -306,6 +307,23 @@ pub struct QueuedMessagePreview {
     pub annotation_count: usize,
 }
 
+/// Compact execution-plan snapshot projected into the collapsible shelf directly above the
+/// bottom composer dock (`WO-050` AC-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerExecutionPlanState {
+    pub thread_id: String,
+    pub plan: AgyPlanSnapshot,
+}
+
+/// UI-local expansion state for the collapsible execution plan bar above the main composer
+/// (`WO-050` AC-3). Defaults to collapsed per thread.
+#[derive(Debug, Clone, Default)]
+pub struct ComposerPlanExpansionState {
+    pub expanded_threads: BTreeSet<String>,
+}
+
+impl Global for ComposerPlanExpansionState {}
+
 /// Per-render GPUI global snapshot of the active thread's queued messages (`WO-014`).
 ///
 /// Populated in `WorkbenchShell::render` before rendering `render_thread_sheet` so
@@ -317,6 +335,7 @@ pub struct ComposerQueuedMessagesState {
     pub stale: Vec<String>,
     pub target: String,
     pub permission: Option<String>,
+    pub execution_plan: Option<ComposerExecutionPlanState>,
 }
 
 impl Global for ComposerQueuedMessagesState {}
@@ -644,17 +663,6 @@ fn tray_labels(
             format!("引用 {}", props.references.len())
         });
     }
-    let valid = props.annotations.len().saturating_sub(queue.stale.len());
-    if valid > 0 {
-        labels.push(if props.annotations.len() == 1 {
-            format!("批注 · {}", props.annotations[0].compact_note(28))
-        } else {
-            format!("批注 {valid}")
-        });
-    }
-    if !queue.items.is_empty() {
-        labels.push(format!("排队 {} 条", queue.items.len()));
-    }
     labels
 }
 
@@ -858,6 +866,22 @@ pub fn render_composer_card(
     );
     let more_open = props.open_menu == Some(ComposerPopupMenu::More);
     let tray_open = props.open_menu == Some(ComposerPopupMenu::Tray) && !chips.is_empty();
+    let execution_plan = if !is_empty_placement {
+        queue_state
+            .execution_plan
+            .as_ref()
+            .filter(|ep| !ep.plan.is_empty())
+    } else {
+        None
+    };
+    let execution_plan_expanded = execution_plan.is_some_and(|ep| {
+        cx.try_global::<ComposerPlanExpansionState>()
+            .is_some_and(|st| st.expanded_threads.contains(&ep.thread_id))
+    });
+    let show_queued_shelf = !is_empty_placement && !queue_state.items.is_empty();
+    let show_inline_annotations = !props.annotations.is_empty();
+    let has_dock_shelf =
+        execution_plan.is_some() || show_queued_shelf || show_inline_annotations;
     let motion_snap = cx
         .try_global::<crate::theme::motion::ShellMotionSnapshot>()
         .cloned()
@@ -1112,10 +1136,45 @@ pub fn render_composer_card(
                                 confirmed_slash.as_ref(),
                                 cx,
                             ))
-                            .when(!queue_state.items.is_empty(), |el| {
+                            .when(!show_queued_shelf && !queue_state.items.is_empty(), |el| {
                                 el.child(render_queued_messages_tray(theme, &queue_state, cx))
                             }),
                     ),
+            )
+        })
+        // Compact v7.2 shelf directly above the composer box:
+        // 1) Collapsible Execution Plan bar (`WO-050` AC-3)
+        // 2) Queued messages rows (`WO-014`)
+        // 3) Inline annotation capsules bar (`WO-050` AC-2)
+        .when(has_dock_shelf, |wrap| {
+            wrap.child(
+                div()
+                    .id("composer-dock-shelf")
+                    .w_full()
+                    .pb(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when_some(execution_plan, |shelf, plan_state| {
+                        shelf.child(render_composer_execution_plan_bar(
+                            theme,
+                            plan_state,
+                            execution_plan_expanded,
+                            host_width,
+                            cx,
+                        ))
+                    })
+                    .when(show_queued_shelf, |shelf| {
+                        shelf.child(render_queued_messages_tray(theme, &queue_state, cx))
+                    })
+                    .when(show_inline_annotations, |shelf| {
+                        shelf.child(render_inline_annotation_chips_bar(
+                            theme,
+                            props.annotations,
+                            &queue_state.stale,
+                            cx,
+                        ))
+                    }),
             )
         })
         .child({
@@ -1213,7 +1272,8 @@ pub fn render_composer_card(
                         .child(
                             div()
                                 .id("composer-tray")
-                                .h(px(32.))
+                                .when(chips.is_empty(), |el| el.h(px(0.)))
+                                .when(!chips.is_empty(), |el| el.h(px(30.)).mb(px(2.)))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
@@ -1238,7 +1298,7 @@ pub fn render_composer_card(
                                         } else {
                                             theme.text_muted
                                         })
-                                        .text_size(px(theme.typo.caption_size))
+                                        .text_size(theme.fonts.caption())
                                         .line_height(px(24.))
                                         .truncate()
                                         .cursor_pointer()
@@ -1510,6 +1570,413 @@ pub fn render_composer_card(
         })
 }
 
+/// Renders the v7.2 collapsible `执行计划 n/m` progress bar directly above the main composer
+/// (`WO-050` AC-3). Defaults to a single-line summary and expands cleanly into the full checklist.
+fn render_composer_execution_plan_bar(
+    theme: &GpuiTheme,
+    state: &ComposerExecutionPlanState,
+    expanded: bool,
+    host_width: f32,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let plan = &state.plan;
+    let completed = plan.completed_count();
+    let total = plan.total_count();
+    let all_done = total > 0 && completed == total;
+    let summary_text = if let Some(focus) = plan.focus_entry() {
+        let single_line = focus
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        match focus.status {
+            AgyPlanStepStatus::InProgress => format!("进行中：{single_line}"),
+            _ => format!("待完成：{single_line}"),
+        }
+    } else if all_done {
+        "全部完成".to_string()
+    } else {
+        plan.header_summary()
+    };
+    let show_segments = host_width >= 360.0 && total > 0;
+    let segment_colors: Vec<gpui::Hsla> = if plan.entries.len() <= 10 {
+        plan.entries
+            .iter()
+            .map(|entry| match entry.status {
+                AgyPlanStepStatus::Completed => theme.signal_success,
+                AgyPlanStepStatus::InProgress => theme.signal_running,
+                AgyPlanStepStatus::Failed => theme.signal_error,
+                AgyPlanStepStatus::Pending | AgyPlanStepStatus::Skipped => theme.line_strong,
+            })
+            .collect()
+    } else {
+        (0..8)
+            .map(|i| {
+                if completed * 8 >= (i + 1) * total {
+                    theme.signal_success
+                } else {
+                    theme.line_strong
+                }
+            })
+            .collect()
+    };
+    let thread_id = state.thread_id.clone();
+
+    div()
+        .id("composer-plan-shelf")
+        .w_full()
+        .rounded(px(9.))
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("btn-composer-plan-toggle")
+                .w_full()
+                .h(px(34.))
+                .px(px(12.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_composer_plan_expanded(thread_id.clone(), cx);
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    svg()
+                        .path(IconName::SquareCheck.path())
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(if all_done {
+                            theme.good_ink
+                        } else {
+                            theme.text_muted
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .flex_shrink_0()
+                        .child("执行计划"),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.good_ink)
+                        .flex_shrink_0()
+                        .child(format!("{completed}/{total}")),
+                )
+                .when(show_segments, |row| {
+                    row.child(
+                        div()
+                            .w(px(62.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .children(segment_colors.into_iter().map(|color| {
+                                div().flex_1().h(px(4.)).rounded_full().bg(color)
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_faint)
+                        .flex_shrink_0()
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .truncate()
+                        .child(summary_text),
+                )
+                .child(
+                    svg()
+                        .path(if expanded {
+                            IconName::ChevronUp.path()
+                        } else {
+                            IconName::ChevronDown.path()
+                        })
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_muted),
+                ),
+        )
+        .when(expanded, |bar| {
+            bar.child(
+                div()
+                    .id("composer-plan-steps")
+                    .w_full()
+                    .max_h(px(196.))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(theme.line_subtle)
+                    .px(px(12.))
+                    .py(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(plan.entries.iter().enumerate().map(|(idx, entry)| {
+                        let (check_bg, check_border, check_icon, icon_color, text_color) =
+                            match entry.status {
+                                AgyPlanStepStatus::Completed => (
+                                    theme.signal_success.opacity(0.14),
+                                    theme.signal_success.opacity(0.42),
+                                    Some(IconName::Check),
+                                    theme.good_ink,
+                                    theme.text_muted,
+                                ),
+                                AgyPlanStepStatus::InProgress => (
+                                    theme.signal_running.opacity(0.14),
+                                    theme.signal_running.opacity(0.48),
+                                    Some(IconName::CircleDot),
+                                    theme.signal_running,
+                                    theme.text,
+                                ),
+                                AgyPlanStepStatus::Failed => (
+                                    theme.signal_error.opacity(0.14),
+                                    theme.signal_error.opacity(0.45),
+                                    Some(IconName::X),
+                                    theme.signal_error_ink,
+                                    theme.signal_error_ink,
+                                ),
+                                AgyPlanStepStatus::Skipped => (
+                                    theme.inset,
+                                    theme.line,
+                                    Some(IconName::X),
+                                    theme.text_faint,
+                                    theme.text_faint,
+                                ),
+                                AgyPlanStepStatus::Pending => (
+                                    gpui::transparent_black(),
+                                    theme.line_strong,
+                                    None,
+                                    theme.text_faint,
+                                    theme.text,
+                                ),
+                            };
+                        let status_tag = match entry.status {
+                            AgyPlanStepStatus::InProgress => Some(("进行中", theme.signal_running_ink)),
+                            AgyPlanStepStatus::Failed => Some(("失败", theme.signal_error_ink)),
+                            AgyPlanStepStatus::Skipped => Some(("已跳过", theme.text_faint)),
+                            AgyPlanStepStatus::Completed | AgyPlanStepStatus::Pending => None,
+                        };
+                        div()
+                            .id(SharedString::from(format!("composer-plan-step-{idx}")))
+                            .w_full()
+                            .py(px(3.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(9.))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .flex_shrink_0()
+                                            .rounded(px(5.))
+                                            .bg(check_bg)
+                                            .border_1()
+                                            .border_color(check_border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when_some(check_icon, |box_el, icon| {
+                                                box_el.child(
+                                                    svg()
+                                                        .path(icon.path())
+                                                        .size(px(11.))
+                                                        .text_color(icon_color),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(theme.fonts.ui_sm())
+                                            .font_weight(
+                                                if entry.status == AgyPlanStepStatus::InProgress {
+                                                    gpui::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                },
+                                            )
+                                            .text_color(text_color)
+                                            .truncate()
+                                            .child(entry.content.clone()),
+                                    ),
+                            )
+                            .when_some(status_tag, |row, (label, color)| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(color)
+                                        .child(label),
+                                )
+                            })
+                    })),
+            )
+        })
+}
+
+/// Renders the v7.2 inline annotation capsules directly above the composer input box (`WO-050` AC-2).
+/// Clicking a capsule edits the note in place; clicking `×` removes the annotation immediately.
+fn render_inline_annotation_chips_bar(
+    theme: &GpuiTheme,
+    annotations: &[DraftAnnotation],
+    stale: &[String],
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("composer-inline-annotations-tray")
+        .w_full()
+        .max_h(px(76.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .children(annotations.iter().enumerate().map(|(idx, ann)| {
+            let edit_id = ann.id.clone();
+            let remove_id = ann.id.clone();
+            let expired = stale.contains(&ann.id);
+            let note_text = ann.compact_note(36);
+            let quote_tip = ann.compact_quote(48);
+            let chip_label = if expired {
+                format!("已过期 · {note_text}")
+            } else {
+                note_text
+            };
+            let edit_tip = if expired {
+                format!("已过期批注 · 点击微调或移除 · 「{quote_tip}」")
+            } else {
+                format!("编辑批注 · 「{quote_tip}」")
+            };
+            let ink = if expired {
+                theme.signal_error_ink
+            } else {
+                theme.accent_ink
+            };
+
+            div()
+                .id(SharedString::from(format!("composer-inline-ann-chip-{idx}")))
+                .h(px(26.))
+                .max_w_full()
+                .rounded(px(7.))
+                .bg(if expired {
+                    theme.signal_error.opacity(0.14)
+                } else {
+                    theme.accent_soft
+                })
+                .border_1()
+                .border_color(if expired {
+                    theme.signal_error
+                } else {
+                    theme.brand.opacity(0.24)
+                })
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("btn-inline-ann-edit-{idx}")))
+                        .h_full()
+                        .pl(px(7.))
+                        .pr(px(5.))
+                        .min_w(px(0.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .tooltip(move |window, cx| Tooltip::new(edit_tip.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_edit_draft_annotation_at(
+                                edit_id.clone(),
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            svg()
+                                .path(IconName::MessageSquare.path())
+                                .size(px(13.))
+                                .flex_shrink_0()
+                                .text_color(ink),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(230.))
+                                .min_w(px(0.))
+                                .text_size(theme.fonts.caption())
+                                .text_color(ink)
+                                .truncate()
+                                .child(chip_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("btn-inline-ann-del-{idx}")))
+                        .w(px(22.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .tooltip(|window, cx| Tooltip::new("删除批注").build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.remove_draft_annotation(remove_id.clone(), cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(IconName::X.path())
+                                .size(px(12.))
+                                .text_color(if expired {
+                                    theme.signal_error_ink
+                                } else {
+                                    theme.text_muted
+                                }),
+                        ),
+                )
+        }))
+}
+
 fn render_queued_messages_tray(
     theme: &GpuiTheme,
     state: &ComposerQueuedMessagesState,
@@ -1521,13 +1988,10 @@ fn render_queued_messages_tray(
 
     div()
         .id("composer-queued-tray")
-        .mx(px(14.))
-        .rounded_tl(theme.r_shell)
-        .rounded_tr(theme.r_shell)
-        .bg(theme.inset)
-        .border_t_1()
-        .border_l_1()
-        .border_r_1()
+        .w_full()
+        .rounded(px(9.))
+        .bg(theme.panel)
+        .border_1()
         .border_color(theme.line)
         .overflow_hidden()
         .flex()
@@ -1536,7 +2000,7 @@ fn render_queued_messages_tray(
             div()
                 .id("composer-queued-tray-list")
                 .w_full()
-                .max_h(px(184.))
+                .max_h(px(112.))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
