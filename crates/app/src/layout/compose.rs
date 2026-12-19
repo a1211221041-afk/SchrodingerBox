@@ -1133,6 +1133,10 @@ impl WorkbenchShell {
             self.composer_menu_gen = self.composer_menu_gen.saturating_add(1);
             Some(menu)
         };
+        if self.composer_menu == Some(ComposerPopupMenu::Model) && self.is_new_session_draft() {
+            let active_harness = self.store.active_harness();
+            let _ = self.auto_sync_new_session_harness_models(active_harness, cx);
+        }
         cx.notify();
     }
 

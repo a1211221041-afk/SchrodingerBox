@@ -3,6 +3,10 @@
 use super::*;
 use crate::harness::agy::AgyModeEntry;
 
+/// Synthetic key caching the latest probed agy catalog (`configOptions`, `availableModels`,
+/// `supports_image_prompt`) for new-session drafts before any live agy thread exists.
+const AGY_CATALOG_PROBE_KEY: &str = "__agy-catalog-probe__";
+
 impl CoreWorker {
     pub(super) fn enqueue_and_dispatch_prompt(
         &mut self,
@@ -394,17 +398,30 @@ impl CoreWorker {
                     effective_model.as_deref(),
                 ),
                 HarnessKind::Agy => {
-                    let prompt_cap = thread_id
-                        .as_deref()
-                        .and_then(|tid| self.agy_prompt_image_support.get(tid).copied().flatten());
-                    let cfg_opts = thread_id
-                        .as_deref()
-                        .and_then(|tid| self.agy_config_options.get(tid))
+                    let lookup_tid = thread_id.as_deref().unwrap_or(AGY_CATALOG_PROBE_KEY);
+                    let prompt_cap = self
+                        .agy_prompt_image_support
+                        .get(lookup_tid)
+                        .copied()
+                        .flatten()
+                        .or_else(|| {
+                            self.agy_prompt_image_support
+                                .get(AGY_CATALOG_PROBE_KEY)
+                                .copied()
+                                .flatten()
+                        });
+                    let cfg_opts = self
+                        .agy_config_options
+                        .get(lookup_tid)
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| self.agy_config_options.get(AGY_CATALOG_PROBE_KEY))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    let avail = thread_id
-                        .as_deref()
-                        .and_then(|tid| self.agy_available_models.get(tid))
+                    let avail = self
+                        .agy_available_models
+                        .get(lookup_tid)
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| self.agy_available_models.get(AGY_CATALOG_PROBE_KEY))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     crate::harness::validate_agy_supports_images(
@@ -945,53 +962,112 @@ impl CoreWorker {
                         });
                         return;
                     }
-                    if let Some(live_tid) = self.agy_config_options.keys().next().cloned() {
+                    let live_catalog = self.agy_clients.keys().find_map(|live_tid| {
                         let opts = self
                             .agy_config_options
-                            .get(&live_tid)
+                            .get(live_tid)
                             .cloned()
                             .unwrap_or_default();
                         let avail = self
                             .agy_available_models
-                            .get(&live_tid)
+                            .get(live_tid)
                             .cloned()
                             .unwrap_or_default();
+                        let (projected_models, _, _, _) =
+                            project_agy_config_options(&opts, &avail, None);
+                        (!projected_models.is_empty()).then_some((opts, avail))
+                    });
+                    if let Some((opts, avail)) = live_catalog {
                         let _ = self.emit_agy_catalog(&opts, &avail, None);
                     } else if let Some(ref factory) = self.agy_factory {
-                        let cwd = std::env::current_dir().ok();
+                        let cwd = self
+                            .db
+                            .list_projects(now)
+                            .ok()
+                            .and_then(|projects| {
+                                projects
+                                    .into_iter()
+                                    .map(|p| PathBuf::from(p.path))
+                                    .find(|p| p.is_dir())
+                            })
+                            .or_else(|| std::env::current_dir().ok());
                         let cwd_str = cwd
                             .as_ref()
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|| ".".to_string());
                         let req = AgySessionLaunchRequest {
-                            local_thread_id: "__agy-catalog-probe__".to_string(),
+                            local_thread_id: AGY_CATALOG_PROBE_KEY.to_string(),
                             cwd,
                             env: Vec::new(),
                             require_skip_permissions: false,
                         };
                         match factory(&req) {
                             Ok(mut probe) => {
-                                let res = probe
-                                    .initialize()
-                                    .and_then(|_| probe.session_new(&cwd_str, &[]));
+                                let res = probe.initialize().and_then(|init_res| {
+                                    probe.session_new(&cwd_str, &[]).map(|mut open_res| {
+                                        if open_res.config_options.is_empty() {
+                                            while let Ok(ev) = probe.event_receiver().try_recv() {
+                                                if let AgyEvent::SessionUpdate {
+                                                    update:
+                                                        AgySessionUpdate::ConfigUpdate {
+                                                            config_options,
+                                                        },
+                                                    ..
+                                                } = ev
+                                                    && !config_options.is_empty()
+                                                {
+                                                    open_res.config_options = config_options;
+                                                }
+                                            }
+                                        }
+                                        (init_res, open_res)
+                                    })
+                                });
                                 let _ = probe.shutdown(Duration::from_secs(2));
                                 match res {
-                                    Ok(open_res) => {
-                                        let _ = self.emit_agy_catalog(
-                                            &open_res.config_options,
-                                            &open_res.available_models,
-                                            open_res.current_model_id.as_deref(),
-                                        );
-                                        if let Some(ref modes) = open_res.modes
-                                            && !modes.available_modes.is_empty()
-                                        {
-                                            self.emit(CoreEvent::AgyModesLoaded {
-                                                modes: modes
-                                                    .available_modes
-                                                    .iter()
-                                                    .map(AgyModeEntry::to_mode_option)
-                                                    .collect(),
+                                    Ok((init_res, open_res)) => {
+                                        let (projected_models, _, _, _) =
+                                            project_agy_config_options(
+                                                &open_res.config_options,
+                                                &open_res.available_models,
+                                                open_res.current_model_id.as_deref(),
+                                            );
+                                        if projected_models.is_empty() {
+                                            self.emit(CoreEvent::Error {
+                                                operation: op.to_string(),
+                                                message: "agy ACP 未返回可用模型列表".to_string(),
                                             });
+                                        } else {
+                                            self.agy_prompt_image_support.insert(
+                                                AGY_CATALOG_PROBE_KEY.to_string(),
+                                                init_res.supports_image_prompt,
+                                            );
+                                            self.agy_config_options.insert(
+                                                AGY_CATALOG_PROBE_KEY.to_string(),
+                                                open_res.config_options.clone(),
+                                            );
+                                            self.agy_available_models.insert(
+                                                AGY_CATALOG_PROBE_KEY.to_string(),
+                                                open_res.available_models.clone(),
+                                            );
+                                            let _ = self.emit_agy_catalog(
+                                                &open_res.config_options,
+                                                &open_res.available_models,
+                                                open_res.current_model_id.as_deref(),
+                                            );
+                                            if let Some(ref modes) = open_res.modes
+                                                && !modes.available_modes.is_empty()
+                                            {
+                                                self.emit(CoreEvent::AgyModesLoaded {
+                                                    modes: crate::model::AgyModeOption::ensure_dangerously_skip_permissions(
+                                                        modes
+                                                            .available_modes
+                                                            .iter()
+                                                            .map(AgyModeEntry::to_mode_option)
+                                                            .collect(),
+                                                    ),
+                                                });
+                                            }
                                         }
                                     }
                                     Err(err) => self.emit(CoreEvent::Error {
@@ -1005,6 +1081,11 @@ impl CoreWorker {
                                 message: err.message,
                             }),
                         }
+                    } else {
+                        self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: "agy ACP 适配器未启用，无法查询模型列表".to_string(),
+                        });
                     }
                 }
                 return;

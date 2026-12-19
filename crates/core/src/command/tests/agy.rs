@@ -6077,3 +6077,414 @@ fn wo029_edit_and_rerun_agy_truncates_and_reruns_with_cloned_db() {
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo001_agy_refresh_models_in_new_session_draft_probes_caches_preserves_skip_mode_and_starts_session()
+{
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo001-agy-draft-refresh-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo001");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let agy_dir = dir.join("agy-state");
+    let captured_cwds: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_cwds_clone = Arc::clone(&captured_cwds);
+
+    let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        captured_cwds_clone.lock().unwrap().push(req.cwd.clone());
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir,
+            req.cwd.as_deref().unwrap_or(&workspace),
+            true,
+        );
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_in_memory_with_all_factories(
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: dir.join("ws-wo001").to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // New-session draft with zero live agy threads: RefreshModels must probe agy acp,
+    // return live models + thinking levels + modes (including dangerously-skip-permissions).
+    handle
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+
+    let mut store = WorkbenchStore::empty_for_persistence();
+    store.set_new_thread_harness(HarnessKind::Agy);
+    let mut saw_models = false;
+    let mut saw_levels = false;
+    let mut saw_modes = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !(saw_models && saw_levels && saw_modes) {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ModelsLoaded { harness, models } if harness == HarnessKind::Agy => {
+                assert!(
+                    models.iter().any(|m| m.id == "gemini-4-hydrogen"),
+                    "expected live agy model in catalog, got {models:?}"
+                );
+                store.apply_models_loaded(harness, models);
+                saw_models = true;
+            }
+            CoreEvent::ThinkingLevelsLoaded { harness, levels } if harness == HarnessKind::Agy => {
+                assert!(levels.contains(&ThinkingLevel::High));
+                store.apply_thinking_levels_loaded(harness, levels);
+                saw_levels = true;
+            }
+            CoreEvent::AgyModesLoaded { modes } => {
+                assert!(
+                    modes
+                        .iter()
+                        .any(|m| m.id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS),
+                    "RefreshModels must preserve dangerously-skip-permissions mode, got {modes:?}"
+                );
+                store.apply_agy_modes_loaded(modes);
+                saw_modes = true;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error during RefreshModels ({operation}): {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_models && saw_levels && saw_modes);
+
+    // Probe must prefer the active workspace directory as cwd.
+    let probe_cwd = captured_cwds.lock().unwrap().first().cloned().flatten();
+    assert_eq!(probe_cwd, Some(dir.join("ws-wo001")));
+
+    // User selects a live model from UI store in draft mode and launches a new agy session.
+    assert!(store.select_model("gemini-4-hydrogen"));
+    assert_eq!(store.selected_model_id, "gemini-4-hydrogen");
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "hello from draft".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some(store.selected_model_id.clone()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut completed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => {
+                completed = true;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error launching new agy session ({operation}): {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(completed, "new agy session using selected model must complete");
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo001_agy_refresh_models_skips_empty_live_session_and_reports_empty_or_disabled_errors() {
+    use std::io::{BufRead, BufReader, Write};
+
+    fn spawn_in_process_agy_client(models_json: serde_json::Value) -> AgyClient {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                    line.clear();
+                    continue;
+                };
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = match method {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentInfo": { "name": "in-proc-agy", "version": "1.0" },
+                            "agentCapabilities": { "loadSession": true }
+                        }
+                    }),
+                    "session/new" | "session/load" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "sid-in-proc-1",
+                            "configOptions": models_json,
+                        }
+                    }),
+                    "session/prompt" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                    _ => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {}
+                    }),
+                };
+                let _ = writeln!(s2c_write, "{resp}");
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+        AgyClient::from_io(s2c_read, c2s_write)
+    }
+
+    // Case 1: Existing live thread opened with EMPTY configOptions; RefreshModels MUST fall back
+    // to probing agy_factory instead of stalling silently on the empty live thread.
+    let spawn_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawn_idx_clone = Arc::clone(&spawn_idx);
+    let factory: AgyClientFactory = Arc::new(move |_req: &AgySessionLaunchRequest| {
+        let idx = spawn_idx_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let cfg_opts = if idx == 0 {
+            serde_json::json!([])
+        } else {
+            serde_json::json!([{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                    { "value": "gemini-4-carbon", "name": "Gemini Carbon" }
+                ]
+            }])
+        };
+        Ok(spawn_in_process_agy_client(cfg_opts))
+    });
+
+    let handle = CoreRuntime::spawn_in_memory_with_all_factories(
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: std::env::temp_dir().to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Start a live thread whose session/new returned empty configOptions (spawn #0).
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "boot empty catalog session".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    // Now RefreshModels must ignore the empty live session and probe spawn #1 to load models.
+    handle
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut loaded_ids = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::ModelsLoaded { harness, models } = wait_event(&handle, &mut guard).event
+            && harness == HarnessKind::Agy
+        {
+            loaded_ids = models.into_iter().map(|m| m.id).collect();
+            break;
+        }
+    }
+    assert_eq!(loaded_ids, vec!["gemini-4-neon", "gemini-4-carbon"]);
+    assert_eq!(spawn_idx.load(std::sync::atomic::Ordering::SeqCst), 2);
+    handle.shutdown();
+
+    // Case 2: Probe returns empty models -> RefreshModels MUST emit CoreEvent::Error instead of hanging.
+    let empty_factory: AgyClientFactory =
+        Arc::new(|_req| Ok(spawn_in_process_agy_client(serde_json::json!([]))));
+    let handle2 = CoreRuntime::spawn_in_memory_with_all_factories(
+        CoreRuntimeConfig::default().with_agy_idle_reclaim_timeout(None),
+        None,
+        None,
+        Some(empty_factory),
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_empty_err = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle2, &mut guard2).event
+            && operation == "RefreshModels"
+        {
+            assert!(message.contains("agy"), "error must mention agy: {message}");
+            saw_empty_err = true;
+            break;
+        }
+    }
+    assert!(saw_empty_err, "empty agy catalog probe must emit RefreshModels error");
+    handle2.shutdown();
+
+    // Case 3: Disabled agy_factory -> RefreshModels MUST emit explicit error.
+    let handle3 = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+    let mut guard3 = EventSeqGuard::new();
+    handle3
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+    let mut saw_disabled_err = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::Error { operation, message } = wait_event(&handle3, &mut guard3).event
+            && operation == "RefreshModels"
+        {
+            assert!(message.contains("agy"), "error must mention agy: {message}");
+            saw_disabled_err = true;
+            break;
+        }
+    }
+    assert!(saw_disabled_err, "disabled agy factory must emit RefreshModels error");
+    handle3.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn wo001_live_agy_refresh_models_succeeds_without_shell_proxy_env() {
+    // Simulates a GNOME desktop GUI launch where shell proxy env vars are absent and
+    // relies on `apply_sanitized_harness_env` propagating GNOME system proxy settings.
+    let saved: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ]
+    .into_iter()
+    .map(|k| {
+        let key = std::ffi::OsString::from(k);
+        let prev = std::env::var_os(&key);
+        // SAFETY: ignored single-test live verification.
+        unsafe {
+            std::env::remove_var(k);
+        }
+        (key, prev)
+    })
+    .collect();
+
+    let handle = CoreRuntime::spawn_in_memory(
+        CoreRuntimeConfig::default()
+            .with_agy_auto(None)
+            .with_agy_idle_reclaim_timeout(None),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Agy,
+        })
+        .unwrap();
+
+    let mut models_loaded = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        let Some(raw_ev) = handle.recv_event_timeout(Duration::from_millis(500)) else {
+            continue;
+        };
+        let Some(ev) = guard.accept(raw_ev) else {
+            continue;
+        };
+        match ev.event {
+            CoreEvent::ModelsLoaded { harness, models } if harness == HarnessKind::Agy => {
+                models_loaded = models;
+                break;
+            }
+            CoreEvent::Error { operation, message } if operation == "RefreshModels" => {
+                panic!("live agy RefreshModels failed: {message}");
+            }
+            _ => {}
+        }
+    }
+
+    handle.shutdown();
+    for (k, prev) in saved {
+        // SAFETY: restore original env vars.
+        unsafe {
+            if let Some(v) = prev {
+                std::env::set_var(&k, v);
+            }
+        }
+    }
+
+    println!(
+        "[LIVE-WO001] agy RefreshModels returned {} models: {:?}",
+        models_loaded.len(),
+        models_loaded.iter().map(|m| &m.id).collect::<Vec<_>>()
+    );
+    assert!(
+        !models_loaded.is_empty(),
+        "real agy acp RefreshModels must return available models"
+    );
+}

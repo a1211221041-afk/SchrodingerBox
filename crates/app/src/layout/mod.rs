@@ -437,9 +437,8 @@ impl HarnessModelSyncState {
     }
 
     pub fn on_refresh_models_error(&mut self, preferred_harness: Option<HarnessKind>) {
-        if let Some(h) = preferred_harness
-            && self.in_flight.remove(&h).is_some()
-        {
+        if let Some(h) = preferred_harness {
+            self.in_flight.remove(&h);
             return;
         }
         if let Some(oldest_harness) = self
@@ -532,6 +531,25 @@ impl HarnessModelSyncState {
         self.user_picked_thinking_in_draft.clear();
         self.user_picked_mode_in_draft.clear();
     }
+}
+
+/// Infers which harness a `RefreshModels` error belongs to from its error message so an error from
+/// a previously queued harness never clears a different active harness's in-flight sync state.
+pub fn infer_refresh_models_error_harness(message: &str) -> Option<HarnessKind> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("agy") {
+        return Some(HarnessKind::Agy);
+    }
+    if lower.contains("codex") {
+        return Some(HarnessKind::Codex);
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == "pi")
+    {
+        return Some(HarnessKind::Pi);
+    }
+    None
 }
 
 /// Finds a matching model ID belonging to `harness` (exact match first, then ASCII case-insensitive,
