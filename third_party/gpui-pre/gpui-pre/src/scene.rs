@@ -372,7 +372,7 @@ impl Scene {
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
         BatchIterator {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             blurs: self.backdrop_blurs.iter().enumerate().peekable(),
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
@@ -597,7 +597,7 @@ impl Primitive {
     allow(dead_code)
 )]
 struct BatchIterator<'a> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     blurs: Peekable<std::iter::Enumerate<slice::Iter<'a, BackdropBlur>>>,
     shadows_start: usize,
     shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
@@ -664,12 +664,12 @@ impl<'a> Iterator for BatchIterator<'a> {
 
         let first = orders_and_kinds[0];
         let second = orders_and_kinds[1];
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let blur_key = self
             .blurs
             .peek()
             .map(|(_, blur)| (blur.order, PrimitiveKind::BackdropBlur));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if blur_key.is_some_and(|key| key < (first.0.unwrap_or(u32::MAX), first.1)) {
             return self
                 .blurs
@@ -682,7 +682,7 @@ impl<'a> Iterator for BatchIterator<'a> {
             return None;
         };
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let max_order_and_kind =
             blur_key.map_or(max_order_and_kind, |key| key.min(max_order_and_kind));
         match batch_kind {
@@ -850,7 +850,7 @@ impl<'a> Iterator for BatchIterator<'a> {
 )]
 #[allow(missing_docs)]
 pub enum PrimitiveBatch {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     BackdropBlur(usize),
     Shadows(Range<usize>),
     Quads(Range<usize>),
@@ -877,7 +877,7 @@ impl PrimitiveBatch {
     #[expect(missing_docs)]
     pub fn label(&self) -> String {
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Self::BackdropBlur(_) => "backdrop blur".into(),
             Self::Shadows(range) => format!("shadows ({})", range.len()),
             Self::Quads(range) => format!("quads ({})", range.len()),
@@ -937,6 +937,13 @@ pub struct BackdropBlur {
 }
 
 impl BackdropBlur {
+    /// Whether the platform can filter the backdrop and the user has enabled it.
+    pub fn enabled() -> bool {
+        static ENABLED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("GPUI_FILTERS").as_deref() != Ok("0"));
+        cfg!(any(windows, target_os = "linux")) && *ENABLED
+    }
+
     /// Include the filter halo in both scene ordering and the framebuffer copy.
     pub fn padding(&self) -> ScaledPixels {
         ScaledPixels((3. * self.blur_radius.0).ceil() + 2.)
@@ -987,7 +994,7 @@ pub struct Shadow {
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
-    // Preserve the original layout. On D3D11 a value of 1 clips a drop
+    // Preserve the original layout. On D3D11 and wgpu, 1 clips a drop
     // shadow outside the element stored in bounds and corner_radii.
     pub pad: u32,
 }
@@ -1425,7 +1432,7 @@ mod tests {
         scene.batches().map(|batch| batch.label()).collect()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn backdrop_blur_splits_layers_and_replays_with_its_sampling_halo() {
         let mut scene = Scene::default();

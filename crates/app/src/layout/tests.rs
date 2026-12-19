@@ -4927,12 +4927,17 @@ fn wo_036_shell_preserves_reading_width_and_sidebar_preference() {
 }
 
 #[test]
-fn default_blur_has_an_opaque_fallback_and_fixed_caption_geometry() {
+fn platform_backdrop_has_an_opaque_fallback_and_fixed_caption_geometry() {
     use crate::window::{CAPTION_WIDTH, TOPBAR_HEIGHT, default_backdrop};
     use gpui::WindowBackgroundAppearance::*;
     use workbench_core::theme::ThemeMode;
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
-        assert_eq!(default_backdrop(mode, true), Blurred);
+        let expected = if cfg!(target_os = "linux") {
+            Opaque
+        } else {
+            Blurred
+        };
+        assert_eq!(default_backdrop(mode, true), expected);
         assert_eq!(default_backdrop(mode, false), Opaque);
     }
     assert_eq!((CAPTION_WIDTH * 3., TOPBAR_HEIGHT), (138., 44.));

@@ -960,6 +960,22 @@ pub struct ThemeTokens {
 impl Global for GpuiTheme {}
 
 impl GpuiTheme {
+    pub(crate) fn shell_background(&self) -> gpui::Background {
+        if cfg!(target_os = "linux")
+            && self.mode == ThemeMode::Dark
+            && !crate::window::mica_enabled()
+        {
+            // Both stops are opaque, even on compositors without backdrop blur.
+            gpui::linear_gradient(
+                150.,
+                gpui::linear_color_stop(self.panel, 0.),
+                gpui::linear_color_stop(self.shell, 1.),
+            )
+        } else {
+            self.shell.into()
+        }
+    }
+
     pub fn new(mode: ThemeMode, fonts: FontConfig) -> Self {
         Self::with_preferences(mode, fonts, &UiPreferences::default(), false)
     }
@@ -1017,6 +1033,8 @@ impl GpuiTheme {
             text_ghost: Hsla::from(rgb(p.text_ghost)),
             shell: if crate::window::mica_enabled() {
                 Hsla::from(rgb(p.shell_tint)).opacity(choose(0.42, 0.45))
+            } else if cfg!(target_os = "linux") && dark {
+                Hsla::from(rgb(p.shell_tint))
             } else {
                 Hsla::from(rgb(p.bg))
             },
@@ -2323,6 +2341,9 @@ mod tests {
                 theme.shell,
                 if crate::window::mica_enabled() {
                     tint.opacity(alpha)
+                } else if cfg!(target_os = "linux") && mode == ThemeMode::Dark {
+                    assert_eq!(theme.shell.a, 1.);
+                    tint
                 } else {
                     theme.bg
                 }

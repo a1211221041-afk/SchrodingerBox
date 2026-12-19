@@ -44,3 +44,4 @@ strip = "symbols"
 [patch.crates-io]
 gpui-pre = { path = "third_party/gpui-pre/gpui-pre" }
 gpui-pre-d3d11 = { path = "third_party/gpui-pre/gpui-pre-d3d11" }
+gpui-pre-wgpu = { path = "third_party/gpui-pre/gpui-pre-wgpu" }

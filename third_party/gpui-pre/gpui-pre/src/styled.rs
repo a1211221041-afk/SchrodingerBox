@@ -33,9 +33,9 @@ pub trait Styled: Sized {
     gpui_macros::border_style_methods!();
     gpui_macros::box_shadow_style_methods!();
 
-    /// Blur the painted backdrop before applying this element's fill (D3D11).
+    /// Blur the painted backdrop before applying this element's fill (D3D11 or Linux wgpu).
     fn backdrop_blur(mut self, radius: gpui::Pixels) -> Self {
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             self.style().backdrop_blur = Some(radius);
         }
         self

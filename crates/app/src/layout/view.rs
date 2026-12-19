@@ -1881,7 +1881,7 @@ impl Render for WorkbenchShell {
             .when(mica_enabled() && theme.mode == ThemeMode::Dark, |root| {
                 root.bg(gpui::black().opacity(0.72))
             })
-            .child(div().absolute().inset_0().bg(theme.shell))
+            .child(div().absolute().inset_0().bg(theme.shell_background()))
             .text_color(theme.text)
             .font(theme.fonts.ui_font.clone())
             .flex()
