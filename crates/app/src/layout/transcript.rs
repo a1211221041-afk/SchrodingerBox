@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui::{AppContext as _, ClipboardItem, Context, Entity, Window, point, px};
+use gpui::{AppContext as _, ClipboardItem, Context, Entity, Pixels, Point, Window, point, px};
 use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
@@ -461,10 +461,27 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Opens the floating annotation input popover to edit an existing draft annotation card.
+    /// Opens the floating inline annotation input bubble to edit an existing draft annotation.
     pub fn open_edit_draft_annotation(
         &mut self,
         annotation_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = window.viewport_size();
+        let anchor_point = point(
+            px((f32::from(viewport.width) * 0.5 - 220.0).max(24.0)),
+            px((f32::from(viewport.height) - 180.0).max(80.0)),
+        );
+        self.open_edit_draft_annotation_at(annotation_id, anchor_point, window, cx);
+    }
+
+    /// Opens the floating inline annotation input bubble anchored near `anchor_point`
+    /// so clicking a composer annotation capsule edits it directly in place (`WO-050` AC-2).
+    pub fn open_edit_draft_annotation_at(
+        &mut self,
+        annotation_id: String,
+        anchor_point: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -478,11 +495,8 @@ impl WorkbenchShell {
         else {
             return;
         };
-        let viewport = window.viewport_size();
-        let anchor_point = point(
-            px((f32::from(viewport.width) * 0.5 - 170.0).max(24.0)),
-            px((f32::from(viewport.height) - 340.0).max(80.0)),
-        );
+        self.composer_menu = None;
+        self.thread_context_menu = None;
         self.annotation_popover = Some(PendingAnnotationPopover {
             editing_annotation_id: Some(existing.id.clone()),
             target_item_id: existing.target_item_id.clone(),
@@ -574,6 +588,21 @@ impl WorkbenchShell {
             .store
             .draft_annotations_for(active_key.as_deref())
             .get(index)
+            .cloned()
+        else {
+            return;
+        };
+        self.jump_to_annotation_target(&ann, cx);
+    }
+
+    /// Jumps to the target source excerpt of a draft annotation by its annotation ID.
+    pub fn jump_to_draft_annotation_by_id(&mut self, annotation_id: &str, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        let Some(ann) = self
+            .store
+            .draft_annotations_for(active_key.as_deref())
+            .iter()
+            .find(|a| a.id == annotation_id)
             .cloned()
         else {
             return;
@@ -675,10 +704,10 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_agy_plan_expanded(&mut self, thread_id: String, cx: &mut Context<Self>) {
-        if !self.expanded_agy_plan_threads.remove(&thread_id) {
-            self.expanded_agy_plan_threads.insert(thread_id);
-        }
-        cx.notify();
+        // Execution plan now expands cleanly in the bottom composer shelf (`WO-050` AC-3);
+        // keep legacy top-strip popover closed so two plan dropdowns never appear at once.
+        self.expanded_agy_plan_threads.clear();
+        self.toggle_composer_plan_expanded(thread_id, cx);
     }
 
     pub fn toggle_agy_background_card_expanded(&mut self, cx: &mut Context<Self>) {

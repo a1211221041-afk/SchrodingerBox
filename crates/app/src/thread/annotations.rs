@@ -7,12 +7,13 @@ use std::ops::Range;
 
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, point, prelude::FluentBuilder as _, px, svg,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{ElementExt as _, GlobalState, TextSelection};
 use gpui_component::input::{Input, InputState};
 use gpui_component::text::{CaretAffinity, RangeHighlight, TextViewState};
+use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     AnchorLinkifiedMarkdown, AnnotationSourceSpan, DraftAnnotation, ThreadSummary, TranscriptItem,
@@ -1556,7 +1557,20 @@ impl TranscriptTextViewCache {
     }
 }
 
-/// Renders the floating "添加批注" capsule positioned near the active text selection.
+fn compact_inline_quote(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let short: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+/// Renders the compact CodexHost-style inline selection note trigger positioned near the active
+/// text selection. Clicking swaps seamlessly in-place to the live single-line note input bubble
+/// without stealing `Ctrl+C` focus before the user opts to annotate (`WO-050` AC-2).
 pub fn render_floating_annotate_button(
     theme: &GpuiTheme,
     selection: &AnnotatableSelection,
@@ -1564,37 +1578,42 @@ pub fn render_floating_annotate_button(
     viewport_height: f32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    const BTN_W: f32 = 104.0;
-    const BTN_H: f32 = 30.0;
-    let x = (f32::from(selection.anchor_point.x) + 8.0)
-        .clamp(16.0, (viewport_width - BTN_W - 16.0).max(16.0));
-    let raw_y = f32::from(selection.anchor_point.y) - BTN_H - 10.0;
+    const PILL_H: f32 = 38.0;
+    const PILL_MAX_W: f32 = 280.0;
+    let max_w = (viewport_width - 24.0).clamp(180.0, PILL_MAX_W);
+    let x = f32::from(selection.anchor_point.x)
+        .clamp(12.0, (viewport_width - max_w - 12.0).max(12.0));
+    let raw_y = f32::from(selection.anchor_point.y) - PILL_H - 10.0;
     let y = if raw_y >= 56.0 {
         raw_y
     } else {
-        (f32::from(selection.anchor_point.y) + 26.0)
-            .clamp(56.0, (viewport_height - BTN_H - 16.0).max(56.0))
+        (f32::from(selection.anchor_point.y) + 24.0)
+            .clamp(56.0, (viewport_height - PILL_H - 12.0).max(56.0))
     };
+    let quote_preview = compact_inline_quote(&selection.quote, 14);
     let captured = selection.clone();
 
     div()
         .id("floating-add-annotation-btn")
         .absolute()
+        .occlude()
         .left(px(x))
         .top(px(y))
-        .h(px(BTN_H))
-        .px(px(11.))
-        .rounded(theme.r_control)
-        .bg(theme.floating)
+        .h(px(PILL_H))
+        .max_w(px(max_w))
+        .pl(px(10.))
+        .pr(px(8.))
+        .rounded(px(10.))
+        .bg(theme.raised)
         .border_1()
         .border_color(theme.line_strong)
         .shadow(theme.sh_floating.clone())
         .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
+        .hover(|s| s.bg(theme.hover).border_color(theme.brand.opacity(0.45)))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.))
+        .gap(px(6.))
         // Prevent TextSelectionLayer from clearing the active selection on mouse-down.
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             GlobalState::suppress_text_selection(cx);
@@ -1606,21 +1625,53 @@ pub fn render_floating_annotate_button(
         }))
         .child(
             svg()
-                .path(IconName::Pencil.path())
-                .size(px(12.))
-                .text_color(theme.text),
+                .path(IconName::MessageSquare.path())
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(theme.brand),
+        )
+        .when(!quote_preview.is_empty(), |row| {
+            row.child(
+                div()
+                    .max_w(px(108.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .truncate()
+                    .child(quote_preview),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(theme.line_strong).flex_shrink_0())
+        })
+        .child(
+            div()
+                .text_size(theme.fonts.caption())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .flex_shrink_0()
+                .child("写批注…"),
         )
         .child(
             div()
-                .text_size(px(theme.typo.caption_size))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child("添加批注"),
+                .h(px(24.))
+                .px(px(6.))
+                .rounded(theme.r_control)
+                .bg(theme.accent_soft)
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.accent_ink)
+                        .child("↵"),
+                ),
         )
         .keep_text_selection("keep-floating-add-annotation-btn")
 }
 
-/// Renders the floating inline annotation input popover for creating or editing a draft annotation.
+/// Renders the CodexHost-style compact single-line inline annotation input bubble anchored
+/// directly near the selected passage (or clicked composer capsule). Supports `Enter` to save
+/// and `Esc` / click-outside to cancel with zero modal chrome (`WO-050` AC-2).
 pub fn render_annotation_popover(
     theme: &GpuiTheme,
     popover: &PendingAnnotationPopover,
@@ -1629,126 +1680,112 @@ pub fn render_annotation_popover(
     viewport_height: f32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    const POP_W: f32 = 340.0;
-    const POP_H: f32 = 152.0;
-    let x = (f32::from(popover.anchor_point.x) - 24.0)
-        .clamp(16.0, (viewport_width - POP_W - 16.0).max(16.0));
-    let raw_y = f32::from(popover.anchor_point.y) + 24.0;
-    let y = if raw_y + POP_H <= viewport_height - 16.0 {
-        raw_y.max(56.0)
+    const POP_H: f32 = 38.0;
+    let pop_w = (viewport_width - 24.0).clamp(280.0, 450.0);
+    let x = f32::from(popover.anchor_point.x)
+        .clamp(12.0, (viewport_width - pop_w - 12.0).max(12.0));
+    let raw_y = f32::from(popover.anchor_point.y) - POP_H - 10.0;
+    let y = if raw_y >= 56.0 {
+        raw_y
     } else {
-        (f32::from(popover.anchor_point.y) - POP_H - 12.0)
-            .clamp(56.0, (viewport_height - POP_H - 16.0).max(56.0))
+        (f32::from(popover.anchor_point.y) + 24.0)
+            .clamp(56.0, (viewport_height - POP_H - 12.0).max(56.0))
     };
 
-    let quote_preview = {
-        let collapsed = popover
-            .quote
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut chars = collapsed.chars();
-        let short: String = chars.by_ref().take(68).collect();
-        if chars.next().is_some() {
-            format!("「{short}…」")
-        } else {
-            format!("「{short}」")
-        }
-    };
-    let is_editing = popover.editing_annotation_id.is_some();
+    let quote_preview = compact_inline_quote(&popover.quote, 18);
+    let quote_tooltip = compact_inline_quote(&popover.quote, 120);
+    let editing_id = popover.editing_annotation_id.clone();
     let can_confirm = !input.read(cx).value().trim().is_empty();
 
     div()
         .id("floating-annotation-popover")
         .absolute()
+        .occlude()
         .left(px(x))
         .top(px(y))
-        .w(px(POP_W))
-        .p(px(12.))
-        .rounded(theme.r_shell)
-        .bg(theme.floating)
+        .w(px(pop_w))
+        .h(px(POP_H))
+        .pl(px(10.))
+        .pr(px(7.))
+        .rounded(px(10.))
+        .bg(theme.raised)
         .border_1()
         .border_color(theme.line_strong)
         .shadow(theme.sh_floating.clone())
+        .overflow_hidden()
         .flex()
-        .flex_col()
-        .gap(px(8.))
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             GlobalState::suppress_text_selection(cx);
             cx.stop_propagation();
         })
+        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.cancel_annotation_popover(cx);
+        }))
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(
-                            svg()
-                                .path(IconName::Pencil.path())
-                                .size(px(12.))
-                                .text_color(theme.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(if is_editing { "编辑批注" } else { "添加行内批注" }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("btn-close-annotation-popover")
-                        .w(px(22.))
-                        .h(px(22.))
-                        .rounded(theme.r_control)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_annotation_popover(cx);
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::X.path())
-                                .size(px(12.))
-                                .text_color(theme.text_faint),
-                        ),
-                ),
+            svg()
+                .path(IconName::MessageSquare.path())
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(theme.brand),
         )
+        .child({
+            let tip = quote_tooltip.clone();
+            if let Some(edit_id) = editing_id {
+                div()
+                    .id("btn-inline-annotation-quote-jump")
+                    .max_w(px(112.))
+                    .px(px(4.))
+                    .h(px(24.))
+                    .rounded(theme.r_chip)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("定位原文 · {tip}")).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.jump_to_draft_annotation_by_id(&edit_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(theme.fonts.caption())
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(quote_preview),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("inline-annotation-quote-preview")
+                    .max_w(px(112.))
+                    .flex_shrink_0()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(theme.fonts.caption())
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(quote_preview),
+                    )
+                    .into_any_element()
+            }
+        })
+        .child(div().w(px(1.)).h(px(18.)).bg(theme.line_strong).flex_shrink_0())
         .child(
             div()
-                .px(px(8.))
-                .py(px(5.))
-                .rounded(theme.r_control)
-                .bg(theme.inset)
-                .border_l_2()
-                .border_color(theme.signal_pending.opacity(0.75))
-                .text_size(px(theme.typo.caption_size))
-                .text_color(theme.text_muted)
-                .truncate()
-                .child(quote_preview),
-        )
-        .child(
-            div()
-                .w_full()
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(theme.r_control)
-                .bg(theme.inset)
-                .border_1()
-                .border_color(theme.line_strong)
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(4.))
                 .text_size(px(theme.typo.ui_size))
+                .text_color(theme.text)
                 .child(
                     Input::new(input)
                         .appearance(false)
@@ -1758,68 +1795,72 @@ pub fn render_annotation_popover(
         )
         .child(
             div()
+                .id("btn-confirm-annotation-popover")
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .flex_shrink_0()
+                .bg(if can_confirm {
+                    theme.accent_soft
+                } else {
+                    theme.inset
+                })
+                .border_1()
+                .border_color(if can_confirm {
+                    theme.brand.opacity(0.32)
+                } else {
+                    theme.line
+                })
+                .tooltip(|window, cx| Tooltip::new("Enter 保存").build(window, cx))
+                .when(can_confirm, |btn| {
+                    btn.cursor_pointer()
+                        .hover(|s| s.bg(theme.brand.opacity(0.24)))
+                })
                 .flex()
-                .flex_row()
                 .items_center()
-                .justify_end()
-                .gap(px(6.))
+                .justify_center()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if can_confirm {
+                        this.confirm_annotation_popover(window, cx);
+                    }
+                }))
                 .child(
                     div()
-                        .id("btn-cancel-annotation-popover")
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(theme.r_control)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_annotation_popover(cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_muted)
-                                .child("取消"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("btn-confirm-annotation-popover")
-                        .h(px(26.))
-                        .px(px(11.))
-                        .rounded(theme.r_control)
-                        .bg(if can_confirm {
-                            theme.ink
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.meta())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if can_confirm {
+                            theme.accent_ink
                         } else {
-                            theme.raised
+                            theme.text_ghost
                         })
-                        .when(can_confirm, |btn| {
-                            btn.cursor_pointer().hover(|s| s.opacity(0.9))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if can_confirm {
-                                this.confirm_annotation_popover(window, cx);
-                            }
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if can_confirm {
-                                    theme.ink_fg
-                                } else {
-                                    theme.text_ghost
-                                })
-                                .child(if is_editing { "保存修改" } else { "确认批注" }),
-                        ),
+                        .child("↵"),
+                ),
+        )
+        .child(
+            div()
+                .id("btn-cancel-annotation-popover")
+                .h(px(26.))
+                .px(px(6.))
+                .rounded(theme.r_control)
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                .tooltip(|window, cx| Tooltip::new("Esc 取消").build(window, cx))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cancel_annotation_popover(cx);
+                }))
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_faint)
+                        .child("Esc"),
                 ),
         )
         .keep_text_selection("keep-floating-annotation-popover")
