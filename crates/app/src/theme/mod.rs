@@ -1463,6 +1463,25 @@ impl Global for ThemePreferenceState {}
 
 /// Shared global UI & engine preferences (`App` global) synchronized across main/settings windows
 /// and persisted next to `theme-preference.txt` (`V4-27`).
+/// Safe, explicit retry target attached to a persistent contextual error banner (`005` / F3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextualRetryKind {
+    RefreshModels(HarnessKind),
+    RefreshRemoteHost(String),
+    RefreshGit,
+    RetryPersistPrefs,
+}
+
+/// Persistent in-place error banner that is NEVER overwritten by ordinary copy/success toasts (`005` / F3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextualError {
+    pub scope: String,
+    pub operation: String,
+    pub message: String,
+    pub preserved_note: Option<String>,
+    pub retry_kind: Option<ContextualRetryKind>,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiPreferencesState {
     pub prefs: UiPreferences,
@@ -1470,6 +1489,7 @@ pub struct UiPreferencesState {
     startup_codex_env: Option<OsString>,
     startup_pi_env: Option<OsString>,
     startup_agy_env: Option<OsString>,
+    pub last_persist_error: Option<String>,
 }
 
 impl Global for UiPreferencesState {}
@@ -1620,7 +1640,42 @@ pub fn init_theme_preference(
         startup_codex_env,
         startup_pi_env,
         startup_agy_env,
+        last_persist_error: None,
     });
+}
+
+/// Returns `(has_persistence_path, last_persist_error)` for truthful Settings status (`005` / E6).
+pub fn ui_preferences_persist_status(cx: &App) -> (bool, Option<String>) {
+    cx.try_global::<UiPreferencesState>()
+        .map(|s| (s.persistence_path.is_some(), s.last_persist_error.clone()))
+        .unwrap_or((false, None))
+}
+
+/// Retries persisting current UI preferences to disk and updates `last_persist_error` (`005` / E6).
+pub fn retry_persist_ui_preferences(cx: &mut App) -> Result<(), String> {
+    let Some((path, prefs)) = cx
+        .try_global::<UiPreferencesState>()
+        .and_then(|s| s.persistence_path.clone().map(|p| (p, s.prefs.clone())))
+    else {
+        return Ok(());
+    };
+    match persist_ui_preferences_to_path(&path, &prefs) {
+        Ok(()) => {
+            if cx.has_global::<UiPreferencesState>() {
+                cx.global_mut::<UiPreferencesState>().last_persist_error = None;
+            }
+            rebuild_theme_and_refresh_windows(cx);
+            Ok(())
+        }
+        Err(err) => {
+            let msg = format!("写入偏好文件失败：{err}");
+            if cx.has_global::<UiPreferencesState>() {
+                cx.global_mut::<UiPreferencesState>().last_persist_error = Some(msg.clone());
+            }
+            rebuild_theme_and_refresh_windows(cx);
+            Err(msg)
+        }
+    }
 }
 
 /// Returns a snapshot of the authoritative shared [`UiPreferences`].
@@ -1644,11 +1699,17 @@ fn update_ui_preferences(cx: &mut App, mutate: impl FnOnce(&mut UiPreferences, &
             startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
             startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
             startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+            last_persist_error: None,
         });
         None
     };
     if let Some(path) = persist_path {
-        let _ = persist_ui_preferences_to_path(&path, &prefs);
+        let write_err = persist_ui_preferences_to_path(&path, &prefs)
+            .err()
+            .map(|e| format!("已应用到当前会话，但写入磁盘失败：{e}"));
+        if cx.has_global::<UiPreferencesState>() {
+            cx.global_mut::<UiPreferencesState>().last_persist_error = write_err;
+        }
     }
     rebuild_theme_and_refresh_windows(cx);
 }
@@ -1727,11 +1788,17 @@ fn update_ui_preferences_if_changed(
             startup_codex_env: std::env::var_os("WORKBENCH_CODEX_PATH").filter(|v| !v.is_empty()),
             startup_pi_env: std::env::var_os("WORKBENCH_PI_PATH").filter(|v| !v.is_empty()),
             startup_agy_env: std::env::var_os("WORKBENCH_AGY_PATH").filter(|v| !v.is_empty()),
+            last_persist_error: None,
         });
         None
     };
     if let Some(path) = persist_path {
-        let _ = persist_ui_preferences_to_path(&path, &prefs);
+        let write_err = persist_ui_preferences_to_path(&path, &prefs)
+            .err()
+            .map(|e| format!("已应用到当前会话，但写入磁盘失败：{e}"));
+        if cx.has_global::<UiPreferencesState>() {
+            cx.global_mut::<UiPreferencesState>().last_persist_error = write_err;
+        }
     }
     cx.refresh_windows();
     true

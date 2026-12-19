@@ -888,6 +888,7 @@ pub struct WorkbenchShell {
     anchor_jump_highlight: Option<(String, String)>,
     anchor_jump_highlight_task: Option<Task<()>>,
     last_core_error: Option<String>,
+    contextual_error: Option<crate::theme::ContextualError>,
     initial_state_loaded: bool,
     reclaim_reports_seen: u64,
     memory_reports_seen: u64,
@@ -1703,6 +1704,7 @@ impl WorkbenchShell {
             anchor_jump_highlight: None,
             anchor_jump_highlight_task: None,
             last_core_error: None,
+            contextual_error: None,
             initial_state_loaded: false,
             reclaim_reports_seen: 0,
             memory_reports_seen: 0,
@@ -2025,6 +2027,34 @@ impl WorkbenchShell {
                 }
             });
         }));
+        cx.notify();
+    }
+
+    pub fn dismiss_contextual_error(&mut self, cx: &mut Context<Self>) {
+        if self.contextual_error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn retry_contextual_error(&mut self, cx: &mut Context<Self>) {
+        let Some(err) = self.contextual_error.take() else {
+            return;
+        };
+        match err.retry_kind {
+            Some(crate::theme::ContextualRetryKind::RefreshModels(h)) => {
+                self.refresh_active_harness_models(h, cx);
+            }
+            Some(crate::theme::ContextualRetryKind::RefreshRemoteHost(host_id)) => {
+                self.refresh_remote_host_threads(host_id, cx);
+            }
+            Some(crate::theme::ContextualRetryKind::RefreshGit) => {
+                self.refresh_git_current(cx);
+            }
+            Some(crate::theme::ContextualRetryKind::RetryPersistPrefs) => {
+                let _ = crate::theme::retry_persist_ui_preferences(cx);
+            }
+            None => {}
+        }
         cx.notify();
     }
 

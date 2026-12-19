@@ -2446,6 +2446,9 @@ impl WorkbenchShell {
         self.close_command_palette(restores_previous_focus, window, cx);
 
         match kind {
+            PaletteCommandKind::NewThreadDefault => {
+                self.start_new_thread(None, window, cx);
+            }
             PaletteCommandKind::NewThreadCodex => {
                 self.start_new_thread_with_harness(None, HarnessKind::Codex, window, cx);
             }
@@ -2454,6 +2457,48 @@ impl WorkbenchShell {
             }
             PaletteCommandKind::NewThreadAgy => {
                 self.start_new_thread_with_harness(None, HarnessKind::Agy, window, cx);
+            }
+            PaletteCommandKind::FilterSidebar => {
+                self.toggle_sidebar_filter(window, cx);
+            }
+            PaletteCommandKind::FocusComposer => {
+                self.composer_textarea
+                    .update(cx, |ta, cx| ta.focus(window, cx));
+                cx.notify();
+            }
+            PaletteCommandKind::SelectModel => {
+                self.toggle_composer_menu(crate::composer::ComposerPopupMenu::Model, cx);
+            }
+            PaletteCommandKind::SelectThinking => {
+                self.toggle_composer_menu(crate::composer::ComposerPopupMenu::Thinking, cx);
+            }
+            PaletteCommandKind::SelectAgyMode => {
+                if self.store.active_remote_thread.is_none()
+                    && self.store.active_harness() == HarnessKind::Agy
+                {
+                    self.toggle_composer_menu(crate::composer::ComposerPopupMenu::AgyMode, cx);
+                } else {
+                    self.show_toast(
+                        ToastTone::Info,
+                        "当前会话非本地 agy 引擎，无法切换 agy 模式",
+                        cx,
+                    );
+                }
+            }
+            PaletteCommandKind::OpenPending => {
+                self.open_pending_list(window, cx);
+            }
+            PaletteCommandKind::OpenChanges => {
+                self.open_right_panel_changes(&[], cx);
+            }
+            PaletteCommandKind::OpenLibrary => {
+                self.open_inspector(InspectorPage::Library, true, Some(window), cx);
+            }
+            PaletteCommandKind::OpenSessionPrompts => {
+                self.open_command_palette(window, cx);
+                self.palette.scope = super::palette::Scope::Messages;
+                self.palette.selected_index = 0;
+                cx.notify();
             }
             PaletteCommandKind::OpenSettings => {
                 self.open_settings(Some(SettingsSection::Appearance), cx);

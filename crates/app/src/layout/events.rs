@@ -274,14 +274,20 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::SearchResults(page) => {
-                let mut handled = false;
-                if self.palette.open
-                    && !page.inbox_only
-                    && !super::palette::is_palette_command_mode(&self.palette.query)
-                    && self.palette.awaiting_query.as_deref() == Some(page.query.as_str())
-                {
-                    self.palette.apply_search_page(&page);
-                    handled = true;
+                // F2: Match full `(query, inbox_only, page_size)` so palette searches (page_size 20)
+                // NEVER clobber sidebar tree pagination (page_size 50) even when queries match or
+                // when the palette was closed while a search was in flight.
+                let is_palette_sized = page.page_size == super::palette::PALETTE_SEARCH_PAGE_SIZE;
+                if is_palette_sized {
+                    if self.palette.open
+                        && !page.inbox_only
+                        && !super::palette::is_palette_command_mode(&self.palette.query)
+                        && self.palette.awaiting_query.as_deref() == Some(page.query.as_str())
+                    {
+                        self.palette.apply_search_page(&page);
+                        return true;
+                    }
+                    return false;
                 }
                 if self.sidebar_search_awaiting_result
                     && page.query == self.store.filter.search_query
@@ -290,16 +296,16 @@ impl WorkbenchShell {
                     self.sidebar_search_awaiting_result = false;
                     let append = page.page > 0;
                     self.store.apply_search_page(page, append);
-                    handled = true;
-                } else if !handled
-                    && page.query == self.store.filter.search_query
+                    true
+                } else if page.query == self.store.filter.search_query
                     && page.inbox_only == self.store.filter.inbox_only
                 {
                     let append = page.page > 0;
                     self.store.apply_search_page(page, append);
-                    handled = true;
+                    true
+                } else {
+                    false
                 }
-                handled
             }
             CoreEvent::OlderTranscriptPageLoaded(page) => {
                 let inspector = &mut self.right_files.panel;
@@ -689,6 +695,11 @@ impl WorkbenchShell {
             }
             CoreEvent::ModelsLoaded { harness, models } => {
                 self.model_sync.on_models_loaded(harness);
+                if self.contextual_error.as_ref().is_some_and(|e| {
+                    e.retry_kind == Some(crate::theme::ContextualRetryKind::RefreshModels(harness))
+                }) {
+                    self.contextual_error = None;
+                }
                 self.store.apply_models_loaded(harness, models);
                 let prefs = crate::theme::current_ui_preferences(cx);
                 let _ = super::reconcile_new_session_model_after_models_loaded(
@@ -1424,6 +1435,17 @@ impl WorkbenchShell {
                 if operation == "RefreshModels" {
                     let failed_harness = super::infer_refresh_models_error_harness(&message);
                     self.model_sync.on_refresh_models_error(failed_harness);
+                    if let Some(h) = failed_harness {
+                        self.contextual_error = Some(crate::theme::ContextualError {
+                            scope: self
+                                .current_inspector_scope_id()
+                                .unwrap_or_else(|| "__draft__".to_string()),
+                            operation: operation.clone(),
+                            message: message.clone(),
+                            preserved_note: Some("草稿与当前配置已保留".into()),
+                            retry_kind: Some(crate::theme::ContextualRetryKind::RefreshModels(h)),
+                        });
+                    }
                 }
                 if operation == "CountThreadDescendants" {
                     self.pending_archive_confirm = None;

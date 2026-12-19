@@ -26,12 +26,22 @@ use super::WorkbenchShell;
 
 pub const PALETTE_SEARCH_PAGE_SIZE: usize = 20;
 
-/// Built-in application commands surfaced in `Ctrl+K` when input starts with `>` (`V4-07`).
+/// Built-in application commands surfaced in `Ctrl+K` when input starts with `>` (`V4-07` / `005` F2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommandKind {
+    NewThreadDefault,
     NewThreadCodex,
     NewThreadPi,
     NewThreadAgy,
+    FilterSidebar,
+    FocusComposer,
+    SelectModel,
+    SelectThinking,
+    SelectAgyMode,
+    OpenPending,
+    OpenChanges,
+    OpenLibrary,
+    OpenSessionPrompts,
     OpenSettings,
     OpenWorkspaces,
     OpenPeers,
@@ -51,12 +61,19 @@ pub struct PaletteCommandSpec {
     pub keywords: &'static str,
 }
 
-pub const PALETTE_COMMANDS: [PaletteCommandSpec; 11] = [
+pub const PALETTE_COMMANDS: [PaletteCommandSpec; 21] = [
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::NewThreadDefault,
+        title: "按默认引擎新建会话",
+        description: "按当前项目或全局解析出的默认引擎创建新会话",
+        shortcut: Some("Ctrl+N"),
+        keywords: "new thread default 新建 默认 会话",
+    },
     PaletteCommandSpec {
         kind: PaletteCommandKind::NewThreadCodex,
         title: "新建 Codex 会话",
         description: "在当前工作区以 Codex 引擎创建新会话",
-        shortcut: Some("Ctrl+N"),
+        shortcut: None,
         keywords: "new thread codex 新建 会话 引擎",
     },
     PaletteCommandSpec {
@@ -72,6 +89,69 @@ pub const PALETTE_COMMANDS: [PaletteCommandSpec; 11] = [
         description: "在当前工作区以 agy 引擎创建新会话",
         shortcut: None,
         keywords: "new thread agy antigravity 新建 会话 引擎",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::FilterSidebar,
+        title: "筛选侧栏会话",
+        description: "展开并聚焦侧栏行内过滤输入框",
+        shortcut: None,
+        keywords: "filter sidebar tree 筛选 过滤 侧栏",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::FocusComposer,
+        title: "聚焦输入坞",
+        description: "将键盘焦点直接移动到对话输入区",
+        shortcut: None,
+        keywords: "focus composer input 聚焦 输入 输入框",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::SelectModel,
+        title: "选择模型",
+        description: "打开当前引擎的模型选择器",
+        shortcut: Some("Ctrl+Shift+M"),
+        keywords: "model picker 选择 模型 切换",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::SelectThinking,
+        title: "选择思考档位",
+        description: "打开推理/思考深度档位选择器",
+        shortcut: Some("Ctrl+Shift+T"),
+        keywords: "thinking reasoning 思考 推理 档位",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::SelectAgyMode,
+        title: "切换 agy 执行模式",
+        description: "在本地 agy 会话中打开权限/执行模式菜单",
+        shortcut: Some("Ctrl+Shift+P"),
+        keywords: "agy mode permission 模式 权限",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::OpenPending,
+        title: "查看待处理交互",
+        description: "在右栏打开待审批与待回答列表",
+        shortcut: None,
+        keywords: "pending approval interaction 待处理 审批 交互",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::OpenChanges,
+        title: "查看会话改动 / Git",
+        description: "在右栏打开已确认改动与工作区 Git 状态",
+        shortcut: None,
+        keywords: "changes diff git 改动 差异",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::OpenLibrary,
+        title: "打开文件库",
+        description: "在右栏打开本会话资产与文件预览库",
+        shortcut: None,
+        keywords: "library files assets 文件库 资产 预览",
+    },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::OpenSessionPrompts,
+        title: "查看本会话提问",
+        description: "在面板中浏览当前会话的全部历史提问并跳转",
+        shortcut: None,
+        keywords: "prompts rail jump 提问 历史 跳转",
     },
     PaletteCommandSpec {
         kind: PaletteCommandKind::OpenSettings,
@@ -125,7 +205,7 @@ pub const PALETTE_COMMANDS: [PaletteCommandSpec; 11] = [
     PaletteCommandSpec {
         kind: PaletteCommandKind::ToggleRightPanel,
         title: "切换右栏检查器",
-        description: "展开或收起右侧改动 / 文件 / 会话检查器",
+        description: "展开或收起右侧检查器面板",
         shortcut: None,
         keywords: "right panel inspector changes files session 切换 右栏 检查器",
     },
@@ -134,9 +214,19 @@ pub const PALETTE_COMMANDS: [PaletteCommandSpec; 11] = [
 impl PaletteCommandSpec {
     pub fn icon(self) -> IconName {
         match self.kind {
-            PaletteCommandKind::NewThreadCodex
+            PaletteCommandKind::NewThreadDefault
+            | PaletteCommandKind::NewThreadCodex
             | PaletteCommandKind::NewThreadPi
             | PaletteCommandKind::NewThreadAgy => IconName::Plus,
+            PaletteCommandKind::FilterSidebar => IconName::Search,
+            PaletteCommandKind::FocusComposer => IconName::MessageSquare,
+            PaletteCommandKind::SelectModel
+            | PaletteCommandKind::SelectThinking
+            | PaletteCommandKind::SelectAgyMode => IconName::SlidersHorizontal,
+            PaletteCommandKind::OpenPending => IconName::ShieldCheck,
+            PaletteCommandKind::OpenChanges => IconName::GitCompare,
+            PaletteCommandKind::OpenLibrary => IconName::Folder,
+            PaletteCommandKind::OpenSessionPrompts => IconName::List,
             PaletteCommandKind::OpenSettings => IconName::SlidersHorizontal,
             PaletteCommandKind::OpenWorkspaces => IconName::Folder,
             PaletteCommandKind::OpenPeers => IconName::Globe,
@@ -317,7 +407,7 @@ pub fn decide_palette_key_action(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Scope {
+pub(super) enum Scope {
     #[default]
     All,
     Threads,
@@ -346,7 +436,7 @@ enum Row {
 
 /// State owned by `WorkbenchShell` for the independent `Ctrl+K` overlay (`V4-07`).
 pub struct CommandPaletteState {
-    scope: Scope,
+    pub(super) scope: Scope,
     open_generation: u64,
     workspaces: Vec<WorkspaceProject>,
     source_key: Option<String>,

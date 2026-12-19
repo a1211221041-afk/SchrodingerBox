@@ -1459,6 +1459,10 @@ pub struct LibraryPanelState {
     pub synced_core_tab: Option<RightPanelTab>,
     pub filter: LibraryFilter,
     pub view_mode: LibraryViewMode,
+    pub user_chose_view_mode: bool,
+    pub query: String,
+    pub selected_asset_key: Option<String>,
+    pub visible_start: usize,
     pub html_detail_key: Option<String>,
     pub last_thread_key: Option<String>,
     pub dismissed_context_keys: BTreeMap<String, BTreeSet<String>>,
@@ -2553,14 +2557,23 @@ pub fn render_library_tab(
     let all_assets = collect_session_assets(props.store, props.workspace_path);
 
     // Snapshot state from LibraryPanelState without mutating during render.
-    let (active_filter, view_mode, html_detail_key, last_thread_key) = {
+    let (active_filter, stored_view_mode, user_chose_view_mode, query, visible_start, html_detail_key, last_thread_key) = {
         let lib = library_entity.read(cx);
         (
             lib.filter,
             lib.view_mode,
+            lib.user_chose_view_mode,
+            lib.query.clone(),
+            lib.visible_start,
             lib.html_detail_key.clone(),
             lib.last_thread_key.clone(),
         )
+    };
+    // E4: Default to List view below 400 DIP unless the user explicitly toggled Grid/List.
+    let view_mode = if props.panel_width < 400.0 && !user_chose_view_mode {
+        LibraryViewMode::List
+    } else {
+        stored_view_mode
     };
 
     // Reset thread-scoped inline HTML detail when active thread changes (deferred cleanly).
@@ -2591,20 +2604,27 @@ pub fn render_library_tab(
         .into_any_element();
     }
 
+    let q_lower = query.trim().to_ascii_lowercase();
     let filtered: Vec<&SessionAsset> = all_assets
         .iter()
-        .filter(|a| active_filter.matches(a))
+        .filter(|a| {
+            active_filter.matches(a)
+                && (q_lower.is_empty()
+                    || a.name.to_ascii_lowercase().contains(&q_lower)
+                    || a.display_path.to_ascii_lowercase().contains(&q_lower))
+        })
         .collect();
 
-    // Schedule lazy non-blocking background loads for visible assets missing from cache.
+    // Schedule lazy non-blocking background loads around the current viewport window (max 24/batch, E4).
     {
         let lib_snap = library_entity.read(cx);
         let mut to_load_images: Vec<(String, PathBuf)> = Vec::new();
         let mut to_load_attachments: Vec<(String, ImageAttachment)> = Vec::new();
         let mut to_load_html: Vec<(String, PathBuf)> = Vec::new();
         let mut to_load_snippets: Vec<(String, PathBuf, bool)> = Vec::new();
+        let window_start = visible_start.saturating_sub(2).min(filtered.len());
 
-        for asset in filtered.iter().take(24) {
+        for asset in filtered.iter().skip(window_start).take(24) {
             if let Some(ref att) = asset.image_attachment {
                 if !lib_snap.thumb_cache.contains_key(&asset.key)
                     && !lib_snap.in_flight_thumbs.contains(&asset.key)
@@ -2651,7 +2671,7 @@ pub fn render_library_tab(
                 AssetKind::Other => {}
             }
         }
-        drop(lib_snap);
+        let _ = lib_snap;
 
         if !to_load_images.is_empty()
             || !to_load_attachments.is_empty()
@@ -3033,6 +3053,7 @@ fn render_view_mode_switch(
                 .on_click(cx.listener(move |_, _, _, cx| {
                     lib_grid.update(cx, |lib, cx| {
                         lib.view_mode = LibraryViewMode::Grid;
+                        lib.user_chose_view_mode = true;
                         cx.notify();
                     });
                     cx.notify();
@@ -3063,6 +3084,7 @@ fn render_view_mode_switch(
                 .on_click(cx.listener(move |_, _, _, cx| {
                     lib_list.update(cx, |lib, cx| {
                         lib.view_mode = LibraryViewMode::List;
+                        lib.user_chose_view_mode = true;
                         cx.notify();
                     });
                     cx.notify();

@@ -145,6 +145,24 @@ impl SettingsSection {
         }
     }
 
+    pub const fn scope_note(self) -> &'static str {
+        match self {
+            Self::Appearance => "生效范围：立即应用到主窗与设置窗，并写入本机偏好文件",
+            Self::Engines => "生效范围：默认引擎/模型/思考仅作用于后续新建会话，不影响历史会话",
+            Self::Background => {
+                if cfg!(windows) {
+                    "生效范围：Windows 支持托盘驻留；关闭主窗策略即时生效"
+                } else {
+                    "生效范围：当前平台关闭主窗将直接退出应用（无系统托盘常驻）"
+                }
+            }
+            Self::Workspaces => "生效范围：工作区目录与 Worktree 策略即时生效于后续新建与隔离会话",
+            Self::Archived => "生效范围：恢复操作立即将归档会话还原至本地列表",
+            Self::Peers => "生效范围：配对与共享配置立即生效；中继地址修改后需重新连接生效",
+            Self::Monitor => "生效范围：仅在查看本页时采样实时内存与子进程遥测",
+        }
+    }
+
     pub fn window_title(self) -> String {
         format_window_title(self.label())
     }
@@ -190,6 +208,30 @@ pub enum DraftSyncOutcome {
     ConfirmedMatchesDraft,
     /// User edited the draft further while an older submit was in flight; local draft preserved.
     PreservedLocalEdits,
+}
+
+/// Explicit per-field persistence state derived from [`DraftFieldGuard`] (`005` / E6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldSaveStatus {
+    Clean,
+    Unsaved,
+    Saving,
+    Saved,
+    Failed(String),
+    SessionOnly,
+}
+
+impl FieldSaveStatus {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Clean => "已同步".into(),
+            Self::Unsaved => "未保存".into(),
+            Self::Saving => "保存中…".into(),
+            Self::Saved => "已保存".into(),
+            Self::Failed(err) => format!("保存失败：{err}"),
+            Self::SessionOnly => "仅本次生效".into(),
+        }
+    }
 }
 
 /// Guards an editable Settings input field against async save acknowledgements or external

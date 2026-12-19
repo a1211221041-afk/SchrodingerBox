@@ -3371,6 +3371,37 @@ impl WorkbenchShell {
             cx.stop_propagation();
             return;
         }
+        // D3: Composer-focused picker shortcuts (`Mod+Shift+M/T/P/H`) open pickers without
+        // mutating config or escalating permissions; unavailable pickers pass through untouched.
+        if (mods.control || mods.platform)
+            && mods.shift
+            && !mods.alt
+            && self.composer_menu.is_none()
+            && !self.is_mention_menu_open(cx)
+            && !self.is_slash_menu_open(cx)
+        {
+            let k = event.keystroke.key.as_str();
+            if k.eq_ignore_ascii_case("m") {
+                self.toggle_composer_menu(ComposerPopupMenu::Model, cx);
+                cx.stop_propagation();
+                return;
+            } else if k.eq_ignore_ascii_case("t") {
+                self.toggle_composer_menu(ComposerPopupMenu::Thinking, cx);
+                cx.stop_propagation();
+                return;
+            } else if k.eq_ignore_ascii_case("p")
+                && self.store.active_remote_thread.is_none()
+                && self.store.active_harness() == HarnessKind::Agy
+            {
+                self.toggle_composer_menu(ComposerPopupMenu::AgyMode, cx);
+                cx.stop_propagation();
+                return;
+            } else if k.eq_ignore_ascii_case("h") && self.is_new_session_draft() {
+                self.toggle_composer_menu(ComposerPopupMenu::Harness, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         let ctrl_or_alt = mods.control || mods.alt || mods.platform;
 
         // 1. Check `@` mention autocomplete overlay first when open.
@@ -3491,6 +3522,43 @@ impl WorkbenchShell {
                 }
             }
         }
+    }
+
+    /// Inserts an editable quick-start prompt into an empty composer draft without submitting (`005` / D6).
+    pub fn insert_quick_start_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_textarea.read(cx).is_composing() {
+            return;
+        }
+        let active_key = self.store.active_composer_draft_key();
+        if !self.store.draft_for(active_key.as_deref()).trim().is_empty() {
+            return;
+        }
+        self.composer_textarea.update(cx, |ta, cx| {
+            ta.set_value(prompt.clone(), window, cx);
+            ta.focus(window, cx);
+        });
+        self.on_composer_draft_changed(prompt, cx);
+        cx.notify();
+    }
+
+    /// Removes all draft images in the active composer (e.g. quick recovery when switching to remote, `005` / D5).
+    pub fn clear_active_draft_images(&mut self, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        let ids: Vec<String> = self
+            .store
+            .draft_images_for(active_key.as_deref())
+            .iter()
+            .map(|img| img.id.clone())
+            .collect();
+        for id in ids {
+            self.remove_draft_image(id, cx);
+        }
+        cx.notify();
     }
 
     pub fn select_slash_menu_index(

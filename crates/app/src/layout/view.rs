@@ -3108,6 +3108,14 @@ impl Render for WorkbenchShell {
         let slash_template_harness = self.slash_template_harness;
         let slash_template_thinking = self.slash_template_thinking;
         let toast_item = self.toast.current().cloned();
+        let active_scope_for_err = self
+            .current_inspector_scope_id()
+            .unwrap_or_else(|| "__draft__".to_string());
+        let contextual_error_banner = self
+            .contextual_error
+            .as_ref()
+            .filter(|e| e.scope == active_scope_for_err)
+            .cloned();
         let pending_slash_delete_confirm = self.pending_slash_template_delete_confirm.clone();
         let slash_saved_inline = self.inline_check.is_active("slash-template-save");
         let copied_feedback_key = self.copied_feedback_key().map(str::to_string);
@@ -3625,6 +3633,83 @@ impl Render for WorkbenchShell {
             .when_some(palette_modal, |root, modal| root.child(modal))
             // Frosted-glass Runtime Monitor modal opened from topbar memory pill (`WO-048 AC-2`)
             .when_some(runtime_monitor_modal, |root, modal| root.child(modal))
+            // F3: Persistent contextual error banner (never overwritten by ordinary copy Toasts)
+            .when_some(contextual_error_banner, |root, err| {
+                let sig = theme.signal(workbench_core::theme::SignalPriority::Error);
+                let has_retry = err.retry_kind.is_some();
+                root.child(
+                    div()
+                        .id("shell-contextual-error-banner")
+                        .absolute()
+                        .top(px(TOPBAR_HEIGHT + header_plan.context_height + 8.))
+                        .left(px(metrics.sidebar_width + 16.))
+                        .max_w(px(520.0_f32.min((metrics.main_width - 32.).max(240.))))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(theme.r_md)
+                        .bg(sig.bg)
+                        .border_1()
+                        .border_color(sig.border)
+                        .shadow(theme.sh_floating.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(theme.fonts.caption())
+                                .text_color(sig.ink)
+                                .truncate()
+                                .child(match err.preserved_note {
+                                    Some(note) => format!("{} · {note}", err.message),
+                                    None => err.message,
+                                }),
+                        )
+                        .when(has_retry, |row| {
+                            row.child(
+                                div()
+                                    .id("btn-contextual-error-retry")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_chip)
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.retry_contextual_error(cx);
+                                    }))
+                                    .child("重试"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("btn-contextual-error-dismiss")
+                                .size(px(22.))
+                                .rounded(theme.r_chip)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_contextual_error(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(12.))
+                                        .text_color(sig.ink),
+                                ),
+                        ),
+                )
+            })
             // Unified non-blocking Toast notification (at most 1, auto-dismiss + Esc, `V4-08`)
             .when_some(toast_item, |root, item| {
                 root.child(render_toast_overlay(

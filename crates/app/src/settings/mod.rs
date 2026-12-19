@@ -2319,6 +2319,9 @@ impl Render for SettingsWindow {
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(if selected {
                                         gpui::FontWeight::SEMIBOLD
@@ -2331,6 +2334,22 @@ impl Render for SettingsWindow {
                                         theme.text_muted
                                     })
                                     .child(section.label()),
+                            )
+                            .when(
+                                (section == SettingsSection::Peers
+                                    && self.relay_url_guard.is_dirty())
+                                    || (section == SettingsSection::Engines
+                                        && self.has_unsaved_edits(cx)
+                                        && active_section == SettingsSection::Engines),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(theme.caution),
+                                    )
+                                },
                             ),
                         &fh_nav,
                         &theme,
@@ -2350,12 +2369,27 @@ impl Render for SettingsWindow {
         let on_dismiss_toast = cx.listener(|this, _, _, cx| {
             this.dismiss_toast(cx);
         });
+        let on_retry_persist = cx.listener(|this, _, _, cx| {
+            match crate::theme::retry_persist_ui_preferences(cx) {
+                Ok(()) => {
+                    this.show_toast(
+                        crate::theme::ToastTone::Success,
+                        "偏好已保存到磁盘",
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    this.show_toast(crate::theme::ToastTone::Error, e, cx);
+                }
+            }
+        });
         let custom_titlebar = crate::window::render_secondary_window_titlebar(
             "settings-window-titlebar",
             active_section.window_title(),
             &theme,
             window,
         );
+        let (has_pref_persist, pref_persist_error) = crate::theme::ui_preferences_persist_status(cx);
         let page_content = pages::render_active_page(active_section, &theme, self, window, cx);
 
         div()
@@ -2394,6 +2428,88 @@ impl Render for SettingsWindow {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
+                            // E6: Truthful per-page scope subtitle & disk persistence status inside page scroll
+                            // (strictly preserves 003 CSD titlebar & settings-window-body overlays).
+                            .child(
+                                div()
+                                    .id("settings-section-scope-note")
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.text_muted)
+                                            .child(active_section.scope_note()),
+                                    )
+                                    .when(!has_pref_persist, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.))
+                                                .h(px(20.))
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.raised)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .flex()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .text_size(theme.fonts.meta())
+                                                .text_color(theme.text_muted)
+                                                .child("仅本次生效"),
+                                        )
+                                    }),
+                            )
+                            .when_some(pref_persist_error, |col, err| {
+                                let sig = theme.signal(workbench_core::theme::SignalPriority::Error);
+                                col.child(
+                                    div()
+                                        .id("settings-persist-error-banner")
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .rounded(theme.r_control)
+                                        .bg(sig.bg)
+                                        .border_1()
+                                        .border_color(sig.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(sig.ink)
+                                                .child(err),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-settings-retry-persist")
+                                                .px(px(8.))
+                                                .h(px(24.))
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.panel)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(theme.fonts.meta())
+                                                .text_color(theme.text)
+                                                .on_click(on_retry_persist)
+                                                .child("重试保存"),
+                                        ),
+                                )
+                            })
                             .when_some(feedback, |col, (is_error, msg)| {
                                 let sig = theme.signal(if is_error {
                                     workbench_core::theme::SignalPriority::Error

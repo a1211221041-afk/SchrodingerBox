@@ -1506,13 +1506,82 @@ pub fn render_composer_card(
                         .child(
                             div()
                                 .id("composer-tray")
-                                .when(chips.is_empty(), |el| el.h(px(0.)))
-                                .when(!chips.is_empty(), |el| el.h(px(30.)).mb(px(2.)))
+                                .when(!has_tray_chips && props.images.is_empty(), |el| el.h(px(0.)))
+                                .when(has_tray_chips || !props.images.is_empty(), |el| {
+                                    el.h(px(30.)).mb(px(2.))
+                                })
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
                                 .overflow_hidden()
+                                // D5: Up to 3 inline 24 DIP image thumbnails + `+N` overflow badge.
+                                .when(!props.images.is_empty(), |tray| {
+                                    let overflow = props.images.len().saturating_sub(3);
+                                    tray.children(props.images.iter().take(3).enumerate().map(
+                                        |(i, att)| {
+                                            let thumb =
+                                                props.image_thumbnails.get(&att.sha256).cloned();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "composer-tray-thumb-{i}"
+                                                )))
+                                                .size(px(24.))
+                                                .flex_shrink_0()
+                                                .rounded(px(5.))
+                                                .overflow_hidden()
+                                                .bg(theme.inset)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_composer_menu(
+                                                        ComposerPopupMenu::Tray,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .when_some(thumb, |box_el, image| {
+                                                    box_el.child(
+                                                        gpui::img(image)
+                                                            .size_full()
+                                                            .object_fit(gpui::ObjectFit::Cover),
+                                                    )
+                                                })
+                                                .when(
+                                                    !props
+                                                        .image_thumbnails
+                                                        .contains_key(&att.sha256),
+                                                    |box_el| {
+                                                        box_el.child(
+                                                            svg()
+                                                                .path(IconName::Palette.path())
+                                                                .size(px(12.))
+                                                                .text_color(theme.text_muted),
+                                                        )
+                                                    },
+                                                )
+                                        },
+                                    ))
+                                    .when(overflow > 0, |t| {
+                                        t.child(
+                                            div()
+                                                .h(px(22.))
+                                                .px(px(5.))
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.inset)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(theme.fonts.meta())
+                                                .text_color(theme.text_muted)
+                                                .child(format!("+{overflow}")),
+                                        )
+                                    })
+                                })
                                 .children(chips.into_iter().enumerate().map(|(idx, label)| {
                                     let stale = idx == 0 && !queue_state.stale.is_empty();
                                     div()
@@ -1585,14 +1654,46 @@ pub fn render_composer_card(
                                 )
                         })
                         .when_some(actions.blocked_reason.clone(), |col, reason| {
+                            let show_remove_imgs = props.is_remote && !props.images.is_empty();
                             col.child(
                                 div()
                                     .id("composer-blocked-reason")
                                     .pb(px(4.))
-                                    .text_size(theme.fonts.meta())
-                                    .text_color(theme.signal_pending_ink)
-                                    .truncate()
-                                    .child(reason),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.signal_pending_ink)
+                                            .truncate()
+                                            .child(reason),
+                                    )
+                                    .when(show_remove_imgs, |row| {
+                                        row.child(
+                                            div()
+                                                .id("btn-composer-clear-remote-imgs")
+                                                .px(px(6.))
+                                                .h(px(20.))
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.inset)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(theme.fonts.meta())
+                                                .text_color(theme.text)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_active_draft_images(cx);
+                                                }))
+                                                .child("移除图片"),
+                                        )
+                                    }),
                             )
                         })
                         .child(
@@ -1658,6 +1759,18 @@ pub fn render_composer_card(
                                                         },
                                                     ),
                                             )
+                                        })
+                                        .when(layout.model == 0. && layout.thinking == 0., |el| {
+                                            // D3: Compact 1-click config trigger when both model and thinking collapse.
+                                            el.child(menu_button(
+                                                theme,
+                                                "btn-composer-compact-config",
+                                                "配置 ▾",
+                                                62.,
+                                                ComposerPopupMenu::Model,
+                                                model_open,
+                                                cx,
+                                            ))
                                         })
                                         .when(layout.model > 0., |el| {
                                             el.child(

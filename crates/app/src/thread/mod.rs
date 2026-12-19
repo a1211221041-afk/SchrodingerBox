@@ -2849,6 +2849,31 @@ fn render_thread_header(
         )
 }
 
+/// Pure empty-state quick-start mode derived from actual workspace, draft, and core error (`005` / D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickStartMode {
+    PickWorkspace,
+    Ready,
+    ResumeDraft,
+    Blocked,
+}
+
+pub fn derive_quick_start_mode(
+    has_workspace: bool,
+    has_any_draft: bool,
+    has_core_error: bool,
+) -> QuickStartMode {
+    if has_core_error {
+        QuickStartMode::Blocked
+    } else if !has_workspace {
+        QuickStartMode::PickWorkspace
+    } else if has_any_draft {
+        QuickStartMode::ResumeDraft
+    } else {
+        QuickStartMode::Ready
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_empty_state(
     theme: &GpuiTheme,
@@ -3095,7 +3120,142 @@ fn render_empty_state(
                     },
                     window,
                     cx,
-                )),
+                ))
+                // D6: Honest empty-state quick starts (0 submit, real actions, hides once draft is non-empty).
+                .child({
+                    let draft_key = store.active_thread_id.as_deref();
+                    let has_any_draft = !store.draft_for(draft_key).trim().is_empty()
+                        || !store.draft_images_for(draft_key).is_empty()
+                        || !store.draft_references_for(draft_key).is_empty()
+                        || !store.draft_annotations_for(draft_key).is_empty()
+                        || cx
+                            .try_global::<crate::composer::slash::ConfirmedSlashCommandState>()
+                            .and_then(|s| s.active.as_ref())
+                            .is_some();
+                    let qs_mode = derive_quick_start_mode(
+                        !store.workspaces.is_empty(),
+                        has_any_draft,
+                        false,
+                    );
+                    let ws_name = workspace_name.to_string();
+                    match qs_mode {
+                        QuickStartMode::PickWorkspace => div()
+                            .id("empty-quickstart-pick-ws")
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("btn-empty-open-local-dir")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.prompt_open_local_workspace(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::FolderPlus.path())
+                                            .size(px(13.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child("打开本地目录"),
+                            )
+                            .into_any_element(),
+                        QuickStartMode::Ready if !is_short => div()
+                            .id("empty-quickstart-ready")
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("btn-qs-explore-project")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text_muted)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.insert_quick_start_prompt(
+                                            "请梳理项目入口、运行方式和主要模块，先不要修改文件。"
+                                                .to_string(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("了解项目"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-qs-mention-file")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text_muted)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_mention_menu_manual(window, cx);
+                                    }))
+                                    .child("引用文件 (@)"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-qs-slash-command")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text_muted)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_slash_menu_manual(window, cx);
+                                    }))
+                                    .child("选用指令 (/)"),
+                            )
+                            .into_any_element(),
+                        QuickStartMode::ResumeDraft => div()
+                            .id("empty-quickstart-resume")
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .child(format!("继续编写 · {ws_name}"))
+                            .into_any_element(),
+                        _ => div().into_any_element(),
+                    }
+                }),
         )
 }
 
