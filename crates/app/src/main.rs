@@ -1198,6 +1198,18 @@ fn main() {
     let app = gpui_platform::application().with_assets(WorkbenchIcons);
     app.run(move |cx| {
         gpui_component::init(cx);
+        cx.observe_keystrokes(|event, window, _cx| {
+            let mods = &event.keystroke.modifiers;
+            if !mods.control
+                && !mods.alt
+                && !mods.shift
+                && !mods.platform
+                && event.keystroke.key.eq_ignore_ascii_case("f11")
+            {
+                window.toggle_fullscreen();
+            }
+        })
+        .detach();
         let fonts = FontConfig::detect(cx);
         cx.set_global(GpuiTheme::new(effective_theme, fonts));
         init_theme_preference(effective_theme, theme_pref_path.clone(), cx);

@@ -322,6 +322,27 @@ pub fn build_settings_window_options(section_title: &str, cx: &App) -> WindowOpt
     options
 }
 
+/// Resolves the effective chrome mode from the configured preference and the compositor's actual
+/// decoration mode. When the platform/compositor uses client-side decorations (`Decorations::Client`,
+/// e.g. GNOME Wayland / Mutter), custom chrome is forced so the window always exposes drag &
+/// min/max/close controls instead of having neither a system titlebar nor custom controls.
+pub fn effective_chrome_mode(
+    configured: WindowChromeMode,
+    window: &Window,
+) -> WindowChromeMode {
+    resolve_chrome_mode(configured, window.window_decorations())
+}
+
+fn resolve_chrome_mode(
+    configured: WindowChromeMode,
+    decorations: Decorations,
+) -> WindowChromeMode {
+    match decorations {
+        Decorations::Client { .. } => WindowChromeMode::Custom,
+        Decorations::Server => configured,
+    }
+}
+
 /// Empty flexible spacer inside top bars that acts as a Windows `HTCAPTION` drag / double-click
 /// maximize / Aero snap handle in custom chrome mode, and wires `start_window_move` /
 /// `zoom_window` / `show_window_menu` on non-Windows platforms where `WindowControlArea` is not
@@ -682,5 +703,26 @@ mod tests {
             right: false,
         });
         assert_eq!(left_half, vec![ResizeEdge::Right]);
+    }
+
+    #[test]
+    fn resolve_chrome_mode_forces_custom_under_client_decorations() {
+        assert_eq!(
+            resolve_chrome_mode(
+                WindowChromeMode::Native,
+                Decorations::Client {
+                    tiling: Tiling::default(),
+                },
+            ),
+            WindowChromeMode::Custom
+        );
+        assert_eq!(
+            resolve_chrome_mode(WindowChromeMode::Native, Decorations::Server),
+            WindowChromeMode::Native
+        );
+        assert_eq!(
+            resolve_chrome_mode(WindowChromeMode::Custom, Decorations::Server),
+            WindowChromeMode::Custom
+        );
     }
 }

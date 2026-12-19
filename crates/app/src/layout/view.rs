@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crate::window::{
-    CAPTION_WIDTH, TOPBAR_HEIGHT, backdrop, drag_spacer, mica_enabled,
+    CAPTION_WIDTH, TOPBAR_HEIGHT, backdrop, drag_spacer, effective_chrome_mode, mica_enabled,
     render_client_resize_handles, render_window_controls,
 };
 use gpui::{
@@ -565,17 +565,6 @@ impl WorkbenchShell {
             return;
         }
         let mods = &event.keystroke.modifiers;
-
-        if !mods.control
-            && !mods.alt
-            && !mods.shift
-            && !mods.platform
-            && event.keystroke.key.eq_ignore_ascii_case("f11")
-        {
-            window.toggle_fullscreen();
-            cx.stop_propagation();
-            return;
-        }
 
         // Ctrl+C copies active window-level TextView selection ONLY when no text input has focus.
         if mods.control
@@ -1141,7 +1130,7 @@ impl WorkbenchShell {
             theme,
         );
 
-        let chrome = self.layout.chrome_mode;
+        let chrome = effective_chrome_mode(self.layout.chrome_mode, window);
         div()
             .id("shell-topbar")
             .absolute()
@@ -2555,7 +2544,7 @@ impl Render for WorkbenchShell {
             viewport_height: vh,
             is_drawer_mode: metrics.is_drawer_mode,
         });
-        let chrome_mode = self.layout.chrome_mode;
+        let chrome_mode = effective_chrome_mode(self.layout.chrome_mode, window);
         let resizing = self.resizing_right;
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
         let active_scope = if self.peer_manager_open
